@@ -645,6 +645,35 @@ textarea:focus {
   overflow-x: auto;
   color: #cbd5e1;
   margin: 0;
+  user-select: all;
+}
+
+.config-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.config-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.config-card-title {
+  font-weight: 700;
+  font-size: 0.92rem;
+}
+
+.config-card-sub {
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-top: 2px;
 }
 
 .audit-row {

@@ -20,7 +20,96 @@ import type {
 } from '../types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const WEB_DIR = path.resolve(__dirname, '../../web');
+const PROJECT_ROOT = path.resolve(__dirname, '../..');
+const WEB_DIR = path.resolve(PROJECT_ROOT, 'web');
+
+function buildCopyPasteConfigs(port: number) {
+  const nodeBin = process.execPath;
+  const distStdio = path.join(PROJECT_ROOT, 'dist', 'mcp', 'stdio.js');
+  const distCli = path.join(PROJECT_ROOT, 'dist', 'cli.js');
+  const hooksDir = path.join(PROJECT_ROOT, 'integrations', 'antigravity', 'hooks');
+  const wslDistro = process.env.WSL_DISTRO_NAME?.trim();
+
+  const asideStdioArgs = wslDistro
+    ? ['-d', wslDistro, '-e', nodeBin, distStdio, '--role', 'aside']
+    : ['-e', nodeBin, distStdio, '--role', 'aside'];
+
+  const asideBridgeEntry = {
+    command: 'wsl.exe',
+    args: asideStdioArgs,
+  };
+
+  const asideMcpStdio = {
+    mcpServers: {
+      'agaside-bridge': asideBridgeEntry,
+    },
+  };
+
+  const asideMcpHttp = {
+    mcpServers: {
+      'agaside-bridge': {
+        url: `http://localhost:${port}/mcp/aside`,
+      },
+    },
+  };
+
+  const antigravityMcp = {
+    mcpServers: {
+      'agaside-bridge': {
+        url: `http://127.0.0.1:${port}/mcp/antigravity`,
+      },
+    },
+  };
+
+  const antigravityHooks = {
+    'agaside-session-guard': {
+      SessionStart: [
+        {
+          type: 'command',
+          command: `${nodeBin} ${path.join(hooksDir, 'inject-inbox.mjs')}`,
+          timeout: 5,
+        },
+      ],
+      PreInvocation: [
+        {
+          type: 'command',
+          command: `${nodeBin} ${path.join(hooksDir, 'inject-inbox.mjs')}`,
+          timeout: 5,
+        },
+      ],
+      PreToolUse: [
+        {
+          matcher: 'call_mcp_tool|bridge_.*|.*agaside.*',
+          hooks: [
+            {
+              type: 'command',
+              command: `${nodeBin} ${path.join(hooksDir, 'enforce-identity.mjs')}`,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const antigravitySidecar = {
+    display_name: 'AgAside Session Bridge',
+    description:
+      'Runs the session-scoped Antigravity <-> Aside <-> Mobile Bridge daemon with Sidecar agentapi push delivery.',
+    command: nodeBin,
+    args: [distCli, 'serve', '--lan', '--port', String(port)],
+    restart_policy: 'always',
+  };
+
+  return {
+    asideMcpStdio,
+    asideBridgeEntry: { 'agaside-bridge': asideBridgeEntry },
+    asideMcpHttp,
+    antigravityMcp,
+    antigravityHooks,
+    antigravitySidecar,
+  };
+}
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -370,6 +459,7 @@ export function createBridgeHttpServer(
           },
           aside: asideHealth,
           antigravity: agyHealth,
+          configs: auth.isAdmin ? buildCopyPasteConfigs(config.port) : undefined,
           counts: {
             bindingsTotal: bindings.length,
             bindingsActive: bindings.filter((b) => b.status === 'active').length,

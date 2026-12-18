@@ -513,18 +513,89 @@ function renderSetupAndAudit() {
       $('qr-base-url').value = nonLoopback || `http://127.0.0.1:${s.server.port}`;
     }
 
-    $('setup-snippets').textContent = [
-      `# Antigravity MCP (Streamable HTTP)`,
-      `URL: ${s.server.mcpAntigravityUrl}`,
-      ``,
-      `# Aside MCP (Settings > Capabilities > MCP)`,
-      `URL: ${s.server.mcpAsideUrl}`,
-      ``,
-      `# iOS Shortcut / Android Tasker Webhook`,
-      `POST ${$('qr-base-url').value}/api/mobile/shortcuts/resolve`,
-      `Header: Authorization: Bearer <mobile-token>`,
-      `Body: { "status": "completed", "code": "123456" }`,
-    ].join('\n');
+    const cardsEl = $('copy-config-cards');
+    if (cardsEl && s.configs) {
+      const configItems = [
+        {
+          id: 'aside-stdio',
+          title: 'Aside Settings → MCP (Stdio via WSL2 — Recommended)',
+          subtitle:
+            'Paste into Aside Settings → MCP. Works even if Aside blocks localhost HTTP URLs, and relays live to this dashboard.',
+          content: JSON.stringify(s.configs.asideMcpStdio, null, 2),
+        },
+        {
+          id: 'aside-entry',
+          title: 'Aside MCP Entry Only (Merge into existing mcpServers)',
+          subtitle:
+            'Paste inside an existing "mcpServers": { ... } block next to your other MCP servers.',
+          content: JSON.stringify(s.configs.asideBridgeEntry, null, 2).slice(
+            1,
+            -1,
+          ).trim(),
+        },
+        {
+          id: 'aside-http',
+          title: 'Aside Settings → MCP (Streamable HTTP URL)',
+          subtitle: 'Alternative if your Aside build prefers HTTP URL MCP entries.',
+          content: JSON.stringify(s.configs.asideMcpHttp, null, 2),
+        },
+        {
+          id: 'agy-mcp',
+          title: 'Antigravity MCP (~/.gemini/config/mcp_config.json)',
+          subtitle: 'Exposes bridge_send_to_aside, bridge_receive_from_aside, and verification tools.',
+          content: JSON.stringify(s.configs.antigravityMcp, null, 2),
+        },
+        {
+          id: 'agy-hooks',
+          title: 'Antigravity Identity & Auto-Inbox Hooks (~/.gemini/config/hooks.json)',
+          subtitle: 'Enforces tamper-proof conversationId isolation and auto-injects unread replies.',
+          content: JSON.stringify(s.configs.antigravityHooks, null, 2),
+        },
+        {
+          id: 'agy-sidecar',
+          title: 'Antigravity Auto-Start Sidecar (~/.gemini/config/sidecars/agaside-bridge/sidecar.json)',
+          subtitle: 'Optional: auto-starts the bridge daemon alongside Antigravity with Sidecar agentapi.',
+          content: JSON.stringify(s.configs.antigravitySidecar, null, 2),
+        },
+      ];
+
+      cardsEl.innerHTML = configItems
+        .map(
+          (item) => `
+            <div class="config-card">
+              <div class="config-card-head">
+                <div>
+                  <div class="config-card-title">${escapeHtml(item.title)}</div>
+                  <div class="config-card-sub">${escapeHtml(item.subtitle)}</div>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" data-copy-config="${escapeHtml(item.id)}">Copy JSON</button>
+              </div>
+              <pre class="code-block" id="cfg-pre-${escapeHtml(item.id)}">${escapeHtml(item.content)}</pre>
+            </div>`,
+        )
+        .join('');
+
+      cardsEl.querySelectorAll('[data-copy-config]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const pre = $(`cfg-pre-${btn.dataset.copyConfig}`);
+          if (!pre) return;
+          try {
+            await navigator.clipboard.writeText(pre.textContent || '');
+            const prev = btn.textContent;
+            btn.textContent = 'Copied!';
+            showToast('Copied JSON to clipboard!');
+            setTimeout(() => {
+              btn.textContent = prev;
+            }, 1600);
+          } catch {
+            showToast('Clipboard blocked — click the code block and press Ctrl+C.');
+          }
+        });
+      });
+    } else if (cardsEl) {
+      cardsEl.innerHTML =
+        '<div class="muted">Open the Control Center on your local PC (admin view) to copy full MCP configuration JSON blocks.</div>';
+    }
   }
 
   const devEl = $('mobile-devices-list');

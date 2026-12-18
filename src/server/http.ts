@@ -326,7 +326,7 @@ export function createBridgeHttpServer(
 
       // ---------- Public Health & Mobile Pair Redeem ----------
       if (method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, service: 'agaside-bridge', version: '0.1.0' });
+        sendJson(res, 200, { ok: true, service: 'darii', version: '0.1.0' });
         return;
       }
 
@@ -1053,7 +1053,7 @@ export function createBridgeHttpServer(
       router.off('bridge:event', onBridgeEvent);
       for (const client of wsClients) {
         try {
-          client.close(1001, 'AgAside Bridge shutting down');
+          client.close(1001, 'Darii shutting down');
         } catch {
           // ignore already-closed socket
         }

@@ -1,7 +1,7 @@
 {
-  "name": "Bridge",
-  "short_name": "Bridge",
-  "description": "Session-scoped Antigravity <-> Aside bridge",
+  "name": "Darii",
+  "short_name": "darii",
+  "description": "Darii (darii.dev) — Session-scoped Antigravity <-> Aside bridge",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0c0c0e",

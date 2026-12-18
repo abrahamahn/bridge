@@ -286,7 +286,7 @@ export class AntigravityAdapter {
 
     const attempt2 = await this.execAgentApi([
       'send-message',
-      '--title=AgAside Bridge',
+      '--title=Darii',
       conversationId,
       prompt,
     ]);

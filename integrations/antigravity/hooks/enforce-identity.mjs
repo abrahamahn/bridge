@@ -51,6 +51,7 @@ function main() {
     const mcpToolName = String(args.ToolName || '');
     if (
       serverName.includes('agaside') ||
+      serverName.includes('darii') ||
       mcpToolName.startsWith('bridge_')
     ) {
       const existingArgs =
@@ -73,7 +74,11 @@ function main() {
   }
 
   // Case 2: Eager MCP tool invocation directly named bridge_* or agaside*
-  if (toolName.startsWith('bridge_') || toolName.includes('agaside')) {
+  if (
+    toolName.startsWith('bridge_') ||
+    toolName.includes('agaside') ||
+    toolName.includes('darii')
+  ) {
     process.stdout.write(
       JSON.stringify({
         decision: 'allow',

@@ -1,6 +1,6 @@
 {
-  "display_name": "AgAside Session Bridge",
-  "description": "Runs the session-scoped Antigravity <-> Aside <-> Mobile Bridge daemon with Sidecar agentapi push delivery.",
+  "display_name": "Darii Session Bridge",
+  "description": "Runs the Darii (darii.dev) session-scoped Antigravity <-> Aside <-> Mobile Bridge daemon with Sidecar agentapi push delivery.",
   "command": "/ABSOLUTE/PATH/TO/node",
   "args": [
     "/ABSOLUTE/PATH/TO/bridge/dist/cli.js",

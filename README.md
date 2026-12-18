@@ -1,6 +1,6 @@
-# AgAside Bridge
+# darii (`darii.dev`)
 
-A **session-scoped**, deny-by-default bidirectional bridge connecting **Antigravity (WSL2/Linux)**, **Aside (Windows/macOS)**, and a **Mobile Companion PWA** (iOS / Android).
+**Darii** (*다리*, Korean for *bridge*) is a **session-scoped**, deny-by-default bidirectional bridge connecting **Antigravity (WSL2/Linux)**, **Aside (Windows/macOS)**, and a **Mobile Companion PWA** (iOS / Android).
 
 Pair individual `Antigravity conversation ↔ Aside browser session` channels so they can cross-communicate back and forth automatically—without copying and pasting, and without exposing unrelated sessions.
 
@@ -29,15 +29,16 @@ Open **`http://localhost:4789`** in **Chrome or Edge on Windows** *(do not open 
 
 > You can also run the Antigravity setup anytime via the **1-Click Install** button inside **Quickstart & Setup** in the Control Center UI.
 
-### Step 3 — Pair Specific Sessions
-1. Open the **Bindings** tab → pick one **Antigravity conversation** (left) and one **Aside session** (right) → click **Create Session Binding**.
-2. Open **Relay Chat**, pick your binding, and send a message — **two-way sync already works with zero Aside MCP setup** (Aside replies are captured via `aside.exe` + `transcriptRevision` watcher and pushed directly into the paired Antigravity conversation via `agentapi`).
+### Step 3 — Pair Specific Sessions & Monitor Live
+1. Open the **Bindings** tab → pick one **Antigravity conversation** (left) and one **Aside session** (right) → click **Bind** (enforced unique per session pair — no duplicates).
+2. Switch to **Monitor** to watch live cross-communication across all channels, inspect live Antigravity ⇄ Aside context, and run in-bridge commands (`/steer`, `/queue`, `/both`, `/inspect`, `/stop`, `/pause`, `/reset-hops`, `/verify`).
+3. **Two-way sync already works with zero Aside MCP setup** (Aside replies are captured via `aside.exe` + `transcriptRevision` watcher and pushed directly into the paired Antigravity conversation via `agentapi`).
 
 ### Step 4 — Optional: Add Direct Bridge Tools Inside Aside (1-Line Paste)
 If you also want Aside to call `bridge_send_to_antigravity` and `bridge_request_human_verification` directly:
 1. Open **Aside → Settings → Capabilities → Connectors → Add a custom connector**.
-2. Set **Name** to `Aside-Antigravity`, **Type** to **Command**.
-3. Copy the 1-line command from **Quickstart & Setup** in the Control Center (or `pnpm setup` output), paste into **Command**, leave **Environment variables** blank, and click **Add**.
+2. Set **Name** to `Darii`, **Type** to **Command**.
+3. Copy the 1-line command from **Setup** in the Control Center (or `pnpm setup` output), paste into **Command**, leave **Environment variables** blank, and click **Add**.
 
 ---
 
@@ -110,7 +111,7 @@ Once Antigravity is set up (`pnpm setup` or **1-Click Install**) and two session
 - **Deny-by-Default Allowlist**: Only explicitly paired `(Antigravity conversationId ↔ Aside sessionId)` channels can communicate; all other sessions are rejected and logged in **Audit**.
 - **Tamper-Proof Antigravity Identity**: The `PreToolUse` hook stamps `_verifiedConversationId` directly from Antigravity's runtime payload so no session can spoof another session's ID.
 - **Per-Channel Controls**: Direction (`bidirectional`, `agy_to_aside`, `aside_to_agy`), Push vs Inbox delivery modes, TTL auto-expiry, Pause/Resume, Token Rotation, and Revocation.
-- **Auto-Disconnect on Quit**: Whenever the bridge app exits (`SIGINT`/`SIGTERM`/`SIGHUP`)—or restarts after a crash—all active bindings are automatically closed (`revoked`) and their channel tokens are rotated so no sessions remain connected in the background (pass `--keep-bindings` only if you want bindings to persist across restarts).
+- **Auto-Disconnect on Quit & Token Handshake on Reconnect**: Whenever `darii` exits (`SIGINT`/`SIGTERM`/`SIGHUP`)—or restarts after a crash—all active bindings are automatically closed (`revoked`) and their channel tokens rotated (pass `--keep-bindings` to persist across restarts). Clicking **Reconnect** in the UI automatically delivers the fresh `channelToken` back to Aside.
 
 ## CLI Cheat Sheet
 

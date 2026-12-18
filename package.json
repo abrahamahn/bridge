@@ -1,10 +1,12 @@
 {
-  "name": "agaside-bridge",
+  "name": "darii",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Session-scoped bidirectional bridge between Antigravity (WSL2), Aside (Windows), and a Mobile Companion PWA",
+  "homepage": "https://darii.dev",
+  "description": "Darii (다리) — Session-scoped bidirectional bridge between Antigravity, Aside, and a Mobile Companion PWA",
   "bin": {
+    "darii": "./dist/cli.js",
     "agaside": "./dist/cli.js"
   },
   "scripts": {

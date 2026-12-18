@@ -127,7 +127,7 @@ export function buildAntigravityConfigSnippets(
     ],
     PreToolUse: [
       {
-        matcher: 'call_mcp_tool|bridge_.*|.*agaside.*',
+        matcher: 'call_mcp_tool|bridge_.*|.*(agaside|darii).*',
         hooks: [
           {
             type: 'command',
@@ -140,9 +140,9 @@ export function buildAntigravityConfigSnippets(
   };
 
   const sidecarConfig = {
-    display_name: 'AgAside Session Bridge',
+    display_name: 'Darii Session Bridge',
     description:
-      'Runs the session-scoped Antigravity <-> Aside <-> Mobile Bridge daemon with Sidecar agentapi push delivery.',
+      'Runs the Darii (darii.dev) session-scoped Antigravity <-> Aside <-> Mobile Bridge daemon with Sidecar agentapi push delivery.',
     command: nodeBin,
     args: [distCli, 'serve', '--lan', '--port', String(port)],
     restart_policy: 'always',

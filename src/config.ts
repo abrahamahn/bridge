@@ -119,10 +119,18 @@ export function discoverAsideBinary(): string | null {
 }
 
 export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig {
+  const defaultDariiDir = path.join(os.homedir(), '.darii');
+  const legacyDir = path.join(os.homedir(), '.agaside-bridge');
+  const resolvedDefaultDir =
+    !fs.existsSync(defaultDariiDir) && fs.existsSync(legacyDir)
+      ? legacyDir
+      : defaultDariiDir;
+
   const dataDir =
     overrides.dataDir ??
+    process.env.DARII_DATA_DIR?.trim() ??
     process.env.BRIDGE_DATA_DIR?.trim() ??
-    path.join(os.homedir(), '.agaside-bridge');
+    resolvedDefaultDir;
 
   ensureDir(dataDir);
 

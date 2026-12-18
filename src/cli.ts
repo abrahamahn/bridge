@@ -38,28 +38,28 @@ function hasFlag(args: string[], name: string): boolean {
 
 function printHelp(): void {
   console.log(`
-AgAside Bridge — Session-scoped Antigravity <-> Aside <-> Mobile Bridge
+Darii (darii.dev) — Session-scoped Antigravity <-> Aside <-> Mobile Bridge
 
 Usage:
-  agaside setup [--port 4789] [--https] [--no-sidecar] [--dry-run]
-  agaside serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>] [--keep-bindings]
-  agaside doctor
-  agaside sessions
-  agaside bind --agy <conv-id> --aside <session-id> [--name <slug>]
-               [--direction bidirectional|agy_to_aside|aside_to_agy]
-               [--agy-mode hybrid|push|inbox]
-               [--aside-mode push_resume|push_queue|push_steer|inbox]
-               [--ttl <minutes>]
-  agaside bindings
-  agaside pause <binding-id-or-name>
-  agaside resume <binding-id-or-name>
-  agaside revoke <binding-id-or-name>
-  agaside send <binding-id-or-name> --to <aside|antigravity|both> "<message>"
-  agaside handoff list
-  agaside handoff create --category <github_mobile|google_prompt|apple_verify|google_authenticator|facebook_verify|instagram_verify|2fa_code|oauth_login|approval|custom>
-                         --title "<title>" [--code "<2-digit-number>"] [--account "<email>"] [--binding <id>]
-  agaside handoff resolve <handoff-id> [--status completed|approved|rejected] [--note "<code-or-note>"]
-  agaside pair-mobile [--label "My Phone"] [--url "http://<ip>:4789"]
+  darii setup [--port 4789] [--https] [--no-sidecar] [--dry-run]
+  darii serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>] [--keep-bindings]
+  darii doctor
+  darii sessions
+  darii bind --agy <conv-id> --aside <session-id> [--name <slug>]
+             [--direction bidirectional|agy_to_aside|aside_to_agy]
+             [--agy-mode hybrid|push|inbox]
+             [--aside-mode push_resume|push_queue|push_steer|inbox]
+             [--ttl <minutes>]
+  darii bindings
+  darii pause <binding-id-or-name>
+  darii resume <binding-id-or-name>
+  darii revoke <binding-id-or-name>
+  darii send <binding-id-or-name> --to <aside|antigravity|both> "<message>"
+  darii handoff list
+  darii handoff create --category <github_mobile|google_prompt|apple_verify|google_authenticator|facebook_verify|instagram_verify|2fa_code|oauth_login|approval|custom>
+                       --title "<title>" [--code "<2-digit-number>"] [--account "<email>"] [--binding <id>]
+  darii handoff resolve <handoff-id> [--status completed|approved|rejected] [--note "<code-or-note>"]
+  darii pair-mobile [--label "My Phone"] [--url "http://<ip>:4789"]
 `);
 }
 
@@ -123,7 +123,7 @@ async function main() {
         tailscale.httpsUrl,
       );
 
-      console.log('\n=== AgAside Bridge Quickstart Setup ===\n');
+      console.log('\n=== Darii (darii.dev) Quickstart Setup ===\n');
       console.log(`1. Antigravity integration (${result.configDir}):`);
       for (const c of result.changes) {
         console.log(
@@ -155,7 +155,7 @@ async function main() {
         '   - Optional (gives Aside direct MCP tools): open Aside -> Settings -> Capabilities -> Connectors -> Add a custom connector:',
       );
       console.log('     * Option A (Command — works everywhere):');
-      console.log(`       Name    : Aside-Antigravity`);
+      console.log(`       Name    : Darii`);
       console.log(`       Type    : Command`);
       console.log(`       Command : ${asideGuides.commandLine}`);
       if (asideGuides.remoteHttpsUrl) {
@@ -190,7 +190,7 @@ async function main() {
       const urls = listReachableNetworkAddresses(bound.port, bound.scheme);
       const tailscale = detectTailscaleHttps(bound.port);
 
-      console.log(`\nAgAside Bridge daemon listening on ${bound.scheme}://${bound.host}:${bound.port}`);
+      console.log(`\nDarii (darii.dev) listening on ${bound.scheme}://${bound.host}:${bound.port}`);
       console.log(`  Control Center UI : ${bound.scheme}://127.0.0.1:${bound.port}`);
       console.log(`  Antigravity MCP   : ${bound.scheme}://127.0.0.1:${bound.port}/mcp/antigravity`);
       console.log(`  Aside MCP         : ${bound.scheme}://127.0.0.1:${bound.port}/mcp/aside`);
@@ -214,7 +214,7 @@ async function main() {
       const shutdown = async (signal: string) => {
         if (shuttingDown) return;
         shuttingDown = true;
-        console.log(`\nShutting down AgAside Bridge (${signal})...`);
+        console.log(`\nShutting down Darii (${signal})...`);
         watcher.stop();
         if (!keepBindings) {
           const closed = router.disconnectAllActiveBindings(`app_quit:${signal}`);

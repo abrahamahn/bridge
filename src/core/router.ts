@@ -34,7 +34,7 @@ function formatBridgePromptForAside(
   opts?: { autoTurnsLeft?: number },
 ): string {
   const lines = [
-    `[AgAside Bridge | Channel: ${binding.name} | From: ${senderLabel}]`,
+    `[Darii | Channel: ${binding.name} | From: ${senderLabel}]`,
     body,
   ];
   if (attachments.length > 0) {
@@ -52,7 +52,7 @@ function formatBridgePromptForAside(
       : '';
   lines.push(
     '',
-    `[Cross-Communication Instructions: Complete the browser task and reply normally here — AgAside Bridge will automatically capture your reply and send it back to the paired Antigravity conversation (or you may call MCP tool \`bridge_send_to_antigravity\` with channelToken="${binding.channelToken}"). Include [BRIDGE_DONE] in your final message once no further back-and-forth with Antigravity is needed.${turnsNote}]`,
+    `[Cross-Communication Instructions: Complete the browser task and reply normally here — Darii will automatically capture your reply and send it back to the paired Antigravity conversation (or you may call MCP tool \`bridge_send_to_antigravity\` with channelToken="${binding.channelToken}"). Include [BRIDGE_DONE] in your final message once no further back-and-forth with Antigravity is needed.${turnsNote}]`,
   );
   return lines.join('\n');
 }
@@ -65,7 +65,7 @@ function formatBridgePromptForAntigravity(
   opts?: { autoTurnsLeft?: number; stopped?: boolean },
 ): string {
   const lines = [
-    `[AgAside Bridge | Channel: ${binding.name} | From: ${senderLabel} (Aside session ${binding.asideSessionId})]`,
+    `[Darii | Channel: ${binding.name} | From: ${senderLabel} (Aside session ${binding.asideSessionId})]`,
     body,
   ];
   if (attachments.length > 0) {
@@ -292,7 +292,7 @@ export class BridgeRouter extends EventEmitter {
     }
 
     const handshakePrompt = [
-      `[AgAside Bridge | Channel: ${updated.name} | Reconnected]`,
+      `[Darii | Channel: ${updated.name} | Reconnected]`,
       `This binding ("${updated.name}") has been reconnected with a fresh scoped token.`,
       `New channelToken="${updated.channelToken}".`,
       `You can now resume calling \`bridge_send_to_antigravity(channelToken="${updated.channelToken}", message="...")\` or reply normally here. If no action is pending, no reply is required.`,

@@ -93,7 +93,7 @@ async function main() {
   try {
     if (cmd === 'serve') {
       const httpServer = createBridgeHttpServer(config, router);
-      const watcher = new VerificationAutoWatcher(router, 6000);
+      const watcher = new VerificationAutoWatcher(router, 5000);
       const bound = await httpServer.start();
       watcher.start();
       const urls = listReachableNetworkAddresses(bound.port);
@@ -104,7 +104,7 @@ async function main() {
       console.log(`  Aside MCP         : http://127.0.0.1:${bound.port}/mcp/aside`);
       console.log(`  SQLite DB         : ${config.dbPath}`);
       console.log(`  Aside CLI         : ${config.asideBin ?? 'not detected (MCP inbox mode still works)'}`);
-      console.log(`  Auto-Verifier     : watching active bound Aside sessions every 6s`);
+      console.log(`  Auto-Sync Watcher : syncing Aside replies + auth prompts every 5s (zero Aside MCP needed)`);
       if (bound.host === '0.0.0.0') {
         console.log(`  LAN/Mobile URLs   : ${urls.join(', ')}`);
       } else {

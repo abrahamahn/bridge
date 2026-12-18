@@ -47,7 +47,7 @@ function formatBridgePromptForAside(
   }
   lines.push(
     '',
-    `[Reply hint: To send structured results back to the bound Antigravity session, call MCP tool \`bridge_send_to_antigravity\` with channelToken="${binding.channelToken}".]`,
+    `[Reply instructions: Simply reply normally in this session — AgAside Bridge automatically captures your answer and relays it back to the bound Antigravity conversation and Control Center Relay Chat. (If the optional agaside-bridge MCP server is also connected, you may call bridge_send_to_antigravity with channelToken="${binding.channelToken}".)]`,
   );
   return lines.join('\n');
 }
@@ -80,6 +80,7 @@ export class BridgeRouter extends EventEmitter {
     string,
     { value: string; expiresAt: number }
   >();
+  private readonly seenAsideAnswers = new Map<string, string>();
 
   constructor(
     readonly store: BridgeStore,
@@ -88,6 +89,19 @@ export class BridgeRouter extends EventEmitter {
   ) {
     super();
     this.policy = new SessionPolicyEngine(store);
+  }
+
+  markAsideAnswerSeen(asideSessionId: string, answer: string): void {
+    const normalized = answer.trim();
+    if (normalized) {
+      this.seenAsideAnswers.set(asideSessionId, normalized);
+    }
+  }
+
+  hasSeenAsideAnswer(asideSessionId: string, answer: string): boolean {
+    const normalized = answer.trim();
+    if (!normalized) return true;
+    return this.seenAsideAnswers.get(asideSessionId) === normalized;
   }
 
   consumeEphemeralHandoffPayload(handoffId: string): string | null {
@@ -257,12 +271,14 @@ export class BridgeRouter extends EventEmitter {
 
     let replyMessage: BridgeMessage | undefined;
     if (push.answer && push.answer.trim()) {
+      const replyBody = push.answer.trim();
+      this.markAsideAnswerSeen(binding.asideSessionId, replyBody);
       replyMessage = this.store.createMessage({
         bindingId: binding.id,
         sender: 'aside',
         recipient: 'antigravity',
         kind: 'task_result',
-        body: push.answer.trim(),
+        body: replyBody,
         metadata: {
           inReplyTo: msg.id,
           asideSessionId: binding.asideSessionId,
@@ -400,6 +416,8 @@ export class BridgeRouter extends EventEmitter {
     const shouldPush = opts.push !== false;
     const notes: string[] = [];
     let anyPushDelivered = false;
+    let asideAnswer: string | undefined;
+    let replyMessage: BridgeMessage | undefined;
 
     if (
       shouldPush &&
@@ -416,9 +434,12 @@ export class BridgeRouter extends EventEmitter {
         binding.asideSessionId,
         formatted,
         binding.asideDeliveryMode,
-        { waitSeconds: 20 },
+        { waitSeconds: 45 },
       );
       if (push.delivered) anyPushDelivered = true;
+      if (push.answer && push.answer.trim()) {
+        asideAnswer = push.answer.trim();
+      }
       notes.push(`Aside: ${push.detail}`);
     }
 
@@ -448,7 +469,33 @@ export class BridgeRouter extends EventEmitter {
     )!;
     this.emitEvent('message:updated', updated);
 
-    return { ok: true, binding, message: updated };
+    // Automatically capture Aside's synchronous reply into Relay Chat and forward
+    // to Antigravity when the binding allows Aside -> Antigravity traffic.
+    if (asideAnswer) {
+      this.markAsideAnswerSeen(binding.asideSessionId, asideAnswer);
+      if (binding.direction !== 'agy_to_aside') {
+        const forwarded = await this.sendFromAside({
+          channelToken: binding.channelToken,
+          body: asideAnswer,
+          kind: 'task_result',
+        });
+        replyMessage = forwarded.message;
+      } else {
+        replyMessage = this.store.createMessage({
+          bindingId: binding.id,
+          sender: 'aside',
+          recipient: 'operator',
+          kind: 'task_result',
+          body: asideAnswer,
+          metadata: { inReplyTo: msg.id, asideSessionId: binding.asideSessionId },
+          deliveryStatus: 'read',
+          deliveryDetail: 'Captured synchronously from Aside session resume.',
+        });
+        this.emitEvent('message:created', replyMessage);
+      }
+    }
+
+    return { ok: true, binding, message: updated, replyMessage, asideAnswer };
   }
 
   // ---------- Receive / Inspect ----------

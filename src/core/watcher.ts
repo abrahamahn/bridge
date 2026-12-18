@@ -10,6 +10,11 @@ export interface DetectedVerification {
   fingerprint: string;
 }
 
+interface SessionBaseline {
+  revision: number | null;
+  answer: string;
+}
+
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 
 const WAITING_SIGNALS = [
@@ -98,18 +103,33 @@ export function detectVerificationPrompt(
   };
 }
 
+/**
+ * Watches active bound Aside sessions to:
+ *  1. Auto-detect human verification prompts (GitHub Mobile, Google Prompt,
+ *     Apple, Google Authenticator, Facebook, Instagram) and push mobile cards.
+ *  2. Auto-relay NEW finished Aside answers back to Relay Chat + the bound
+ *     Antigravity conversation with ZERO MCP setup required inside Aside.
+ */
 export class VerificationAutoWatcher {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
-  private readonly seenFingerprints = new Map<string, string>();
+  private readonly seenVerificationFp = new Map<string, string>();
+  private readonly baselines = new Map<string, SessionBaseline>();
 
   constructor(
     private readonly router: BridgeRouter,
-    private readonly intervalMs = 6000,
+    private readonly intervalMs = 5000,
+    private readonly options: {
+      seedBaselinesOnFirstPoll?: boolean;
+      autoRelayReplies?: boolean;
+    } = {},
   ) {}
 
   start(): void {
     if (this.timer) return;
+    // Seed initial baselines immediately so pre-existing old answers aren't replayed,
+    // while any new reply arriving after daemon start relays automatically.
+    void this.pollOnce();
     this.timer = setInterval(() => {
       void this.pollOnce();
     }, this.intervalMs);
@@ -123,48 +143,61 @@ export class VerificationAutoWatcher {
     }
   }
 
-  async pollOnce(): Promise<number> {
-    if (this.running) return 0;
-    if (!this.router.aside.getBinaryPath()) return 0;
+  async pollOnce(): Promise<{ verificationsCreated: number; repliesRelayed: number }> {
+    if (this.running) return { verificationsCreated: 0, repliesRelayed: 0 };
+    if (!this.router.aside.getBinaryPath()) {
+      return { verificationsCreated: 0, repliesRelayed: 0 };
+    }
 
     const activeBindings = this.router.store.listBindings({ status: 'active' });
-    if (activeBindings.length === 0) return 0;
+    if (activeBindings.length === 0) {
+      return { verificationsCreated: 0, repliesRelayed: 0 };
+    }
 
     this.running = true;
-    let created = 0;
+    let verificationsCreated = 0;
+    let repliesRelayed = 0;
     try {
-      const checkedAsideIds = new Set<string>();
-      for (const binding of activeBindings) {
-        if (checkedAsideIds.has(binding.asideSessionId)) continue;
-        checkedAsideIds.add(binding.asideSessionId);
+      // Group active bindings by asideSessionId so we inspect each session once per tick
+      const byAside = new Map<string, SessionBinding[]>();
+      for (const b of activeBindings) {
+        const list = byAside.get(b.asideSessionId) ?? [];
+        list.push(b);
+        byAside.set(b.asideSessionId, list);
+      }
 
-        const didCreate = await this.inspectBinding(binding);
-        if (didCreate) created++;
+      for (const [asideSessionId, bindings] of byAside.entries()) {
+        const res = await this.inspectAsideSession(asideSessionId, bindings);
+        verificationsCreated += res.verificationsCreated;
+        repliesRelayed += res.repliesRelayed;
       }
     } finally {
       this.running = false;
     }
-    return created;
+    return { verificationsCreated, repliesRelayed };
   }
 
-  private async inspectBinding(binding: SessionBinding): Promise<boolean> {
-    // Skip if this binding already has a pending verification card
-    const existingPending = this.router.store.listHandoffs({
-      status: 'pending',
-      bindingId: binding.id,
-      limit: 5,
-    });
-    if (existingPending.length > 0) return false;
-
-    const inspected = await this.router.aside.inspectSession(
-      binding.asideSessionId,
-    );
-    if (!inspected.ok) return false;
+  private async inspectAsideSession(
+    asideSessionId: string,
+    bindings: SessionBinding[],
+  ): Promise<{ verificationsCreated: number; repliesRelayed: number }> {
+    const inspected = await this.router.aside.inspectSession(asideSessionId);
+    if (!inspected.ok) {
+      return { verificationsCreated: 0, repliesRelayed: 0 };
+    }
 
     const sessionObj = inspected.session ?? {};
     const status = String(sessionObj.status ?? '').toLowerCase();
-    const candidateTexts = [
-      inspected.answer ?? '',
+    if (status === 'archived' || status === 'deleted') {
+      return { verificationsCreated: 0, repliesRelayed: 0 };
+    }
+
+    const revision =
+      typeof sessionObj.transcriptRevision === 'number'
+        ? sessionObj.transcriptRevision
+        : null;
+    const answer = (inspected.answer ?? '').trim();
+    const extraTexts = [
       typeof sessionObj.lastMessage === 'string' ? sessionObj.lastMessage : '',
       typeof sessionObj.pendingQuestion === 'string'
         ? sessionObj.pendingQuestion
@@ -175,30 +208,86 @@ export class VerificationAutoWatcher {
       .map((t) => t.trim())
       .filter(Boolean);
 
-    if (candidateTexts.length === 0) return false;
-    const combined = candidateTexts.join('\n');
+    const combined = [answer, ...extraTexts].filter(Boolean).join('\n');
+    let verificationsCreated = 0;
+    let repliesRelayed = 0;
 
-    // Only auto-trigger when session is idle/waiting/paused or explicitly asking for verification
-    if (status === 'archived' || status === 'deleted') return false;
+    // 1. Always check for waiting verification prompts (even on first poll!)
+    if (combined) {
+      const detected = detectVerificationPrompt(combined);
+      if (detected) {
+        const prevFp = this.seenVerificationFp.get(asideSessionId);
+        if (prevFp !== detected.fingerprint) {
+          const primaryBinding = bindings[0];
+          const existingPending = this.router.store.listHandoffs({
+            status: 'pending',
+            bindingId: primaryBinding.id,
+            limit: 5,
+          });
+          if (existingPending.length === 0) {
+            this.seenVerificationFp.set(asideSessionId, detected.fingerprint);
+            this.router.createVerificationHandoff({
+              bindingId: primaryBinding.id,
+              requester: 'aside',
+              requesterSessionId: asideSessionId,
+              category: detected.category,
+              title: `${detected.title} (${primaryBinding.asideTitle || primaryBinding.name})`,
+              instructions: detected.instructions,
+              accountHint: detected.accountHint,
+              challengeCode: detected.challengeCode,
+              autoResumeTarget: 'requester',
+            });
+            verificationsCreated++;
+          }
+        }
+      }
+    }
 
-    const detected = detectVerificationPrompt(combined);
-    if (!detected) return false;
+    // 2. Two-way automatic Aside reply sync (zero Aside MCP required!)
+    const prev = this.baselines.get(asideSessionId);
+    const seedOnFirst = this.options.seedBaselinesOnFirstPoll !== false;
+    const autoRelay = this.options.autoRelayReplies !== false;
 
-    const prevFp = this.seenFingerprints.get(binding.asideSessionId);
-    if (prevFp === detected.fingerprint) return false;
-    this.seenFingerprints.set(binding.asideSessionId, detected.fingerprint);
+    if (!prev) {
+      this.baselines.set(asideSessionId, { revision, answer });
+      if (seedOnFirst) {
+        // Record baseline without replaying old pre-existing answers from before startup
+        return { verificationsCreated, repliesRelayed };
+      }
+    }
 
-    this.router.createVerificationHandoff({
-      bindingId: binding.id,
-      requester: 'aside',
-      requesterSessionId: binding.asideSessionId,
-      category: detected.category,
-      title: `${detected.title} (${binding.asideTitle || binding.name})`,
-      instructions: detected.instructions,
-      accountHint: detected.accountHint,
-      challengeCode: detected.challengeCode,
-      autoResumeTarget: 'requester',
-    });
-    return true;
+    const answerChanged =
+      Boolean(answer) &&
+      (!prev ||
+        answer !== prev.answer ||
+        (revision !== null && prev.revision !== null && revision !== prev.revision));
+
+    // Only relay finished replies (not partial text while still running)
+    if (
+      autoRelay &&
+      answerChanged &&
+      status !== 'running' &&
+      !this.router.hasSeenAsideAnswer(asideSessionId, answer)
+    ) {
+      this.baselines.set(asideSessionId, { revision, answer });
+      this.router.markAsideAnswerSeen(asideSessionId, answer);
+
+      for (const binding of bindings) {
+        if (binding.direction === 'agy_to_aside') continue;
+        const sent = await this.router.sendFromAside({
+          channelToken: binding.channelToken,
+          body: answer,
+          kind: 'task_result',
+        });
+        if (sent.ok) {
+          repliesRelayed++;
+        }
+      }
+    } else if (answerChanged && status !== 'running') {
+      // Keep baseline up to date when already captured synchronously
+      this.baselines.set(asideSessionId, { revision, answer });
+    }
+
+    return { verificationsCreated, repliesRelayed };
   }
 }

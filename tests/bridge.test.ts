@@ -299,13 +299,75 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
     });
 
     const watcher = new VerificationAutoWatcher(router, 60_000);
-    expect(await watcher.pollOnce()).toBe(1);
-    expect(await watcher.pollOnce()).toBe(0); // deduplicated while pending
+    const first = await watcher.pollOnce();
+    expect(first.verificationsCreated).toBe(1);
+    expect(first.repliesRelayed).toBe(0); // baseline seeded on first poll
+
+    const second = await watcher.pollOnce();
+    expect(second.verificationsCreated).toBe(0); // deduplicated while pending
 
     const pending = store.listHandoffs({ status: 'pending' });
     expect(pending.length).toBe(1);
     expect(pending[0].category).toBe('github_mobile');
     expect(pending[0].challengeCode).toBe('63');
+
+    store.close();
+  });
+
+  it('automatically syncs new Aside replies back to Antigravity and Relay Chat with zero MCP config inside Aside', async () => {
+    const { store, aside, antigravity, router } = makeTestHarness();
+    aside.setBinaryPath('/fake/aside.exe');
+
+    const binding = router.createBinding({
+      name: 'gta6-gta6',
+      antigravityConversationId: 'conv-gta6',
+      asideSessionId: 'aside-gta6',
+      asideTitle: 'gta6',
+      direction: 'bidirectional',
+      agyDeliveryMode: 'hybrid',
+      asideDeliveryMode: 'push_resume',
+    });
+
+    // 1. Synchronous reply capture when sending from Control Center Relay Chat
+    const opRes = await router.sendFromOperator({
+      bindingRef: binding.name,
+      sender: 'operator',
+      recipient: 'aside',
+      body: 'Check page status',
+    });
+    expect(opRes.ok).toBe(true);
+    expect(opRes.asideAnswer).toBe('Aside verified staging page OK');
+    expect(opRes.replyMessage?.sender).toBe('aside');
+    expect(antigravity.pushMessage).toHaveBeenCalledTimes(1);
+
+    // 2. Asynchronous reply sync when Aside finishes a new turn later
+    const inspectSpy = vi.spyOn(aside, 'inspectSession');
+    inspectSpy.mockResolvedValueOnce({
+      ok: true,
+      session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 10 },
+      answer: 'Aside verified staging page OK',
+    });
+    const watcher = new VerificationAutoWatcher(router, 60_000);
+    // First poll seeds baseline — does not duplicate already-seen synchronous answer
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+
+    // New turn arrives in Aside directly (revision 11, new answer)
+    inspectSpy.mockResolvedValueOnce({
+      ok: true,
+      session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 11 },
+      answer: 'Found 3 new links on the page and saved summary.',
+    });
+    const synced = await watcher.pollOnce();
+    expect(synced.repliesRelayed).toBe(1);
+    expect(antigravity.pushMessage).toHaveBeenCalledTimes(2);
+
+    // Third poll with same revision/answer does NOT duplicate
+    inspectSpy.mockResolvedValueOnce({
+      ok: true,
+      session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 11 },
+      answer: 'Found 3 new links on the page and saved summary.',
+    });
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
 
     store.close();
   });

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import QRCode from 'qrcode';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -9,6 +9,15 @@ import {
   listReachableNetworkAddresses,
   type BridgeConfig,
 } from '../config.js';
+import {
+  buildAntigravityConfigSnippets,
+  buildAsideConnectorGuides,
+  detectTailscaleHttps,
+  ensureLocalTlsCert,
+  getAntigravityInstallStatus,
+  installAntigravityIntegration,
+  PROJECT_ROOT,
+} from '../core/installer.js';
 import type { BridgeRouter } from '../core/router.js';
 import { VERIFICATION_PRESETS } from '../core/verifiers.js';
 import { createBridgeMcpServer, type McpRole } from '../mcp/server.js';
@@ -19,95 +28,25 @@ import type {
   UpdateBindingInput,
 } from '../types.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = path.resolve(__dirname, '../..');
 const WEB_DIR = path.resolve(PROJECT_ROOT, 'web');
 
-function buildCopyPasteConfigs(port: number) {
-  const nodeBin = process.execPath;
-  const distStdio = path.join(PROJECT_ROOT, 'dist', 'mcp', 'stdio.js');
-  const distCli = path.join(PROJECT_ROOT, 'dist', 'cli.js');
-  const hooksDir = path.join(PROJECT_ROOT, 'integrations', 'antigravity', 'hooks');
-  const wslDistro = process.env.WSL_DISTRO_NAME?.trim();
-
-  const asideStdioArgs = wslDistro
-    ? ['-d', wslDistro, '-e', nodeBin, distStdio, '--role', 'aside']
-    : ['-e', nodeBin, distStdio, '--role', 'aside'];
-
-  const asideBridgeEntry = {
-    command: 'wsl.exe',
-    args: asideStdioArgs,
-  };
-
-  const asideMcpStdio = {
-    mcpServers: {
-      'agaside-bridge': asideBridgeEntry,
-    },
-  };
-
-  const asideMcpHttp = {
-    mcpServers: {
-      'agaside-bridge': {
-        url: `http://localhost:${port}/mcp/aside`,
-      },
-    },
-  };
-
-  const antigravityMcp = {
-    mcpServers: {
-      'agaside-bridge': {
-        url: `http://127.0.0.1:${port}/mcp/antigravity`,
-      },
-    },
-  };
-
-  const antigravityHooks = {
-    'agaside-session-guard': {
-      SessionStart: [
-        {
-          type: 'command',
-          command: `${nodeBin} ${path.join(hooksDir, 'inject-inbox.mjs')}`,
-          timeout: 5,
-        },
-      ],
-      PreInvocation: [
-        {
-          type: 'command',
-          command: `${nodeBin} ${path.join(hooksDir, 'inject-inbox.mjs')}`,
-          timeout: 5,
-        },
-      ],
-      PreToolUse: [
-        {
-          matcher: 'call_mcp_tool|bridge_.*|.*agaside.*',
-          hooks: [
-            {
-              type: 'command',
-              command: `${nodeBin} ${path.join(hooksDir, 'enforce-identity.mjs')}`,
-              timeout: 5,
-            },
-          ],
-        },
-      ],
-    },
-  };
-
-  const antigravitySidecar = {
-    display_name: 'AgAside Session Bridge',
-    description:
-      'Runs the session-scoped Antigravity <-> Aside <-> Mobile Bridge daemon with Sidecar agentapi push delivery.',
-    command: nodeBin,
-    args: [distCli, 'serve', '--lan', '--port', String(port)],
-    restart_policy: 'always',
-  };
-
+function buildCopyPasteConfigs(
+  port: number,
+  scheme: 'http' | 'https',
+  httpsBaseUrl: string | null,
+) {
+  const agy = buildAntigravityConfigSnippets(port, { scheme });
+  const aside = buildAsideConnectorGuides(port, httpsBaseUrl);
   return {
-    asideMcpStdio,
-    asideBridgeEntry: { 'agaside-bridge': asideBridgeEntry },
-    asideMcpHttp,
-    antigravityMcp,
-    antigravityHooks,
-    antigravitySidecar,
+    asideCommandLine: aside.commandLine,
+    asideRemoteHttpsUrl: aside.remoteHttpsUrl,
+    asideLocalHttpUrl: aside.localHttpUrl,
+    asideMcpStdio: aside.mcpJsonStdio,
+    asideBridgeEntry: aside.mcpJsonEntryOnly,
+    asideMcpHttp: aside.mcpJsonHttp,
+    antigravityMcp: agy.mcpConfigFull,
+    antigravityHooks: agy.hooksConfigFull,
+    antigravitySidecar: agy.sidecarConfig,
   };
 }
 
@@ -192,9 +131,11 @@ function sendJson(
 }
 
 export interface BridgeHttpServer {
-  server: http.Server;
+  server: http.Server | https.Server;
   wss: WebSocketServer;
-  start(): Promise<{ host: string; port: number }>;
+  scheme: 'http' | 'https';
+  tlsCertPath: string | null;
+  start(): Promise<{ host: string; port: number; scheme: 'http' | 'https' }>;
   stop(): Promise<void>;
 }
 
@@ -339,11 +280,20 @@ export function createBridgeHttpServer(
     return true;
   };
 
-  const server = http.createServer(async (req, res) => {
+  const scheme: 'http' | 'https' = config.https ? 'https' : 'http';
+  let tlsCertPath = config.tlsCertPath;
+  let tlsKeyPath = config.tlsKeyPath;
+  if (config.https && (!tlsCertPath || !tlsKeyPath)) {
+    const generated = ensureLocalTlsCert(config.dataDir);
+    tlsCertPath = generated.certPath;
+    tlsKeyPath = generated.keyPath;
+  }
+
+  const requestHandler = async (req: IncomingMessage, res: ServerResponse) => {
     const method = req.method ?? 'GET';
     const url = new URL(
       req.url ?? '/',
-      `http://${req.headers.host ?? `127.0.0.1:${config.port}`}`,
+      `${scheme}://${req.headers.host ?? `127.0.0.1:${config.port}`}`,
     );
     const pathname = url.pathname;
 
@@ -446,26 +396,70 @@ export function createBridgeHttpServer(
         ]);
         const bindings = router.store.listBindings();
         const pendingHandoffs = router.store.listHandoffs({ status: 'pending' });
+        const tailscale = detectTailscaleHttps(config.port);
+        const installStatus = getAntigravityInstallStatus();
+        const httpsBaseUrl =
+          tailscale.httpsUrl ??
+          (scheme === 'https' ? `https://localhost:${config.port}` : null);
+        const reachableUrls = listReachableNetworkAddresses(config.port, scheme);
+        if (tailscale.httpsUrl && !reachableUrls.includes(tailscale.httpsUrl)) {
+          reachableUrls.unshift(tailscale.httpsUrl);
+        }
+
         sendJson(res, 200, {
           ok: true,
           actor: auth.actor,
           isAdmin: auth.isAdmin,
           server: {
+            scheme,
             host: config.host,
             port: config.port,
-            reachableUrls: listReachableNetworkAddresses(config.port),
-            mcpAntigravityUrl: `http://127.0.0.1:${config.port}/mcp/antigravity`,
-            mcpAsideUrl: `http://127.0.0.1:${config.port}/mcp/aside`,
+            tlsCertPath,
+            reachableUrls,
+            mcpAntigravityUrl: `${scheme}://127.0.0.1:${config.port}/mcp/antigravity`,
+            mcpAsideUrl: `${scheme}://127.0.0.1:${config.port}/mcp/aside`,
           },
           aside: asideHealth,
           antigravity: agyHealth,
-          configs: auth.isAdmin ? buildCopyPasteConfigs(config.port) : undefined,
+          setup: {
+            antigravity: installStatus,
+            tailscale,
+          },
+          configs: auth.isAdmin
+            ? buildCopyPasteConfigs(config.port, scheme, httpsBaseUrl)
+            : undefined,
           counts: {
             bindingsTotal: bindings.length,
             bindingsActive: bindings.filter((b) => b.status === 'active').length,
             pendingHandoffs: pendingHandoffs.length,
           },
         });
+        return;
+      }
+
+      // One-Click Antigravity Setup Installer (Admin / Loopback only)
+      if (method === 'POST' && pathname === '/api/setup/antigravity') {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const installSidecar = body.installSidecar !== false;
+        const dryRun = body.dryRun === true;
+        const result = installAntigravityIntegration({
+          port: config.port,
+          scheme,
+          installSidecar,
+          dryRun,
+        });
+        router.store.recordAudit({
+          eventType: 'antigravity_setup_installed',
+          actor: auth.actor,
+          allowed: true,
+          reason: `Antigravity integration ${dryRun ? 'dry-run checked' : 'installed'} into ${result.configDir}`,
+          details: { changes: result.changes },
+        });
+        sendJson(res, 200, result);
         return;
       }
 
@@ -855,7 +849,18 @@ export function createBridgeHttpServer(
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  });
+  };
+
+  const server =
+    scheme === 'https' && tlsCertPath && tlsKeyPath
+      ? https.createServer(
+          {
+            cert: fs.readFileSync(tlsCertPath),
+            key: fs.readFileSync(tlsKeyPath),
+          },
+          requestHandler,
+        )
+      : http.createServer(requestHandler);
 
   // ---------- Live WebSocket Broadcast ----------
   const wss = new WebSocketServer({ noServer: true });
@@ -908,6 +913,8 @@ export function createBridgeHttpServer(
   return {
     server,
     wss,
+    scheme,
+    tlsCertPath,
     start() {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -916,7 +923,7 @@ export function createBridgeHttpServer(
           const addr = server.address();
           const boundPort =
             typeof addr === 'object' && addr ? addr.port : config.port;
-          resolve({ host: config.host, port: boundPort });
+          resolve({ host: config.host, port: boundPort, scheme });
         });
       });
     },

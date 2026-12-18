@@ -1,9 +1,15 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AntigravityAdapter } from '../src/adapters/antigravity.js';
 import { AsideAdapter } from '../src/adapters/aside.js';
 import { loadConfig } from '../src/config.js';
+import {
+  getAntigravityInstallStatus,
+  installAntigravityIntegration,
+} from '../src/core/installer.js';
 import { BridgeRouter } from '../src/core/router.js';
 import { VERIFICATION_PRESETS } from '../src/core/verifiers.js';
 import {
@@ -555,5 +561,68 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(parsed.overwrite.Arguments._verifiedConversationId).toBe(
       'conv-real-123',
     );
+  });
+
+  it('safely installs Antigravity MCP, hooks, skill, and sidecar while preserving existing configs', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agaside-setup-'));
+    try {
+      // Pre-populate an existing MCP server and hook that MUST NOT be lost
+      fs.writeFileSync(
+        path.join(tmpDir, 'mcp_config.json'),
+        JSON.stringify({ mcpServers: { existing: { url: 'http://localhost:9999/mcp' } } }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'hooks.json'),
+        JSON.stringify({ 'my-custom-hook': { enabled: true } }),
+      );
+
+      const res = installAntigravityIntegration({
+        configDir: tmpDir,
+        port: 4789,
+        installSidecar: true,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.status.allCoreInstalled).toBe(true);
+      expect(res.status.sidecarInstalled).toBe(true);
+
+      const mergedMcp = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, 'mcp_config.json'), 'utf8'),
+      );
+      expect(mergedMcp.mcpServers.existing.url).toBe('http://localhost:9999/mcp');
+      expect(mergedMcp.mcpServers['agaside-bridge'].url).toBe(
+        'http://127.0.0.1:4789/mcp/antigravity',
+      );
+      expect(fs.existsSync(path.join(tmpDir, 'mcp_config.json.bak'))).toBe(true);
+
+      const mergedHooks = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, 'hooks.json'), 'utf8'),
+      );
+      expect(mergedHooks['my-custom-hook'].enabled).toBe(true);
+      expect(mergedHooks['agaside-session-guard']).toBeDefined();
+
+      expect(getAntigravityInstallStatus(tmpDir).allCoreInstalled).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('caps automatic back-and-forth hops and stops cleanly on [BRIDGE_DONE]', async () => {
+    const harness = makeTestHarness();
+    const binding = harness.router.createBinding({
+      name: 'loop-cap',
+      antigravityConversationId: 'conv-cap',
+      asideSessionId: 'aside-cap',
+      direction: 'bidirectional',
+    });
+
+    const pushSpy = vi.spyOn(harness.antigravity, 'pushMessage');
+    await harness.router.sendFromAside({
+      channelToken: binding.channelToken,
+      body: 'All done on staging! [BRIDGE_DONE]',
+    });
+
+    const lastPrompt = pushSpy.mock.calls.at(-1)?.[1] ?? '';
+    expect(lastPrompt).toContain('do NOT call bridge_send_to_aside again');
+    harness.store.close();
   });
 });

@@ -7,6 +7,9 @@ import { execFileSync } from 'node:child_process';
 export interface BridgeConfig {
   host: string;
   port: number;
+  https: boolean;
+  tlsCertPath: string | null;
+  tlsKeyPath: string | null;
   dataDir: string;
   dbPath: string;
   adminToken: string;
@@ -125,6 +128,17 @@ export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig 
 
   const host = overrides.host ?? process.env.BRIDGE_HOST?.trim() ?? '127.0.0.1';
   const port = overrides.port ?? Number(process.env.BRIDGE_PORT ?? '4789');
+  const tlsCertPath =
+    overrides.tlsCertPath !== undefined
+      ? overrides.tlsCertPath
+      : process.env.BRIDGE_TLS_CERT?.trim() || null;
+  const tlsKeyPath =
+    overrides.tlsKeyPath !== undefined
+      ? overrides.tlsKeyPath
+      : process.env.BRIDGE_TLS_KEY?.trim() || null;
+  const https =
+    overrides.https ??
+    (process.env.BRIDGE_HTTPS === 'true' || Boolean(tlsCertPath && tlsKeyPath));
   const dbPath = overrides.dbPath ?? path.join(dataDir, 'bridge.db');
   const runtimeStatePath =
     overrides.runtimeStatePath ?? path.join(dataDir, 'runtime.json');
@@ -144,6 +158,9 @@ export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig 
   return {
     host,
     port,
+    https,
+    tlsCertPath,
+    tlsKeyPath,
     dataDir,
     dbPath,
     adminToken,
@@ -200,14 +217,17 @@ export function writeRuntimeAntigravityCredentials(
   });
 }
 
-export function listReachableNetworkAddresses(port: number): string[] {
-  const urls: string[] = [`http://127.0.0.1:${port}`];
+export function listReachableNetworkAddresses(
+  port: number,
+  scheme: 'http' | 'https' = 'http',
+): string[] {
+  const urls: string[] = [`${scheme}://127.0.0.1:${port}`];
   const ifaces = os.networkInterfaces();
   for (const entries of Object.values(ifaces)) {
     if (!entries) continue;
     for (const info of entries) {
       if (info.family === 'IPv4' && !info.internal) {
-        urls.push(`http://${info.address}:${port}`);
+        urls.push(`${scheme}://${info.address}:${port}`);
       }
     }
   }

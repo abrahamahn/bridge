@@ -1,4 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   readRuntimeAntigravityCredentials,
   writeRuntimeAntigravityCredentials,
@@ -25,17 +28,27 @@ export class AntigravityAdapter {
 
   private discoverAgentApi(): string | null {
     const explicit = process.env.ANTIGRAVITY_AGENTAPI_BIN?.trim();
-    if (explicit) return explicit;
+    if (explicit && fs.existsSync(explicit)) return explicit;
     try {
       const resolved = execFileSync('which', ['agentapi'], {
         stdio: ['ignore', 'pipe', 'ignore'],
         encoding: 'utf8',
         timeout: 2000,
       }).trim();
-      return resolved || null;
+      if (resolved && fs.existsSync(resolved)) return resolved;
     } catch {
-      return null;
+      // not on PATH; fall through to standard Antigravity install locations
     }
+    const home = os.homedir();
+    const candidates = [
+      path.join(home, '.gemini', 'antigravity', 'bin', 'agentapi'),
+      path.join(home, '.gemini', 'antigravity-cli', 'bin', 'agentapi'),
+      path.join(home, '.gemini', 'antigravity-ide', 'bin', 'agentapi'),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
   }
 
   refreshCredentials(creds: RuntimeAntigravityCredentials): void {

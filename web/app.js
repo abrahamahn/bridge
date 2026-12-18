@@ -501,60 +501,168 @@ function renderSetupAndAudit() {
         <span class="pill ${s.antigravity.conversationServiceConnected ? 'pill-green' : 'pill-amber'}">${s.antigravity.conversationServiceConnected ? 'Connected' : 'Hook fallback'}</span>
       </div>
       <div class="audit-row">
-        <span>Antigravity Sidecar Push (agentapi)</span>
-        <span class="pill ${s.antigravity.agentApiAvailable ? 'pill-green' : 'pill-muted'}">${s.antigravity.agentApiAvailable ? 'Active Push' : 'Hook / Inbox'}</span>
+        <span>Antigravity Push Wake (agentapi)</span>
+        <span class="pill ${s.antigravity.agentApiAvailable ? 'pill-green' : 'pill-amber'}">${s.antigravity.agentApiAvailable ? 'Active Push' : 'Hook / Inbox'}</span>
+      </div>
+      <div class="audit-row">
+        <span>Transport / HTTPS</span>
+        <span class="pill ${s.server.scheme === 'https' || s.setup?.tailscale?.httpsUrl ? 'pill-green' : 'pill-blue'}">${s.setup?.tailscale?.httpsUrl ? 'Tailscale HTTPS Ready' : s.server.scheme.toUpperCase()}</span>
       </div>
     `;
 
-    if (!$('qr-base-url').value) {
-      const nonLoopback = (s.server.reachableUrls || []).find(
-        (u) => !u.includes('127.0.0.1'),
+    // Show top setup nudge if local admin and Antigravity integration is not yet installed
+    const agySetup = s.setup?.antigravity;
+    const nudgeEl = $('setup-nudge');
+    if (nudgeEl) {
+      nudgeEl.classList.toggle(
+        'hidden',
+        !s.isAdmin || Boolean(agySetup?.allCoreInstalled),
       );
-      $('qr-base-url').value = nonLoopback || `http://127.0.0.1:${s.server.port}`;
+    }
+
+    // Render 3-Step Interactive Quickstart Checklist
+    const qsEl = $('quickstart-steps');
+    if (qsEl && s.isAdmin && s.configs) {
+      const ts = s.setup?.tailscale;
+      const agyReady = Boolean(agySetup?.allCoreInstalled);
+      const activePairs = s.counts.bindingsActive;
+      qsEl.innerHTML = `
+        <div class="qs-step">
+          <div class="qs-step-head">
+            <div>
+              <strong>1. Antigravity Integration (MCP + Identity Guard Hooks + Skill + Sidecar)</strong>
+              <div class="muted">Enables Antigravity sessions to call <code>bridge_send_to_aside</code> and stay strictly isolated per conversation.</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <span class="pill ${agyReady ? 'pill-green' : 'pill-amber'}">${agyReady ? 'Installed ✓' : 'Not Installed'}</span>
+              <button type="button" class="btn btn-sm btn-primary" id="qs-install-agy-btn">${agyReady ? 'Re-Sync Config' : '1-Click Install'}</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <span class="pill ${agySetup?.mcpInstalled ? 'pill-green' : 'pill-muted'}">MCP: ${agySetup?.mcpInstalled ? 'OK' : 'missing'}</span>
+            <span class="pill ${agySetup?.hooksInstalled ? 'pill-green' : 'pill-muted'}">Hooks: ${agySetup?.hooksInstalled ? 'OK' : 'missing'}</span>
+            <span class="pill ${agySetup?.skillInstalled ? 'pill-green' : 'pill-muted'}">Skill: ${agySetup?.skillInstalled ? 'OK' : 'missing'}</span>
+            <span class="pill ${agySetup?.sidecarInstalled ? 'pill-green' : 'pill-muted'}">Sidecar: ${agySetup?.sidecarInstalled ? 'ready' : 'optional'}</span>
+          </div>
+        </div>
+
+        <div class="qs-step">
+          <div class="qs-step-head">
+            <div>
+              <strong>2. Connect Aside (Zero-MCP Sync Already Active + Optional 1-Line Connector)</strong>
+              <div class="muted">
+                Aside replies already sync back every 5s automatically. To also give Aside direct MCP tools: open
+                <strong>Aside → Settings → Capabilities → Connectors → Add a custom connector</strong>, set Type to <strong>Command</strong>, paste this line, leave Env blank, and click <strong>Add</strong>:
+              </div>
+            </div>
+            <span class="pill pill-green">Auto-Sync Active</span>
+          </div>
+          <div class="qs-inline-copy">
+            <input type="text" readonly value="${escapeHtml(s.configs.asideCommandLine)}" id="qs-aside-cmd" />
+            <button type="button" class="btn btn-sm btn-primary" id="qs-copy-aside-cmd">Copy Command</button>
+          </div>
+          ${
+            ts?.httpsUrl
+              ? `<div class="muted" style="margin-top:4px">
+                   <strong>Prefer Remote HTTPS (also unlocks Phone Notifications &amp; Clipboard Paste)?</strong>
+                   Run <code>${escapeHtml(ts.serveCommand)}</code> once in WSL, then use Type <strong>Remote HTTPS</strong> with URL:
+                 </div>
+                 <div class="qs-inline-copy">
+                   <input type="text" readonly value="${escapeHtml(s.configs.asideRemoteHttpsUrl || '')}" id="qs-aside-https" />
+                   <button type="button" class="btn btn-sm" id="qs-copy-aside-https">Copy HTTPS URL</button>
+                 </div>`
+              : `<div class="muted" style="margin-top:4px">
+                   <strong>Want trusted HTTPS for Remote HTTPS + Mobile PWA Notifications?</strong>
+                   Install/sign in to Tailscale and run <code>tailscale serve --bg ${escapeHtml(s.server.port)}</code> (or start with <code>pnpm start:https</code> for local TLS).
+                 </div>`
+          }
+        </div>
+
+        <div class="qs-step">
+          <div class="qs-step-head">
+            <div>
+              <strong>3. Pair Sessions &amp; Start Back-and-Forth Collaboration</strong>
+              <div class="muted">
+                Bind specific Antigravity ↔ Aside session pairs, then send a task from <strong>Relay Chat</strong> or ask Antigravity directly to collaborate with its bound Aside session.
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <span class="pill ${activePairs > 0 ? 'pill-green' : 'pill-amber'}">${activePairs} active pair(s)</span>
+              <button type="button" class="btn btn-sm" id="qs-go-bindings">Manage Bindings</button>
+              <button type="button" class="btn btn-sm btn-primary" id="qs-go-relay">Open Relay Chat</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      $('qs-install-agy-btn')?.addEventListener('click', () =>
+        void runOneClickAntigravityInstall(),
+      );
+      $('qs-copy-aside-cmd')?.addEventListener('click', async () => {
+        await navigator.clipboard
+          .writeText($('qs-aside-cmd')?.value || '')
+          .catch(() => undefined);
+        showToast('Copied Aside Custom Connector command!');
+      });
+      $('qs-copy-aside-https')?.addEventListener('click', async () => {
+        await navigator.clipboard
+          .writeText($('qs-aside-https')?.value || '')
+          .catch(() => undefined);
+        showToast('Copied Aside Remote HTTPS URL!');
+      });
+      $('qs-go-bindings')?.addEventListener('click', () => {
+        switchTab('bindings');
+        void loadLiveSessions();
+      });
+      $('qs-go-relay')?.addEventListener('click', () => switchTab('relay'));
+    } else if (qsEl) {
+      qsEl.innerHTML =
+        '<div class="muted">Run <code>pnpm setup</code> on your PC or open http://localhost:4789 on desktop to run 1-click setup.</div>';
+    }
+
+    if (!$('qr-base-url').value) {
+      const preferredUrl =
+        s.setup?.tailscale?.httpsUrl ||
+        (s.server.reachableUrls || []).find((u) => !u.includes('127.0.0.1'));
+      $('qr-base-url').value =
+        preferredUrl || `${s.server.scheme}://127.0.0.1:${s.server.port}`;
     }
 
     const cardsEl = $('copy-config-cards');
     if (cardsEl && s.configs) {
       const configItems = [
         {
-          id: 'aside-stdio',
-          title: 'Aside Settings → MCP (Stdio via WSL2 — Recommended)',
-          subtitle:
-            'Paste into Aside Settings → MCP. Works even if Aside blocks localhost HTTP URLs, and relays live to this dashboard.',
-          content: JSON.stringify(s.configs.asideMcpStdio, null, 2),
+          id: 'aside-cmd',
+          title: 'Aside → Add a custom connector → Command (1-Line)',
+          subtitle: 'Leave Environment variables blank and click Add.',
+          content: s.configs.asideCommandLine,
         },
-        {
-          id: 'aside-entry',
-          title: 'Aside MCP Entry Only (Merge into existing mcpServers)',
-          subtitle:
-            'Paste inside an existing "mcpServers": { ... } block next to your other MCP servers.',
-          content: JSON.stringify(s.configs.asideBridgeEntry, null, 2).slice(
-            1,
-            -1,
-          ).trim(),
-        },
-        {
-          id: 'aside-http',
-          title: 'Aside Settings → MCP (Streamable HTTP URL)',
-          subtitle: 'Alternative if your Aside build prefers HTTP URL MCP entries.',
-          content: JSON.stringify(s.configs.asideMcpHttp, null, 2),
-        },
+        ...(s.configs.asideRemoteHttpsUrl
+          ? [
+              {
+                id: 'aside-https',
+                title: 'Aside → Add a custom connector → Remote HTTPS',
+                subtitle: 'Requires `tailscale serve --bg ' + s.server.port + '` running.',
+                content: s.configs.asideRemoteHttpsUrl,
+              },
+            ]
+          : []),
         {
           id: 'agy-mcp',
           title: 'Antigravity MCP (~/.gemini/config/mcp_config.json)',
-          subtitle: 'Exposes bridge_send_to_aside, bridge_receive_from_aside, and verification tools.',
+          subtitle: 'Installed automatically by 1-Click Install / `pnpm setup`.',
           content: JSON.stringify(s.configs.antigravityMcp, null, 2),
         },
         {
           id: 'agy-hooks',
           title: 'Antigravity Identity & Auto-Inbox Hooks (~/.gemini/config/hooks.json)',
-          subtitle: 'Enforces tamper-proof conversationId isolation and auto-injects unread replies.',
+          subtitle: 'Installed automatically by 1-Click Install / `pnpm setup`.',
           content: JSON.stringify(s.configs.antigravityHooks, null, 2),
         },
         {
           id: 'agy-sidecar',
           title: 'Antigravity Auto-Start Sidecar (~/.gemini/config/sidecars/agaside-bridge/sidecar.json)',
-          subtitle: 'Optional: auto-starts the bridge daemon alongside Antigravity with Sidecar agentapi.',
+          subtitle: 'Optional: enable in Antigravity Automations/Sidecars.',
           content: JSON.stringify(s.configs.antigravitySidecar, null, 2),
         },
       ];
@@ -789,7 +897,28 @@ async function handleAutoPairFromUrl() {
   }
 }
 
+async function runOneClickAntigravityInstall() {
+  try {
+    const res = await api('/api/setup/antigravity', {
+      method: 'POST',
+      body: { installSidecar: true },
+    });
+    const summary = (res.changes || [])
+      .map((c) => `${c.component}:${c.action}`)
+      .join(', ');
+    showToast(`Antigravity installed (${summary}) — start a new turn or refresh Antigravity!`);
+    await refreshAll();
+  } catch (err) {
+    showToast(`Install failed: ${err.message}`);
+  }
+}
+
 function wireEvents() {
+  $('nudge-install-btn')?.addEventListener('click', () =>
+    void runOneClickAntigravityInstall(),
+  );
+  $('nudge-open-btn')?.addEventListener('click', () => switchTab('setup'));
+
   document.querySelectorAll('.nav-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       switchTab(btn.dataset.tab);

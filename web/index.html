@@ -85,9 +85,20 @@
           <span>Relay Chat</span>
         </button>
         <button class="nav-tab" data-tab="setup">
-          <span>Setup &amp; Audit</span>
+          <span>Quickstart &amp; Setup</span>
         </button>
       </nav>
+
+      <div id="setup-nudge" class="setup-nudge hidden">
+        <div>
+          <strong>Finish 1-click Antigravity setup</strong>
+          <span class="muted"> — Install Antigravity MCP + hooks so your bound sessions can cross-communicate back and forth automatically.</span>
+        </div>
+        <div class="row-end">
+          <button type="button" id="nudge-install-btn" class="btn btn-sm btn-primary">1-Click Install Antigravity</button>
+          <button type="button" id="nudge-open-btn" class="btn btn-sm btn-ghost">Open Quickstart</button>
+        </div>
+      </div>
 
       <main class="main-content">
         <!-- TAB 1: MOBILE VERIFICATION HANDOFFS -->
@@ -285,15 +296,23 @@
           </div>
         </section>
 
-        <!-- TAB 4: SETUP, MOBILE QR PAIRING & AUDIT -->
+        <!-- TAB 4: QUICKSTART, MOBILE QR PAIRING & AUDIT -->
         <section id="tab-setup" class="tab-panel">
           <div class="section-header">
             <div>
-              <h2>Mobile Pairing, Integrations &amp; Security Audit</h2>
+              <h2>Quickstart Setup, Mobile Pairing &amp; Audit</h2>
               <p class="muted">
-                Pair your phone via QR code, copy MCP endpoints, and review blocked cross-session access attempts.
+                One-click Antigravity installer, 1-line Aside Custom Connector, optional HTTPS (Tailscale / TLS), and live security audit.
               </p>
             </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>3-Step Quickstart Checklist</h3>
+              <span class="muted">Get automatic two-way Antigravity ↔ Aside ↔ Phone collaboration running in under 2 minutes</span>
+            </div>
+            <div id="quickstart-steps" class="stack"></div>
           </div>
 
           <div class="two-col">
@@ -325,13 +344,13 @@
             </div>
           </div>
 
-          <div class="panel">
-            <div class="panel-header">
-              <h3>Copy-Paste MCP &amp; Integration Configs</h3>
-              <span class="muted">Pre-filled with your real paths — paste straight into Aside Settings → MCP or Antigravity</span>
-            </div>
-            <div id="copy-config-cards" class="card-grid"></div>
-          </div>
+          <details class="panel">
+            <summary class="panel-summary">
+              <span>Advanced: Raw Copy-Paste MCP &amp; Hook JSON Blocks</span>
+              <span class="muted">For manual editing or custom setups</span>
+            </summary>
+            <div id="copy-config-cards" class="card-grid" style="margin-top: 14px"></div>
+          </details>
 
           <div class="panel">
             <div class="panel-header">

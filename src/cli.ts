@@ -3,6 +3,11 @@ import QRCode from 'qrcode';
 import { AntigravityAdapter } from './adapters/antigravity.js';
 import { AsideAdapter } from './adapters/aside.js';
 import { listReachableNetworkAddresses, loadConfig } from './config.js';
+import {
+  buildAsideConnectorGuides,
+  detectTailscaleHttps,
+  installAntigravityIntegration,
+} from './core/installer.js';
 import { BridgeRouter } from './core/router.js';
 import { VerificationAutoWatcher } from './core/watcher.js';
 import { createBridgeHttpServer } from './server/http.js';
@@ -36,7 +41,8 @@ function printHelp(): void {
 AgAside Bridge — Session-scoped Antigravity <-> Aside <-> Mobile Bridge
 
 Usage:
-  agaside serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan]
+  agaside setup [--port 4789] [--https] [--no-sidecar] [--dry-run]
+  agaside serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>]
   agaside doctor
   agaside sessions
   agaside bind --agy <conv-id> --aside <session-id> [--name <slug>]
@@ -71,9 +77,15 @@ async function main() {
     ? '0.0.0.0'
     : getFlag(rest, 'host');
   const portFlag = getFlag(rest, 'port');
+  const httpsFlag = hasFlag(rest, 'https');
+  const tlsCertFlag = getFlag(rest, 'tls-cert');
+  const tlsKeyFlag = getFlag(rest, 'tls-key');
   const config = loadConfig({
     host: hostFlag ?? undefined,
     port: portFlag ? Number(portFlag) : undefined,
+    https: httpsFlag || Boolean(tlsCertFlag && tlsKeyFlag),
+    tlsCertPath: tlsCertFlag ?? undefined,
+    tlsKeyPath: tlsKeyFlag ?? undefined,
   });
 
   const store = new BridgeStore(config.dbPath);
@@ -91,20 +103,96 @@ async function main() {
   }
 
   try {
+    if (cmd === 'setup') {
+      const dryRun = hasFlag(rest, 'dry-run');
+      const installSidecar = !hasFlag(rest, 'no-sidecar');
+      const scheme = config.https ? 'https' : 'http';
+      const [asideHealth, agyHealth] = await Promise.all([
+        aside.checkHealth(),
+        antigravity.checkHealth(),
+      ]);
+      const tailscale = detectTailscaleHttps(config.port);
+      const result = installAntigravityIntegration({
+        port: config.port,
+        scheme,
+        installSidecar,
+        dryRun,
+      });
+      const asideGuides = buildAsideConnectorGuides(
+        config.port,
+        tailscale.httpsUrl,
+      );
+
+      console.log('\n=== AgAside Bridge Quickstart Setup ===\n');
+      console.log(`1. Antigravity integration (${result.configDir}):`);
+      for (const c of result.changes) {
+        console.log(
+          `   - [${c.action}] ${c.component}: ${c.path}${c.backupPath ? ` (backup: ${c.backupPath})` : ''}`,
+        );
+      }
+      if (installSidecar && !dryRun) {
+        console.log(
+          '   - Tip: enable "AgAside Session Bridge" in Antigravity Automations/Sidecars if you want it to auto-start.',
+        );
+      }
+
+      console.log('\n2. Environment checks:');
+      console.log(
+        `   - Aside CLI          : ${asideHealth.available ? `OK (${asideHealth.version} at ${asideHealth.binPath})` : 'Not detected (MCP-only mode)'}`,
+      );
+      console.log(
+        `   - Antigravity API    : ${agyHealth.conversationServiceConnected ? 'OK' : 'Will connect on next Antigravity turn'} | agentapi: ${agyHealth.agentApiAvailable ? `OK (${agyHealth.agentApiPath})` : 'Inbox/hook mode'}`,
+      );
+      console.log(
+        `   - Tailscale HTTPS    : ${tailscale.httpsUrl ? `READY (${tailscale.httpsUrl}) — run \`${tailscale.serveCommand}\` for trusted HTTPS` : tailscale.installed ? 'Installed (run `tailscale up`, then `tailscale serve --bg ' + config.port + '`)' : 'Not installed (optional)'}`,
+      );
+
+      console.log('\n3. Aside two-way connection:');
+      console.log(
+        '   - Automatic Zero-MCP sync is ALREADY enabled when the daemon runs.',
+      );
+      console.log(
+        '   - Optional (gives Aside direct MCP tools): open Aside -> Settings -> Capabilities -> Connectors -> Add a custom connector:',
+      );
+      console.log('     * Option A (Command — works everywhere):');
+      console.log(`       Name    : Aside-Antigravity`);
+      console.log(`       Type    : Command`);
+      console.log(`       Command : ${asideGuides.commandLine}`);
+      if (asideGuides.remoteHttpsUrl) {
+        console.log('     * Option B (Remote HTTPS — after running `tailscale serve --bg ' + config.port + '`):');
+        console.log(`       Type    : Remote HTTPS`);
+        console.log(`       URL     : ${asideGuides.remoteHttpsUrl}`);
+      }
+
+      console.log('\n4. Start the bridge & pair sessions:');
+      console.log(`   pnpm start:lan`);
+      console.log(`   Open http://localhost:${config.port} in Chrome/Edge on Windows.\n`);
+
+      store.close();
+      return;
+    }
+
     if (cmd === 'serve') {
       const httpServer = createBridgeHttpServer(config, router);
       const watcher = new VerificationAutoWatcher(router, 5000);
       const bound = await httpServer.start();
       watcher.start();
-      const urls = listReachableNetworkAddresses(bound.port);
+      const urls = listReachableNetworkAddresses(bound.port, bound.scheme);
+      const tailscale = detectTailscaleHttps(bound.port);
 
-      console.log(`\nAgAside Bridge daemon listening on http://${bound.host}:${bound.port}`);
-      console.log(`  Control Center UI : http://127.0.0.1:${bound.port}`);
-      console.log(`  Antigravity MCP   : http://127.0.0.1:${bound.port}/mcp/antigravity`);
-      console.log(`  Aside MCP         : http://127.0.0.1:${bound.port}/mcp/aside`);
+      console.log(`\nAgAside Bridge daemon listening on ${bound.scheme}://${bound.host}:${bound.port}`);
+      console.log(`  Control Center UI : ${bound.scheme}://127.0.0.1:${bound.port}`);
+      console.log(`  Antigravity MCP   : ${bound.scheme}://127.0.0.1:${bound.port}/mcp/antigravity`);
+      console.log(`  Aside MCP         : ${bound.scheme}://127.0.0.1:${bound.port}/mcp/aside`);
       console.log(`  SQLite DB         : ${config.dbPath}`);
       console.log(`  Aside CLI         : ${config.asideBin ?? 'not detected (MCP inbox mode still works)'}`);
       console.log(`  Auto-Sync Watcher : syncing Aside replies + auth prompts every 5s (zero Aside MCP needed)`);
+      if (httpServer.tlsCertPath) {
+        console.log(`  TLS Certificate   : ${httpServer.tlsCertPath}`);
+      }
+      if (tailscale.httpsUrl) {
+        console.log(`  Tailscale HTTPS   : run \`${tailscale.serveCommand}\` -> ${tailscale.httpsUrl}`);
+      }
       if (bound.host === '0.0.0.0') {
         console.log(`  LAN/Mobile URLs   : ${urls.join(', ')}`);
       } else {

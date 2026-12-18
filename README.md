@@ -1,100 +1,110 @@
 # AgAside Bridge
 
-A **session-scoped**, deny-by-default bidirectional bridge connecting **Antigravity (WSL2)**, **Aside (Windows)**, and a **Mobile Companion PWA** (iOS / Android).
+A **session-scoped**, deny-by-default bidirectional bridge connecting **Antigravity (WSL2/Linux)**, **Aside (Windows/macOS)**, and a **Mobile Companion PWA** (iOS / Android).
 
-Instead of copying and pasting between Antigravity and Aside—or exposing every browser session globally—AgAside lets you explicitly pair individual sessions (`Antigravity conversationId ↔ Aside sessionId`) with per-pair Push/Inbox delivery, direction limits, TTLs, audit logs, and **Human-in-the-Loop Mobile Verification Handoffs**.
+Pair individual `Antigravity conversation ↔ Aside browser session` channels so they can cross-communicate back and forth automatically—without copying and pasting, and without exposing unrelated sessions.
 
-## Key Features
+---
 
-- **Deny-by-Default Session Isolation**: Only explicitly bound session pairs can message or inspect each other. Cross-session access attempts are blocked and logged in the audit trail.
-- **Tamper-Proof Antigravity Identity**: Included `PreToolUse` hook stamps `_verifiedConversationId` from Antigravity's runtime payload onto every bridge MCP call so no session can spoof another session's ID.
-- **Hybrid Delivery (Configurable Per Pair)**:
-  - **Antigravity → Aside**: Uses Windows `aside.exe` via WSL2 interop (`aside session resume / queue / steer --json`, auto-falling back to `queue` when Aside is busy) or queues to the Aside MCP inbox.
-  - **Aside → Antigravity**: Uses Antigravity Sidecar `agentapi send-message` for instant push wake, OR automatically injects unread messages via the `PreInvocation` hook / `bridge_receive_from_aside`.
-- **Desktop + Mobile Companion PWA**: Installable as a standalone Windows app (Edge/Chrome/Aside "Install App") and on iOS/Android ("Add to Home Screen") using one-time QR pairing with scoped bearer tokens.
-- **Mobile Verification Action Center + Auto-Watcher**: Background watcher polls active bound Aside sessions every 6 seconds to auto-detect waiting auth prompts, alongside MCP tools (`bridge_request_human_verification`). Includes first-class human-in-the-loop templates for:
-  - **GitHub Mobile** (displays the 2-digit number prominently on your phone)
-  - **Google Prompt** (displays the 2-digit number + Google app launcher)
-  - **Apple Verification** (6-digit trusted-device code input + Allow confirmation)
-  - **Google Authenticator** (numeric keypad + Paste button for 6-digit TOTP)
-  - **Facebook** & **Instagram** (in-app approval or 2FA code entry)
-  - Sensitive 6-digit codes are automatically **redacted** from persistent audit logs and scrubbed after one-time delivery.
+## 2-Minute Quickstart
 
-## Quick Start
-
+### Step 1 — Install & Auto-Configure Antigravity (One Command)
 ```bash
+git clone https://github.com/abrahamahn/bridge.git
+cd bridge
 pnpm install
-pnpm build
+pnpm setup
+```
+`pnpm setup` automatically:
+- Builds the project (`tsc`)
+- Safely merges `agaside-bridge` MCP, identity-guard hooks, skill, and optional sidecar into `~/.gemini/config/` *(backs up existing files as `.bak`)*
+- Verifies Aside CLI (`aside.exe` / `aside`), Antigravity `ConversationService`, `agentapi`, and Tailscale HTTPS
+- Prints the exact 1-line command for Aside
 
-# Verify Aside CLI (Windows interop), Antigravity ConversationService, and Node SQLite
-pnpm cli doctor
+### Step 2 — Start the Bridge & Open Control Center
+```bash
+pnpm start:lan
+```
+Open **`http://localhost:4789`** in **Chrome or Edge on Windows** *(do not open it inside an Aside browser tab; Edge/Chrome also lets you click **Install app** for a standalone desktop window)*.
 
-# Start the bridge daemon (use --lan for mobile phone access over LAN/Tailscale)
-pnpm start
-# or for LAN / Tailscale mobile access:
-node dist/cli.js serve --lan --port 4789
+> You can also run the Antigravity setup anytime via the **1-Click Install** button inside **Quickstart & Setup** in the Control Center UI.
+
+### Step 3 — Pair Specific Sessions
+1. Open the **Bindings** tab → pick one **Antigravity conversation** (left) and one **Aside session** (right) → click **Create Session Binding**.
+2. Open **Relay Chat**, pick your binding, and send a message — **two-way sync already works with zero Aside MCP setup** (Aside replies are captured via `aside.exe` + `transcriptRevision` watcher and pushed directly into the paired Antigravity conversation via `agentapi`).
+
+### Step 4 — Optional: Add Direct Bridge Tools Inside Aside (1-Line Paste)
+If you also want Aside to call `bridge_send_to_antigravity` and `bridge_request_human_verification` directly:
+1. Open **Aside → Settings → Capabilities → Connectors → Add a custom connector**.
+2. Set **Name** to `Aside-Antigravity`, **Type** to **Command**.
+3. Copy the 1-line command from **Quickstart & Setup** in the Control Center (or `pnpm setup` output), paste into **Command**, leave **Environment variables** blank, and click **Add**.
+
+---
+
+## Easier HTTPS Setup (Recommended for Mobile & Aside `Remote HTTPS`)
+
+Mobile PWA notifications, clipboard paste, and Aside's **Remote HTTPS** connector all prefer a **trusted HTTPS** origin.
+
+### Option A — Trusted HTTPS via Tailscale Serve (Best, 1 Command)
+Keep the bridge running (`pnpm start:lan`) and expose it privately to your own Tailscale tailnet with an automatic Let's Encrypt certificate:
+```bash
+tailscale serve --bg 4789
+```
+Now you get a trusted `https://<your-machine>.<tailnet>.ts.net` URL that works:
+- In **Aside → Add a custom connector → Remote HTTPS**: `https://<your-machine>.<tailnet>.ts.net/mcp/aside`
+- On your **iPhone / Android Mobile Companion PWA** (with Web Notifications, Clipboard Paste, and Add to Home Screen) from anywhere!
+
+### Option B — Local Self-Signed HTTPS (`--https`)
+```bash
+pnpm start:https
+# or provide trusted mkcert files:
+node dist/cli.js serve --lan --tls-cert ./cert.pem --tls-key ./key.pem
 ```
 
-Open **http://127.0.0.1:4789** on Windows (you can install it from Chrome/Edge/Aside as a standalone desktop app).
+---
 
-## Wiring Into Antigravity (WSL2)
+## Automatic Back-and-Forth Collaboration
 
-1. **MCP Server**: Merge [integrations/antigravity/mcp_config.json](integrations/antigravity/mcp_config.json) into `~/.gemini/config/mcp_config.json`:
-   ```json
-   {
-     "mcpServers": {
-       "agaside-bridge": {
-         "url": "http://127.0.0.1:4789/mcp/antigravity"
-       }
-     }
-   }
+Once Antigravity is set up (`pnpm setup` or **1-Click Install**) and two sessions are paired:
+- **Start from Antigravity**: Tell your Antigravity session *"Cross-communicate with my bound Aside session to verify `<task>` and go back and forth until fixed."*
+- **Start from Relay Chat**: Send a task to **Aside** or **Antigravity** on a bound channel.
+- Each incoming message carries cross-communication instructions so Antigravity calls `bridge_send_to_aside` and Aside replies automatically back via `agentapi` / MCP.
+- **Safety Guard**: Automatic bursts cap at **6 consecutive hops** (reset whenever you send a new message) and stop immediately when a reply includes `[BRIDGE_DONE]`, preventing runaway AI-to-AI loops.
+
+---
+
+## Mobile Companion & Verification Action Center
+
+1. Open **Quickstart & Setup → Pair Mobile Companion** (or run `node dist/cli.js pair-mobile`), scan the QR code on your phone, tap **Add to Home Screen** (iOS) / **Install App** (Android), and tap **Alerts**.
+2. First-class human-in-the-loop verification cards (auto-detected every 5s from bound Aside sessions or triggered via `bridge_request_human_verification`):
+   - **GitHub Mobile** & **Google Prompt** — displays the on-screen 2-digit number prominently on your phone
+   - **Apple Verification** & **Google Authenticator** — numeric keypad + Paste button; 6-digit codes are redacted from persistent audit logs and scrubbed after one-time delivery
+   - **Facebook** & **Instagram** — app approval or 2FA code entry
+3. **iOS Shortcuts / Android Tasker Webhook**:
+   ```http
+   POST https://<your-bridge>/api/mobile/shortcuts/resolve
+   Authorization: Bearer <paired-mobile-token>
+   Content-Type: application/json
+
+   { "status": "completed", "code": "123456" }
    ```
-2. **Identity Enforcement + Auto-Inbox Hooks**: Merge [integrations/antigravity/hooks.json](integrations/antigravity/hooks.json) into `~/.gemini/config/hooks.json` (or `.agents/hooks.json` per workspace).
-3. **Optional Sidecar (for instant Aside → Antigravity push wake via `agentapi`)**: Copy [integrations/antigravity/sidecar.json](integrations/antigravity/sidecar.json) to `~/.gemini/config/sidecars/agaside-bridge/sidecar.json` and enable **AgAside Session Bridge** in Antigravity's Automations/Sidecars dashboard.
-4. **Skill**: Copy [integrations/antigravity/skills/agaside-bridge/SKILL.md](integrations/antigravity/skills/agaside-bridge/SKILL.md) to `~/.gemini/config/skills/agaside-bridge/SKILL.md`.
 
-## Wiring Into Aside (Windows)
+---
 
-1. In Aside, go to **Settings → Capabilities → MCP Servers** and add a custom Streamable HTTP MCP server:
-   - **URL**: `http://127.0.0.1:4789/mcp/aside`
-   - *(Optional per-channel pin)*: `http://127.0.0.1:4789/mcp/aside?channelToken=<your-channel-token>`
-2. Optionally add [integrations/aside/SKILL.md](integrations/aside/SKILL.md) as a custom skill in Aside so browser agents automatically trigger Mobile Verification cards whenever hitting 2FA/login approvals.
+## Security & Isolation Guarantees
 
-## Pairing Your Phone (Mobile Companion PWA)
+- **Deny-by-Default Allowlist**: Only explicitly paired `(Antigravity conversationId ↔ Aside sessionId)` channels can communicate; all other sessions are rejected and logged in **Audit**.
+- **Tamper-Proof Antigravity Identity**: The `PreToolUse` hook stamps `_verifiedConversationId` directly from Antigravity's runtime payload so no session can spoof another session's ID.
+- **Per-Channel Controls**: Direction (`bidirectional`, `agy_to_aside`, `aside_to_agy`), Push vs Inbox delivery modes, TTL auto-expiry, Pause/Resume, Token Rotation, and Revocation.
 
-1. Start the daemon with LAN/Tailscale access:
-   ```bash
-   node dist/cli.js serve --lan --port 4789
-   ```
-   *(If accessing from Windows LAN into WSL2, Tailscale inside WSL2 or `netsh interface portproxy` / WSL2 mirrored networking makes your phone reach `http://<ip>:4789` seamlessly.)*
-2. Open **Setup & Audit → Pair Mobile Companion** (or run `node dist/cli.js pair-mobile`) and scan the QR code on your phone.
-3. On iOS Safari tap **Share → Add to Home Screen** (or Android Chrome **Install App**) and tap **Alerts** to enable notifications.
-
-### iOS Shortcuts / Android Tasker Webhook
-
-```http
-POST http://<bridge-host>:4789/api/mobile/shortcuts/resolve
-Authorization: Bearer <paired-mobile-token>
-Content-Type: application/json
-
-{
-  "status": "completed",
-  "code": "123456"
-}
-```
-Omitting `handoffId` resolves the newest pending verification handoff and resumes the waiting session immediately.
-
-## CLI Reference
+## CLI Cheat Sheet
 
 ```bash
-node dist/cli.js doctor
-node dist/cli.js sessions
-node dist/cli.js bind --agy <conversationId> --aside <asideSessionId> --name jobs-sync
-node dist/cli.js bindings
-node dist/cli.js pause jobs-sync
-node dist/cli.js resume jobs-sync
-node dist/cli.js send jobs-sync --to aside "Check latest notifications and report back"
-node dist/cli.js handoff create --category github_mobile --title "GitHub deploy login" --code 47
-node dist/cli.js handoff resolve <handoffId> --status completed
-node dist/cli.js pair-mobile --label "My iPhone"
+pnpm setup                      # Build + auto-configure Antigravity + print Aside command
+pnpm start:lan                  # Start bridge on 0.0.0.0:4789 (HTTP)
+pnpm start:https                # Start bridge on 0.0.0.0:4789 (local HTTPS)
+node dist/cli.js doctor         # Check Aside CLI, Antigravity API, agentapi, network URLs
+node dist/cli.js sessions       # List live Antigravity conversations & Aside sessions
+node dist/cli.js bind --agy <convId> --aside <asideId> --name my-pair
+node dist/cli.js pair-mobile    # Print terminal QR code to pair your phone
 ```

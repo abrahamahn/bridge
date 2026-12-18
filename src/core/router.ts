@@ -31,6 +31,7 @@ function formatBridgePromptForAside(
   senderLabel: string,
   body: string,
   attachments: AttachmentRef[],
+  opts?: { autoTurnsLeft?: number },
 ): string {
   const lines = [
     `[AgAside Bridge | Channel: ${binding.name} | From: ${senderLabel}]`,
@@ -45,9 +46,13 @@ function formatBridgePromptForAside(
       ),
     );
   }
+  const turnsNote =
+    typeof opts?.autoTurnsLeft === 'number'
+      ? ` Auto-relay hops remaining in this burst: ${opts.autoTurnsLeft}.`
+      : '';
   lines.push(
     '',
-    `[Reply instructions: Simply reply normally in this session — AgAside Bridge automatically captures your answer and relays it back to the bound Antigravity conversation and Control Center Relay Chat. (If the optional agaside-bridge MCP server is also connected, you may call bridge_send_to_antigravity with channelToken="${binding.channelToken}".)]`,
+    `[Cross-Communication Instructions: Complete the browser task and reply normally here — AgAside Bridge will automatically capture your reply and send it back to the paired Antigravity conversation (or you may call MCP tool \`bridge_send_to_antigravity\` with channelToken="${binding.channelToken}"). Include [BRIDGE_DONE] in your final message once no further back-and-forth with Antigravity is needed.${turnsNote}]`,
   );
   return lines.join('\n');
 }
@@ -57,6 +62,7 @@ function formatBridgePromptForAntigravity(
   senderLabel: string,
   body: string,
   attachments: AttachmentRef[],
+  opts?: { autoTurnsLeft?: number; stopped?: boolean },
 ): string {
   const lines = [
     `[AgAside Bridge | Channel: ${binding.name} | From: ${senderLabel} (Aside session ${binding.asideSessionId})]`,
@@ -71,8 +77,25 @@ function formatBridgePromptForAntigravity(
       ),
     );
   }
+  if (opts?.stopped) {
+    lines.push(
+      '',
+      '[Cross-Communication Notice: The Aside session marked this exchange complete (or the automatic turn cap was reached). Summarize the outcome for the user — do NOT call bridge_send_to_aside again unless the user asks.]',
+    );
+  } else {
+    const turnsNote =
+      typeof opts?.autoTurnsLeft === 'number'
+        ? ` (${opts.autoTurnsLeft} automatic hop(s) remaining in this burst.)`
+        : '';
+    lines.push(
+      '',
+      `[Cross-Communication Instructions: You are cross-communicating with your paired Aside browser session on channel "${binding.name}". If more browser actions or a reply back to Aside are needed to complete the task, call MCP tool \`bridge_send_to_aside(binding="${binding.name}", message="...")\` automatically.${turnsNote} Once the goal is done or you need human input, summarize for the user without calling \`bridge_send_to_aside\`.]`,
+    );
+  }
   return lines.join('\n');
 }
+
+const MAX_AUTO_HOPS_PER_BURST = 6;
 
 export class BridgeRouter extends EventEmitter {
   readonly policy: SessionPolicyEngine;
@@ -81,6 +104,7 @@ export class BridgeRouter extends EventEmitter {
     { value: string; expiresAt: number }
   >();
   private readonly seenAsideAnswers = new Map<string, string>();
+  private readonly autoHopCounts = new Map<string, number>();
 
   constructor(
     readonly store: BridgeStore,
@@ -89,6 +113,20 @@ export class BridgeRouter extends EventEmitter {
   ) {
     super();
     this.policy = new SessionPolicyEngine(store);
+  }
+
+  resetAutoHops(bindingId: string): void {
+    this.autoHopCounts.set(bindingId, 0);
+  }
+
+  private consumeAutoHop(bindingId: string): { allowed: boolean; remaining: number } {
+    const used = this.autoHopCounts.get(bindingId) ?? 0;
+    if (used >= MAX_AUTO_HOPS_PER_BURST) {
+      return { allowed: false, remaining: 0 };
+    }
+    const next = used + 1;
+    this.autoHopCounts.set(bindingId, next);
+    return { allowed: true, remaining: MAX_AUTO_HOPS_PER_BURST - next };
   }
 
   markAsideAnswerSeen(asideSessionId: string, answer: string): void {
@@ -221,6 +259,9 @@ export class BridgeRouter extends EventEmitter {
     }
 
     const binding = decision.binding;
+    // Human/operator message starts a fresh back-and-forth burst budget
+    this.resetAutoHops(binding.id);
+
     const attachments = opts.attachments ?? [];
     const mode = opts.deliveryOverride ?? binding.asideDeliveryMode;
 
@@ -246,11 +287,13 @@ export class BridgeRouter extends EventEmitter {
       return { ok: true, binding, message: msg };
     }
 
+    const hop = this.consumeAutoHop(binding.id);
     const formatted = formatBridgePromptForAside(
       binding,
       `Antigravity (${binding.antigravityTitle || binding.antigravityConversationId.slice(0, 8)})`,
       opts.body,
       attachments,
+      { autoTurnsLeft: hop.remaining },
     );
 
     const push = await this.aside.pushToSession(
@@ -329,6 +372,9 @@ export class BridgeRouter extends EventEmitter {
     }
 
     const binding = decision.binding;
+    // Human/operator message starts a fresh back-and-forth burst budget
+    this.resetAutoHops(binding.id);
+
     const attachments = opts.attachments ?? [];
     const mode = opts.deliveryOverride ?? binding.agyDeliveryMode;
 
@@ -356,11 +402,17 @@ export class BridgeRouter extends EventEmitter {
       return { ok: true, binding, message: msg };
     }
 
+    const hasDoneMarker = /\[BRIDGE_DONE\]/i.test(opts.body);
+    const hop = this.consumeAutoHop(binding.id);
     const formatted = formatBridgePromptForAntigravity(
       binding,
       `Aside (${binding.asideTitle || binding.asideSessionId})`,
       opts.body,
       attachments,
+      {
+        autoTurnsLeft: hop.remaining,
+        stopped: hasDoneMarker || !hop.allowed,
+      },
     );
 
     const push = await this.antigravity.pushMessage(
@@ -399,6 +451,9 @@ export class BridgeRouter extends EventEmitter {
         error: `Binding "${binding.name}" is ${binding.status}. Activate it before sending.`,
       };
     }
+
+    // Human/operator message starts a fresh back-and-forth burst budget
+    this.resetAutoHops(binding.id);
 
     const attachments = opts.attachments ?? [];
     const msg = this.store.createMessage({

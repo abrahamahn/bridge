@@ -930,7 +930,11 @@ export function createBridgeHttpServer(
     stop() {
       router.off('bridge:event', onBridgeEvent);
       for (const client of wsClients) {
-        client.close();
+        try {
+          client.close(1001, 'AgAside Bridge shutting down');
+        } catch {
+          // ignore already-closed socket
+        }
       }
       wsClients.clear();
       return new Promise((resolve) => {

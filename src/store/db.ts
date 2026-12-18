@@ -338,6 +338,36 @@ export class BridgeStore {
     return this.getBindingById(id);
   }
 
+  /**
+   * Closes and disconnects all currently active bindings (default: status='revoked')
+   * and rotates their channel tokens so no prior session/token can keep communicating
+   * after the app quits.
+   */
+  disconnectAllActiveBindings(
+    targetStatus: 'revoked' | 'paused' = 'revoked',
+  ): SessionBinding[] {
+    const active = this.listBindings({ status: 'active' });
+    if (active.length === 0) return [];
+    const now = nowIso();
+    const stmt = this.db.prepare(
+      'UPDATE bindings SET status = ?, channel_token = ?, updated_at = ? WHERE id = ?',
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const b of active) {
+        const freshToken = `ch_${crypto.randomBytes(20).toString('hex')}`;
+        stmt.run(targetStatus, freshToken, now, b.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return active
+      .map((b) => this.getBindingById(b.id))
+      .filter((b): b is SessionBinding => Boolean(b));
+  }
+
   deleteBinding(id: string): boolean {
     const result = this.db.prepare('DELETE FROM bindings WHERE id = ?').run(id);
     return result.changes > 0;

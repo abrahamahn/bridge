@@ -96,6 +96,7 @@ Once Antigravity is set up (`pnpm setup` or **1-Click Install**) and two session
 - **Deny-by-Default Allowlist**: Only explicitly paired `(Antigravity conversationId ↔ Aside sessionId)` channels can communicate; all other sessions are rejected and logged in **Audit**.
 - **Tamper-Proof Antigravity Identity**: The `PreToolUse` hook stamps `_verifiedConversationId` directly from Antigravity's runtime payload so no session can spoof another session's ID.
 - **Per-Channel Controls**: Direction (`bidirectional`, `agy_to_aside`, `aside_to_agy`), Push vs Inbox delivery modes, TTL auto-expiry, Pause/Resume, Token Rotation, and Revocation.
+- **Auto-Disconnect on Quit**: Whenever the bridge app exits (`SIGINT`/`SIGTERM`/`SIGHUP`)—or restarts after a crash—all active bindings are automatically closed (`revoked`) and their channel tokens are rotated so no sessions remain connected in the background (pass `--keep-bindings` only if you want bindings to persist across restarts).
 
 ## CLI Cheat Sheet
 

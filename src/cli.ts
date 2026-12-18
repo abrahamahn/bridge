@@ -42,7 +42,7 @@ AgAside Bridge — Session-scoped Antigravity <-> Aside <-> Mobile Bridge
 
 Usage:
   agaside setup [--port 4789] [--https] [--no-sidecar] [--dry-run]
-  agaside serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>]
+  agaside serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>] [--keep-bindings]
   agaside doctor
   agaside sessions
   agaside bind --agy <conv-id> --aside <session-id> [--name <slug>]
@@ -173,6 +173,16 @@ async function main() {
     }
 
     if (cmd === 'serve') {
+      const keepBindings = hasFlag(rest, 'keep-bindings');
+      if (!keepBindings) {
+        const stale = router.disconnectAllActiveBindings('startup_clean_slate');
+        if (stale.length > 0) {
+          console.log(
+            `Closed ${stale.length} leftover binding(s) from a previous run (pass --keep-bindings to retain across restarts).`,
+          );
+        }
+      }
+
       const httpServer = createBridgeHttpServer(config, router);
       const watcher = new VerificationAutoWatcher(router, 5000);
       const bound = await httpServer.start();
@@ -187,6 +197,7 @@ async function main() {
       console.log(`  SQLite DB         : ${config.dbPath}`);
       console.log(`  Aside CLI         : ${config.asideBin ?? 'not detected (MCP inbox mode still works)'}`);
       console.log(`  Auto-Sync Watcher : syncing Aside replies + auth prompts every 5s (zero Aside MCP needed)`);
+      console.log(`  Exit Policy       : ${keepBindings ? 'retain bindings on quit (--keep-bindings)' : 'close & disconnect all active bindings on quit'}`);
       if (httpServer.tlsCertPath) {
         console.log(`  TLS Certificate   : ${httpServer.tlsCertPath}`);
       }
@@ -199,15 +210,27 @@ async function main() {
         console.log(`  Tip: pass --lan (or --host 0.0.0.0) to accept paired mobile phone connections over LAN/Tailscale.`);
       }
 
-      const shutdown = async () => {
-        console.log('\nShutting down AgAside Bridge...');
+      let shuttingDown = false;
+      const shutdown = async (signal: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`\nShutting down AgAside Bridge (${signal})...`);
         watcher.stop();
+        if (!keepBindings) {
+          const closed = router.disconnectAllActiveBindings(`app_quit:${signal}`);
+          if (closed.length > 0) {
+            console.log(
+              `Disconnected and closed ${closed.length} active binding(s) and invalidated their channel tokens.`,
+            );
+          }
+        }
         await httpServer.stop();
         store.close();
         process.exit(0);
       };
-      process.on('SIGINT', () => void shutdown());
-      process.on('SIGTERM', () => void shutdown());
+      process.on('SIGINT', () => void shutdown('SIGINT'));
+      process.on('SIGTERM', () => void shutdown('SIGTERM'));
+      process.on('SIGHUP', () => void shutdown('SIGHUP'));
       return;
     }
 

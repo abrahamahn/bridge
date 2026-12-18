@@ -185,8 +185,14 @@ export class BridgeRouter extends EventEmitter {
     patch: UpdateBindingInput,
     actor = 'operator',
   ): SessionBinding | null {
-    const updated = this.store.updateBinding(id, patch);
+    const previous = this.store.getBindingById(id);
+    if (!previous) return null;
+    let updated = this.store.updateBinding(id, patch);
     if (!updated) return null;
+    // Rotate channel token whenever a previously revoked binding is reconnected
+    if (previous.status === 'revoked' && updated.status === 'active') {
+      updated = this.store.rotateChannelToken(id) ?? updated;
+    }
     const audit = this.store.recordAudit({
       eventType: 'binding_updated',
       actor,
@@ -198,6 +204,31 @@ export class BridgeRouter extends EventEmitter {
     this.emitEvent('binding:updated', updated);
     this.emitEvent('audit:created', audit);
     return updated;
+  }
+
+  disconnectAllActiveBindings(
+    reason = 'app_shutdown',
+    targetStatus: 'revoked' | 'paused' = 'revoked',
+  ): SessionBinding[] {
+    const closed = this.store.disconnectAllActiveBindings(targetStatus);
+    if (closed.length === 0) return [];
+    for (const b of closed) {
+      this.autoHopCounts.delete(b.id);
+      this.emitEvent('binding:updated', b);
+    }
+    const audit = this.store.recordAudit({
+      eventType: 'bindings_disconnected',
+      actor: 'system',
+      allowed: true,
+      reason: `Disconnected and closed ${closed.length} active binding(s) (${reason})`,
+      details: {
+        reason,
+        targetStatus,
+        bindingIds: closed.map((b) => b.id),
+      },
+    });
+    this.emitEvent('audit:created', audit);
+    return closed;
   }
 
   rotateBindingToken(id: string, actor = 'operator'): SessionBinding | null {

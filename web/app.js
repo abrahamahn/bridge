@@ -412,7 +412,7 @@ function renderBindings() {
             ${
               b.status === 'active'
                 ? `<button type="button" class="btn btn-sm" data-set-status="${escapeHtml(b.id)}" data-status="paused">Pause</button>`
-                : `<button type="button" class="btn btn-sm" data-set-status="${escapeHtml(b.id)}" data-status="active">Resume</button>`
+                : `<button type="button" class="btn btn-sm" data-set-status="${escapeHtml(b.id)}" data-status="active">${b.status === 'revoked' ? 'Reconnect' : 'Resume'}</button>`
             }
             <button type="button" class="btn btn-sm btn-danger" data-delete-binding="${escapeHtml(b.id)}">Delete</button>
           </div>

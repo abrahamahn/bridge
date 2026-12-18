@@ -625,4 +625,47 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(lastPrompt).toContain('do NOT call bridge_send_to_aside again');
     harness.store.close();
   });
+
+  it('closes and disconnects all active bindings and invalidates old channel tokens on shutdown', async () => {
+    const harness = makeTestHarness();
+    const b1 = harness.router.createBinding({
+      name: 'pair-1',
+      antigravityConversationId: 'conv-1',
+      asideSessionId: 'aside-1',
+    });
+    const b2 = harness.router.createBinding({
+      name: 'pair-2',
+      antigravityConversationId: 'conv-2',
+      asideSessionId: 'aside-2',
+    });
+    const oldToken1 = b1.channelToken;
+
+    const closed = harness.router.disconnectAllActiveBindings('app_quit:SIGINT');
+    expect(closed.length).toBe(2);
+    expect(harness.store.listBindings({ status: 'active' }).length).toBe(0);
+
+    // Old channel token MUST be invalid immediately
+    const asideAfterQuit = await harness.router.sendFromAside({
+      channelToken: oldToken1,
+      body: 'Should be blocked after quit',
+    });
+    expect(asideAfterQuit.ok).toBe(false);
+    expect(asideAfterQuit.policyCode).toBe('UNBOUND_SESSION');
+
+    // Antigravity side MUST be blocked immediately
+    const agyAfterQuit = await harness.router.sendFromAntigravity({
+      conversationId: 'conv-2',
+      bindingRef: b2.name,
+      body: 'Should be blocked after quit',
+    });
+    expect(agyAfterQuit.ok).toBe(false);
+    expect(agyAfterQuit.policyCode).toBe('BINDING_REVOKED');
+
+    // Explicitly reconnecting rotates to a fresh token and restores active status
+    const reconnected = harness.router.updateBinding(b1.id, { status: 'active' });
+    expect(reconnected?.status).toBe('active');
+    expect(reconnected?.channelToken).not.toBe(oldToken1);
+
+    harness.store.close();
+  });
 });

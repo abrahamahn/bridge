@@ -170,6 +170,88 @@ export class BridgeStore {
         update_time TEXT NOT NULL
       );
     `);
+
+    this.deduplicatePairBindings();
+    this.db.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_unique_pair ON bindings(antigravity_conversation_id, aside_session_id);',
+    );
+  }
+
+  /**
+   * Collapses any historical duplicate rows linking the exact same
+   * (antigravity_conversation_id, aside_session_id) pair, preserving messages
+   * and handoffs by re-pointing them to the surviving binding (preferring active
+   * rows with existing messages, then the earliest created binding).
+   */
+  private deduplicatePairBindings(): void {
+    const dupPairs = this.db
+      .prepare(
+        `SELECT antigravity_conversation_id, aside_session_id
+         FROM bindings
+         GROUP BY antigravity_conversation_id, aside_session_id
+         HAVING COUNT(*) > 1`,
+      )
+      .all() as Array<{
+      antigravity_conversation_id: string;
+      aside_session_id: string;
+    }>;
+
+    if (dupPairs.length === 0) return;
+
+    this.db.exec('BEGIN');
+    try {
+      for (const pair of dupPairs) {
+        const rows = this.db
+          .prepare(
+            `SELECT b.*,
+                    (SELECT COUNT(*) FROM messages m WHERE m.binding_id = b.id) AS msg_count
+             FROM bindings b
+             WHERE b.antigravity_conversation_id = ? AND b.aside_session_id = ?
+             ORDER BY
+               CASE b.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END ASC,
+               msg_count DESC,
+               b.created_at ASC`,
+          )
+          .all(
+            pair.antigravity_conversation_id,
+            pair.aside_session_id,
+          ) as Array<Record<string, unknown>>;
+
+        if (rows.length <= 1) continue;
+        const keeper = rows[0];
+        const keeperId = String(keeper.id);
+        let keeperAgyTitle = String(keeper.antigravity_title ?? '');
+        let keeperAsideTitle = String(keeper.aside_title ?? '');
+
+        for (let i = 1; i < rows.length; i++) {
+          const dup = rows[i];
+          const dupId = String(dup.id);
+          if (!keeperAgyTitle && dup.antigravity_title) {
+            keeperAgyTitle = String(dup.antigravity_title);
+          }
+          if (!keeperAsideTitle && dup.aside_title) {
+            keeperAsideTitle = String(dup.aside_title);
+          }
+          this.db
+            .prepare('UPDATE messages SET binding_id = ? WHERE binding_id = ?')
+            .run(keeperId, dupId);
+          this.db
+            .prepare('UPDATE handoffs SET binding_id = ? WHERE binding_id = ?')
+            .run(keeperId, dupId);
+          this.db.prepare('DELETE FROM bindings WHERE id = ?').run(dupId);
+        }
+
+        this.db
+          .prepare(
+            'UPDATE bindings SET antigravity_title = ?, aside_title = ?, updated_at = ? WHERE id = ?',
+          )
+          .run(keeperAgyTitle, keeperAsideTitle, nowIso(), keeperId);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   // ---------- Bindings ----------
@@ -193,11 +275,84 @@ export class BridgeStore {
     };
   }
 
+  getBindingBySessionPair(
+    antigravityConversationId: string,
+    asideSessionId: string,
+  ): SessionBinding | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM bindings WHERE antigravity_conversation_id = ? AND aside_session_id = ?',
+      )
+      .get(antigravityConversationId.trim(), asideSessionId.trim()) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapBinding(row) : null;
+  }
+
   createBinding(input: CreateBindingInput): SessionBinding {
+    const agyId = input.antigravityConversationId.trim();
+    const asideId = input.asideSessionId.trim();
+
+    // Enforce one binding per (Antigravity conversation, Aside session) pair:
+    // if this pair already exists, update & activate it in place instead of spawning duplicates.
+    const existing = this.getBindingBySessionPair(agyId, asideId);
+    if (existing) {
+      const expiresAt =
+        input.expiresInMinutes !== undefined
+          ? input.expiresInMinutes && input.expiresInMinutes > 0
+            ? new Date(Date.now() + input.expiresInMinutes * 60_000).toISOString()
+            : null
+          : existing.expiresAt;
+
+      let nextName = existing.name;
+      if (input.name?.trim()) {
+        const candidate = slugifyName(input.name.trim());
+        const nameOwner = this.getBindingByName(candidate);
+        if (!nameOwner || nameOwner.id === existing.id) {
+          nextName = candidate;
+        }
+      }
+
+      const nextToken =
+        existing.status === 'revoked'
+          ? `ch_${crypto.randomBytes(20).toString('hex')}`
+          : existing.channelToken;
+
+      this.db
+        .prepare(
+          `UPDATE bindings SET
+            name = ?,
+            antigravity_title = ?,
+            aside_title = ?,
+            direction = ?,
+            agy_delivery_mode = ?,
+            aside_delivery_mode = ?,
+            status = 'active',
+            channel_token = ?,
+            expires_at = ?,
+            updated_at = ?
+          WHERE id = ?`,
+        )
+        .run(
+          nextName,
+          input.antigravityTitle?.trim() || existing.antigravityTitle,
+          input.asideTitle?.trim() || existing.asideTitle,
+          input.direction ?? existing.direction,
+          input.agyDeliveryMode ?? existing.agyDeliveryMode,
+          input.asideDeliveryMode ?? existing.asideDeliveryMode,
+          nextToken,
+          expiresAt,
+          nowIso(),
+          existing.id,
+        );
+
+      return this.getBindingById(existing.id)!;
+    }
+
     const id = `bnd_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const baseName = slugifyName(
       input.name?.trim() ||
-        `${input.antigravityTitle || input.antigravityConversationId.slice(0, 6)}-${input.asideTitle || input.asideSessionId.slice(0, 6)}`,
+        `${input.antigravityTitle || agyId.slice(0, 6)}-${input.asideTitle || asideId.slice(0, 6)}`,
     );
     let name = baseName;
     let suffix = 2;
@@ -223,9 +378,9 @@ export class BridgeStore {
       .run(
         id,
         name,
-        input.antigravityConversationId.trim(),
+        agyId,
         input.antigravityTitle?.trim() ?? '',
-        input.asideSessionId.trim(),
+        asideId,
         input.asideTitle?.trim() ?? '',
         input.direction ?? 'bidirectional',
         input.agyDeliveryMode ?? 'hybrid',

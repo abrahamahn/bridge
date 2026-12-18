@@ -482,6 +482,114 @@ export function createBridgeHttpServer(
         return;
       }
 
+      // Live Monitor Dashboard Snapshot (all bridges + live session states + global feed)
+      if (method === 'GET' && pathname === '/api/dashboard') {
+        const [agy, aside] = await Promise.all([
+          router.antigravity.listConversations(40),
+          router.aside.listSessions(),
+        ]);
+        const agyById = new Map(agy.conversations.map((c) => [c.id, c]));
+        const asideById = new Map(aside.sessions.map((s) => [s.id, s]));
+        const bindings = router.store.listBindings();
+        const recentAll = router.store.listMessages({ limit: 80 });
+        const pendingHandoffs = router.store.listHandoffs({ status: 'pending' });
+
+        const bindingMap = new Map(bindings.map((b) => [b.id, b]));
+        const bridges = bindings.map((b) => {
+          const msgs = router.store.listMessages({ bindingId: b.id, limit: 1 });
+          const lastMessage = msgs.at(-1) ?? null;
+          const agyLive = agyById.get(b.antigravityConversationId) ?? null;
+          const asideLive = asideById.get(b.asideSessionId) ?? null;
+          return {
+            ...b,
+            channelToken: auth.isAdmin
+              ? b.channelToken
+              : `${b.channelToken.slice(0, 8)}...`,
+            unreadForAntigravity: router.store.countUnreadForBinding(
+              b.id,
+              'antigravity',
+            ),
+            unreadForAside: router.store.countUnreadForBinding(b.id, 'aside'),
+            hops: router.getAutoHopStatus(b.id),
+            lastMessage,
+            antigravityLive: agyLive,
+            asideLive: asideLive,
+            pendingHandoffs: pendingHandoffs.filter((h) => h.bindingId === b.id)
+              .length,
+          };
+        });
+
+        sendJson(res, 200, {
+          ok: true,
+          bridges,
+          globalFeed: recentAll.map((m) => ({
+            ...m,
+            bindingName: bindingMap.get(m.bindingId)?.name ?? m.bindingId,
+          })),
+          pendingHandoffs,
+        });
+        return;
+      }
+
+      // Deep live context inspection for a single binding
+      const contextMatch = pathname.match(/^\/api\/bindings\/([^/]+)\/context$/);
+      if (method === 'GET' && contextMatch) {
+        const id = decodeURIComponent(contextMatch[1]);
+        const binding = router.store.getBindingByIdOrName(id);
+        if (!binding) {
+          sendJson(res, 404, { ok: false, error: 'Binding not found.' });
+          return;
+        }
+        const [agyConv, asideInspected] = await Promise.all([
+          router.antigravity.getConversation(binding.antigravityConversationId),
+          router.aside.inspectSession(binding.asideSessionId),
+        ]);
+        const messages = router.store.listMessages({
+          bindingId: binding.id,
+          limit: 80,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          binding: {
+            ...binding,
+            channelToken: auth.isAdmin
+              ? binding.channelToken
+              : `${binding.channelToken.slice(0, 8)}...`,
+          },
+          hops: router.getAutoHopStatus(binding.id),
+          antigravity: agyConv,
+          aside: asideInspected.ok
+            ? {
+                ok: true,
+                session: asideInspected.session,
+                latestAnswer: asideInspected.answer ?? null,
+              }
+            : { ok: false, error: asideInspected.error },
+          messages,
+        });
+        return;
+      }
+
+      // Execute in-bridge command (/aside, /agy, /both, /steer, /queue, /inspect, /stop, /pause, /resume, /reset-hops, /verify)
+      const cmdMatch = pathname.match(/^\/api\/bindings\/([^/]+)\/command$/);
+      if (method === 'POST' && cmdMatch) {
+        const id = decodeURIComponent(cmdMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await router.executeBridgeCommand({
+          bindingRef: id,
+          rawCommand:
+            typeof body.command === 'string' ? body.command : undefined,
+          action:
+            typeof body.action === 'string'
+              ? (body.action as never)
+              : undefined,
+          arg: typeof body.arg === 'string' ? body.arg : undefined,
+          actor: auth.actor,
+        });
+        sendJson(res, result.ok ? 200 : 400, result);
+        return;
+      }
+
       // Hook registration & inbox pull (loopback / admin only)
       if (method === 'POST' && pathname === '/api/sessions/antigravity/register') {
         if (!auth.isAdmin) {

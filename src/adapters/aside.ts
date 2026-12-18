@@ -227,6 +227,21 @@ export class AsideAdapter {
     };
   }
 
+  async stopSession(sessionId: string): Promise<{
+    ok: boolean;
+    detail: string;
+    raw?: Record<string, unknown>;
+  }> {
+    const res = await this.run(['session', 'stop', '--json', sessionId], 12_000);
+    return {
+      ok: res.ok,
+      detail: res.ok
+        ? 'Stopped running Aside session.'
+        : res.error ?? 'Failed to stop Aside session.',
+      raw: res.json,
+    };
+  }
+
   async createSession(
     prompt: string,
     opts?: { title?: string; waitSeconds?: number },

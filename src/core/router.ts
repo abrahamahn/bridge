@@ -119,6 +119,13 @@ export class BridgeRouter extends EventEmitter {
     this.autoHopCounts.set(bindingId, 0);
   }
 
+  getAutoHopStatus(bindingId: string): { used: number; max: number } {
+    return {
+      used: this.autoHopCounts.get(bindingId) ?? 0,
+      max: MAX_AUTO_HOPS_PER_BURST,
+    };
+  }
+
   private consumeAutoHop(bindingId: string): { allowed: boolean; remaining: number } {
     const used = this.autoHopCounts.get(bindingId) ?? 0;
     if (used >= MAX_AUTO_HOPS_PER_BURST) {
@@ -162,20 +169,29 @@ export class BridgeRouter extends EventEmitter {
   // ---------- Bindings Management ----------
 
   createBinding(input: CreateBindingInput, actor = 'operator'): SessionBinding {
+    const existed = Boolean(
+      this.store.getBindingBySessionPair(
+        input.antigravityConversationId,
+        input.asideSessionId,
+      ),
+    );
     const binding = this.store.createBinding(input);
     const audit = this.store.recordAudit({
-      eventType: 'binding_created',
+      eventType: existed ? 'binding_reused' : 'binding_created',
       actor,
       bindingId: binding.id,
       allowed: true,
-      reason: `Paired Antigravity "${binding.antigravityConversationId}" <-> Aside "${binding.asideSessionId}" (${binding.direction})`,
+      reason: existed
+        ? `Updated & activated existing pair "${binding.name}" (Antigravity "${binding.antigravityConversationId}" <-> Aside "${binding.asideSessionId}")`
+        : `Paired Antigravity "${binding.antigravityConversationId}" <-> Aside "${binding.asideSessionId}" (${binding.direction})`,
       details: {
         name: binding.name,
+        deduplicated: existed,
         agyDeliveryMode: binding.agyDeliveryMode,
         asideDeliveryMode: binding.asideDeliveryMode,
       },
     });
-    this.emitEvent('binding:created', binding);
+    this.emitEvent(existed ? 'binding:updated' : 'binding:created', binding);
     this.emitEvent('audit:created', audit);
     return binding;
   }
@@ -582,6 +598,350 @@ export class BridgeRouter extends EventEmitter {
     }
 
     return { ok: true, binding, message: updated, replyMessage, asideAnswer };
+  }
+
+  /**
+   * Executes an in-bridge operator/mobile command (slash command or structured action)
+   * on a specific bound channel: /aside, /agy, /both, /steer, /queue, /inspect,
+   * /stop, /pause, /resume, /reset-hops, /verify.
+   */
+  async executeBridgeCommand(opts: {
+    bindingRef: string;
+    rawCommand?: string;
+    action?:
+      | 'send_aside'
+      | 'send_agy'
+      | 'send_both'
+      | 'steer'
+      | 'queue'
+      | 'inspect'
+      | 'stop_aside'
+      | 'pause'
+      | 'resume'
+      | 'reset_hops'
+      | 'verify';
+    arg?: string;
+    actor?: string;
+  }): Promise<{
+    ok: boolean;
+    action: string;
+    summary: string;
+    data?: Record<string, unknown>;
+    error?: string;
+  }> {
+    const binding = this.store.getBindingByIdOrName(opts.bindingRef);
+    if (!binding) {
+      return {
+        ok: false,
+        action: opts.action ?? 'unknown',
+        summary: '',
+        error: `Binding "${opts.bindingRef}" not found.`,
+      };
+    }
+
+    const actor = opts.actor ?? 'operator';
+    const sender: 'mobile' | 'operator' = actor.startsWith('mobile:')
+      ? 'mobile'
+      : 'operator';
+
+    let action = opts.action;
+    let arg = (opts.arg ?? '').trim();
+
+    if (!action && opts.rawCommand?.trim()) {
+      const trimmed = opts.rawCommand.trim();
+      if (trimmed.startsWith('/')) {
+        const match = trimmed.match(/^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i);
+        const cmd = (match?.[1] ?? '').toLowerCase();
+        arg = (match?.[2] ?? '').trim();
+        switch (cmd) {
+          case 'aside':
+          case 'to-aside':
+            action = 'send_aside';
+            break;
+          case 'agy':
+          case 'antigravity':
+          case 'to-agy':
+            action = 'send_agy';
+            break;
+          case 'both':
+          case 'broadcast':
+            action = 'send_both';
+            break;
+          case 'steer':
+            action = 'steer';
+            break;
+          case 'queue':
+            action = 'queue';
+            break;
+          case 'inspect':
+          case 'status':
+          case 'sync':
+            action = 'inspect';
+            break;
+          case 'stop':
+          case 'stop-aside':
+            action = 'stop_aside';
+            break;
+          case 'pause':
+            action = 'pause';
+            break;
+          case 'resume':
+          case 'reconnect':
+            action = 'resume';
+            break;
+          case 'reset-hops':
+          case 'reset':
+            action = 'reset_hops';
+            break;
+          case 'verify':
+            action = 'verify';
+            break;
+          default:
+            return {
+              ok: false,
+              action: cmd,
+              summary: '',
+              error: `Unknown command "/${cmd}". Available: /aside, /agy, /both, /steer, /queue, /inspect, /stop, /pause, /resume, /reset-hops, /verify.`,
+            };
+        }
+      } else {
+        action = 'send_both';
+        arg = trimmed;
+      }
+    }
+
+    if (!action) {
+      return {
+        ok: false,
+        action: 'none',
+        summary: '',
+        error: 'Command action or slash command is required.',
+      };
+    }
+
+    if (action === 'pause') {
+      const updated = this.updateBinding(binding.id, { status: 'paused' }, actor);
+      return {
+        ok: true,
+        action,
+        summary: `Paused binding "${binding.name}".`,
+        data: { binding: updated },
+      };
+    }
+
+    if (action === 'resume') {
+      const updated = this.updateBinding(binding.id, { status: 'active' }, actor);
+      return {
+        ok: true,
+        action,
+        summary: `Activated binding "${binding.name}".`,
+        data: { binding: updated },
+      };
+    }
+
+    if (action === 'reset_hops') {
+      this.resetAutoHops(binding.id);
+      const msg = this.store.createMessage({
+        bindingId: binding.id,
+        sender: 'system',
+        recipient: 'both',
+        kind: 'context_handoff',
+        body: `Reset automatic back-and-forth hop budget (${MAX_AUTO_HOPS_PER_BURST} hops available).`,
+        deliveryStatus: 'read',
+        deliveryDetail: `Executed by ${actor}.`,
+      });
+      this.emitEvent('message:created', msg);
+      return {
+        ok: true,
+        action,
+        summary: `Reset hop counter for "${binding.name}" (0/${MAX_AUTO_HOPS_PER_BURST}).`,
+        data: { hops: this.getAutoHopStatus(binding.id) },
+      };
+    }
+
+    if (action === 'inspect') {
+      const [agyConv, asideInspected] = await Promise.all([
+        this.antigravity.getConversation(binding.antigravityConversationId),
+        this.aside.inspectSession(binding.asideSessionId),
+      ]);
+      const summary = [
+        `Antigravity: ${agyConv ? `${agyConv.title || agyConv.id.slice(0, 8)} [${agyConv.runState}]` : 'unavailable'}`,
+        `Aside: ${asideInspected.ok ? `${String(asideInspected.session?.title || binding.asideSessionId)} [${String(asideInspected.session?.status || 'unknown')}]` : asideInspected.error ?? 'unavailable'}`,
+      ].join(' | ');
+      return {
+        ok: true,
+        action,
+        summary,
+        data: {
+          antigravity: agyConv,
+          aside: asideInspected.ok
+            ? {
+                session: asideInspected.session,
+                latestAnswer: asideInspected.answer ?? null,
+              }
+            : { error: asideInspected.error },
+          hops: this.getAutoHopStatus(binding.id),
+        },
+      };
+    }
+
+    if (action === 'stop_aside') {
+      const stopped = await this.aside.stopSession(binding.asideSessionId);
+      const msg = this.store.createMessage({
+        bindingId: binding.id,
+        sender,
+        recipient: 'aside',
+        kind: 'context_handoff',
+        body: `[Command /stop] ${stopped.detail}`,
+        deliveryStatus: stopped.ok ? 'delivered_push' : 'failed',
+        deliveryDetail: stopped.detail,
+      });
+      this.emitEvent('message:created', msg);
+      return {
+        ok: stopped.ok,
+        action,
+        summary: stopped.detail,
+        error: stopped.ok ? undefined : stopped.detail,
+        data: { message: msg },
+      };
+    }
+
+    if (action === 'steer' || action === 'queue') {
+      if (!arg) {
+        return {
+          ok: false,
+          action,
+          summary: '',
+          error: `Provide instructions after /${action}, e.g. "/${action} focus on .dev domains only".`,
+        };
+      }
+      if (binding.status !== 'active') {
+        return {
+          ok: false,
+          action,
+          summary: '',
+          error: `Binding "${binding.name}" is ${binding.status}. Run /resume first.`,
+        };
+      }
+      this.resetAutoHops(binding.id);
+      const mode = action === 'steer' ? 'push_steer' : 'push_queue';
+      const msg = this.store.createMessage({
+        bindingId: binding.id,
+        sender,
+        recipient: 'aside',
+        kind: 'message',
+        body: `[/${action}] ${arg}`,
+        deliveryStatus: 'queued',
+        deliveryDetail: `Sending via Aside ${mode}...`,
+      });
+      this.emitEvent('message:created', msg);
+      const formatted = formatBridgePromptForAside(
+        binding,
+        `${sender === 'mobile' ? 'Mobile' : 'Bridge Command'} (/${action})`,
+        arg,
+        [],
+        { autoTurnsLeft: MAX_AUTO_HOPS_PER_BURST },
+      );
+      const push = await this.aside.pushToSession(
+        binding.asideSessionId,
+        formatted,
+        mode,
+      );
+      const updated = this.store.updateMessageDelivery(
+        msg.id,
+        push.delivered ? 'delivered_push' : 'failed',
+        push.detail,
+      )!;
+      this.emitEvent('message:updated', updated);
+      return {
+        ok: push.delivered,
+        action,
+        summary: push.detail,
+        error: push.delivered ? undefined : push.detail,
+        data: { message: updated },
+      };
+    }
+
+    if (action === 'verify') {
+      const parts = arg.split(/\s+/).filter(Boolean);
+      const providerAlias = (parts[0] ?? 'custom').toLowerCase();
+      const map: Record<string, CreateHandoffInput['category']> = {
+        github: 'github_mobile',
+        github_mobile: 'github_mobile',
+        google: 'google_prompt',
+        google_prompt: 'google_prompt',
+        apple: 'apple_verify',
+        apple_verify: 'apple_verify',
+        gauth: 'google_authenticator',
+        authenticator: 'google_authenticator',
+        google_authenticator: 'google_authenticator',
+        facebook: 'facebook_verify',
+        fb: 'facebook_verify',
+        instagram: 'instagram_verify',
+        ig: 'instagram_verify',
+        '2fa': '2fa_code',
+      };
+      const category = map[providerAlias] ?? 'custom';
+      const maybeChallenge = parts[1] && /^\d{2,6}$/.test(parts[1]) ? parts[1] : null;
+      const noteRest = maybeChallenge ? parts.slice(2).join(' ') : parts.slice(1).join(' ');
+      const handoff = this.createVerificationHandoff({
+        bindingId: binding.id,
+        requester: 'operator',
+        requesterSessionId: actor,
+        category,
+        title: noteRest || `Verification (${category}) on ${binding.name}`,
+        challengeCode: maybeChallenge,
+        autoResumeTarget: 'both',
+      });
+      return {
+        ok: true,
+        action,
+        summary: `Triggered ${category} verification card (${handoff.id}).`,
+        data: { handoff },
+      };
+    }
+
+    if (action === 'send_aside' || action === 'send_agy' || action === 'send_both') {
+      if (!arg) {
+        return {
+          ok: false,
+          action,
+          summary: '',
+          error: 'Message text is required.',
+        };
+      }
+      const recipient =
+        action === 'send_aside'
+          ? 'aside'
+          : action === 'send_agy'
+            ? 'antigravity'
+            : 'both';
+      const sent = await this.sendFromOperator({
+        bindingRef: binding.id,
+        sender,
+        recipient,
+        body: arg,
+      });
+      return {
+        ok: sent.ok,
+        action,
+        summary: sent.ok
+          ? sent.message?.deliveryDetail ?? 'Sent.'
+          : sent.error ?? 'Failed to send.',
+        error: sent.error,
+        data: {
+          message: sent.message,
+          replyMessage: sent.replyMessage,
+        },
+      };
+    }
+
+    return {
+      ok: false,
+      action,
+      summary: '',
+      error: `Unsupported action "${action}".`,
+    };
   }
 
   // ---------- Receive / Inspect ----------

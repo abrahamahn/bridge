@@ -73,16 +73,16 @@
       </header>
 
       <nav class="nav-tabs" aria-label="Main navigation">
-        <button class="nav-tab active" data-tab="verify">
+        <button class="nav-tab active" data-tab="relay">
+          <span>Live Monitor</span>
+        </button>
+        <button class="nav-tab" data-tab="verify">
           <span>Verify</span>
           <span id="verify-badge" class="badge hidden">0</span>
         </button>
         <button class="nav-tab" data-tab="bindings">
           <span>Bindings</span>
           <span id="bindings-badge" class="badge badge-muted">0</span>
-        </button>
-        <button class="nav-tab" data-tab="relay">
-          <span>Relay Chat</span>
         </button>
         <button class="nav-tab" data-tab="setup">
           <span>Quickstart &amp; Setup</span>
@@ -102,7 +102,7 @@
 
       <main class="main-content">
         <!-- TAB 1: MOBILE VERIFICATION HANDOFFS -->
-        <section id="tab-verify" class="tab-panel active">
+        <section id="tab-verify" class="tab-panel">
           <div class="section-header">
             <div>
               <h2>Verification Action Center</h2>
@@ -265,33 +265,86 @@
           </div>
         </section>
 
-        <!-- TAB 3: LIVE RELAY CHAT -->
-        <section id="tab-relay" class="tab-panel">
+        <!-- TAB 3: LIVE MONITOR & IN-BRIDGE COMMAND CONSOLE -->
+        <section id="tab-relay" class="tab-panel active">
           <div class="section-header">
             <div>
-              <h2>Live Cross-App Relay</h2>
+              <h2>Live Bridge Monitor &amp; Command Console</h2>
               <p class="muted">
-                Inspect every message exchanged between a paired Antigravity &amp; Aside session, or send directly from Desktop or Mobile.
+                Watch live context across all paired bridges and run commands directly inside any channel.
               </p>
             </div>
-            <select id="relay-binding-select" class="select-inline"></select>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <div class="segmented" role="group" aria-label="Feed Scope">
+                <button type="button" class="seg-btn active" id="feed-scope-selected">Selected Bridge</button>
+                <button type="button" class="seg-btn" id="feed-scope-all">All Bridges Feed</button>
+              </div>
+              <select id="relay-binding-select" class="select-inline"></select>
+              <button type="button" id="inspect-context-btn" class="btn btn-sm">Inspect Live Context</button>
+            </div>
+          </div>
+
+          <div id="monitor-bridge-cards" class="monitor-grid"></div>
+
+          <div id="bridge-context-panel" class="panel context-panel hidden">
+            <div class="context-columns">
+              <div class="context-side">
+                <div class="context-side-head">
+                  <strong>Antigravity Context</strong>
+                  <span id="ctx-agy-state" class="pill pill-muted">unknown</span>
+                </div>
+                <div id="ctx-agy-title" style="font-weight:600;margin-top:4px"></div>
+                <div id="ctx-agy-summary" class="muted context-excerpt"></div>
+              </div>
+              <div class="context-mid">
+                <div class="context-arrow">⇄</div>
+                <div id="ctx-hops-pill" class="pill pill-blue">Hops: 0/6</div>
+                <div id="ctx-direction-pill" class="pill pill-muted">bidirectional</div>
+              </div>
+              <div class="context-side">
+                <div class="context-side-head">
+                  <strong>Aside Context</strong>
+                  <span id="ctx-aside-state" class="pill pill-muted">unknown</span>
+                </div>
+                <div id="ctx-aside-title" style="font-weight:600;margin-top:4px"></div>
+                <div id="ctx-aside-answer" class="muted context-excerpt"></div>
+              </div>
+            </div>
+
+            <div class="quick-cmd-bar">
+              <span class="muted" style="font-size:0.78rem;font-weight:600">COMMANDS:</span>
+              <button type="button" class="chip" data-quick-cmd="inspect">Inspect Live</button>
+              <button type="button" class="chip" data-fill-cmd="/steer ">Steer Aside</button>
+              <button type="button" class="chip" data-fill-cmd="/queue ">Queue Aside</button>
+              <button type="button" class="chip" data-fill-cmd="/both ">Broadcast Both</button>
+              <button type="button" class="chip" data-quick-cmd="reset_hops">Reset Hops</button>
+              <button type="button" class="chip" data-quick-cmd="stop_aside">Stop Aside</button>
+              <button type="button" class="chip" data-quick-cmd="toggle_pause" id="ctx-pause-btn">Pause Bridge</button>
+              <button type="button" class="chip" data-fill-cmd="/verify github ">Verify 2FA</button>
+            </div>
           </div>
 
           <div class="panel relay-panel">
+            <div class="panel-header" style="margin-bottom:4px">
+              <h3 id="stream-heading">Cross-Communication Stream</h3>
+              <span class="muted" id="stream-hint">Supports slash commands: /aside, /agy, /both, /steer, /queue, /inspect, /stop, /pause, /resume, /reset-hops, /verify</span>
+            </div>
             <div id="relay-messages" class="relay-messages"></div>
             <form id="relay-send-form" class="relay-composer">
               <select id="relay-recipient">
-                <option value="aside">Send → Aside</option>
-                <option value="antigravity">Send → Antigravity</option>
-                <option value="both">Broadcast → Both</option>
+                <option value="send_aside">Send → Aside</option>
+                <option value="send_agy">Send → Antigravity</option>
+                <option value="send_both">Broadcast → Both</option>
+                <option value="steer">Steer Aside (interrupt)</option>
+                <option value="queue">Queue Aside (next step)</option>
               </select>
               <input
                 id="relay-input"
                 type="text"
-                placeholder="Type message, URL, or instruction to deliver without copy-pasting..."
+                placeholder="Send a message or run a command (/steer ..., /queue ..., /inspect, /stop, /both ...)"
                 required
               />
-              <button type="submit" class="btn btn-primary">Send</button>
+              <button type="submit" class="btn btn-primary">Run / Send</button>
             </form>
           </div>
         </section>

@@ -57,6 +57,28 @@ function makeTestHarness() {
     mechanism: 'agentapi',
     detail: 'Delivered immediately via Sidecar agentapi.',
   });
+  vi.spyOn(antigravity, 'listConversations').mockResolvedValue({
+    conversations: [
+      {
+        id: 'conv-cmd',
+        title: 'Build',
+        summary: 'Working on bridge dashboard',
+        runState: 'RUN_STATE_RUNNING',
+        projectId: 'proj-1',
+        updateTime: new Date().toISOString(),
+        source: 'conversation_service',
+      },
+    ],
+  });
+  vi.spyOn(antigravity, 'getConversation').mockResolvedValue({
+    id: 'conv-cmd',
+    title: 'Build',
+    summary: 'Working on bridge dashboard',
+    runState: 'RUN_STATE_RUNNING',
+    projectId: 'proj-1',
+    updateTime: new Date().toISOString(),
+    source: 'conversation_service',
+  });
 
   const router = new BridgeRouter(store, aside, antigravity);
   return { store, aside, antigravity, router };
@@ -667,5 +689,94 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(reconnected?.channelToken).not.toBe(oldToken1);
 
     harness.store.close();
+  });
+
+  it('prevents redundant duplicate bindings for the exact same session pair', () => {
+    const harness = makeTestHarness();
+    const first = harness.router.createBinding({
+      name: 'bridge-domain',
+      antigravityConversationId: 'conv-same',
+      antigravityTitle: 'bridge',
+      asideSessionId: 'aside-same',
+      asideTitle: '',
+    });
+
+    // Attempting to bind the exact same pair again updates in place instead of spawning bridge-bridge-2
+    const second = harness.router.createBinding({
+      antigravityConversationId: 'conv-same',
+      antigravityTitle: 'bridge',
+      asideSessionId: 'aside-same',
+      asideTitle: 'bridge',
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(second.name).toBe('bridge-domain');
+    expect(second.asideTitle).toBe('bridge');
+    expect(harness.store.listBindings().length).toBe(1);
+
+    harness.store.close();
+  });
+
+  it('serves live dashboard snapshot, binding context, and executes in-bridge slash commands', async () => {
+    const binding = router.createBinding({
+      name: 'cmd-bridge',
+      antigravityConversationId: 'conv-cmd',
+      antigravityTitle: 'Build',
+      asideSessionId: 'aside-sess-1',
+      asideTitle: 'staging-qa',
+    });
+
+    // Dashboard overview
+    const dash = await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+    expect(dash.ok).toBe(true);
+    expect(dash.bridges.length).toBe(1);
+    expect(dash.bridges[0].name).toBe('cmd-bridge');
+    expect(dash.bridges[0].hops.max).toBe(6);
+
+    // Deep context endpoint
+    const ctx = await fetch(
+      `${baseUrl}/api/bindings/${binding.id}/context`,
+      { headers: { Authorization: `Bearer ${adminToken}` } },
+    ).then((r) => r.json());
+    expect(ctx.ok).toBe(true);
+    expect(ctx.aside.latestAnswer).toBe('Latest staging answer');
+
+    // Execute /steer, /inspect, /verify github 47, /pause, /resume, /reset-hops
+    const runCmd = (body: Record<string, unknown>) =>
+      fetch(`${baseUrl}/api/bindings/${binding.id}/command`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      }).then((r) => r.json());
+
+    const steered = await runCmd({ command: '/steer focus on .dev domains' });
+    expect(steered.ok).toBe(true);
+    expect(steered.action).toBe('steer');
+
+    const inspected = await runCmd({ command: '/inspect' });
+    expect(inspected.ok).toBe(true);
+    expect(inspected.data.aside.latestAnswer).toBe('Latest staging answer');
+
+    const verified = await runCmd({ command: '/verify github 47 Deploy login' });
+    expect(verified.ok).toBe(true);
+    expect(verified.data.handoff.category).toBe('github_mobile');
+    expect(verified.data.handoff.challengeCode).toBe('47');
+
+    const paused = await runCmd({ command: '/pause' });
+    expect(paused.ok).toBe(true);
+    expect(store.getBindingById(binding.id)?.status).toBe('paused');
+
+    const resumed = await runCmd({ command: '/resume' });
+    expect(resumed.ok).toBe(true);
+    expect(store.getBindingById(binding.id)?.status).toBe('active');
+
+    const reset = await runCmd({ command: '/reset-hops' });
+    expect(reset.ok).toBe(true);
+    expect(reset.data.hops.used).toBe(0);
   });
 });

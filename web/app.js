@@ -16,6 +16,10 @@ const state = {
   selectedAsideTitle: '',
   activeRelayBindingId: '',
   relayMessages: [],
+  dashboardBridges: [],
+  globalFeed: [],
+  feedScope: 'selected',
+  activeContext: null,
   ws: null,
 };
 
@@ -70,8 +74,11 @@ function switchTab(tabName) {
   document.querySelectorAll('.tab-panel').forEach((panel) => {
     panel.classList.toggle('active', panel.id === `tab-${tabName}`);
   });
-  if (tabName === 'relay' && state.activeRelayBindingId) {
-    void loadRelayMessages(state.activeRelayBindingId);
+  if (tabName === 'relay') {
+    void loadDashboard();
+    if (state.activeRelayBindingId) {
+      void loadBridgeContext(state.activeRelayBindingId);
+    }
   }
 }
 
@@ -459,22 +466,164 @@ function renderBindings() {
   });
 }
 
+function renderMonitorOverview() {
+  const cardsEl = $('monitor-bridge-cards');
+  if (!cardsEl) return;
+
+  const bridges = state.dashboardBridges.length
+    ? state.dashboardBridges
+    : state.bindings;
+
+  if (bridges.length === 0) {
+    cardsEl.innerHTML = `
+      <div class="panel">
+        <strong>No bridges paired yet</strong>
+        <p class="muted" style="margin:6px 0 0">
+          Open the <strong>Bindings</strong> tab to pair a specific Antigravity conversation with an Aside browser session.
+        </p>
+      </div>`;
+    $('bridge-context-panel')?.classList.add('hidden');
+    return;
+  }
+
+  cardsEl.innerHTML = bridges
+    .map((b) => {
+      const agyState = (b.antigravityLive?.runState || '').toLowerCase();
+      const agyRunning = agyState.includes('running');
+      const asideState = (b.asideLive?.status || '').toLowerCase();
+      const asideRunning = asideState === 'running';
+      const selected = b.id === state.activeRelayBindingId;
+      const hops = b.hops ? `${b.hops.used}/${b.hops.max}` : '0/6';
+      const preview = b.lastMessage
+        ? `[${b.lastMessage.sender} → ${b.lastMessage.recipient}] ${b.lastMessage.body}`
+        : 'No messages yet — click to inspect or send a command.';
+      const statusClass =
+        b.status === 'active'
+          ? 'pill-green'
+          : b.status === 'paused'
+            ? 'pill-amber'
+            : 'pill-red';
+
+      return `
+        <button type="button" class="monitor-card ${selected ? 'selected' : ''}" data-select-bridge="${escapeHtml(b.id)}">
+          <div class="monitor-card-top">
+            <strong>${escapeHtml(b.name)}</strong>
+            <span class="pill ${statusClass}">${escapeHtml(b.status)}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:8px;font-size:0.8rem">
+            <span><span class="status-dot ${agyRunning ? 'running' : 'idle'}"></span>Agy: ${escapeHtml(b.antigravityTitle || b.antigravityLive?.title || b.antigravityConversationId.slice(0, 8))}</span>
+            <span><span class="status-dot ${asideRunning ? 'running' : 'idle'}"></span>Aside: ${escapeHtml(b.asideTitle || b.asideLive?.title || b.asideSessionId.slice(0, 8))}</span>
+          </div>
+          <div class="monitor-preview">${escapeHtml(preview)}</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.75rem;color:var(--muted)">
+            <span>Hops: ${escapeHtml(hops)} • ${escapeHtml(b.direction)}</span>
+            ${b.pendingHandoffs ? `<span class="pill pill-red">${b.pendingHandoffs} verify</span>` : `<span>${b.lastMessage ? formatTime(b.lastMessage.createdAt) : 'idle'}</span>`}
+          </div>
+        </button>`;
+    })
+    .join('');
+
+  cardsEl.querySelectorAll('[data-select-bridge]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeRelayBindingId = btn.dataset.selectBridge;
+      $('relay-binding-select').value = state.activeRelayBindingId;
+      renderMonitorOverview();
+      void loadBridgeContext(state.activeRelayBindingId);
+    });
+  });
+
+  renderBridgeContextPanel();
+}
+
+function renderBridgeContextPanel() {
+  const panel = $('bridge-context-panel');
+  if (!panel) return;
+  const bridge =
+    state.dashboardBridges.find((b) => b.id === state.activeRelayBindingId) ||
+    state.bindings.find((b) => b.id === state.activeRelayBindingId);
+
+  if (!bridge) {
+    panel.classList.add('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+
+  const ctx =
+    state.activeContext && state.activeContext.binding?.id === bridge.id
+      ? state.activeContext
+      : null;
+
+  const agy = ctx?.antigravity || bridge.antigravityLive;
+  const asideSession = ctx?.aside?.session || bridge.asideLive;
+  const asideAnswer = ctx?.aside?.latestAnswer || '';
+  const hops = ctx?.hops || bridge.hops || { used: 0, max: 6 };
+
+  const agyRunState = (agy?.runState || 'unknown')
+    .replace('RUN_STATE_', '')
+    .toLowerCase();
+  $('ctx-agy-state').textContent = agyRunState;
+  $('ctx-agy-state').className = `pill ${agyRunState === 'running' ? 'pill-green' : 'pill-muted'}`;
+  $('ctx-agy-title').textContent =
+    agy?.title || bridge.antigravityTitle || bridge.antigravityConversationId;
+  $('ctx-agy-summary').textContent =
+    agy?.summary || `Conversation ID: ${bridge.antigravityConversationId}`;
+
+  const asideStatus = String(asideSession?.status || 'unknown').toLowerCase();
+  $('ctx-aside-state').textContent = asideStatus;
+  $('ctx-aside-state').className = `pill ${asideStatus === 'running' ? 'pill-green' : 'pill-muted'}`;
+  $('ctx-aside-title').textContent =
+    asideSession?.title || bridge.asideTitle || bridge.asideSessionId;
+  $('ctx-aside-answer').textContent =
+    asideAnswer ||
+    'Click "Inspect Live Context" (or run /inspect) to pull the latest live answer from this Aside session.';
+
+  $('ctx-hops-pill').textContent = `Hops: ${hops.used}/${hops.max}`;
+  $('ctx-direction-pill').textContent = bridge.direction;
+
+  const pauseBtn = $('ctx-pause-btn');
+  if (pauseBtn) {
+    pauseBtn.textContent =
+      bridge.status === 'active'
+        ? 'Pause Bridge'
+        : bridge.status === 'revoked'
+          ? 'Reconnect Bridge'
+          : 'Resume Bridge';
+  }
+}
+
 function renderRelayMessages() {
   const el = $('relay-messages');
-  if (!state.activeRelayBindingId) {
-    el.innerHTML = '<div class="muted">Create a session binding first to open a relay channel.</div>';
+  const isGlobal = state.feedScope === 'all';
+  const heading = $('stream-heading');
+  if (heading) {
+    const activeBridge = state.bindings.find(
+      (b) => b.id === state.activeRelayBindingId,
+    );
+    heading.textContent = isGlobal
+      ? 'All Bridges Live Cross-Communication Stream'
+      : activeBridge
+        ? `Channel "${activeBridge.name}" Stream`
+        : 'Cross-Communication Stream';
+  }
+
+  const list = isGlobal ? state.globalFeed : state.relayMessages;
+  if (!isGlobal && !state.activeRelayBindingId) {
+    el.innerHTML = '<div class="muted">Create a session binding first to open a live bridge stream.</div>';
     return;
   }
-  if (state.relayMessages.length === 0) {
-    el.innerHTML = '<div class="muted">No messages exchanged on this channel yet.</div>';
+  if (list.length === 0) {
+    el.innerHTML = '<div class="muted">No messages exchanged yet. Send a message or run a command below.</div>';
     return;
   }
-  el.innerHTML = state.relayMessages
+  el.innerHTML = list
     .map(
       (m) => `
         <div class="msg-bubble msg-${escapeHtml(m.sender)}">
           <div class="msg-meta">
-            <span><strong>${escapeHtml(m.sender)}</strong> → ${escapeHtml(m.recipient)} (${escapeHtml(m.kind)})</span>
+            <span>
+              ${isGlobal && m.bindingName ? `<span class="pill pill-blue" style="margin-right:6px">${escapeHtml(m.bindingName)}</span>` : ''}
+              <strong>${escapeHtml(m.sender)}</strong> → ${escapeHtml(m.recipient)} (${escapeHtml(m.kind)})
+            </span>
             <span>${escapeHtml(m.deliveryStatus)} • ${formatTime(m.createdAt)}</span>
           </div>
           <div class="msg-body">${escapeHtml(m.body)}</div>
@@ -778,12 +927,87 @@ async function loadLiveSessions() {
   }
 }
 
+async function loadDashboard() {
+  try {
+    const data = await api('/api/dashboard');
+    state.dashboardBridges = data.bridges || [];
+    state.globalFeed = data.globalFeed || [];
+    if (
+      !state.activeRelayBindingId &&
+      state.dashboardBridges.length > 0
+    ) {
+      const preferred =
+        state.dashboardBridges.find((b) => b.status === 'active') ||
+        state.dashboardBridges[0];
+      state.activeRelayBindingId = preferred.id;
+      if ($('relay-binding-select')) {
+        $('relay-binding-select').value = state.activeRelayBindingId;
+      }
+    }
+    renderMonitorOverview();
+    if (state.feedScope === 'all') {
+      renderRelayMessages();
+    }
+  } catch {
+    // ignore transient errors
+  }
+}
+
+async function loadBridgeContext(bindingId) {
+  if (!bindingId) return;
+  try {
+    const data = await api(
+      `/api/bindings/${encodeURIComponent(bindingId)}/context`,
+    );
+    state.activeContext = data;
+    state.relayMessages = data.messages || [];
+    renderBridgeContextPanel();
+    renderRelayMessages();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
 async function loadRelayMessages(bindingId) {
   if (!bindingId) return;
   try {
     const data = await api(`/api/bindings/${encodeURIComponent(bindingId)}/messages`);
     state.relayMessages = data.messages || [];
     renderRelayMessages();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function runBridgeCommand(bindingId, payload) {
+  if (!bindingId) {
+    showToast('Select a bridge channel first.');
+    return;
+  }
+  try {
+    const res = await api(
+      `/api/bindings/${encodeURIComponent(bindingId)}/command`,
+      {
+        method: 'POST',
+        body: payload,
+      },
+    );
+    showToast(res.summary || `Command "${res.action}" executed.`);
+    if (res.action === 'inspect' && res.data) {
+      state.activeContext = {
+        binding: state.bindings.find((b) => b.id === bindingId),
+        antigravity: res.data.antigravity,
+        aside: res.data.aside,
+        hops: res.data.hops,
+      };
+      renderBridgeContextPanel();
+    } else {
+      await Promise.all([
+        refreshAll(),
+        loadDashboard(),
+        loadBridgeContext(bindingId),
+      ]);
+    }
   } catch (err) {
     showToast(err.message);
   }
@@ -812,6 +1036,7 @@ async function refreshAll() {
     renderHandoffs();
     renderBindings();
     renderSetupAndAudit();
+    renderMonitorOverview();
     if (state.activeRelayBindingId) {
       await loadRelayMessages(state.activeRelayBindingId);
     }
@@ -858,6 +1083,7 @@ function connectWs() {
       ) {
         void refreshAll();
       } else if (msg.type === 'message:created' || msg.type === 'message:updated') {
+        void loadDashboard();
         if (msg.payload?.bindingId === state.activeRelayBindingId) {
           void loadRelayMessages(state.activeRelayBindingId);
         }
@@ -931,6 +1157,56 @@ function wireEvents() {
   $('refresh-btn').addEventListener('click', () => {
     void refreshAll();
     void loadLiveSessions();
+    void loadDashboard();
+    if (state.activeRelayBindingId) {
+      void loadBridgeContext(state.activeRelayBindingId);
+    }
+  });
+
+  $('feed-scope-selected')?.addEventListener('click', () => {
+    state.feedScope = 'selected';
+    $('feed-scope-selected')?.classList.add('active');
+    $('feed-scope-all')?.classList.remove('active');
+    renderRelayMessages();
+  });
+
+  $('feed-scope-all')?.addEventListener('click', () => {
+    state.feedScope = 'all';
+    $('feed-scope-all')?.classList.add('active');
+    $('feed-scope-selected')?.classList.remove('active');
+    void loadDashboard().then(() => renderRelayMessages());
+  });
+
+  $('inspect-context-btn')?.addEventListener('click', () => {
+    if (!state.activeRelayBindingId) {
+      showToast('Select a bridge first.');
+      return;
+    }
+    void runBridgeCommand(state.activeRelayBindingId, { action: 'inspect' });
+  });
+
+  document.querySelectorAll('[data-quick-cmd]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!state.activeRelayBindingId) {
+        showToast('Select a bridge first.');
+        return;
+      }
+      let action = btn.dataset.quickCmd;
+      if (action === 'toggle_pause') {
+        const b = state.bindings.find((x) => x.id === state.activeRelayBindingId);
+        action = b?.status === 'active' ? 'pause' : 'resume';
+      }
+      void runBridgeCommand(state.activeRelayBindingId, { action });
+    });
+  });
+
+  document.querySelectorAll('[data-fill-cmd]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const input = $('relay-input');
+      if (!input) return;
+      input.value = btn.dataset.fillCmd;
+      input.focus();
+    });
   });
 
   $('reload-live-btn').addEventListener('click', () => void loadLiveSessions());
@@ -974,14 +1250,20 @@ function wireEvents() {
 
   $('create-binding-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = $('create-binding-form').querySelector('button[type="submit"]');
     const agyId = $('bind-agy-manual').value.trim() || state.selectedAgyId;
     const asideId = $('bind-aside-manual').value.trim() || state.selectedAsideId;
     if (!agyId || !asideId) {
       showToast('Select or paste both an Antigravity conversation ID and an Aside session ID.');
       return;
     }
+    const alreadyExists = state.bindings.some(
+      (b) =>
+        b.antigravityConversationId === agyId && b.asideSessionId === asideId,
+    );
+    if (submitBtn) submitBtn.disabled = true;
     try {
-      await api('/api/bindings', {
+      const res = await api('/api/bindings', {
         method: 'POST',
         body: {
           name: $('bind-name').value.trim() || undefined,
@@ -997,16 +1279,23 @@ function wireEvents() {
       });
       $('bind-name').value = '';
       $('bind-ttl').value = '';
-      showToast('Session pair created!');
+      showToast(
+        alreadyExists
+          ? `Updated & activated existing pair "${res.binding?.name || ''}" (no duplicate created).`
+          : `Session pair "${res.binding?.name || ''}" created!`,
+      );
       await refreshAll();
     } catch (err) {
       showToast(err.message);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
   $('relay-binding-select').addEventListener('change', (e) => {
     state.activeRelayBindingId = e.target.value;
-    void loadRelayMessages(state.activeRelayBindingId);
+    renderMonitorOverview();
+    void loadBridgeContext(state.activeRelayBindingId);
   });
 
   $('relay-send-form').addEventListener('submit', async (e) => {
@@ -1018,15 +1307,10 @@ function wireEvents() {
     const text = $('relay-input').value.trim();
     if (!text) return;
     $('relay-input').value = '';
-    try {
-      await api(`/api/bindings/${encodeURIComponent(state.activeRelayBindingId)}/send`, {
-        method: 'POST',
-        body: { recipient: $('relay-recipient').value, body: text },
-      });
-      await loadRelayMessages(state.activeRelayBindingId);
-    } catch (err) {
-      showToast(err.message);
-    }
+    const payload = text.startsWith('/')
+      ? { command: text }
+      : { action: $('relay-recipient').value, arg: text };
+    await runBridgeCommand(state.activeRelayBindingId, payload);
   });
 
   $('create-handoff-form').addEventListener('submit', async (e) => {
@@ -1095,7 +1379,10 @@ async function boot() {
     switchTab(initialHash);
   }
   await refreshAll();
-  await loadLiveSessions();
+  await Promise.all([loadLiveSessions(), loadDashboard()]);
+  if (state.activeRelayBindingId) {
+    await loadBridgeContext(state.activeRelayBindingId);
+  }
   connectWs();
 }
 

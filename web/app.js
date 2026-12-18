@@ -1,0 +1,902 @@
+const TOKEN_KEY = 'agaside_auth_token';
+
+const state = {
+  token: localStorage.getItem(TOKEN_KEY) || '',
+  status: null,
+  presets: {},
+  bindings: [],
+  handoffs: [],
+  audit: [],
+  devices: [],
+  liveAgy: [],
+  liveAside: [],
+  selectedAgyId: '',
+  selectedAgyTitle: '',
+  selectedAsideId: '',
+  selectedAsideTitle: '',
+  activeRelayBindingId: '',
+  relayMessages: [],
+  ws: null,
+};
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (opts.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (state.token) {
+    headers['Authorization'] = `Bearer ${state.token}`;
+  }
+  const res = await fetch(path, {
+    ...opts,
+    headers,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    $('pair-gate').classList.remove('hidden');
+    throw new Error(data.error || 'Authentication required');
+  }
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === tabName);
+  });
+  document.querySelectorAll('.tab-panel').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === `tab-${tabName}`);
+  });
+  if (tabName === 'relay' && state.activeRelayBindingId) {
+    void loadRelayMessages(state.activeRelayBindingId);
+  }
+}
+
+function formatTime(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function notifyMobile(title, body) {
+  if ('Notification' in window && Notification.permission === 'granted') {
+    new Notification(title, { body, icon: '/icon.svg', tag: 'agaside-verify' });
+  }
+  if (navigator.vibrate) {
+    navigator.vibrate([120, 60, 120]);
+  }
+}
+
+// ---------- Rendering ----------
+
+function renderVerifiers() {
+  const entries = Object.values(state.presets);
+  const select = $('hf-category');
+  const chips = $('provider-chips');
+  if (!entries.length) return;
+
+  const currentVal = select.value;
+  select.innerHTML = entries
+    .map((p) => `<option value="${escapeHtml(p.category)}">${escapeHtml(p.label)} (${escapeHtml(p.targetApp)})</option>`)
+    .join('');
+  if (currentVal) select.value = currentVal;
+
+  const featured = [
+    'github_mobile',
+    'google_prompt',
+    'apple_verify',
+    'google_authenticator',
+    'facebook_verify',
+    'instagram_verify',
+  ];
+  chips.innerHTML = featured
+    .map((key) => state.presets[key])
+    .filter(Boolean)
+    .map(
+      (p) =>
+        `<button type="button" class="chip" data-preset="${escapeHtml(p.category)}" style="border-color:${escapeHtml(p.badgeColor)}">${escapeHtml(p.label)}</button>`,
+    )
+    .join('');
+
+  chips.querySelectorAll('.chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = state.presets[btn.dataset.preset];
+      if (!preset) return;
+      $('hf-category').value = preset.category;
+      $('hf-title').value = `${preset.label} verification`;
+      $('hf-instructions').value = preset.defaultInstructions;
+      if (preset.supportsChallengeNumber) {
+        $('hf-challenge').focus();
+      } else {
+        $('hf-account').focus();
+      }
+    });
+  });
+}
+
+function renderHandoffs() {
+  const pending = state.handoffs.filter((h) => h.status === 'pending');
+  const resolved = state.handoffs.filter((h) => h.status !== 'pending').slice(0, 15);
+
+  const badge = $('verify-badge');
+  badge.textContent = String(pending.length);
+  badge.classList.toggle('hidden', pending.length === 0);
+
+  const pendingEl = $('pending-handoffs-list');
+  if (pending.length === 0) {
+    pendingEl.innerHTML = `
+      <div class="panel">
+        <strong>No pending verifications</strong>
+        <p class="muted" style="margin:6px 0 0">
+          When an Antigravity or Aside session hits GitHub Mobile, Google Prompt, Apple, Google Authenticator, Facebook, or Instagram verification, it will appear right here and alert your phone.
+        </p>
+      </div>`;
+  } else {
+    pendingEl.innerHTML = pending
+      .map((h) => {
+        const preset = state.presets[h.category] || {
+          label: h.category,
+          badgeColor: '#38bdf8',
+          codePlaceholder: 'Optional 6-digit code or note',
+        };
+        const isCodeEntry = h.responseMode === 'code_entry';
+        return `
+          <div class="handoff-card" style="border-top-color:${escapeHtml(preset.badgeColor)}">
+            <div class="handoff-top">
+              <span class="provider-tag" style="background:${escapeHtml(preset.badgeColor)}">${escapeHtml(preset.label)}</span>
+              <span class="pill pill-amber">${escapeHtml(h.requester)} • ${formatTime(h.createdAt)}</span>
+            </div>
+            <div>
+              <div style="font-weight:700;font-size:1.05rem">${escapeHtml(h.title)}</div>
+              ${h.accountHint ? `<div class="muted">Account: <strong>${escapeHtml(h.accountHint)}</strong></div>` : ''}
+              <p class="muted" style="margin:6px 0 0">${escapeHtml(h.instructions)}</p>
+            </div>
+            ${
+              h.challengeCode
+                ? `<div class="challenge-box">
+                     <div>
+                       <div style="font-size:0.78rem;color:#7dd3fc">MATCH NUMBER ON SCREEN</div>
+                       <div class="muted">${escapeHtml(h.targetApp)}</div>
+                     </div>
+                     <div class="challenge-number">${escapeHtml(h.challengeCode)}</div>
+                   </div>`
+                : ''
+            }
+            ${
+              isCodeEntry
+                ? `<div class="code-entry-row">
+                     <input
+                       id="code-${escapeHtml(h.id)}"
+                       type="text"
+                       inputmode="numeric"
+                       autocomplete="one-time-code"
+                       placeholder="${escapeHtml(preset.codePlaceholder || '6-digit code')}"
+                     />
+                     <button type="button" class="btn btn-ghost btn-sm" data-paste="${escapeHtml(h.id)}">Paste</button>
+                   </div>`
+                : `<input
+                     id="code-${escapeHtml(h.id)}"
+                     type="text"
+                     placeholder="Optional note for the waiting session (e.g. Approved)"
+                   />`
+            }
+            <div class="handoff-actions">
+              <button type="button" class="btn btn-success" data-resolve="${escapeHtml(h.id)}" data-status="completed">
+                ${isCodeEntry ? 'Submit Code &amp; Resume' : 'I Approved — Resume Session'}
+              </button>
+              <button type="button" class="btn btn-danger" data-resolve="${escapeHtml(h.id)}" data-status="rejected">
+                Reject
+              </button>
+            </div>
+            ${
+              h.deepLink
+                ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(h.deepLink)}" target="_blank" rel="noopener">Open ${escapeHtml(h.targetApp || 'App')} ↗</a>`
+                : ''
+            }
+          </div>`;
+      })
+      .join('');
+
+    pendingEl.querySelectorAll('[data-paste]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const text = await navigator.clipboard.readText();
+          const input = $(`code-${btn.dataset.paste}`);
+          if (input) input.value = text.trim();
+        } catch {
+          showToast('Clipboard read denied by browser — paste manually.');
+        }
+      });
+    });
+
+    pendingEl.querySelectorAll('[data-resolve]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.resolve;
+        const status = btn.dataset.status;
+        const input = $(`code-${id}`);
+        const responseNote = input ? input.value.trim() : '';
+        try {
+          await api(`/api/handoffs/${encodeURIComponent(id)}/resolve`, {
+            method: 'POST',
+            body: { status, responseNote: responseNote || null },
+          });
+          showToast(
+            status === 'rejected'
+              ? 'Verification rejected — agent notified.'
+              : 'Verification confirmed — waiting session resumed!',
+          );
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+  }
+
+  const resolvedEl = $('resolved-handoffs-list');
+  if (resolved.length === 0) {
+    resolvedEl.innerHTML = '<div class="muted">No resolved verifications yet.</div>';
+  } else {
+    resolvedEl.innerHTML = resolved
+      .map(
+        (h) => `
+          <div class="audit-row">
+            <div>
+              <strong>${escapeHtml(h.title)}</strong>
+              <span class="muted"> (${escapeHtml(h.category)} • ${escapeHtml(h.resolvedBy || 'system')})</span>
+            </div>
+            <span class="pill ${h.status === 'rejected' || h.status === 'expired' ? 'pill-red' : 'pill-green'}">${escapeHtml(h.status)}</span>
+          </div>`,
+      )
+      .join('');
+  }
+}
+
+function renderLiveSessions() {
+  const agyEl = $('agy-session-list');
+  const asideEl = $('aside-session-list');
+
+  if (state.liveAgy.length === 0) {
+    agyEl.innerHTML = '<div class="muted">No live Antigravity conversations detected — paste an ID below.</div>';
+  } else {
+    agyEl.innerHTML = state.liveAgy
+      .map(
+        (c) => `
+          <button type="button" class="session-item ${state.selectedAgyId === c.id ? 'selected' : ''}" data-agy-id="${escapeHtml(c.id)}" data-agy-title="${escapeHtml(c.title || c.summary.slice(0, 40))}">
+            <div class="session-item-title">
+              <span>${escapeHtml(c.title || c.summary.slice(0, 48) || '(untitled)')}</span>
+              <span class="pill ${c.runState === 'RUN_STATE_RUNNING' ? 'pill-green' : 'pill-muted'}">${escapeHtml(c.runState.replace('RUN_STATE_', '').toLowerCase())}</span>
+            </div>
+            <div class="session-item-sub">${escapeHtml(c.id)}</div>
+          </button>`,
+      )
+      .join('');
+    agyEl.querySelectorAll('[data-agy-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.selectedAgyId = btn.dataset.agyId;
+        state.selectedAgyTitle = btn.dataset.agyTitle;
+        $('bind-agy-manual').value = state.selectedAgyId;
+        renderLiveSessions();
+      });
+    });
+  }
+
+  if (state.liveAside.length === 0) {
+    asideEl.innerHTML = '<div class="muted">No live Aside sessions detected — paste a session ID below.</div>';
+  } else {
+    asideEl.innerHTML = state.liveAside
+      .map(
+        (s) => `
+          <button type="button" class="session-item ${state.selectedAsideId === s.id ? 'selected' : ''}" data-aside-id="${escapeHtml(s.id)}" data-aside-title="${escapeHtml(s.title)}">
+            <div class="session-item-title">
+              <span>${escapeHtml(s.title || '(untitled)')}</span>
+              <span class="pill ${s.status === 'running' ? 'pill-green' : 'pill-muted'}">${escapeHtml(s.status)}</span>
+            </div>
+            <div class="session-item-sub">${escapeHtml(s.id)} ${s.source ? `• ${escapeHtml(s.source)}` : ''}</div>
+          </button>`,
+      )
+      .join('');
+    asideEl.querySelectorAll('[data-aside-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.selectedAsideId = btn.dataset.asideId;
+        state.selectedAsideTitle = btn.dataset.asideTitle;
+        $('bind-aside-manual').value = state.selectedAsideId;
+        renderLiveSessions();
+      });
+    });
+  }
+}
+
+function renderBindings() {
+  const activeCount = state.bindings.filter((b) => b.status === 'active').length;
+  $('bindings-badge').textContent = String(activeCount);
+
+  // Update dropdowns
+  const hfBind = $('hf-binding');
+  hfBind.innerHTML =
+    '<option value="">None (standalone)</option>' +
+    state.bindings
+      .filter((b) => b.status === 'active')
+      .map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.name)} (${escapeHtml(b.antigravityTitle || b.antigravityConversationId.slice(0, 8))} ↔ ${escapeHtml(b.asideTitle || b.asideSessionId)})</option>`)
+      .join('');
+
+  const relaySel = $('relay-binding-select');
+  const prevRelay = state.activeRelayBindingId;
+  relaySel.innerHTML =
+    state.bindings.length === 0
+      ? '<option value="">No bindings yet</option>'
+      : state.bindings
+          .map(
+            (b) =>
+              `<option value="${escapeHtml(b.id)}">${escapeHtml(b.name)} [${escapeHtml(b.status)}]</option>`,
+          )
+          .join('');
+  if (prevRelay && state.bindings.some((b) => b.id === prevRelay)) {
+    relaySel.value = prevRelay;
+  } else if (state.bindings[0]) {
+    state.activeRelayBindingId = state.bindings[0].id;
+    relaySel.value = state.activeRelayBindingId;
+  }
+
+  const listEl = $('bindings-list');
+  if (state.bindings.length === 0) {
+    listEl.innerHTML =
+      '<div class="muted">No session pairs configured yet. Pick an Antigravity conversation and an Aside session above to create an isolated channel.</div>';
+    return;
+  }
+
+  listEl.innerHTML = state.bindings
+    .map((b) => {
+      const statusClass =
+        b.status === 'active'
+          ? 'pill-green'
+          : b.status === 'paused'
+            ? 'pill-amber'
+            : 'pill-red';
+      return `
+        <div class="binding-card">
+          <div class="binding-head">
+            <div>
+              <strong>${escapeHtml(b.name)}</strong>
+              <span class="pill ${statusClass}" style="margin-left:8px">${escapeHtml(b.status)}</span>
+              <span class="pill pill-blue">${escapeHtml(b.direction)}</span>
+            </div>
+            <div class="muted">
+              Agy: ${escapeHtml(b.agyDeliveryMode)} • Aside: ${escapeHtml(b.asideDeliveryMode)}
+            </div>
+          </div>
+          <div class="binding-route">
+            <div>
+              <div style="font-weight:600">Antigravity: ${escapeHtml(b.antigravityTitle || '(untitled)')}</div>
+              <div class="muted">${escapeHtml(b.antigravityConversationId)}</div>
+            </div>
+            <div style="text-align:center;font-weight:700;color:var(--accent)">⇄</div>
+            <div>
+              <div style="font-weight:600">Aside: ${escapeHtml(b.asideTitle || '(untitled)')}</div>
+              <div class="muted">${escapeHtml(b.asideSessionId)}</div>
+            </div>
+          </div>
+          <div class="binding-actions">
+            <button type="button" class="btn btn-sm btn-primary" data-open-relay="${escapeHtml(b.id)}">Open Relay</button>
+            <button type="button" class="btn btn-sm" data-copy-token="${escapeHtml(b.channelToken)}" data-copy-name="${escapeHtml(b.name)}">Copy Aside Token</button>
+            ${
+              b.status === 'active'
+                ? `<button type="button" class="btn btn-sm" data-set-status="${escapeHtml(b.id)}" data-status="paused">Pause</button>`
+                : `<button type="button" class="btn btn-sm" data-set-status="${escapeHtml(b.id)}" data-status="active">Resume</button>`
+            }
+            <button type="button" class="btn btn-sm btn-danger" data-delete-binding="${escapeHtml(b.id)}">Delete</button>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  listEl.querySelectorAll('[data-open-relay]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeRelayBindingId = btn.dataset.openRelay;
+      $('relay-binding-select').value = state.activeRelayBindingId;
+      switchTab('relay');
+      void loadRelayMessages(state.activeRelayBindingId);
+    });
+  });
+
+  listEl.querySelectorAll('[data-copy-token]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const hint = `Use AgAside Bridge MCP channel "${btn.dataset.copyName}" with channelToken="${btn.dataset.copyToken}"`;
+      await navigator.clipboard.writeText(hint).catch(() => undefined);
+      showToast('Copied Aside channel prompt snippet!');
+    });
+  });
+
+  listEl.querySelectorAll('[data-set-status]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await api(`/api/bindings/${encodeURIComponent(btn.dataset.setStatus)}`, {
+        method: 'PATCH',
+        body: { status: btn.dataset.status },
+      });
+      showToast(`Binding marked ${btn.dataset.status}.`);
+      await refreshAll();
+    });
+  });
+
+  listEl.querySelectorAll('[data-delete-binding]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await api(`/api/bindings/${encodeURIComponent(btn.dataset.deleteBinding)}`, {
+        method: 'DELETE',
+      });
+      showToast('Binding deleted.');
+      await refreshAll();
+    });
+  });
+}
+
+function renderRelayMessages() {
+  const el = $('relay-messages');
+  if (!state.activeRelayBindingId) {
+    el.innerHTML = '<div class="muted">Create a session binding first to open a relay channel.</div>';
+    return;
+  }
+  if (state.relayMessages.length === 0) {
+    el.innerHTML = '<div class="muted">No messages exchanged on this channel yet.</div>';
+    return;
+  }
+  el.innerHTML = state.relayMessages
+    .map(
+      (m) => `
+        <div class="msg-bubble msg-${escapeHtml(m.sender)}">
+          <div class="msg-meta">
+            <span><strong>${escapeHtml(m.sender)}</strong> → ${escapeHtml(m.recipient)} (${escapeHtml(m.kind)})</span>
+            <span>${escapeHtml(m.deliveryStatus)} • ${formatTime(m.createdAt)}</span>
+          </div>
+          <div class="msg-body">${escapeHtml(m.body)}</div>
+          ${m.deliveryDetail ? `<div class="muted" style="font-size:0.74rem;margin-top:4px">${escapeHtml(m.deliveryDetail)}</div>` : ''}
+        </div>`,
+    )
+    .join('');
+  el.scrollTop = el.scrollHeight;
+}
+
+function renderSetupAndAudit() {
+  if (state.status) {
+    const s = state.status;
+    $('status-subtitle').textContent = `${s.counts.bindingsActive} active pair(s) • ${s.counts.pendingHandoffs} pending verification(s)`;
+
+    const healthEl = $('health-cards');
+    healthEl.innerHTML = `
+      <div class="audit-row">
+        <span>Aside CLI (${escapeHtml(s.aside.version || 'not found')})</span>
+        <span class="pill ${s.aside.available ? 'pill-green' : 'pill-amber'}">${s.aside.available ? 'Connected' : 'Inbox-only'}</span>
+      </div>
+      <div class="audit-row">
+        <span>Antigravity ConversationService</span>
+        <span class="pill ${s.antigravity.conversationServiceConnected ? 'pill-green' : 'pill-amber'}">${s.antigravity.conversationServiceConnected ? 'Connected' : 'Hook fallback'}</span>
+      </div>
+      <div class="audit-row">
+        <span>Antigravity Sidecar Push (agentapi)</span>
+        <span class="pill ${s.antigravity.agentApiAvailable ? 'pill-green' : 'pill-muted'}">${s.antigravity.agentApiAvailable ? 'Active Push' : 'Hook / Inbox'}</span>
+      </div>
+    `;
+
+    if (!$('qr-base-url').value) {
+      const nonLoopback = (s.server.reachableUrls || []).find(
+        (u) => !u.includes('127.0.0.1'),
+      );
+      $('qr-base-url').value = nonLoopback || `http://127.0.0.1:${s.server.port}`;
+    }
+
+    $('setup-snippets').textContent = [
+      `# Antigravity MCP (Streamable HTTP)`,
+      `URL: ${s.server.mcpAntigravityUrl}`,
+      ``,
+      `# Aside MCP (Settings > Capabilities > MCP)`,
+      `URL: ${s.server.mcpAsideUrl}`,
+      ``,
+      `# iOS Shortcut / Android Tasker Webhook`,
+      `POST ${$('qr-base-url').value}/api/mobile/shortcuts/resolve`,
+      `Header: Authorization: Bearer <mobile-token>`,
+      `Body: { "status": "completed", "code": "123456" }`,
+    ].join('\n');
+  }
+
+  const devEl = $('mobile-devices-list');
+  if (state.devices.length === 0) {
+    devEl.innerHTML = '<div class="muted">No mobile devices paired yet.</div>';
+  } else {
+    devEl.innerHTML = state.devices
+      .map(
+        (d) => `
+          <div class="audit-row">
+            <div>
+              <strong>${escapeHtml(d.label)}</strong>
+              <span class="muted"> (${escapeHtml(d.tokenPrefix)}...)</span>
+            </div>
+            ${
+              d.revokedAt
+                ? '<span class="pill pill-red">revoked</span>'
+                : `<button type="button" class="btn btn-sm btn-danger" data-revoke-dev="${escapeHtml(d.id)}">Revoke</button>`
+            }
+          </div>`,
+      )
+      .join('');
+    devEl.querySelectorAll('[data-revoke-dev]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await api(`/api/mobile/devices/${encodeURIComponent(btn.dataset.revokeDev)}`, {
+          method: 'DELETE',
+        });
+        showToast('Mobile device revoked.');
+        await refreshAll();
+      });
+    });
+  }
+
+  const auditEl = $('audit-list');
+  if (state.audit.length === 0) {
+    auditEl.innerHTML = '<div class="muted">No audit events yet.</div>';
+  } else {
+    auditEl.innerHTML = state.audit
+      .map(
+        (ev) => `
+          <div class="audit-row">
+            <div>
+              <span class="pill ${ev.allowed ? 'pill-green' : 'pill-red'}">${ev.allowed ? 'ALLOW' : 'DENY'}</span>
+              <strong style="margin-left:6px">${escapeHtml(ev.eventType)}</strong>
+              <span class="muted"> — ${escapeHtml(ev.reason)}</span>
+            </div>
+            <span class="muted">${formatTime(ev.createdAt)}</span>
+          </div>`,
+      )
+      .join('');
+  }
+}
+
+// ---------- Data Loading ----------
+
+async function loadLiveSessions() {
+  $('agy-live-status').textContent = 'loading';
+  $('aside-live-status').textContent = 'loading';
+  try {
+    const data = await api('/api/sessions/live');
+    state.liveAgy = data.antigravity?.conversations || [];
+    state.liveAside = data.aside?.sessions || [];
+    $('agy-live-status').textContent = `${state.liveAgy.length} live`;
+    $('agy-live-status').className = 'pill pill-green';
+    $('aside-live-status').textContent = `${state.liveAside.length} live`;
+    $('aside-live-status').className = 'pill pill-green';
+    renderLiveSessions();
+  } catch (err) {
+    $('agy-live-status').textContent = 'offline';
+    $('aside-live-status').textContent = 'offline';
+    showToast(`Live session load failed: ${err.message}`);
+  }
+}
+
+async function loadRelayMessages(bindingId) {
+  if (!bindingId) return;
+  try {
+    const data = await api(`/api/bindings/${encodeURIComponent(bindingId)}/messages`);
+    state.relayMessages = data.messages || [];
+    renderRelayMessages();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function refreshAll() {
+  try {
+    const [statusRes, verRes, bindRes, handoffRes, auditRes, devRes] =
+      await Promise.all([
+        api('/api/status'),
+        api('/api/verifiers'),
+        api('/api/bindings'),
+        api('/api/handoffs'),
+        api('/api/audit'),
+        api('/api/mobile/devices'),
+      ]);
+    state.status = statusRes;
+    state.presets = verRes.presets || {};
+    state.bindings = bindRes.bindings || [];
+    state.handoffs = handoffRes.handoffs || [];
+    state.audit = auditRes.events || [];
+    state.devices = devRes.devices || [];
+
+    $('pair-gate').classList.add('hidden');
+    renderVerifiers();
+    renderHandoffs();
+    renderBindings();
+    renderSetupAndAudit();
+    if (state.activeRelayBindingId) {
+      await loadRelayMessages(state.activeRelayBindingId);
+    }
+  } catch {
+    // 401 handled by pair-gate
+  }
+}
+
+// ---------- WebSocket Live Updates ----------
+
+function connectWs() {
+  if (state.ws && state.ws.readyState <= 1) return;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const query = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
+  const ws = new WebSocket(`${proto}//${location.host}/ws${query}`);
+  state.ws = ws;
+
+  ws.onopen = () => {
+    $('ws-pill').textContent = 'WS: live';
+    $('ws-pill').className = 'pill pill-green';
+  };
+  ws.onclose = () => {
+    $('ws-pill').textContent = 'WS: reconnecting';
+    $('ws-pill').className = 'pill pill-amber';
+    setTimeout(connectWs, 3000);
+  };
+  ws.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === 'handoff:created') {
+        const h = msg.payload;
+        notifyMobile(
+          `Verify: ${h.title}`,
+          `${h.challengeCode ? `Number: ${h.challengeCode} — ` : ''}${h.instructions}`,
+        );
+        showToast(`New verification: ${h.title}`);
+        void refreshAll();
+      } else if (
+        msg.type === 'handoff:resolved' ||
+        msg.type === 'binding:created' ||
+        msg.type === 'binding:updated' ||
+        msg.type === 'binding:deleted' ||
+        msg.type === 'audit:created'
+      ) {
+        void refreshAll();
+      } else if (msg.type === 'message:created' || msg.type === 'message:updated') {
+        if (msg.payload?.bindingId === state.activeRelayBindingId) {
+          void loadRelayMessages(state.activeRelayBindingId);
+        }
+      }
+    } catch {
+      // ignore malformed frame
+    }
+  };
+}
+
+// ---------- Boot & Event Listeners ----------
+
+async function handleAutoPairFromUrl() {
+  const params = new URLSearchParams(location.search);
+  const code = params.get('pairCode');
+  if (!code) return;
+  try {
+    const res = await fetch('/api/mobile/pair/redeem', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, label: navigator.userAgent.includes('iPhone') ? 'iPhone' : navigator.userAgent.includes('Android') ? 'Android Phone' : 'Mobile Companion' }),
+    });
+    const data = await res.json();
+    if (res.ok && data.token) {
+      state.token = data.token;
+      localStorage.setItem(TOKEN_KEY, data.token);
+      history.replaceState({}, '', location.pathname + location.hash);
+      showToast(`Paired as ${data.device.label}!`);
+    } else {
+      $('pair-code-input').value = code;
+      $('pair-gate').classList.remove('hidden');
+      $('pair-error').textContent = data.error || 'Pairing code expired.';
+      $('pair-error').classList.remove('hidden');
+    }
+  } catch (err) {
+    showToast(`Pairing failed: ${err.message}`);
+  }
+}
+
+function wireEvents() {
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      switchTab(btn.dataset.tab);
+      if (btn.dataset.tab === 'bindings' && state.liveAgy.length === 0) {
+        void loadLiveSessions();
+      }
+    });
+  });
+
+  $('refresh-btn').addEventListener('click', () => {
+    void refreshAll();
+    void loadLiveSessions();
+  });
+
+  $('reload-live-btn').addEventListener('click', () => void loadLiveSessions());
+
+  $('notify-btn').addEventListener('click', async () => {
+    if (!('Notification' in window)) {
+      showToast('Browser notifications not supported here.');
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    showToast(
+      perm === 'granted'
+        ? 'Verification alerts enabled!'
+        : `Notification permission: ${perm}`,
+    );
+  });
+
+  $('pair-redeem-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('pair-error').classList.add('hidden');
+    const code = $('pair-code-input').value.trim();
+    const label = $('pair-label-input').value.trim() || 'My Phone';
+    const res = await fetch('/api/mobile/pair/redeem', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, label }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      $('pair-error').textContent = data.error || 'Invalid pairing code.';
+      $('pair-error').classList.remove('hidden');
+      return;
+    }
+    state.token = data.token;
+    localStorage.setItem(TOKEN_KEY, data.token);
+    $('pair-gate').classList.add('hidden');
+    showToast(`Paired as ${data.device.label}!`);
+    await refreshAll();
+    connectWs();
+  });
+
+  $('create-binding-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const agyId = $('bind-agy-manual').value.trim() || state.selectedAgyId;
+    const asideId = $('bind-aside-manual').value.trim() || state.selectedAsideId;
+    if (!agyId || !asideId) {
+      showToast('Select or paste both an Antigravity conversation ID and an Aside session ID.');
+      return;
+    }
+    try {
+      await api('/api/bindings', {
+        method: 'POST',
+        body: {
+          name: $('bind-name').value.trim() || undefined,
+          antigravityConversationId: agyId,
+          antigravityTitle: state.selectedAgyTitle || undefined,
+          asideSessionId: asideId,
+          asideTitle: state.selectedAsideTitle || undefined,
+          direction: $('bind-direction').value,
+          agyDeliveryMode: $('bind-agy-mode').value,
+          asideDeliveryMode: $('bind-aside-mode').value,
+          expiresInMinutes: $('bind-ttl').value ? Number($('bind-ttl').value) : null,
+        },
+      });
+      $('bind-name').value = '';
+      $('bind-ttl').value = '';
+      showToast('Session pair created!');
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('relay-binding-select').addEventListener('change', (e) => {
+    state.activeRelayBindingId = e.target.value;
+    void loadRelayMessages(state.activeRelayBindingId);
+  });
+
+  $('relay-send-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.activeRelayBindingId) {
+      showToast('Select a binding first.');
+      return;
+    }
+    const text = $('relay-input').value.trim();
+    if (!text) return;
+    $('relay-input').value = '';
+    try {
+      await api(`/api/bindings/${encodeURIComponent(state.activeRelayBindingId)}/send`, {
+        method: 'POST',
+        body: { recipient: $('relay-recipient').value, body: text },
+      });
+      await loadRelayMessages(state.activeRelayBindingId);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('create-handoff-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/handoffs', {
+        method: 'POST',
+        body: {
+          category: $('hf-category').value,
+          bindingId: $('hf-binding').value || null,
+          title: $('hf-title').value.trim(),
+          accountHint: $('hf-account').value.trim() || null,
+          challengeCode: $('hf-challenge').value.trim() || null,
+          instructions: $('hf-instructions').value.trim() || undefined,
+          autoResumeTarget: $('hf-resume').value,
+        },
+      });
+      $('hf-title').value = '';
+      $('hf-challenge').value = '';
+      $('hf-instructions').value = '';
+      showToast('Verification card sent!');
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('pair-start-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/mobile/pair/start', {
+        method: 'POST',
+        body: {
+          label: $('qr-device-label').value.trim() || 'My Phone',
+          baseUrl: $('qr-base-url').value.trim() || undefined,
+        },
+      });
+      const box = $('qr-result');
+      box.classList.remove('hidden');
+      box.innerHTML = `
+        <img src="${escapeHtml(res.qrDataUrl)}" alt="Mobile Pair QR" />
+        <div style="margin-top:10px;font-weight:700;font-size:1.15rem;letter-spacing:0.12em">${escapeHtml(res.code)}</div>
+        <div class="muted" style="margin-top:4px;word-break:break-all">${escapeHtml(res.pairUrl)}</div>
+        ${res.bindHostWarning ? `<p class="error-text" style="margin-top:8px">${escapeHtml(res.bindHostWarning)}</p>` : ''}
+      `;
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    navigator.serviceWorker.addEventListener('message', (ev) => {
+      if (ev.data?.type === 'open_tab') {
+        switchTab(ev.data.tab);
+      }
+    });
+  }
+}
+
+async function boot() {
+  wireEvents();
+  await handleAutoPairFromUrl();
+  const initialHash = location.hash.replace('#', '');
+  if (['verify', 'bindings', 'relay', 'setup'].includes(initialHash)) {
+    switchTab(initialHash);
+  }
+  await refreshAll();
+  await loadLiveSessions();
+  connectWs();
+}
+
+void boot();

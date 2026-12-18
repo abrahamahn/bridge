@@ -1,0 +1,342 @@
+#!/usr/bin/env node
+import QRCode from 'qrcode';
+import { AntigravityAdapter } from './adapters/antigravity.js';
+import { AsideAdapter } from './adapters/aside.js';
+import { listReachableNetworkAddresses, loadConfig } from './config.js';
+import { BridgeRouter } from './core/router.js';
+import { VerificationAutoWatcher } from './core/watcher.js';
+import { createBridgeHttpServer } from './server/http.js';
+import { BridgeStore } from './store/db.js';
+import type {
+  AntigravityDeliveryMode,
+  AsideDeliveryMode,
+  BindingDirection,
+  HandoffCategory,
+} from './types.js';
+
+function getFlag(args: string[], name: string): string | undefined {
+  const eqPrefix = `--${name}=`;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === `--${name}` && i + 1 < args.length) {
+      return args[i + 1];
+    }
+    if (args[i].startsWith(eqPrefix)) {
+      return args[i].slice(eqPrefix.length);
+    }
+  }
+  return undefined;
+}
+
+function hasFlag(args: string[], name: string): boolean {
+  return args.includes(`--${name}`);
+}
+
+function printHelp(): void {
+  console.log(`
+AgAside Bridge — Session-scoped Antigravity <-> Aside <-> Mobile Bridge
+
+Usage:
+  agaside serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan]
+  agaside doctor
+  agaside sessions
+  agaside bind --agy <conv-id> --aside <session-id> [--name <slug>]
+               [--direction bidirectional|agy_to_aside|aside_to_agy]
+               [--agy-mode hybrid|push|inbox]
+               [--aside-mode push_resume|push_queue|push_steer|inbox]
+               [--ttl <minutes>]
+  agaside bindings
+  agaside pause <binding-id-or-name>
+  agaside resume <binding-id-or-name>
+  agaside revoke <binding-id-or-name>
+  agaside send <binding-id-or-name> --to <aside|antigravity|both> "<message>"
+  agaside handoff list
+  agaside handoff create --category <github_mobile|google_prompt|apple_verify|google_authenticator|facebook_verify|instagram_verify|2fa_code|oauth_login|approval|custom>
+                         --title "<title>" [--code "<2-digit-number>"] [--account "<email>"] [--binding <id>]
+  agaside handoff resolve <handoff-id> [--status completed|approved|rejected] [--note "<code-or-note>"]
+  agaside pair-mobile [--label "My Phone"] [--url "http://<ip>:4789"]
+`);
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const cmd = args[0] ?? 'help';
+  const rest = args.slice(1);
+
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+    printHelp();
+    return;
+  }
+
+  const hostFlag = hasFlag(rest, 'lan')
+    ? '0.0.0.0'
+    : getFlag(rest, 'host');
+  const portFlag = getFlag(rest, 'port');
+  const config = loadConfig({
+    host: hostFlag ?? undefined,
+    port: portFlag ? Number(portFlag) : undefined,
+  });
+
+  const store = new BridgeStore(config.dbPath);
+  const aside = new AsideAdapter(config.asideBin, config.asideTimeoutMs);
+  const antigravity = new AntigravityAdapter(config.runtimeStatePath, store);
+  const router = new BridgeRouter(store, aside, antigravity);
+
+  // If invoked from inside an Antigravity shell, save fresh LS credentials for background use
+  if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
+    antigravity.refreshCredentials({
+      lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS,
+      csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
+      projectId: process.env.ANTIGRAVITY_PROJECT_ID,
+    });
+  }
+
+  try {
+    if (cmd === 'serve') {
+      const httpServer = createBridgeHttpServer(config, router);
+      const watcher = new VerificationAutoWatcher(router, 6000);
+      const bound = await httpServer.start();
+      watcher.start();
+      const urls = listReachableNetworkAddresses(bound.port);
+
+      console.log(`\nAgAside Bridge daemon listening on http://${bound.host}:${bound.port}`);
+      console.log(`  Control Center UI : http://127.0.0.1:${bound.port}`);
+      console.log(`  Antigravity MCP   : http://127.0.0.1:${bound.port}/mcp/antigravity`);
+      console.log(`  Aside MCP         : http://127.0.0.1:${bound.port}/mcp/aside`);
+      console.log(`  SQLite DB         : ${config.dbPath}`);
+      console.log(`  Aside CLI         : ${config.asideBin ?? 'not detected (MCP inbox mode still works)'}`);
+      console.log(`  Auto-Verifier     : watching active bound Aside sessions every 6s`);
+      if (bound.host === '0.0.0.0') {
+        console.log(`  LAN/Mobile URLs   : ${urls.join(', ')}`);
+      } else {
+        console.log(`  Tip: pass --lan (or --host 0.0.0.0) to accept paired mobile phone connections over LAN/Tailscale.`);
+      }
+
+      const shutdown = async () => {
+        console.log('\nShutting down AgAside Bridge...');
+        watcher.stop();
+        await httpServer.stop();
+        store.close();
+        process.exit(0);
+      };
+      process.on('SIGINT', () => void shutdown());
+      process.on('SIGTERM', () => void shutdown());
+      return;
+    }
+
+    if (cmd === 'doctor') {
+      const [asideHealth, agyHealth] = await Promise.all([
+        aside.checkHealth(),
+        antigravity.checkHealth(),
+      ]);
+      console.log(
+        JSON.stringify(
+          {
+            node: process.version,
+            dataDir: config.dataDir,
+            dbPath: config.dbPath,
+            aside: asideHealth,
+            antigravity: agyHealth,
+            reachableUrls: listReachableNetworkAddresses(config.port),
+          },
+          null,
+          2,
+        ),
+      );
+      store.close();
+      return;
+    }
+
+    if (cmd === 'sessions') {
+      const [agy, asideRes] = await Promise.all([
+        antigravity.listConversations(25),
+        aside.listSessions(),
+      ]);
+      console.log('\n=== Antigravity Conversations ===');
+      if (agy.conversations.length === 0) {
+        console.log(`  (none found${agy.error ? ` — ${agy.error}` : ''})`);
+      } else {
+        for (const c of agy.conversations) {
+          console.log(
+            `  ${c.id}  [${c.runState}]  ${c.title || c.summary.slice(0, 60) || '(untitled)'}`,
+          );
+        }
+      }
+      console.log('\n=== Aside Sessions ===');
+      if (asideRes.sessions.length === 0) {
+        console.log(`  (none found${asideRes.error ? ` — ${asideRes.error}` : ''})`);
+      } else {
+        for (const s of asideRes.sessions) {
+          console.log(
+            `  ${s.id}  [${s.status}]  ${s.title} (${s.source ?? 'cli'})`,
+          );
+        }
+      }
+      store.close();
+      return;
+    }
+
+    if (cmd === 'bind') {
+      const agyId = getFlag(rest, 'agy');
+      const asideId = getFlag(rest, 'aside');
+      if (!agyId || !asideId) {
+        console.error('Error: --agy <conversationId> and --aside <sessionId> are required.');
+        process.exitCode = 2;
+        store.close();
+        return;
+      }
+      const agyConv = await antigravity.getConversation(agyId);
+      const asideList = await aside.listSessions();
+      const asideSess = asideList.sessions.find((s) => s.id === asideId);
+
+      const binding = router.createBinding({
+        name: getFlag(rest, 'name'),
+        antigravityConversationId: agyId,
+        antigravityTitle: agyConv?.title || '',
+        asideSessionId: asideId,
+        asideTitle: asideSess?.title || '',
+        direction: (getFlag(rest, 'direction') as BindingDirection) ?? 'bidirectional',
+        agyDeliveryMode: (getFlag(rest, 'agy-mode') as AntigravityDeliveryMode) ?? 'hybrid',
+        asideDeliveryMode: (getFlag(rest, 'aside-mode') as AsideDeliveryMode) ?? 'push_resume',
+        expiresInMinutes: getFlag(rest, 'ttl') ? Number(getFlag(rest, 'ttl')) : null,
+      });
+      console.log(JSON.stringify(binding, null, 2));
+      store.close();
+      return;
+    }
+
+    if (cmd === 'bindings') {
+      console.log(JSON.stringify(store.listBindings(), null, 2));
+      store.close();
+      return;
+    }
+
+    if (cmd === 'pause' || cmd === 'resume' || cmd === 'revoke') {
+      const ref = rest[0];
+      if (!ref) {
+        console.error(`Usage: agaside ${cmd} <binding-id-or-name>`);
+        process.exitCode = 2;
+        store.close();
+        return;
+      }
+      const b = store.getBindingByIdOrName(ref);
+      if (!b) {
+        console.error(`Binding "${ref}" not found.`);
+        process.exitCode = 1;
+        store.close();
+        return;
+      }
+      const status =
+        cmd === 'pause' ? 'paused' : cmd === 'resume' ? 'active' : 'revoked';
+      const updated = router.updateBinding(b.id, { status }, 'cli');
+      console.log(JSON.stringify(updated, null, 2));
+      store.close();
+      return;
+    }
+
+    if (cmd === 'send') {
+      const ref = rest[0];
+      const to = (getFlag(rest, 'to') ?? 'both') as 'aside' | 'antigravity' | 'both';
+      const msgParts = rest.filter(
+        (token, i) =>
+          i > 0 &&
+          token !== '--to' &&
+          rest[i - 1] !== '--to' &&
+          !token.startsWith('--to='),
+      );
+      const body = msgParts.join(' ').trim();
+      if (!ref || !body) {
+        console.error('Usage: agaside send <binding> --to <aside|antigravity|both> "<message>"');
+        process.exitCode = 2;
+        store.close();
+        return;
+      }
+      const res = await router.sendFromOperator({
+        bindingRef: ref,
+        sender: 'operator',
+        recipient: to,
+        body,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      store.close();
+      return;
+    }
+
+    if (cmd === 'handoff') {
+      const sub = rest[0] ?? 'list';
+      const subArgs = rest.slice(1);
+      if (sub === 'list') {
+        console.log(JSON.stringify(store.listHandoffs({ limit: 50 }), null, 2));
+      } else if (sub === 'create') {
+        const category = (getFlag(subArgs, 'category') ?? 'custom') as HandoffCategory;
+        const title = getFlag(subArgs, 'title') ?? `Verification (${category})`;
+        const bindingRef = getFlag(subArgs, 'binding');
+        const binding = bindingRef ? store.getBindingByIdOrName(bindingRef) : null;
+        const h = router.createVerificationHandoff({
+          bindingId: binding?.id ?? null,
+          requester: 'operator',
+          requesterSessionId: 'cli',
+          category,
+          title,
+          challengeCode: getFlag(subArgs, 'code') ?? null,
+          accountHint: getFlag(subArgs, 'account') ?? null,
+          instructions: getFlag(subArgs, 'instructions'),
+        });
+        console.log(JSON.stringify(h, null, 2));
+      } else if (sub === 'resolve') {
+        const id = subArgs[0];
+        if (!id) {
+          console.error('Usage: agaside handoff resolve <handoff-id> [--status completed|approved|rejected] [--note "..."]');
+          process.exitCode = 2;
+          store.close();
+          return;
+        }
+        const status = (getFlag(subArgs, 'status') ?? 'completed') as
+          | 'completed'
+          | 'approved'
+          | 'rejected';
+        const res = await router.resolveVerificationHandoff(id, {
+          status,
+          responseNote: getFlag(subArgs, 'note') ?? null,
+          resolvedBy: 'cli',
+        });
+        console.log(JSON.stringify(res, null, 2));
+      }
+      store.close();
+      return;
+    }
+
+    if (cmd === 'pair-mobile') {
+      const label = getFlag(rest, 'label') ?? 'My Phone';
+      const baseUrl =
+        getFlag(rest, 'url')?.replace(/\/+$/, '') ??
+        listReachableNetworkAddresses(config.port).find(
+          (u) => !u.includes('127.0.0.1'),
+        ) ??
+        `http://127.0.0.1:${config.port}`;
+      const pair = store.createMobilePairCode(label, 10);
+      const pairUrl = `${baseUrl}/?pairCode=${encodeURIComponent(pair.code)}`;
+      const asciiQr = await QRCode.toString(pairUrl, {
+        type: 'terminal',
+        small: true,
+      });
+      console.log('\nScan this QR code from your phone (or open the URL below):');
+      console.log(asciiQr);
+      console.log(`Pair URL  : ${pairUrl}`);
+      console.log(`Pair Code : ${pair.code} (expires ${pair.expiresAt})`);
+      console.log('Note: Make sure the bridge daemon is running with `agaside serve --lan` (or via Tailscale).');
+      store.close();
+      return;
+    }
+
+    console.error(`Unknown command: ${cmd}`);
+    printHelp();
+    process.exitCode = 2;
+    store.close();
+  } catch (err) {
+    console.error(err);
+    store.close();
+    process.exitCode = 1;
+  }
+}
+
+void main();

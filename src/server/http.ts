@@ -1,0 +1,847 @@
+import fs from 'node:fs';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import QRCode from 'qrcode';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  listReachableNetworkAddresses,
+  type BridgeConfig,
+} from '../config.js';
+import type { BridgeRouter } from '../core/router.js';
+import { VERIFICATION_PRESETS } from '../core/verifiers.js';
+import { createBridgeMcpServer, type McpRole } from '../mcp/server.js';
+import type {
+  BridgeWsEvent,
+  CreateBindingInput,
+  CreateHandoffInput,
+  UpdateBindingInput,
+} from '../types.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIR = path.resolve(__dirname, '../../web');
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+function isLoopbackAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false;
+  return (
+    remoteAddress === '127.0.0.1' ||
+    remoteAddress === '::1' ||
+    remoteAddress === '::ffff:127.0.0.1'
+  );
+}
+
+function extractBearer(req: IncomingMessage, url: URL): string | null {
+  const auth = req.headers.authorization;
+  if (auth && auth.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim();
+  }
+  const headerToken = req.headers['x-bridge-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  const queryToken = url.searchParams.get('token');
+  if (queryToken?.trim()) {
+    return queryToken.trim();
+  }
+  return null;
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = 1_048_576,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (chunks.length === 0) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+export interface BridgeHttpServer {
+  server: http.Server;
+  wss: WebSocketServer;
+  start(): Promise<{ host: string; port: number }>;
+  stop(): Promise<void>;
+}
+
+export function createBridgeHttpServer(
+  config: BridgeConfig,
+  router: BridgeRouter,
+): BridgeHttpServer {
+  const wsClients = new Set<WebSocket>();
+
+  const authorizeRequest = (
+    req: IncomingMessage,
+    url: URL,
+  ): {
+    authorized: boolean;
+    actor: string;
+    isAdmin: boolean;
+    deviceId?: string;
+  } => {
+    const token = extractBearer(req, url);
+    if (token && token === config.adminToken) {
+      return { authorized: true, actor: 'operator', isAdmin: true };
+    }
+    if (token) {
+      const device = router.store.verifyMobileToken(token);
+      if (device) {
+        return {
+          authorized: true,
+          actor: `mobile:${device.label}`,
+          isAdmin: false,
+          deviceId: device.id,
+        };
+      }
+    }
+    if (
+      config.allowUnauthenticatedLoopback &&
+      isLoopbackAddress(req.socket.remoteAddress)
+    ) {
+      return { authorized: true, actor: 'operator:local', isAdmin: true };
+    }
+    return { authorized: false, actor: 'anonymous', isAdmin: false };
+  };
+
+  const handleMcpRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    role: McpRole,
+  ) => {
+    const channelTokenHeader =
+      typeof req.headers['x-bridge-channel-token'] === 'string'
+        ? req.headers['x-bridge-channel-token'].trim()
+        : undefined;
+    const asideSessionHeader =
+      typeof req.headers['x-aside-session-id'] === 'string'
+        ? req.headers['x-aside-session-id'].trim()
+        : undefined;
+    const agyConvHeader =
+      typeof req.headers['x-antigravity-conversation-id'] === 'string'
+        ? req.headers['x-antigravity-conversation-id'].trim()
+        : undefined;
+
+    const channelToken =
+      channelTokenHeader || url.searchParams.get('channelToken') || undefined;
+    const asideSessionId =
+      asideSessionHeader || url.searchParams.get('asideSessionId') || undefined;
+    const conversationId =
+      agyConvHeader || url.searchParams.get('conversationId') || undefined;
+
+    // Non-loopback MCP access requires either bearer auth or a valid active channelToken
+    if (!isLoopbackAddress(req.socket.remoteAddress)) {
+      const auth = authorizeRequest(req, url);
+      const validChannel = channelToken
+        ? router.store.getBindingByChannelToken(channelToken)
+        : null;
+      if (!auth.authorized && !validChannel) {
+        sendJson(res, 401, {
+          error: 'Unauthorized MCP request from non-loopback address.',
+        });
+        return;
+      }
+    }
+
+    if (req.method === 'GET' || req.method === 'DELETE') {
+      // Stateless Streamable HTTP transport handles POST JSON-RPC calls cleanly.
+      sendJson(res, 405, {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed on stateless MCP endpoint.' },
+        id: null,
+      });
+      return;
+    }
+
+    let parsedBody: unknown;
+    try {
+      parsedBody = await readJsonBody(req, 2_097_152);
+    } catch (err) {
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        error: {
+          code: -32700,
+          message: err instanceof Error ? err.message : 'Invalid JSON',
+        },
+        id: null,
+      });
+      return;
+    }
+
+    const mcpServer = createBridgeMcpServer(router, role, {
+      defaultConversationId: conversationId,
+      defaultAsideSessionId: asideSessionId,
+      defaultChannelToken: channelToken,
+    });
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+
+    res.on('close', () => {
+      void transport.close();
+      void mcpServer.close();
+    });
+
+    await mcpServer.connect(transport);
+    await transport.handleRequest(req, res, parsedBody);
+  };
+
+  const serveStatic = (urlPath: string, res: ServerResponse): boolean => {
+    const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+    const resolved = path.resolve(WEB_DIR, rel);
+    if (!resolved.startsWith(WEB_DIR)) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+    if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+      return false;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+    });
+    fs.createReadStream(resolved).pipe(res);
+    return true;
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const method = req.method ?? 'GET';
+    const url = new URL(
+      req.url ?? '/',
+      `http://${req.headers.host ?? `127.0.0.1:${config.port}`}`,
+    );
+    const pathname = url.pathname;
+
+    // Minimal CORS for local PWA/Shortcuts/Aside tools
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader(
+      'Access-Control-Allow-Methods',
+      'GET, POST, PATCH, DELETE, OPTIONS',
+    );
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Bridge-Token, X-Bridge-Channel-Token, X-Aside-Session-Id, X-Antigravity-Conversation-Id, Mcp-Session-Id',
+    );
+    if (method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      // ---------- MCP Endpoints ----------
+      if (pathname === '/mcp/antigravity') {
+        await handleMcpRequest(req, res, url, 'antigravity');
+        return;
+      }
+      if (pathname === '/mcp/aside' || pathname === '/mcp') {
+        await handleMcpRequest(req, res, url, 'aside');
+        return;
+      }
+
+      // ---------- Public Health & Mobile Pair Redeem ----------
+      if (method === 'GET' && pathname === '/api/health') {
+        sendJson(res, 200, { ok: true, service: 'agaside-bridge', version: '0.1.0' });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/mobile/pair/redeem') {
+        const body = await readJsonBody(req);
+        const code = typeof body.code === 'string' ? body.code : '';
+        const label =
+          typeof body.label === 'string' ? body.label : 'Mobile Companion';
+        if (!code.trim()) {
+          sendJson(res, 400, { ok: false, error: 'Pairing code is required.' });
+          return;
+        }
+        const redeemed = router.store.redeemMobilePairCode(code, label);
+        if (!redeemed) {
+          router.store.recordAudit({
+            eventType: 'mobile_pair_failed',
+            actor: 'mobile',
+            allowed: false,
+            reason: 'Invalid or expired mobile pairing code.',
+          });
+          sendJson(res, 401, {
+            ok: false,
+            error: 'Invalid or expired pairing code.',
+          });
+          return;
+        }
+        router.store.recordAudit({
+          eventType: 'mobile_paired',
+          actor: `mobile:${redeemed.device.label}`,
+          allowed: true,
+          reason: `Mobile device paired (${redeemed.device.label})`,
+          details: { deviceId: redeemed.device.id },
+        });
+        sendJson(res, 200, {
+          ok: true,
+          token: redeemed.token,
+          device: redeemed.device,
+        });
+        return;
+      }
+
+      // ---------- Static PWA Assets ----------
+      if (method === 'GET' && !pathname.startsWith('/api/')) {
+        if (serveStatic(pathname, res)) return;
+        // SPA fallback to index.html
+        if (serveStatic('/', res)) return;
+        sendJson(res, 404, { error: 'Not found' });
+        return;
+      }
+
+      // ---------- Protected API Routes ----------
+      const auth = authorizeRequest(req, url);
+      if (!auth.authorized) {
+        sendJson(res, 401, {
+          ok: false,
+          error:
+            'Authentication required. Pair your phone with a pairing code or pass Authorization: Bearer <token>.',
+        });
+        return;
+      }
+
+      // Status / Doctor
+      if (method === 'GET' && pathname === '/api/status') {
+        const [asideHealth, agyHealth] = await Promise.all([
+          router.aside.checkHealth(),
+          router.antigravity.checkHealth(),
+        ]);
+        const bindings = router.store.listBindings();
+        const pendingHandoffs = router.store.listHandoffs({ status: 'pending' });
+        sendJson(res, 200, {
+          ok: true,
+          actor: auth.actor,
+          isAdmin: auth.isAdmin,
+          server: {
+            host: config.host,
+            port: config.port,
+            reachableUrls: listReachableNetworkAddresses(config.port),
+            mcpAntigravityUrl: `http://127.0.0.1:${config.port}/mcp/antigravity`,
+            mcpAsideUrl: `http://127.0.0.1:${config.port}/mcp/aside`,
+          },
+          aside: asideHealth,
+          antigravity: agyHealth,
+          counts: {
+            bindingsTotal: bindings.length,
+            bindingsActive: bindings.filter((b) => b.status === 'active').length,
+            pendingHandoffs: pendingHandoffs.length,
+          },
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/verifiers') {
+        sendJson(res, 200, { ok: true, presets: VERIFICATION_PRESETS });
+        return;
+      }
+
+      // Live sessions from both apps
+      if (method === 'GET' && pathname === '/api/sessions/live') {
+        const [agy, aside] = await Promise.all([
+          router.antigravity.listConversations(40),
+          router.aside.listSessions(),
+        ]);
+        sendJson(res, 200, {
+          ok: true,
+          antigravity: agy,
+          aside,
+        });
+        return;
+      }
+
+      // Hook registration & inbox pull (loopback / admin only)
+      if (method === 'POST' && pathname === '/api/sessions/antigravity/register') {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (typeof body.conversationId === 'string' && body.conversationId.trim()) {
+          router.store.upsertObservedAntigravitySession({
+            conversationId: body.conversationId.trim(),
+            title: typeof body.title === 'string' ? body.title : '',
+            summary: typeof body.summary === 'string' ? body.summary : '',
+            runState:
+              typeof body.runState === 'string'
+                ? body.runState
+                : 'RUN_STATE_RUNNING',
+            projectId:
+              typeof body.projectId === 'string' ? body.projectId : null,
+          });
+        }
+        if (
+          typeof body.lsAddress === 'string' ||
+          typeof body.csrfToken === 'string'
+        ) {
+          router.antigravity.refreshCredentials({
+            lsAddress:
+              typeof body.lsAddress === 'string' ? body.lsAddress : undefined,
+            csrfToken:
+              typeof body.csrfToken === 'string' ? body.csrfToken : undefined,
+            projectId:
+              typeof body.projectId === 'string' ? body.projectId : undefined,
+          });
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      const hookInboxMatch = pathname.match(/^\/api\/hooks\/inbox\/([^/]+)$/);
+      if (method === 'GET' && hookInboxMatch) {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const conversationId = decodeURIComponent(hookInboxMatch[1]);
+        const markRead = url.searchParams.get('markRead') !== 'false';
+        const bindings = router.policy
+          .getBindingsForAntigravity(conversationId)
+          .filter((b) => b.status === 'active');
+
+        const unreadBatches: Array<{
+          binding: { id: string; name: string; asideSessionId: string; asideTitle: string };
+          messages: unknown[];
+        }> = [];
+        for (const b of bindings) {
+          const msgs = router.store.listMessages({
+            bindingId: b.id,
+            recipient: 'antigravity',
+            unreadOnly: true,
+            limit: 15,
+          });
+          if (msgs.length > 0) {
+            unreadBatches.push({
+              binding: {
+                id: b.id,
+                name: b.name,
+                asideSessionId: b.asideSessionId,
+                asideTitle: b.asideTitle,
+              },
+              messages: msgs,
+            });
+            if (markRead) {
+              router.store.markMessagesRead(msgs.map((m) => m.id));
+              const sensitiveIds = msgs
+                .filter(
+                  (m) =>
+                    m.kind === 'verification_response' &&
+                    m.metadata.redacted === true,
+                )
+                .map((m) => m.id);
+              if (sensitiveIds.length > 0) {
+                router.store.scrubSensitiveMessageBodies(sensitiveIds);
+              }
+            }
+          }
+        }
+        sendJson(res, 200, {
+          ok: true,
+          conversationId,
+          unreadBatches,
+        });
+        return;
+      }
+
+      // Bindings CRUD
+      if (method === 'GET' && pathname === '/api/bindings') {
+        const bindings = router.store.listBindings();
+        const enriched = bindings.map((b) => ({
+          ...b,
+          // Never expose raw channelToken to non-admin mobile devices unless admin
+          channelToken: auth.isAdmin ? b.channelToken : `${b.channelToken.slice(0, 8)}...`,
+          unreadForAntigravity: router.store.countUnreadForBinding(
+            b.id,
+            'antigravity',
+          ),
+          unreadForAside: router.store.countUnreadForBinding(b.id, 'aside'),
+        }));
+        sendJson(res, 200, { ok: true, bindings: enriched });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/bindings') {
+        const body = (await readJsonBody(req)) as unknown as CreateBindingInput;
+        if (
+          !body.antigravityConversationId?.trim() ||
+          !body.asideSessionId?.trim()
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error:
+              'Both antigravityConversationId and asideSessionId are required.',
+          });
+          return;
+        }
+        const binding = router.createBinding(body, auth.actor);
+        sendJson(res, 201, { ok: true, binding });
+        return;
+      }
+
+      const bindingMatch = pathname.match(/^\/api\/bindings\/([^/]+)$/);
+      if (bindingMatch) {
+        const id = decodeURIComponent(bindingMatch[1]);
+        if (method === 'PATCH') {
+          const patch = (await readJsonBody(req)) as unknown as UpdateBindingInput;
+          const updated = router.updateBinding(id, patch, auth.actor);
+          if (!updated) {
+            sendJson(res, 404, { ok: false, error: 'Binding not found.' });
+            return;
+          }
+          sendJson(res, 200, { ok: true, binding: updated });
+          return;
+        }
+        if (method === 'DELETE') {
+          const ok = router.deleteBinding(id, auth.actor);
+          sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+      }
+
+      const rotateMatch = pathname.match(
+        /^\/api\/bindings\/([^/]+)\/rotate-token$/,
+      );
+      if (method === 'POST' && rotateMatch) {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const updated = router.rotateBindingToken(
+          decodeURIComponent(rotateMatch[1]),
+          auth.actor,
+        );
+        if (!updated) {
+          sendJson(res, 404, { ok: false, error: 'Binding not found.' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, binding: updated });
+        return;
+      }
+
+      // Binding messages & direct relay
+      const msgListMatch = pathname.match(
+        /^\/api\/bindings\/([^/]+)\/messages$/,
+      );
+      if (method === 'GET' && msgListMatch) {
+        const id = decodeURIComponent(msgListMatch[1]);
+        const limit = Number(url.searchParams.get('limit') ?? '80');
+        const messages = router.store.listMessages({ bindingId: id, limit });
+        sendJson(res, 200, { ok: true, messages });
+        return;
+      }
+
+      const msgSendMatch = pathname.match(/^\/api\/bindings\/([^/]+)\/send$/);
+      if (method === 'POST' && msgSendMatch) {
+        const id = decodeURIComponent(msgSendMatch[1]);
+        const body = await readJsonBody(req);
+        const text = typeof body.body === 'string' ? body.body.trim() : '';
+        if (!text) {
+          sendJson(res, 400, { ok: false, error: 'Message body is required.' });
+          return;
+        }
+        const recipient =
+          body.recipient === 'antigravity' ||
+          body.recipient === 'aside' ||
+          body.recipient === 'both'
+            ? body.recipient
+            : 'both';
+        const sender = auth.actor.startsWith('mobile:') ? 'mobile' : 'operator';
+        const result = await router.sendFromOperator({
+          bindingRef: id,
+          sender,
+          recipient,
+          body: text,
+          push: body.push !== false,
+        });
+        sendJson(res, result.ok ? 200 : 400, result);
+        return;
+      }
+
+      // Verification Handoffs (Mobile Action Center)
+      if (method === 'GET' && pathname === '/api/handoffs') {
+        const statusParam = url.searchParams.get('status') || undefined;
+        const handoffs = router.store.listHandoffs({
+          status: statusParam as never,
+          limit: 80,
+        });
+        sendJson(res, 200, { ok: true, handoffs });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/handoffs') {
+        const body = (await readJsonBody(req)) as unknown as CreateHandoffInput;
+        if (!body.title?.trim()) {
+          sendJson(res, 400, { ok: false, error: 'Handoff title is required.' });
+          return;
+        }
+        const handoff = router.createVerificationHandoff({
+          ...body,
+          requester: body.requester ?? 'operator',
+          requesterSessionId: body.requesterSessionId ?? auth.actor,
+        });
+        sendJson(res, 201, { ok: true, handoff });
+        return;
+      }
+
+      const handoffResolveMatch = pathname.match(
+        /^\/api\/handoffs\/([^/]+)\/resolve$/,
+      );
+      if (method === 'POST' && handoffResolveMatch) {
+        const id = decodeURIComponent(handoffResolveMatch[1]);
+        const body = await readJsonBody(req);
+        const status =
+          body.status === 'rejected'
+            ? 'rejected'
+            : body.status === 'approved'
+              ? 'approved'
+              : 'completed';
+        const result = await router.resolveVerificationHandoff(id, {
+          status,
+          responseNote:
+            typeof body.responseNote === 'string' ? body.responseNote : null,
+          resolvedBy:
+            typeof body.resolvedBy === 'string'
+              ? body.resolvedBy
+              : auth.actor,
+        });
+        sendJson(res, result.ok ? 200 : 400, result);
+        return;
+      }
+
+      // iOS Shortcuts / Android Tasker clean resolve webhook
+      if (method === 'POST' && pathname === '/api/mobile/shortcuts/resolve') {
+        const body = await readJsonBody(req);
+        let handoffId =
+          typeof body.handoffId === 'string' ? body.handoffId.trim() : '';
+        if (!handoffId) {
+          // Resolve the newest pending handoff if shortcut didn't pass an explicit id
+          const latest = router.store.listHandoffs({ status: 'pending', limit: 1 })[0];
+          if (!latest) {
+            sendJson(res, 404, {
+              ok: false,
+              error: 'No pending verification handoffs to resolve.',
+            });
+            return;
+          }
+          handoffId = latest.id;
+        }
+        const result = await router.resolveVerificationHandoff(handoffId, {
+          status: body.status === 'rejected' ? 'rejected' : 'completed',
+          responseNote:
+            typeof body.code === 'string'
+              ? body.code
+              : typeof body.note === 'string'
+                ? body.note
+                : null,
+          resolvedBy: `${auth.actor} (shortcut)`,
+        });
+        sendJson(res, result.ok ? 200 : 400, result);
+        return;
+      }
+
+      // Mobile Pairing (QR code generation)
+      if (method === 'POST' && pathname === '/api/mobile/pair/start') {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const label =
+          typeof body.label === 'string' && body.label.trim()
+            ? body.label.trim()
+            : 'My Phone';
+        const baseUrl =
+          typeof body.baseUrl === 'string' && body.baseUrl.trim()
+            ? body.baseUrl.trim().replace(/\/+$/, '')
+            : listReachableNetworkAddresses(config.port).find(
+                (u) => !u.includes('127.0.0.1'),
+              ) ?? `http://127.0.0.1:${config.port}`;
+
+        const pair = router.store.createMobilePairCode(label, 10);
+        const pairUrl = `${baseUrl}/?pairCode=${encodeURIComponent(pair.code)}`;
+        const qrDataUrl = await QRCode.toDataURL(pairUrl, {
+          width: 260,
+          margin: 2,
+          color: { dark: '#0f172a', light: '#ffffff' },
+        });
+        sendJson(res, 200, {
+          ok: true,
+          code: pair.code,
+          expiresAt: pair.expiresAt,
+          pairUrl,
+          qrDataUrl,
+          reachableUrls: listReachableNetworkAddresses(config.port),
+          bindHostWarning:
+            config.host === '127.0.0.1'
+              ? 'Server is currently bound to 127.0.0.1 (localhost only). Restart with `--host 0.0.0.0` (or Tailscale serve/funnel) so your phone can reach it over LAN/Tailscale.'
+              : null,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/mobile/devices') {
+        sendJson(res, 200, {
+          ok: true,
+          devices: router.store.listMobileDevices(),
+        });
+        return;
+      }
+
+      const devMatch = pathname.match(/^\/api\/mobile\/devices\/([^/]+)$/);
+      if (method === 'DELETE' && devMatch) {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const ok = router.store.revokeMobileDevice(
+          decodeURIComponent(devMatch[1]),
+        );
+        sendJson(res, ok ? 200 : 404, { ok });
+        return;
+      }
+
+      // Audit Log
+      if (method === 'GET' && pathname === '/api/audit') {
+        const limit = Number(url.searchParams.get('limit') ?? '80');
+        sendJson(res, 200, {
+          ok: true,
+          events: router.store.listAuditEvents(limit),
+        });
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${method} ${pathname}` });
+    } catch (err) {
+      sendJson(res, 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // ---------- Live WebSocket Broadcast ----------
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(
+      req.url ?? '/',
+      `http://${req.headers.host ?? `127.0.0.1:${config.port}`}`,
+    );
+    if (url.pathname !== '/ws') {
+      socket.destroy();
+      return;
+    }
+    const auth = authorizeRequest(req, url);
+    if (!auth.authorized) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (ws) => {
+    wsClients.add(ws);
+    const snapshot: BridgeWsEvent = {
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: {
+        pendingHandoffs: router.store.listHandoffs({ status: 'pending' }),
+        activeBindings: router.store.listBindings({ status: 'active' }).length,
+      },
+    };
+    ws.send(JSON.stringify(snapshot));
+    ws.on('close', () => wsClients.delete(ws));
+    ws.on('error', () => wsClients.delete(ws));
+  });
+
+  const onBridgeEvent = (event: BridgeWsEvent) => {
+    const serialized = JSON.stringify(event);
+    for (const client of wsClients) {
+      if (client.readyState === 1) {
+        client.send(serialized);
+      }
+    }
+  };
+  router.on('bridge:event', onBridgeEvent);
+
+  return {
+    server,
+    wss,
+    start() {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(config.port, config.host, () => {
+          server.off('error', reject);
+          const addr = server.address();
+          const boundPort =
+            typeof addr === 'object' && addr ? addr.port : config.port;
+          resolve({ host: config.host, port: boundPort });
+        });
+      });
+    },
+    stop() {
+      router.off('bridge:event', onBridgeEvent);
+      for (const client of wsClients) {
+        client.close();
+      }
+      wsClients.clear();
+      return new Promise((resolve) => {
+        wss.close(() => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+      });
+    },
+  };
+}

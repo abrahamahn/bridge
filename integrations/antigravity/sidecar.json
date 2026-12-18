@@ -1,0 +1,13 @@
+{
+  "display_name": "AgAside Session Bridge",
+  "description": "Runs the session-scoped Antigravity <-> Aside <-> Mobile Bridge daemon with Sidecar agentapi push delivery.",
+  "command": "/ABSOLUTE/PATH/TO/node",
+  "args": [
+    "/ABSOLUTE/PATH/TO/bridge/dist/cli.js",
+    "serve",
+    "--lan",
+    "--port",
+    "4789"
+  ],
+  "restart_policy": "always"
+}

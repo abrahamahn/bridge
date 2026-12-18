@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0b1120" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>AgAside Bridge — Session Control & Mobile Verifier</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="pair-gate" class="pair-gate hidden">
+      <div class="pair-card">
+        <div class="brand-row">
+          <img src="/icon.svg" alt="AgAside" class="brand-icon" />
+          <div>
+            <h1>AgAside Bridge</h1>
+            <p class="muted">Pair this mobile device with your local bridge</p>
+          </div>
+        </div>
+        <form id="pair-redeem-form" class="stack">
+          <label>
+            <span>8-Character Pairing Code</span>
+            <input
+              id="pair-code-input"
+              type="text"
+              placeholder="e.g. A1B2C3D4"
+              autocomplete="off"
+              required
+            />
+          </label>
+          <label>
+            <span>Device Label</span>
+            <input
+              id="pair-label-input"
+              type="text"
+              placeholder="My iPhone / Pixel"
+              value="My Phone"
+            />
+          </label>
+          <button type="submit" class="btn btn-primary">Pair Device</button>
+          <p id="pair-error" class="error-text hidden"></p>
+        </form>
+        <p class="hint">
+          On your PC, open <strong>Setup &amp; Audit → Pair Phone</strong> or run
+          <code>agaside pair-mobile</code>.
+        </p>
+      </div>
+    </div>
+
+    <div id="app-shell" class="app-shell">
+      <header class="topbar">
+        <div class="brand-row">
+          <img src="/icon.svg" alt="AgAside" class="brand-icon" />
+          <div>
+            <div class="brand-title">AgAside Bridge</div>
+            <div class="brand-sub" id="status-subtitle">Connecting...</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="ws-pill" class="pill pill-muted">WS: offline</span>
+          <button id="notify-btn" class="btn btn-ghost btn-sm" title="Enable verification alerts">
+            Alerts
+          </button>
+          <button id="refresh-btn" class="btn btn-ghost btn-sm">Refresh</button>
+        </div>
+      </header>
+
+      <nav class="nav-tabs" aria-label="Main navigation">
+        <button class="nav-tab active" data-tab="verify">
+          <span>Verify</span>
+          <span id="verify-badge" class="badge hidden">0</span>
+        </button>
+        <button class="nav-tab" data-tab="bindings">
+          <span>Bindings</span>
+          <span id="bindings-badge" class="badge badge-muted">0</span>
+        </button>
+        <button class="nav-tab" data-tab="relay">
+          <span>Relay Chat</span>
+        </button>
+        <button class="nav-tab" data-tab="setup">
+          <span>Setup &amp; Audit</span>
+        </button>
+      </nav>
+
+      <main class="main-content">
+        <!-- TAB 1: MOBILE VERIFICATION HANDOFFS -->
+        <section id="tab-verify" class="tab-panel active">
+          <div class="section-header">
+            <div>
+              <h2>Verification Action Center</h2>
+              <p class="muted">
+                Human-in-the-loop prompts for GitHub Mobile, Google Prompt, Apple,
+                Google Authenticator, Facebook &amp; Instagram. Approve on your phone
+                and tap Done to wake the waiting session.
+              </p>
+            </div>
+          </div>
+
+          <div id="pending-handoffs-list" class="card-grid"></div>
+
+          <details class="panel">
+            <summary class="panel-summary">
+              <span>+ Manual / Test Verification Card</span>
+              <span class="muted">Optional — cards normally appear automatically from bound Antigravity/Aside sessions</span>
+            </summary>
+            <div style="margin-top: 14px">
+              <div id="provider-chips" class="chip-row"></div>
+              <form id="create-handoff-form" class="form-grid">
+                <label>
+                  <span>Provider</span>
+                  <select id="hf-category"></select>
+                </label>
+                <label>
+                  <span>Bind to Channel (optional)</span>
+                  <select id="hf-binding"></select>
+                </label>
+                <label>
+                  <span>Title</span>
+                  <input id="hf-title" type="text" placeholder="GitHub Mobile sign-in for deploy" required />
+                </label>
+                <label>
+                  <span>Account Hint (email / handle)</span>
+                  <input id="hf-account" type="text" placeholder="you@example.com" />
+                </label>
+                <label>
+                  <span>On-Screen Challenge Number (GitHub / Google)</span>
+                  <input id="hf-challenge" type="text" placeholder="e.g. 47" />
+                </label>
+                <label>
+                  <span>Auto-Resume Target</span>
+                  <select id="hf-resume">
+                    <option value="requester">Requester session</option>
+                    <option value="both">Both paired sessions</option>
+                    <option value="none">Notify only (no push)</option>
+                  </select>
+                </label>
+                <label class="span-2">
+                  <span>Instructions (optional — defaults to provider checklist)</span>
+                  <textarea id="hf-instructions" rows="2" placeholder="Leave empty for provider default checklist"></textarea>
+                </label>
+                <div class="span-2 row-end">
+                  <button type="submit" class="btn btn-primary">Send Verification Card</button>
+                </div>
+              </form>
+            </div>
+          </details>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Recent Resolved Verifications</h3>
+            </div>
+            <div id="resolved-handoffs-list" class="stack-sm"></div>
+          </div>
+        </section>
+
+        <!-- TAB 2: SESSION BINDINGS -->
+        <section id="tab-bindings" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h2>Session-Scoped Bindings (Deny-by-Default)</h2>
+              <p class="muted">
+                Only explicitly paired Antigravity ↔ Aside sessions can communicate. All other sessions are blocked and audited.
+              </p>
+            </div>
+            <button id="reload-live-btn" class="btn btn-ghost">Reload Live Sessions</button>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Pair Specific Sessions</h3>
+              <span class="muted">Select one Antigravity conversation and one Aside session</span>
+            </div>
+
+            <div class="picker-grid">
+              <div class="picker-col">
+                <div class="picker-title">
+                  <span>1. Antigravity Conversations</span>
+                  <span id="agy-live-status" class="pill pill-muted">loading</span>
+                </div>
+                <div id="agy-session-list" class="session-list"></div>
+                <input
+                  id="bind-agy-manual"
+                  type="text"
+                  placeholder="Or paste Antigravity conversationId manually"
+                />
+              </div>
+
+              <div class="picker-col">
+                <div class="picker-title">
+                  <span>2. Aside Browser Sessions</span>
+                  <span id="aside-live-status" class="pill pill-muted">loading</span>
+                </div>
+                <div id="aside-session-list" class="session-list"></div>
+                <input
+                  id="bind-aside-manual"
+                  type="text"
+                  placeholder="Or paste Aside sessionId manually"
+                />
+              </div>
+            </div>
+
+            <form id="create-binding-form" class="form-grid" style="margin-top: 14px">
+              <label>
+                <span>Channel Name (slug)</span>
+                <input id="bind-name" type="text" placeholder="e.g. jobs-sync or phd-research" />
+              </label>
+              <label>
+                <span>Direction</span>
+                <select id="bind-direction">
+                  <option value="bidirectional">Bidirectional (Antigravity ↔ Aside)</option>
+                  <option value="agy_to_aside">Antigravity → Aside only</option>
+                  <option value="aside_to_agy">Aside → Antigravity only</option>
+                </select>
+              </label>
+              <label>
+                <span>Antigravity Delivery Mode</span>
+                <select id="bind-agy-mode">
+                  <option value="hybrid">Hybrid (Sidecar push if available, else inbox+hook)</option>
+                  <option value="push">Push only (Sidecar agentapi)</option>
+                  <option value="inbox">Inbox / Hook pull only</option>
+                </select>
+              </label>
+              <label>
+                <span>Aside Delivery Mode</span>
+                <select id="bind-aside-mode">
+                  <option value="push_resume">Push Resume (auto-fallback to queue if busy)</option>
+                  <option value="push_queue">Push Queue (run after current step)</option>
+                  <option value="push_steer">Push Steer (interrupt current step)</option>
+                  <option value="inbox">Inbox / MCP pull only</option>
+                </select>
+              </label>
+              <label>
+                <span>Auto-Expire TTL (minutes, optional)</span>
+                <input id="bind-ttl" type="number" min="1" placeholder="Leave blank for persistent" />
+              </label>
+              <div class="row-end align-end">
+                <button type="submit" class="btn btn-primary">Create Session Binding</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Configured Session Pairs</h3>
+            </div>
+            <div id="bindings-list" class="stack"></div>
+          </div>
+        </section>
+
+        <!-- TAB 3: LIVE RELAY CHAT -->
+        <section id="tab-relay" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h2>Live Cross-App Relay</h2>
+              <p class="muted">
+                Inspect every message exchanged between a paired Antigravity &amp; Aside session, or send directly from Desktop or Mobile.
+              </p>
+            </div>
+            <select id="relay-binding-select" class="select-inline"></select>
+          </div>
+
+          <div class="panel relay-panel">
+            <div id="relay-messages" class="relay-messages"></div>
+            <form id="relay-send-form" class="relay-composer">
+              <select id="relay-recipient">
+                <option value="aside">Send → Aside</option>
+                <option value="antigravity">Send → Antigravity</option>
+                <option value="both">Broadcast → Both</option>
+              </select>
+              <input
+                id="relay-input"
+                type="text"
+                placeholder="Type message, URL, or instruction to deliver without copy-pasting..."
+                required
+              />
+              <button type="submit" class="btn btn-primary">Send</button>
+            </form>
+          </div>
+        </section>
+
+        <!-- TAB 4: SETUP, MOBILE QR PAIRING & AUDIT -->
+        <section id="tab-setup" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h2>Mobile Pairing, Integrations &amp; Security Audit</h2>
+              <p class="muted">
+                Pair your phone via QR code, copy MCP endpoints, and review blocked cross-session access attempts.
+              </p>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Pair Mobile Companion (iOS / Android PWA)</h3>
+              </div>
+              <form id="pair-start-form" class="stack-sm">
+                <label>
+                  <span>Device Name</span>
+                  <input id="qr-device-label" type="text" value="My Phone" />
+                </label>
+                <label>
+                  <span>Reachable Bridge URL (LAN or Tailscale IP)</span>
+                  <input id="qr-base-url" type="text" placeholder="http://100.x.y.z:4789" />
+                </label>
+                <button type="submit" class="btn btn-primary">Generate Mobile Pair QR</button>
+              </form>
+              <div id="qr-result" class="qr-box hidden"></div>
+              <div class="subhead">Paired Mobile Devices</div>
+              <div id="mobile-devices-list" class="stack-sm"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Connection Health &amp; Endpoints</h3>
+              </div>
+              <div id="health-cards" class="stack-sm"></div>
+              <div class="subhead">Quick Setup</div>
+              <pre id="setup-snippets" class="code-block"></pre>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Security &amp; Activity Audit Log</h3>
+              <span class="muted">Every cross-session access denial, delivery, and verification event</span>
+            </div>
+            <div id="audit-list" class="stack-sm"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

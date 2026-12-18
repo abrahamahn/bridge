@@ -1,0 +1,842 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { getVerificationPreset } from '../core/verifiers.js';
+import type {
+  AttachmentRef,
+  AuditEvent,
+  BridgeMessage,
+  CreateBindingInput,
+  CreateHandoffInput,
+  DeliveryStatus,
+  HandoffStatus,
+  LiveAntigravityConversation,
+  MessageKind,
+  MessageRecipient,
+  MessageSender,
+  MobileDevice,
+  SessionBinding,
+  UpdateBindingInput,
+  VerificationHandoff,
+} from '../types.js';
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function hashToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function slugifyName(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return cleaned || `pair-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+export class BridgeStore {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS bindings (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        antigravity_conversation_id TEXT NOT NULL,
+        antigravity_title TEXT NOT NULL DEFAULT '',
+        aside_session_id TEXT NOT NULL,
+        aside_title TEXT NOT NULL DEFAULT '',
+        direction TEXT NOT NULL DEFAULT 'bidirectional',
+        agy_delivery_mode TEXT NOT NULL DEFAULT 'hybrid',
+        aside_delivery_mode TEXT NOT NULL DEFAULT 'push_resume',
+        status TEXT NOT NULL DEFAULT 'active',
+        channel_token TEXT NOT NULL UNIQUE,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_bindings_agy ON bindings(antigravity_conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_bindings_aside ON bindings(aside_session_id);
+      CREATE INDEX IF NOT EXISTS idx_bindings_status ON bindings(status);
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        binding_id TEXT NOT NULL REFERENCES bindings(id) ON DELETE CASCADE,
+        sender TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'message',
+        body TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        delivery_status TEXT NOT NULL DEFAULT 'queued',
+        delivery_detail TEXT,
+        created_at TEXT NOT NULL,
+        read_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_messages_binding ON messages(binding_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(binding_id, recipient, read_at);
+
+      CREATE TABLE IF NOT EXISTS handoffs (
+        id TEXT PRIMARY KEY,
+        binding_id TEXT REFERENCES bindings(id) ON DELETE SET NULL,
+        requester TEXT NOT NULL,
+        requester_session_id TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'custom',
+        title TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        target_app TEXT NOT NULL DEFAULT '',
+        account_hint TEXT,
+        challenge_code TEXT,
+        deep_link TEXT,
+        response_mode TEXT NOT NULL DEFAULT 'note',
+        redact_response INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        response_note TEXT,
+        resolved_by TEXT,
+        auto_resume_target TEXT NOT NULL DEFAULT 'requester',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        expires_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS audit_events (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        session_id TEXT,
+        binding_id TEXT,
+        allowed INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS mobile_devices (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS mobile_pair_codes (
+        code TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS observed_agy_sessions (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        run_state TEXT NOT NULL DEFAULT 'RUN_STATE_IDLE',
+        project_id TEXT,
+        update_time TEXT NOT NULL
+      );
+    `);
+  }
+
+  // ---------- Bindings ----------
+
+  private mapBinding(row: Record<string, unknown>): SessionBinding {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      antigravityConversationId: String(row.antigravity_conversation_id),
+      antigravityTitle: String(row.antigravity_title ?? ''),
+      asideSessionId: String(row.aside_session_id),
+      asideTitle: String(row.aside_title ?? ''),
+      direction: row.direction as SessionBinding['direction'],
+      agyDeliveryMode: row.agy_delivery_mode as SessionBinding['agyDeliveryMode'],
+      asideDeliveryMode: row.aside_delivery_mode as SessionBinding['asideDeliveryMode'],
+      status: row.status as SessionBinding['status'],
+      channelToken: String(row.channel_token),
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  createBinding(input: CreateBindingInput): SessionBinding {
+    const id = `bnd_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const baseName = slugifyName(
+      input.name?.trim() ||
+        `${input.antigravityTitle || input.antigravityConversationId.slice(0, 6)}-${input.asideTitle || input.asideSessionId.slice(0, 6)}`,
+    );
+    let name = baseName;
+    let suffix = 2;
+    while (this.getBindingByName(name)) {
+      name = `${baseName}-${suffix++}`;
+    }
+
+    const channelToken = `ch_${crypto.randomBytes(20).toString('hex')}`;
+    const now = nowIso();
+    const expiresAt =
+      input.expiresInMinutes && input.expiresInMinutes > 0
+        ? new Date(Date.now() + input.expiresInMinutes * 60_000).toISOString()
+        : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO bindings (
+          id, name, antigravity_conversation_id, antigravity_title,
+          aside_session_id, aside_title, direction, agy_delivery_mode,
+          aside_delivery_mode, status, channel_token, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        name,
+        input.antigravityConversationId.trim(),
+        input.antigravityTitle?.trim() ?? '',
+        input.asideSessionId.trim(),
+        input.asideTitle?.trim() ?? '',
+        input.direction ?? 'bidirectional',
+        input.agyDeliveryMode ?? 'hybrid',
+        input.asideDeliveryMode ?? 'push_resume',
+        channelToken,
+        expiresAt,
+        now,
+        now,
+      );
+
+    return this.getBindingById(id)!;
+  }
+
+  getBindingById(id: string): SessionBinding | null {
+    const row = this.db
+      .prepare('SELECT * FROM bindings WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapBinding(row) : null;
+  }
+
+  getBindingByName(name: string): SessionBinding | null {
+    const row = this.db
+      .prepare('SELECT * FROM bindings WHERE name = ?')
+      .get(name) as Record<string, unknown> | undefined;
+    return row ? this.mapBinding(row) : null;
+  }
+
+  getBindingByIdOrName(idOrName: string): SessionBinding | null {
+    const row = this.db
+      .prepare('SELECT * FROM bindings WHERE id = ? OR name = ?')
+      .get(idOrName, idOrName) as Record<string, unknown> | undefined;
+    return row ? this.mapBinding(row) : null;
+  }
+
+  getBindingByChannelToken(token: string): SessionBinding | null {
+    const row = this.db
+      .prepare('SELECT * FROM bindings WHERE channel_token = ?')
+      .get(token) as Record<string, unknown> | undefined;
+    return row ? this.mapBinding(row) : null;
+  }
+
+  listBindings(filter?: {
+    status?: string;
+    antigravityConversationId?: string;
+    asideSessionId?: string;
+  }): SessionBinding[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.antigravityConversationId) {
+      clauses.push('antigravity_conversation_id = ?');
+      params.push(filter.antigravityConversationId);
+    }
+    if (filter?.asideSessionId) {
+      clauses.push('aside_session_id = ?');
+      params.push(filter.asideSessionId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM bindings ${where} ORDER BY updated_at DESC`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map((row) => this.mapBinding(row));
+  }
+
+  updateBinding(id: string, patch: UpdateBindingInput): SessionBinding | null {
+    const current = this.getBindingById(id);
+    if (!current) return null;
+
+    const updatedAt = nowIso();
+    this.db
+      .prepare(
+        `UPDATE bindings SET
+          name = ?,
+          antigravity_title = ?,
+          aside_title = ?,
+          direction = ?,
+          agy_delivery_mode = ?,
+          aside_delivery_mode = ?,
+          status = ?,
+          expires_at = ?,
+          updated_at = ?
+        WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? slugifyName(patch.name) : current.name,
+        patch.antigravityTitle ?? current.antigravityTitle,
+        patch.asideTitle ?? current.asideTitle,
+        patch.direction ?? current.direction,
+        patch.agyDeliveryMode ?? current.agyDeliveryMode,
+        patch.asideDeliveryMode ?? current.asideDeliveryMode,
+        patch.status ?? current.status,
+        patch.expiresAt !== undefined ? patch.expiresAt : current.expiresAt,
+        updatedAt,
+        id,
+      );
+
+    return this.getBindingById(id);
+  }
+
+  rotateChannelToken(id: string): SessionBinding | null {
+    const current = this.getBindingById(id);
+    if (!current) return null;
+    const token = `ch_${crypto.randomBytes(20).toString('hex')}`;
+    this.db
+      .prepare('UPDATE bindings SET channel_token = ?, updated_at = ? WHERE id = ?')
+      .run(token, nowIso(), id);
+    return this.getBindingById(id);
+  }
+
+  deleteBinding(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM bindings WHERE id = ?').run(id);
+    return result.changes > 0;
+  }
+
+  // ---------- Messages ----------
+
+  private mapMessage(row: Record<string, unknown>): BridgeMessage {
+    return {
+      id: String(row.id),
+      bindingId: String(row.binding_id),
+      sender: row.sender as MessageSender,
+      recipient: row.recipient as MessageRecipient,
+      kind: row.kind as MessageKind,
+      body: String(row.body),
+      metadata: safeJsonParse<Record<string, unknown>>(
+        row.metadata_json as string,
+        {},
+      ),
+      attachments: safeJsonParse<AttachmentRef[]>(
+        row.attachments_json as string,
+        [],
+      ),
+      deliveryStatus: row.delivery_status as DeliveryStatus,
+      deliveryDetail: row.delivery_detail ? String(row.delivery_detail) : null,
+      createdAt: String(row.created_at),
+      readAt: row.read_at ? String(row.read_at) : null,
+    };
+  }
+
+  createMessage(input: {
+    bindingId: string;
+    sender: MessageSender;
+    recipient: MessageRecipient;
+    kind?: MessageKind;
+    body: string;
+    metadata?: Record<string, unknown>;
+    attachments?: AttachmentRef[];
+    deliveryStatus?: DeliveryStatus;
+    deliveryDetail?: string | null;
+  }): BridgeMessage {
+    const id = `msg_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO messages (
+          id, binding_id, sender, recipient, kind, body,
+          metadata_json, attachments_json, delivery_status, delivery_detail, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.bindingId,
+        input.sender,
+        input.recipient,
+        input.kind ?? 'message',
+        input.body,
+        JSON.stringify(input.metadata ?? {}),
+        JSON.stringify(input.attachments ?? []),
+        input.deliveryStatus ?? 'queued',
+        input.deliveryDetail ?? null,
+        now,
+      );
+    this.db
+      .prepare('UPDATE bindings SET updated_at = ? WHERE id = ?')
+      .run(now, input.bindingId);
+    return this.getMessageById(id)!;
+  }
+
+  getMessageById(id: string): BridgeMessage | null {
+    const row = this.db
+      .prepare('SELECT * FROM messages WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapMessage(row) : null;
+  }
+
+  updateMessageDelivery(
+    id: string,
+    deliveryStatus: DeliveryStatus,
+    deliveryDetail?: string | null,
+  ): BridgeMessage | null {
+    this.db
+      .prepare(
+        'UPDATE messages SET delivery_status = ?, delivery_detail = ? WHERE id = ?',
+      )
+      .run(deliveryStatus, deliveryDetail ?? null, id);
+    return this.getMessageById(id);
+  }
+
+  listMessages(opts: {
+    bindingId?: string;
+    recipient?: MessageRecipient;
+    unreadOnly?: boolean;
+    limit?: number;
+  }): BridgeMessage[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts.bindingId) {
+      clauses.push('binding_id = ?');
+      params.push(opts.bindingId);
+    }
+    if (opts.recipient) {
+      clauses.push('(recipient = ? OR recipient = ?)');
+      params.push(opts.recipient, 'both');
+    }
+    if (opts.unreadOnly) {
+      clauses.push('read_at IS NULL');
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages ${where} ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(...params) as Record<string, unknown>[];
+    return rows.map((row) => this.mapMessage(row)).reverse();
+  }
+
+  markMessagesRead(messageIds: string[]): number {
+    if (messageIds.length === 0) return 0;
+    const now = nowIso();
+    const placeholders = messageIds.map(() => '?').join(', ');
+    const result = this.db
+      .prepare(
+        `UPDATE messages SET read_at = COALESCE(read_at, ?), delivery_status = CASE WHEN delivery_status = 'queued' THEN 'read' ELSE delivery_status END WHERE id IN (${placeholders})`,
+      )
+      .run(now, ...messageIds);
+    return Number(result.changes);
+  }
+
+  scrubSensitiveMessageBodies(messageIds: string[]): void {
+    if (messageIds.length === 0) return;
+    const placeholders = messageIds.map(() => '?').join(', ');
+    this.db
+      .prepare(
+        `UPDATE messages SET body = '[Sensitive verification payload delivered and scrubbed]' WHERE id IN (${placeholders})`,
+      )
+      .run(...messageIds);
+  }
+
+  countUnreadForBinding(bindingId: string, recipient: 'antigravity' | 'aside'): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM messages WHERE binding_id = ? AND (recipient = ? OR recipient = 'both') AND read_at IS NULL`,
+      )
+      .get(bindingId, recipient) as { count: number };
+    return Number(row?.count ?? 0);
+  }
+
+  // ---------- Verification Handoffs ----------
+
+  private mapHandoff(row: Record<string, unknown>): VerificationHandoff {
+    return {
+      id: String(row.id),
+      bindingId: row.binding_id ? String(row.binding_id) : null,
+      requester: row.requester as VerificationHandoff['requester'],
+      requesterSessionId: String(row.requester_session_id),
+      category: row.category as VerificationHandoff['category'],
+      title: String(row.title),
+      instructions: String(row.instructions),
+      targetApp: String(row.target_app ?? ''),
+      accountHint: row.account_hint ? String(row.account_hint) : null,
+      challengeCode: row.challenge_code ? String(row.challenge_code) : null,
+      deepLink: row.deep_link ? String(row.deep_link) : null,
+      responseMode: (row.response_mode as VerificationHandoff['responseMode']) ?? 'note',
+      redactResponse: Boolean(row.redact_response),
+      status: row.status as HandoffStatus,
+      responseNote: row.response_note ? String(row.response_note) : null,
+      resolvedBy: row.resolved_by ? String(row.resolved_by) : null,
+      autoResumeTarget: row.auto_resume_target as VerificationHandoff['autoResumeTarget'],
+      createdAt: String(row.created_at),
+      resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+    };
+  }
+
+  createHandoff(input: CreateHandoffInput): VerificationHandoff {
+    const id = `hnd_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = nowIso();
+    const preset = getVerificationPreset(input.category);
+    const expiresAt =
+      input.expiresInMinutes && input.expiresInMinutes > 0
+        ? new Date(Date.now() + input.expiresInMinutes * 60_000).toISOString()
+        : new Date(Date.now() + 15 * 60_000).toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO handoffs (
+          id, binding_id, requester, requester_session_id, category,
+          title, instructions, target_app, account_hint, challenge_code, deep_link,
+          response_mode, redact_response, status,
+          auto_resume_target, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.bindingId ?? null,
+        input.requester,
+        input.requesterSessionId,
+        preset.category,
+        input.title,
+        input.instructions?.trim() || preset.defaultInstructions,
+        input.targetApp?.trim() || preset.targetApp,
+        input.accountHint?.trim() || null,
+        input.challengeCode?.trim() || null,
+        input.deepLink ?? preset.mobileLaunchUrl ?? null,
+        input.responseMode ?? preset.responseMode,
+        (input.redactResponse ?? preset.redactResponse) ? 1 : 0,
+        input.autoResumeTarget ?? 'requester',
+        now,
+        expiresAt,
+      );
+
+    return this.getHandoffById(id)!;
+  }
+
+  getHandoffById(id: string): VerificationHandoff | null {
+    const row = this.db
+      .prepare('SELECT * FROM handoffs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapHandoff(row) : null;
+  }
+
+  listHandoffs(opts?: {
+    status?: HandoffStatus;
+    bindingId?: string;
+    requesterSessionId?: string;
+    limit?: number;
+  }): VerificationHandoff[] {
+    // Auto-expire overdue pending handoffs
+    this.db
+      .prepare(
+        `UPDATE handoffs SET status = 'expired' WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ?`,
+      )
+      .run(nowIso());
+
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts?.status) {
+      clauses.push('status = ?');
+      params.push(opts.status);
+    }
+    if (opts?.bindingId) {
+      clauses.push('binding_id = ?');
+      params.push(opts.bindingId);
+    }
+    if (opts?.requesterSessionId) {
+      clauses.push('requester_session_id = ?');
+      params.push(opts.requesterSessionId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(opts?.limit ?? 50, 1), 200);
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`SELECT * FROM handoffs ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map((row) => this.mapHandoff(row));
+  }
+
+  resolveHandoff(
+    id: string,
+    resolution: {
+      status: 'approved' | 'completed' | 'rejected';
+      responseNote?: string | null;
+      resolvedBy?: string;
+    },
+  ): VerificationHandoff | null {
+    const existing = this.getHandoffById(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE handoffs SET status = ?, response_note = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`,
+      )
+      .run(
+        resolution.status,
+        resolution.responseNote ?? null,
+        resolution.resolvedBy ?? 'mobile',
+        now,
+        id,
+      );
+    return this.getHandoffById(id);
+  }
+
+  // ---------- Audit Events ----------
+
+  recordAudit(event: {
+    eventType: string;
+    actor: string;
+    sessionId?: string | null;
+    bindingId?: string | null;
+    allowed: boolean;
+    reason: string;
+    details?: Record<string, unknown>;
+  }): AuditEvent {
+    const id = `aud_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO audit_events (
+          id, event_type, actor, session_id, binding_id, allowed, reason, details_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        event.eventType,
+        event.actor,
+        event.sessionId ?? null,
+        event.bindingId ?? null,
+        event.allowed ? 1 : 0,
+        event.reason,
+        JSON.stringify(event.details ?? {}),
+        now,
+      );
+
+    return {
+      id,
+      eventType: event.eventType,
+      actor: event.actor,
+      sessionId: event.sessionId ?? null,
+      bindingId: event.bindingId ?? null,
+      allowed: event.allowed,
+      reason: event.reason,
+      details: event.details ?? {},
+      createdAt: now,
+    };
+  }
+
+  listAuditEvents(limit = 80): AuditEvent[] {
+    const rows = this.db
+      .prepare('SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?')
+      .all(Math.min(Math.max(limit, 1), 300)) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      eventType: String(row.event_type),
+      actor: String(row.actor),
+      sessionId: row.session_id ? String(row.session_id) : null,
+      bindingId: row.binding_id ? String(row.binding_id) : null,
+      allowed: Boolean(row.allowed),
+      reason: String(row.reason),
+      details: safeJsonParse<Record<string, unknown>>(
+        row.details_json as string,
+        {},
+      ),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  // ---------- Mobile Device Pairing & Auth ----------
+
+  createMobilePairCode(label = 'Mobile Companion', ttlMinutes = 10): {
+    code: string;
+    expiresAt: string;
+  } {
+    const code = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const expiresAt = new Date(Date.now() + ttlMinutes * 60_000).toISOString();
+    this.db
+      .prepare(
+        'INSERT INTO mobile_pair_codes (code, label, expires_at) VALUES (?, ?, ?)',
+      )
+      .run(code, label, expiresAt);
+    return { code, expiresAt };
+  }
+
+  redeemMobilePairCode(
+    code: string,
+    deviceLabel?: string,
+  ): { device: MobileDevice; token: string } | null {
+    const normalized = code.trim().toUpperCase();
+    const row = this.db
+      .prepare(
+        'SELECT * FROM mobile_pair_codes WHERE code = ? AND consumed_at IS NULL AND expires_at > ?',
+      )
+      .get(normalized, nowIso()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    const now = nowIso();
+    this.db
+      .prepare('UPDATE mobile_pair_codes SET consumed_at = ? WHERE code = ?')
+      .run(now, normalized);
+
+    const id = `mob_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const token = `agb_mob_${crypto.randomBytes(24).toString('hex')}`;
+    const label = deviceLabel?.trim() || String(row.label || 'Mobile Device');
+
+    this.db
+      .prepare(
+        `INSERT INTO mobile_devices (id, label, token_hash, token_prefix, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, label, hashToken(token), token.slice(0, 14), now, now);
+
+    return {
+      token,
+      device: {
+        id,
+        label,
+        tokenPrefix: token.slice(0, 14),
+        createdAt: now,
+        lastUsedAt: now,
+        revokedAt: null,
+      },
+    };
+  }
+
+  verifyMobileToken(token: string): MobileDevice | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM mobile_devices WHERE token_hash = ? AND revoked_at IS NULL',
+      )
+      .get(hashToken(token)) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    const now = nowIso();
+    this.db
+      .prepare('UPDATE mobile_devices SET last_used_at = ? WHERE id = ?')
+      .run(now, String(row.id));
+
+    return {
+      id: String(row.id),
+      label: String(row.label),
+      tokenPrefix: String(row.token_prefix),
+      createdAt: String(row.created_at),
+      lastUsedAt: now,
+      revokedAt: null,
+    };
+  }
+
+  listMobileDevices(): MobileDevice[] {
+    const rows = this.db
+      .prepare('SELECT * FROM mobile_devices ORDER BY created_at DESC')
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      label: String(row.label),
+      tokenPrefix: String(row.token_prefix),
+      createdAt: String(row.created_at),
+      lastUsedAt: row.last_used_at ? String(row.last_used_at) : null,
+      revokedAt: row.revoked_at ? String(row.revoked_at) : null,
+    }));
+  }
+
+  revokeMobileDevice(id: string): boolean {
+    const result = this.db
+      .prepare(
+        'UPDATE mobile_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+      )
+      .run(nowIso(), id);
+    return Number(result.changes) > 0;
+  }
+
+  // ---------- Observed Antigravity Sessions (Hook Registry Fallback) ----------
+
+  upsertObservedAntigravitySession(session: {
+    conversationId: string;
+    title?: string;
+    summary?: string;
+    runState?: string;
+    projectId?: string | null;
+  }): void {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO observed_agy_sessions (conversation_id, title, summary, run_state, project_id, update_time)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(conversation_id) DO UPDATE SET
+           title = CASE WHEN excluded.title != '' THEN excluded.title ELSE observed_agy_sessions.title END,
+           summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE observed_agy_sessions.summary END,
+           run_state = excluded.run_state,
+           project_id = COALESCE(excluded.project_id, observed_agy_sessions.project_id),
+           update_time = excluded.update_time`,
+      )
+      .run(
+        session.conversationId,
+        session.title ?? '',
+        session.summary ?? '',
+        session.runState ?? 'RUN_STATE_RUNNING',
+        session.projectId ?? null,
+        now,
+      );
+  }
+
+  listObservedAntigravitySessions(limit = 40): LiveAntigravityConversation[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM observed_agy_sessions ORDER BY update_time DESC LIMIT ?',
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.conversation_id),
+      title: String(row.title || ''),
+      summary: String(row.summary || ''),
+      runState: String(row.run_state || 'RUN_STATE_IDLE'),
+      projectId: row.project_id ? String(row.project_id) : null,
+      updateTime: String(row.update_time),
+      source: 'hook_registry',
+    }));
+  }
+}

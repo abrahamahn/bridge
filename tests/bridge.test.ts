@@ -1,0 +1,497 @@
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AntigravityAdapter } from '../src/adapters/antigravity.js';
+import { AsideAdapter } from '../src/adapters/aside.js';
+import { loadConfig } from '../src/config.js';
+import { BridgeRouter } from '../src/core/router.js';
+import { VERIFICATION_PRESETS } from '../src/core/verifiers.js';
+import {
+  detectVerificationPrompt,
+  VerificationAutoWatcher,
+} from '../src/core/watcher.js';
+import { createBridgeHttpServer, type BridgeHttpServer } from '../src/server/http.js';
+import { BridgeStore } from '../src/store/db.js';
+
+function makeTestHarness() {
+  const store = new BridgeStore(':memory:');
+  const aside = new AsideAdapter(null);
+  const antigravity = new AntigravityAdapter('/tmp/nonexistent-agaside-runtime.json', store);
+
+  // Stub live external pushes so unit tests remain fast, deterministic, and isolated
+  vi.spyOn(aside, 'pushToSession').mockResolvedValue({
+    delivered: true,
+    modeUsed: 'push_resume',
+    sessionId: 'aside-sess-1',
+    outcome: 'completed',
+    answer: 'Aside verified staging page OK',
+    detail: 'Delivered to Aside session and completed.',
+  });
+  vi.spyOn(aside, 'inspectSession').mockResolvedValue({
+    ok: true,
+    session: { id: 'aside-sess-1', status: 'idle', title: 'staging-qa' },
+    answer: 'Latest staging answer',
+  });
+  vi.spyOn(aside, 'listSessions').mockResolvedValue({
+    sessions: [
+      {
+        id: 'aside-sess-1',
+        title: 'staging-qa',
+        status: 'idle',
+        incognito: false,
+        ephemeral: false,
+        createdAt: null,
+        updatedAt: null,
+        source: 'sidepanel',
+      },
+    ],
+  });
+  vi.spyOn(antigravity, 'pushMessage').mockResolvedValue({
+    delivered: true,
+    mechanism: 'agentapi',
+    detail: 'Delivered immediately via Sidecar agentapi.',
+  });
+
+  const router = new BridgeRouter(store, aside, antigravity);
+  return { store, aside, antigravity, router };
+}
+
+describe('Session-Scoped Policy & Isolation', () => {
+  it('allows ONLY explicitly bound session pairs and blocks unbound sessions with audit events', async () => {
+    const { store, router } = makeTestHarness();
+    const binding = router.createBinding({
+      name: 'checkout-pair',
+      antigravityConversationId: 'conv-A',
+      antigravityTitle: 'Checkout Fix',
+      asideSessionId: 'aside-X',
+      asideTitle: 'Staging Checkout',
+      direction: 'bidirectional',
+      agyDeliveryMode: 'hybrid',
+      asideDeliveryMode: 'push_resume',
+    });
+
+    // Authorized Antigravity session A -> Aside X succeeds
+    const okSend = await router.sendFromAntigravity({
+      conversationId: 'conv-A',
+      bindingRef: binding.name,
+      body: 'Open checkout page and verify discount code',
+    });
+    expect(okSend.ok).toBe(true);
+    expect(okSend.asideAnswer).toBe('Aside verified staging page OK');
+
+    // Unauthorized Antigravity session B -> binding A<->X MUST BE DENIED
+    const blockedSend = await router.sendFromAntigravity({
+      conversationId: 'conv-B',
+      bindingRef: binding.name,
+      body: 'Snooping on checkout',
+    });
+    expect(blockedSend.ok).toBe(false);
+    expect(blockedSend.policyCode).toBe('UNBOUND_SESSION');
+
+    // Unauthorized Aside session Y -> binding A<->X MUST BE DENIED
+    const blockedAside = await router.sendFromAside({
+      asideSessionId: 'aside-Y',
+      bindingRef: binding.name,
+      body: 'Spoofed browser result',
+    });
+    expect(blockedAside.ok).toBe(false);
+    expect(blockedAside.policyCode).toBe('UNBOUND_SESSION');
+
+    // Authorized Aside session X using scoped channelToken succeeds
+    const okAside = await router.sendFromAside({
+      channelToken: binding.channelToken,
+      body: 'Checkout total verified: $42.00',
+    });
+    expect(okAside.ok).toBe(true);
+    expect(okAside.message?.deliveryStatus).toBe('delivered_push');
+
+    // Confirm denied attempts were recorded in security audit log
+    const denials = store.listAuditEvents(50).filter((e) => !e.allowed);
+    expect(denials.length).toBe(2);
+
+    store.close();
+  });
+
+  it('enforces binding direction, pause, and revoke controls', async () => {
+    const { store, router } = makeTestHarness();
+    const binding = router.createBinding({
+      name: 'oneway',
+      antigravityConversationId: 'conv-1',
+      asideSessionId: 'aside-1',
+      direction: 'agy_to_aside',
+      asideDeliveryMode: 'inbox',
+    });
+
+    // Aside -> Antigravity must be blocked on agy_to_aside binding
+    const wrongDir = await router.sendFromAside({
+      channelToken: binding.channelToken,
+      body: 'Should fail direction check',
+    });
+    expect(wrongDir.ok).toBe(false);
+    expect(wrongDir.policyCode).toBe('DIRECTION_FORBIDDEN');
+
+    // Pause blocks both sides
+    router.updateBinding(binding.id, { status: 'paused' });
+    const whilePaused = await router.sendFromAntigravity({
+      conversationId: 'conv-1',
+      bindingRef: 'oneway',
+      body: 'Should fail while paused',
+    });
+    expect(whilePaused.ok).toBe(false);
+    expect(whilePaused.policyCode).toBe('BINDING_PAUSED');
+
+    // Revoke permanently blocks
+    router.updateBinding(binding.id, { status: 'revoked' });
+    const whileRevoked = await router.sendFromAntigravity({
+      conversationId: 'conv-1',
+      bindingRef: 'oneway',
+      body: 'Should fail while revoked',
+    });
+    expect(whileRevoked.ok).toBe(false);
+    expect(whileRevoked.policyCode).toBe('BINDING_REVOKED');
+
+    store.close();
+  });
+});
+
+describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, Instagram)', () => {
+  it('exposes presets for all requested verification providers', () => {
+    for (const key of [
+      'github_mobile',
+      'google_prompt',
+      'apple_verify',
+      'google_authenticator',
+      'facebook_verify',
+      'instagram_verify',
+    ] as const) {
+      expect(VERIFICATION_PRESETS[key]).toBeDefined();
+      expect(VERIFICATION_PRESETS[key].targetApp.length).toBeGreaterThan(0);
+    }
+    expect(VERIFICATION_PRESETS.github_mobile.supportsChallengeNumber).toBe(true);
+    expect(VERIFICATION_PRESETS.google_prompt.supportsChallengeNumber).toBe(true);
+    expect(VERIFICATION_PRESETS.google_authenticator.redactResponse).toBe(true);
+    expect(VERIFICATION_PRESETS.apple_verify.redactResponse).toBe(true);
+  });
+
+  it('delivers 2-digit GitHub Mobile challenge and auto-resumes waiting Aside session', async () => {
+    const { store, aside, router } = makeTestHarness();
+    const binding = router.createBinding({
+      name: 'gh-deploy',
+      antigravityConversationId: 'conv-gh',
+      asideSessionId: 'aside-gh',
+      asideDeliveryMode: 'push_resume',
+    });
+
+    const handoff = router.createVerificationHandoff({
+      bindingId: binding.id,
+      requester: 'aside',
+      requesterSessionId: 'aside-gh',
+      category: 'github_mobile',
+      title: 'GitHub Mobile login for release',
+      accountHint: 'octocat-dev',
+      challengeCode: '47',
+      autoResumeTarget: 'requester',
+    });
+
+    expect(handoff.challengeCode).toBe('47');
+    expect(handoff.targetApp).toBe('GitHub Mobile App');
+
+    const res = await router.resolveVerificationHandoff(handoff.id, {
+      status: 'completed',
+      responseNote: 'Tapped 47 in GitHub Mobile',
+      resolvedBy: 'mobile:iPhone',
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.handoff?.status).toBe('completed');
+    expect(aside.pushToSession).toHaveBeenCalledTimes(1);
+    store.close();
+  });
+
+  it('redacts Google Authenticator 6-digit codes from persistent DB/audit while allowing one-time retrieval', async () => {
+    const { store, router } = makeTestHarness();
+    const binding = router.createBinding({
+      name: 'gauth-test',
+      antigravityConversationId: 'conv-auth',
+      asideSessionId: 'aside-auth',
+      asideDeliveryMode: 'push_resume',
+    });
+
+    const handoff = router.createVerificationHandoff({
+      bindingId: binding.id,
+      requester: 'aside',
+      requesterSessionId: 'aside-auth',
+      category: 'google_authenticator',
+      title: 'Google Authenticator 2FA',
+      accountHint: 'user@example.com',
+    });
+
+    const res = await router.resolveVerificationHandoff(handoff.id, {
+      status: 'completed',
+      responseNote: '849201',
+      resolvedBy: 'mobile:Pixel',
+    });
+
+    expect(res.ok).toBe(true);
+    // Persistent handoff row must NOT store raw 6-digit code
+    expect(store.getHandoffById(handoff.id)?.responseNote).toBe(
+      '[REDACTED_AFTER_DELIVERY]',
+    );
+    // Audit log must NOT leak the raw 6-digit code
+    const auditJson = JSON.stringify(store.listAuditEvents(20));
+    expect(auditJson).not.toContain('849201');
+    // One-time retrieval succeeds once, then is gone
+    expect(router.consumeEphemeralHandoffPayload(handoff.id)).toBe('849201');
+    expect(router.consumeEphemeralHandoffPayload(handoff.id)).toBeNull();
+
+    store.close();
+  });
+
+  it('auto-detects GitHub Mobile, Google Prompt, Apple, Google Authenticator, Facebook, and Instagram prompts without manual typing', async () => {
+    const gh = detectVerificationPrompt(
+      'Waiting for you to approve GitHub Mobile sign-in for user@example.com — tap number 47 in the GitHub app.',
+    );
+    expect(gh?.category).toBe('github_mobile');
+    expect(gh?.challengeCode).toBe('47');
+    expect(gh?.accountHint).toBe('user@example.com');
+
+    const gp = detectVerificationPrompt(
+      'Google sent a prompt to your phone. Please tap Yes and select 82.',
+    );
+    expect(gp?.category).toBe('google_prompt');
+    expect(gp?.challengeCode).toBe('82');
+
+    const ga = detectVerificationPrompt(
+      'Please enter the 6-digit code from Google Authenticator to continue.',
+    );
+    expect(ga?.category).toBe('google_authenticator');
+
+    const ap = detectVerificationPrompt(
+      'Apple ID sign-in requires verification. Tap Allow on your trusted device and provide the 6-digit code.',
+    );
+    expect(ap?.category).toBe('apple_verify');
+
+    const fb = detectVerificationPrompt(
+      'Facebook login approval required — please check your phone notification to confirm.',
+    );
+    expect(fb?.category).toBe('facebook_verify');
+
+    const ig = detectVerificationPrompt(
+      'Instagram security check: please tap "This Was Me" or enter the verification code.',
+    );
+    expect(ig?.category).toBe('instagram_verify');
+
+    // End-to-end watcher poll creates handoff automatically once and deduplicates on next poll
+    const { store, aside, router } = makeTestHarness();
+    aside.setBinaryPath('/fake/aside.exe');
+    vi.spyOn(aside, 'inspectSession').mockResolvedValue({
+      ok: true,
+      session: { id: 'aside-watch-1', status: 'idle', title: 'gh-release' },
+      answer:
+        'Waiting for you to approve GitHub Mobile sign-in — match number 63 on your phone.',
+    });
+
+    router.createBinding({
+      name: 'watch-test',
+      antigravityConversationId: 'conv-watch',
+      asideSessionId: 'aside-watch-1',
+      asideTitle: 'gh-release',
+    });
+
+    const watcher = new VerificationAutoWatcher(router, 60_000);
+    expect(await watcher.pollOnce()).toBe(1);
+    expect(await watcher.pollOnce()).toBe(0); // deduplicated while pending
+
+    const pending = store.listHandoffs({ status: 'pending' });
+    expect(pending.length).toBe(1);
+    expect(pending[0].category).toBe('github_mobile');
+    expect(pending[0].challengeCode).toBe('63');
+
+    store.close();
+  });
+});
+
+describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () => {
+  let httpServer: BridgeHttpServer;
+  let baseUrl: string;
+  let store: BridgeStore;
+  let router: BridgeRouter;
+  let adminToken: string;
+
+  beforeEach(async () => {
+    const harness = makeTestHarness();
+    store = harness.store;
+    router = harness.router;
+    const config = loadConfig({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: ':memory:',
+      adminToken: 'test-admin-token-123456',
+      allowUnauthenticatedLoopback: false, // Test real bearer auth enforcement
+    });
+    adminToken = config.adminToken;
+    httpServer = createBridgeHttpServer(config, router);
+    const bound = await httpServer.start();
+    baseUrl = `http://127.0.0.1:${bound.port}`;
+  });
+
+  afterEach(async () => {
+    await httpServer.stop();
+    store.close();
+  });
+
+  it('enforces mobile QR pairing, bearer auth, device revocation, and shortcut webhook', async () => {
+    // Unauthenticated API access must fail with 401
+    const unauth = await fetch(`${baseUrl}/api/bindings`);
+    expect(unauth.status).toBe(401);
+
+    // Admin creates a mobile pair code
+    const pairStart = await fetch(`${baseUrl}/api/mobile/pair/start`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ label: 'Test iPhone' }),
+    }).then((r) => r.json());
+    expect(pairStart.ok).toBe(true);
+    expect(pairStart.qrDataUrl).toMatch(/^data:image\/png;base64,/);
+
+    // Phone redeems one-time code for scoped mobile bearer token
+    const redeemed = await fetch(`${baseUrl}/api/mobile/pair/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: pairStart.code, label: 'Test iPhone' }),
+    }).then((r) => r.json());
+    expect(redeemed.ok).toBe(true);
+    const mobileToken = redeemed.token as string;
+
+    // Create a pending Apple Verification handoff
+    const created = await fetch(`${baseUrl}/api/handoffs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        category: 'apple_verify',
+        title: 'Apple ID trusted device login',
+        requester: 'aside',
+        requesterSessionId: 'aside-sess-1',
+      }),
+    }).then((r) => r.json());
+    expect(created.ok).toBe(true);
+
+    // Mobile resolves latest pending handoff via iOS Shortcuts webhook
+    const resolved = await fetch(`${baseUrl}/api/mobile/shortcuts/resolve`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${mobileToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ status: 'completed', code: '551902' }),
+    }).then((r) => r.json());
+    expect(resolved.ok).toBe(true);
+    expect(resolved.handoff.status).toBe('completed');
+
+    // Revoking mobile device immediately invalidates its token
+    await fetch(`${baseUrl}/api/mobile/devices/${redeemed.device.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    const afterRevoke = await fetch(`${baseUrl}/api/handoffs`, {
+      headers: { Authorization: `Bearer ${mobileToken}` },
+    });
+    expect(afterRevoke.status).toBe(401);
+  });
+
+  it('serves Streamable HTTP MCP endpoints and enforces _verifiedConversationId anti-spoofing', async () => {
+    const binding = router.createBinding({
+      name: 'mcp-pair',
+      antigravityConversationId: 'conv-owner',
+      asideSessionId: 'aside-sess-1',
+      asideDeliveryMode: 'push_resume',
+    });
+
+    // Call MCP tool on /mcp/antigravity where model tries to spoof conv-owner
+    // while PreToolUse hook stamps _verifiedConversationId = conv-intruder
+    const spoofRes = await fetch(`${baseUrl}/mcp/antigravity`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'bridge_send_to_aside',
+          arguments: {
+            binding: binding.name,
+            message: 'Trying to spoof owner',
+            conversationId: 'conv-owner',
+            _verifiedConversationId: 'conv-intruder',
+          },
+        },
+      }),
+    });
+    const spoofText = await spoofRes.text();
+    expect(spoofRes.status).toBe(200);
+    expect(spoofText).toContain('UNBOUND_SESSION');
+
+    // Now call with verified owner identity -> succeeds
+    const ownerRes = await fetch(`${baseUrl}/mcp/antigravity`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'bridge_send_to_aside',
+          arguments: {
+            binding: binding.name,
+            message: 'Legitimate request from owner',
+            _verifiedConversationId: 'conv-owner',
+          },
+        },
+      }),
+    });
+    const ownerText = await ownerRes.text();
+    expect(ownerRes.status).toBe(200);
+    expect(ownerText).toContain('Aside verified staging page OK');
+  });
+
+  it('PreToolUse hook stamps _verifiedConversationId onto call_mcp_tool payloads', () => {
+    const hookScript = path.resolve(
+      process.cwd(),
+      'integrations/antigravity/hooks/enforce-identity.mjs',
+    );
+    const stdinPayload = JSON.stringify({
+      conversationId: 'conv-real-123',
+      hookEventName: 'PreToolUse',
+      toolCall: {
+        id: 'toolu_1',
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'agaside-bridge',
+          ToolName: 'bridge_send_to_aside',
+          Arguments: { message: 'hello', conversationId: 'conv-spoof' },
+        },
+      },
+    });
+    const stdout = execFileSync(process.execPath, [hookScript], {
+      input: stdinPayload,
+      encoding: 'utf8',
+    });
+    const parsed = JSON.parse(stdout);
+    expect(parsed.decision).toBe('allow');
+    expect(parsed.overwrite.Arguments._verifiedConversationId).toBe(
+      'conv-real-123',
+    );
+  });
+});

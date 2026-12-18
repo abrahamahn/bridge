@@ -1,0 +1,30 @@
+{
+  "agaside-session-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node /ABSOLUTE/PATH/TO/bridge/integrations/antigravity/hooks/inject-inbox.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node /ABSOLUTE/PATH/TO/bridge/integrations/antigravity/hooks/inject-inbox.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|bridge_.*|.*agaside.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /ABSOLUTE/PATH/TO/bridge/integrations/antigravity/hooks/enforce-identity.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

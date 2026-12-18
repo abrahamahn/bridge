@@ -6,411 +6,320 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#0b1120" />
+    <meta name="theme-color" content="#0c0c0e" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <title>AgAside Bridge — Session Control & Mobile Verifier</title>
+    <title>Bridge</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <div id="pair-gate" class="pair-gate hidden">
-      <div class="pair-card">
-        <div class="brand-row">
-          <img src="/icon.svg" alt="AgAside" class="brand-icon" />
-          <div>
-            <h1>AgAside Bridge</h1>
-            <p class="muted">Pair this mobile device with your local bridge</p>
-          </div>
+    <div id="pair-gate" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h1>Pair device</h1>
         </div>
         <form id="pair-redeem-form" class="stack">
-          <label>
-            <span>8-Character Pairing Code</span>
+          <label class="field">
+            <span>Code</span>
             <input
               id="pair-code-input"
               type="text"
-              placeholder="e.g. A1B2C3D4"
+              placeholder="A1B2C3D4"
               autocomplete="off"
               required
             />
           </label>
-          <label>
-            <span>Device Label</span>
+          <label class="field">
+            <span>Name</span>
             <input
               id="pair-label-input"
               type="text"
-              placeholder="My iPhone / Pixel"
+              placeholder="My Phone"
               value="My Phone"
             />
           </label>
-          <button type="submit" class="btn btn-primary">Pair Device</button>
           <p id="pair-error" class="error-text hidden"></p>
+          <div class="row-end">
+            <button type="submit" class="btn btn-primary">Pair</button>
+          </div>
         </form>
-        <p class="hint">
-          On your PC, open <strong>Setup &amp; Audit → Pair Phone</strong> or run
-          <code>agaside pair-mobile</code>.
-        </p>
       </div>
     </div>
 
     <div id="app-shell" class="app-shell">
       <header class="topbar">
-        <div class="brand-row">
-          <img src="/icon.svg" alt="AgAside" class="brand-icon" />
-          <div>
-            <div class="brand-title">AgAside Bridge</div>
-            <div class="brand-sub" id="status-subtitle">Connecting...</div>
+        <div class="topbar-left">
+          <div class="brand">
+            <span class="brand-mark">⇄</span>
+            <span class="brand-name">Bridge</span>
           </div>
+          <nav class="nav-tabs" aria-label="Navigation">
+            <button class="nav-tab active" data-tab="relay">Monitor</button>
+            <button class="nav-tab" data-tab="verify">
+              <span>Verify</span>
+              <span id="verify-badge" class="count-dot hidden">0</span>
+            </button>
+            <button class="nav-tab" data-tab="bindings">
+              <span>Bindings</span>
+              <span id="bindings-badge" class="count-subtle">0</span>
+            </button>
+            <button class="nav-tab" data-tab="setup">Setup</button>
+          </nav>
         </div>
-        <div class="topbar-actions">
-          <span id="ws-pill" class="pill pill-muted">WS: offline</span>
-          <button id="notify-btn" class="btn btn-ghost btn-sm" title="Enable verification alerts">
-            Alerts
+
+        <div class="topbar-right">
+          <span id="ws-pill" class="status-chip"><i class="dot"></i><span>Offline</span></span>
+          <button id="notify-btn" class="icon-btn" title="Enable alerts" aria-label="Alerts">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
           </button>
-          <button id="refresh-btn" class="btn btn-ghost btn-sm">Refresh</button>
+          <button id="refresh-btn" class="icon-btn" title="Refresh" aria-label="Refresh">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          </button>
         </div>
       </header>
 
-      <nav class="nav-tabs" aria-label="Main navigation">
-        <button class="nav-tab active" data-tab="relay">
-          <span>Live Monitor</span>
-        </button>
-        <button class="nav-tab" data-tab="verify">
-          <span>Verify</span>
-          <span id="verify-badge" class="badge hidden">0</span>
-        </button>
-        <button class="nav-tab" data-tab="bindings">
-          <span>Bindings</span>
-          <span id="bindings-badge" class="badge badge-muted">0</span>
-        </button>
-        <button class="nav-tab" data-tab="setup">
-          <span>Quickstart &amp; Setup</span>
-        </button>
-      </nav>
-
-      <div id="setup-nudge" class="setup-nudge hidden">
-        <div>
-          <strong>Finish 1-click Antigravity setup</strong>
-          <span class="muted"> — Install Antigravity MCP + hooks so your bound sessions can cross-communicate back and forth automatically.</span>
-        </div>
-        <div class="row-end">
-          <button type="button" id="nudge-install-btn" class="btn btn-sm btn-primary">1-Click Install Antigravity</button>
-          <button type="button" id="nudge-open-btn" class="btn btn-sm btn-ghost">Open Quickstart</button>
-        </div>
+      <div id="setup-nudge" class="nudge hidden">
+        <span class="muted">Antigravity MCP &amp; hooks not installed</span>
+        <button type="button" id="nudge-install-btn" class="btn btn-primary btn-xs">Install</button>
       </div>
 
-      <main class="main-content">
-        <!-- TAB 1: MOBILE VERIFICATION HANDOFFS -->
-        <section id="tab-verify" class="tab-panel">
-          <div class="section-header">
-            <div>
-              <h2>Verification Action Center</h2>
-              <p class="muted">
-                Human-in-the-loop prompts for GitHub Mobile, Google Prompt, Apple,
-                Google Authenticator, Facebook &amp; Instagram. Approve on your phone
-                and tap Done to wake the waiting session.
-              </p>
+      <main class="main">
+        <!-- TAB 1: MONITOR (SPLIT-PANE WORKSPACE) -->
+        <section id="tab-relay" class="tab-panel active">
+          <div class="workspace">
+            <aside class="rail">
+              <div class="rail-head">
+                <span class="rail-label">Channels</span>
+                <button type="button" class="link-btn" id="rail-new-binding">+ New</button>
+              </div>
+              <button type="button" class="rail-item" id="feed-scope-all">
+                <span class="rail-item-title">All activity</span>
+              </button>
+              <div id="monitor-bridge-cards" class="rail-list"></div>
+            </aside>
+
+            <div class="canvas">
+              <div class="canvas-head">
+                <div class="canvas-title-wrap">
+                  <select id="relay-binding-select" class="select-ghost mobile-only"></select>
+                  <div id="canvas-title" class="canvas-title">Select a channel</div>
+                  <div id="canvas-meta" class="canvas-meta"></div>
+                </div>
+                <div id="canvas-actions" class="canvas-actions hidden">
+                  <span id="ctx-hops-pill" class="mono-tag">0/6</span>
+                  <button type="button" class="btn btn-xs" id="inspect-context-btn">Inspect</button>
+                  <button type="button" class="btn btn-xs" data-quick-cmd="stop_aside">Stop</button>
+                  <button type="button" class="btn btn-xs" data-quick-cmd="toggle_pause" id="ctx-pause-btn">Pause</button>
+                </div>
+              </div>
+
+              <div id="bridge-context-panel" class="context-strip hidden">
+                <div class="context-cell">
+                  <div class="context-cell-head">
+                    <span><i id="ctx-agy-dot" class="dot"></i><strong id="ctx-agy-title">Antigravity</strong></span>
+                    <span id="ctx-agy-state" class="muted"></span>
+                  </div>
+                  <div id="ctx-agy-summary" class="context-text"></div>
+                </div>
+                <div class="context-cell">
+                  <div class="context-cell-head">
+                    <span><i id="ctx-aside-dot" class="dot"></i><strong id="ctx-aside-title">Aside</strong></span>
+                    <span id="ctx-aside-state" class="muted"></span>
+                  </div>
+                  <div id="ctx-aside-answer" class="context-text"></div>
+                </div>
+              </div>
+
+              <div id="relay-messages" class="stream"></div>
+
+              <div class="composer-wrap">
+                <form id="relay-send-form" class="composer">
+                  <select id="relay-recipient" class="composer-select" aria-label="Target">
+                    <option value="send_aside">Aside</option>
+                    <option value="send_agy">Antigravity</option>
+                    <option value="send_both">Both</option>
+                    <option value="steer">Steer</option>
+                    <option value="queue">Queue</option>
+                  </select>
+                  <input
+                    id="relay-input"
+                    type="text"
+                    placeholder="Message or /steer, /queue, /inspect, /stop, /verify..."
+                    autocomplete="off"
+                    required
+                  />
+                  <button type="submit" class="btn btn-primary btn-sm">Send</button>
+                </form>
+                <div class="cmd-chips">
+                  <button type="button" class="chip" data-fill-cmd="/steer ">/steer</button>
+                  <button type="button" class="chip" data-fill-cmd="/queue ">/queue</button>
+                  <button type="button" class="chip" data-fill-cmd="/both ">/both</button>
+                  <button type="button" class="chip" data-quick-cmd="inspect">/inspect</button>
+                  <button type="button" class="chip" data-quick-cmd="reset_hops">/reset-hops</button>
+                  <button type="button" class="chip" data-fill-cmd="/verify github ">/verify</button>
+                </div>
+              </div>
             </div>
           </div>
+        </section>
 
-          <div id="pending-handoffs-list" class="card-grid"></div>
+        <!-- TAB 2: VERIFY -->
+        <section id="tab-verify" class="tab-panel">
+          <div class="page-narrow">
+            <div id="pending-handoffs-list" class="stack"></div>
 
-          <details class="panel">
-            <summary class="panel-summary">
-              <span>+ Manual / Test Verification Card</span>
-              <span class="muted">Optional — cards normally appear automatically from bound Antigravity/Aside sessions</span>
-            </summary>
-            <div style="margin-top: 14px">
-              <div id="provider-chips" class="chip-row"></div>
-              <form id="create-handoff-form" class="form-grid">
-                <label>
-                  <span>Provider</span>
-                  <select id="hf-category"></select>
-                </label>
-                <label>
-                  <span>Bind to Channel (optional)</span>
-                  <select id="hf-binding"></select>
-                </label>
-                <label>
-                  <span>Title</span>
-                  <input id="hf-title" type="text" placeholder="GitHub Mobile sign-in for deploy" required />
-                </label>
-                <label>
-                  <span>Account Hint (email / handle)</span>
-                  <input id="hf-account" type="text" placeholder="you@example.com" />
-                </label>
-                <label>
-                  <span>On-Screen Challenge Number (GitHub / Google)</span>
-                  <input id="hf-challenge" type="text" placeholder="e.g. 47" />
-                </label>
-                <label>
-                  <span>Auto-Resume Target</span>
-                  <select id="hf-resume">
-                    <option value="requester">Requester session</option>
-                    <option value="both">Both paired sessions</option>
-                    <option value="none">Notify only (no push)</option>
-                  </select>
-                </label>
-                <label class="span-2">
-                  <span>Instructions (optional — defaults to provider checklist)</span>
-                  <textarea id="hf-instructions" rows="2" placeholder="Leave empty for provider default checklist"></textarea>
-                </label>
-                <div class="span-2 row-end">
-                  <button type="submit" class="btn btn-primary">Send Verification Card</button>
+            <details class="surface collapse">
+              <summary class="collapse-head">
+                <span>Manual trigger</span>
+                <span class="muted">+</span>
+              </summary>
+              <div class="collapse-body">
+                <div id="provider-chips" class="chip-row"></div>
+                <form id="create-handoff-form" class="grid-2">
+                  <label class="field">
+                    <span>Provider</span>
+                    <select id="hf-category"></select>
+                  </label>
+                  <label class="field">
+                    <span>Channel</span>
+                    <select id="hf-binding"></select>
+                  </label>
+                  <label class="field">
+                    <span>Title</span>
+                    <input id="hf-title" type="text" placeholder="GitHub Mobile" required />
+                  </label>
+                  <label class="field">
+                    <span>Account</span>
+                    <input id="hf-account" type="text" placeholder="you@example.com" />
+                  </label>
+                  <label class="field">
+                    <span>Number</span>
+                    <input id="hf-challenge" type="text" placeholder="47" />
+                  </label>
+                  <label class="field">
+                    <span>Resume</span>
+                    <select id="hf-resume">
+                      <option value="requester">Requester</option>
+                      <option value="both">Both</option>
+                      <option value="none">None</option>
+                    </select>
+                  </label>
+                  <label class="field span-2">
+                    <span>Note</span>
+                    <input id="hf-instructions" type="text" placeholder="Optional" />
+                  </label>
+                  <div class="span-2 row-end">
+                    <button type="submit" class="btn btn-primary btn-sm">Send</button>
+                  </div>
+                </form>
+              </div>
+            </details>
+
+            <div class="surface">
+              <div class="surface-head"><span>Recent</span></div>
+              <div id="resolved-handoffs-list" class="list-rows"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: BINDINGS -->
+        <section id="tab-bindings" class="tab-panel">
+          <div class="page-wide">
+            <div class="surface">
+              <div class="surface-head">
+                <span>New binding</span>
+                <button id="reload-live-btn" class="btn btn-xs">Reload</button>
+              </div>
+              <div class="picker-grid">
+                <div class="picker-col">
+                  <div class="picker-head">
+                    <span>Antigravity</span>
+                    <span id="agy-live-status" class="muted"></span>
+                  </div>
+                  <div id="agy-session-list" class="picker-list"></div>
+                  <input id="bind-agy-manual" type="text" placeholder="Conversation ID" />
                 </div>
+                <div class="picker-col">
+                  <div class="picker-head">
+                    <span>Aside</span>
+                    <span id="aside-live-status" class="muted"></span>
+                  </div>
+                  <div id="aside-session-list" class="picker-list"></div>
+                  <input id="bind-aside-manual" type="text" placeholder="Session ID" />
+                </div>
+              </div>
+
+              <form id="create-binding-form" class="bind-bar">
+                <input id="bind-name" type="text" placeholder="Channel name" />
+                <select id="bind-direction" aria-label="Direction">
+                  <option value="bidirectional">⇄ Bidirectional</option>
+                  <option value="agy_to_aside">→ Agy to Aside</option>
+                  <option value="aside_to_agy">← Aside to Agy</option>
+                </select>
+                <select id="bind-agy-mode" aria-label="Antigravity delivery">
+                  <option value="hybrid">Agy: Push / Inbox</option>
+                  <option value="push">Agy: Push</option>
+                  <option value="inbox">Agy: Inbox</option>
+                </select>
+                <select id="bind-aside-mode" aria-label="Aside delivery">
+                  <option value="push_resume">Aside: Resume</option>
+                  <option value="push_queue">Aside: Queue</option>
+                  <option value="push_steer">Aside: Steer</option>
+                  <option value="inbox">Aside: Inbox</option>
+                </select>
+                <input id="bind-ttl" type="number" min="1" placeholder="TTL (m)" class="input-sm" />
+                <button type="submit" class="btn btn-primary btn-sm">Bind</button>
               </form>
             </div>
-          </details>
 
-          <div class="panel">
-            <div class="panel-header">
-              <h3>Recent Resolved Verifications</h3>
+            <div class="surface">
+              <div class="surface-head"><span>Channels</span></div>
+              <div id="bindings-list" class="list-rows"></div>
             </div>
-            <div id="resolved-handoffs-list" class="stack-sm"></div>
           </div>
         </section>
 
-        <!-- TAB 2: SESSION BINDINGS -->
-        <section id="tab-bindings" class="tab-panel">
-          <div class="section-header">
-            <div>
-              <h2>Session-Scoped Bindings (Deny-by-Default)</h2>
-              <p class="muted">
-                Only explicitly paired Antigravity ↔ Aside sessions can communicate. All other sessions are blocked and audited.
-              </p>
-            </div>
-            <button id="reload-live-btn" class="btn btn-ghost">Reload Live Sessions</button>
-          </div>
-
-          <div class="panel">
-            <div class="panel-header">
-              <h3>Pair Specific Sessions</h3>
-              <span class="muted">Select one Antigravity conversation and one Aside session</span>
-            </div>
-
-            <div class="picker-grid">
-              <div class="picker-col">
-                <div class="picker-title">
-                  <span>1. Antigravity Conversations</span>
-                  <span id="agy-live-status" class="pill pill-muted">loading</span>
-                </div>
-                <div id="agy-session-list" class="session-list"></div>
-                <input
-                  id="bind-agy-manual"
-                  type="text"
-                  placeholder="Or paste Antigravity conversationId manually"
-                />
-              </div>
-
-              <div class="picker-col">
-                <div class="picker-title">
-                  <span>2. Aside Browser Sessions</span>
-                  <span id="aside-live-status" class="pill pill-muted">loading</span>
-                </div>
-                <div id="aside-session-list" class="session-list"></div>
-                <input
-                  id="bind-aside-manual"
-                  type="text"
-                  placeholder="Or paste Aside sessionId manually"
-                />
-              </div>
-            </div>
-
-            <form id="create-binding-form" class="form-grid" style="margin-top: 14px">
-              <label>
-                <span>Channel Name (slug)</span>
-                <input id="bind-name" type="text" placeholder="e.g. jobs-sync or phd-research" />
-              </label>
-              <label>
-                <span>Direction</span>
-                <select id="bind-direction">
-                  <option value="bidirectional">Bidirectional (Antigravity ↔ Aside)</option>
-                  <option value="agy_to_aside">Antigravity → Aside only</option>
-                  <option value="aside_to_agy">Aside → Antigravity only</option>
-                </select>
-              </label>
-              <label>
-                <span>Antigravity Delivery Mode</span>
-                <select id="bind-agy-mode">
-                  <option value="hybrid">Hybrid (Sidecar push if available, else inbox+hook)</option>
-                  <option value="push">Push only (Sidecar agentapi)</option>
-                  <option value="inbox">Inbox / Hook pull only</option>
-                </select>
-              </label>
-              <label>
-                <span>Aside Delivery Mode</span>
-                <select id="bind-aside-mode">
-                  <option value="push_resume">Push Resume (auto-fallback to queue if busy)</option>
-                  <option value="push_queue">Push Queue (run after current step)</option>
-                  <option value="push_steer">Push Steer (interrupt current step)</option>
-                  <option value="inbox">Inbox / MCP pull only</option>
-                </select>
-              </label>
-              <label>
-                <span>Auto-Expire TTL (minutes, optional)</span>
-                <input id="bind-ttl" type="number" min="1" placeholder="Leave blank for persistent" />
-              </label>
-              <div class="row-end align-end">
-                <button type="submit" class="btn btn-primary">Create Session Binding</button>
-              </div>
-            </form>
-          </div>
-
-          <div class="panel">
-            <div class="panel-header">
-              <h3>Configured Session Pairs</h3>
-            </div>
-            <div id="bindings-list" class="stack"></div>
-          </div>
-        </section>
-
-        <!-- TAB 3: LIVE MONITOR & IN-BRIDGE COMMAND CONSOLE -->
-        <section id="tab-relay" class="tab-panel active">
-          <div class="section-header">
-            <div>
-              <h2>Live Bridge Monitor &amp; Command Console</h2>
-              <p class="muted">
-                Watch live context across all paired bridges and run commands directly inside any channel.
-              </p>
-            </div>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <div class="segmented" role="group" aria-label="Feed Scope">
-                <button type="button" class="seg-btn active" id="feed-scope-selected">Selected Bridge</button>
-                <button type="button" class="seg-btn" id="feed-scope-all">All Bridges Feed</button>
-              </div>
-              <select id="relay-binding-select" class="select-inline"></select>
-              <button type="button" id="inspect-context-btn" class="btn btn-sm">Inspect Live Context</button>
-            </div>
-          </div>
-
-          <div id="monitor-bridge-cards" class="monitor-grid"></div>
-
-          <div id="bridge-context-panel" class="panel context-panel hidden">
-            <div class="context-columns">
-              <div class="context-side">
-                <div class="context-side-head">
-                  <strong>Antigravity Context</strong>
-                  <span id="ctx-agy-state" class="pill pill-muted">unknown</span>
-                </div>
-                <div id="ctx-agy-title" style="font-weight:600;margin-top:4px"></div>
-                <div id="ctx-agy-summary" class="muted context-excerpt"></div>
-              </div>
-              <div class="context-mid">
-                <div class="context-arrow">⇄</div>
-                <div id="ctx-hops-pill" class="pill pill-blue">Hops: 0/6</div>
-                <div id="ctx-direction-pill" class="pill pill-muted">bidirectional</div>
-              </div>
-              <div class="context-side">
-                <div class="context-side-head">
-                  <strong>Aside Context</strong>
-                  <span id="ctx-aside-state" class="pill pill-muted">unknown</span>
-                </div>
-                <div id="ctx-aside-title" style="font-weight:600;margin-top:4px"></div>
-                <div id="ctx-aside-answer" class="muted context-excerpt"></div>
-              </div>
-            </div>
-
-            <div class="quick-cmd-bar">
-              <span class="muted" style="font-size:0.78rem;font-weight:600">COMMANDS:</span>
-              <button type="button" class="chip" data-quick-cmd="inspect">Inspect Live</button>
-              <button type="button" class="chip" data-fill-cmd="/steer ">Steer Aside</button>
-              <button type="button" class="chip" data-fill-cmd="/queue ">Queue Aside</button>
-              <button type="button" class="chip" data-fill-cmd="/both ">Broadcast Both</button>
-              <button type="button" class="chip" data-quick-cmd="reset_hops">Reset Hops</button>
-              <button type="button" class="chip" data-quick-cmd="stop_aside">Stop Aside</button>
-              <button type="button" class="chip" data-quick-cmd="toggle_pause" id="ctx-pause-btn">Pause Bridge</button>
-              <button type="button" class="chip" data-fill-cmd="/verify github ">Verify 2FA</button>
-            </div>
-          </div>
-
-          <div class="panel relay-panel">
-            <div class="panel-header" style="margin-bottom:4px">
-              <h3 id="stream-heading">Cross-Communication Stream</h3>
-              <span class="muted" id="stream-hint">Supports slash commands: /aside, /agy, /both, /steer, /queue, /inspect, /stop, /pause, /resume, /reset-hops, /verify</span>
-            </div>
-            <div id="relay-messages" class="relay-messages"></div>
-            <form id="relay-send-form" class="relay-composer">
-              <select id="relay-recipient">
-                <option value="send_aside">Send → Aside</option>
-                <option value="send_agy">Send → Antigravity</option>
-                <option value="send_both">Broadcast → Both</option>
-                <option value="steer">Steer Aside (interrupt)</option>
-                <option value="queue">Queue Aside (next step)</option>
-              </select>
-              <input
-                id="relay-input"
-                type="text"
-                placeholder="Send a message or run a command (/steer ..., /queue ..., /inspect, /stop, /both ...)"
-                required
-              />
-              <button type="submit" class="btn btn-primary">Run / Send</button>
-            </form>
-          </div>
-        </section>
-
-        <!-- TAB 4: QUICKSTART, MOBILE QR PAIRING & AUDIT -->
+        <!-- TAB 4: SETUP -->
         <section id="tab-setup" class="tab-panel">
-          <div class="section-header">
-            <div>
-              <h2>Quickstart Setup, Mobile Pairing &amp; Audit</h2>
-              <p class="muted">
-                One-click Antigravity installer, 1-line Aside Custom Connector, optional HTTPS (Tailscale / TLS), and live security audit.
-              </p>
+          <div class="page-wide">
+            <div class="surface">
+              <div class="surface-head"><span>Status</span></div>
+              <div id="health-cards" class="health-grid"></div>
             </div>
-          </div>
 
-          <div class="panel">
-            <div class="panel-header">
-              <h3>3-Step Quickstart Checklist</h3>
-              <span class="muted">Get automatic two-way Antigravity ↔ Aside ↔ Phone collaboration running in under 2 minutes</span>
+            <div class="surface">
+              <div class="surface-head"><span>Connections</span></div>
+              <div id="quickstart-steps" class="list-rows"></div>
             </div>
-            <div id="quickstart-steps" class="stack"></div>
-          </div>
 
-          <div class="two-col">
-            <div class="panel">
-              <div class="panel-header">
-                <h3>Pair Mobile Companion (iOS / Android PWA)</h3>
-              </div>
-              <form id="pair-start-form" class="stack-sm">
-                <label>
-                  <span>Device Name</span>
-                  <input id="qr-device-label" type="text" value="My Phone" />
-                </label>
-                <label>
-                  <span>Reachable Bridge URL (LAN or Tailscale IP)</span>
-                  <input id="qr-base-url" type="text" placeholder="http://100.x.y.z:4789" />
-                </label>
-                <button type="submit" class="btn btn-primary">Generate Mobile Pair QR</button>
+            <div class="surface">
+              <div class="surface-head"><span>Mobile</span></div>
+              <form id="pair-start-form" class="inline-form">
+                <input id="qr-device-label" type="text" value="My Phone" placeholder="Device" />
+                <input id="qr-base-url" type="text" placeholder="https://... or http://ip:4789" />
+                <button type="submit" class="btn btn-primary btn-sm">QR Code</button>
               </form>
               <div id="qr-result" class="qr-box hidden"></div>
-              <div class="subhead">Paired Mobile Devices</div>
-              <div id="mobile-devices-list" class="stack-sm"></div>
+              <div id="mobile-devices-list" class="list-rows" style="margin-top: 10px"></div>
             </div>
 
-            <div class="panel">
-              <div class="panel-header">
-                <h3>Connection Health &amp; Endpoints</h3>
-              </div>
-              <div id="health-cards" class="stack-sm"></div>
-            </div>
-          </div>
+            <details class="surface collapse">
+              <summary class="collapse-head">
+                <span>Raw JSON</span>
+                <span class="muted">+</span>
+              </summary>
+              <div id="copy-config-cards" class="collapse-body stack"></div>
+            </details>
 
-          <details class="panel">
-            <summary class="panel-summary">
-              <span>Advanced: Raw Copy-Paste MCP &amp; Hook JSON Blocks</span>
-              <span class="muted">For manual editing or custom setups</span>
-            </summary>
-            <div id="copy-config-cards" class="card-grid" style="margin-top: 14px"></div>
-          </details>
-
-          <div class="panel">
-            <div class="panel-header">
-              <h3>Security &amp; Activity Audit Log</h3>
-              <span class="muted">Every cross-session access denial, delivery, and verification event</span>
-            </div>
-            <div id="audit-list" class="stack-sm"></div>
+            <details class="surface collapse">
+              <summary class="collapse-head">
+                <span>Audit log</span>
+                <span class="muted">+</span>
+              </summary>
+              <div id="audit-list" class="collapse-body list-rows"></div>
+            </details>
           </div>
         </section>
       </main>

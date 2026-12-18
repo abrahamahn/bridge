@@ -1,11 +1,11 @@
 {
-  "name": "AgAside Bridge",
-  "short_name": "AgAside",
-  "description": "Session-scoped Antigravity <-> Aside bridge and Mobile Verification Companion",
+  "name": "Bridge",
+  "short_name": "Bridge",
+  "description": "Session-scoped Antigravity <-> Aside bridge",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#090d16",
-  "theme_color": "#0f172a",
+  "background_color": "#0c0c0e",
+  "theme_color": "#0c0c0e",
   "icons": [
     {
       "src": "/icon.svg",

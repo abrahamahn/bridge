@@ -41,6 +41,20 @@ If you also want Aside to call `bridge_send_to_antigravity` and `bridge_request_
 
 ---
 
+## Instant Delivery (Fixing `"queued"` Messages in Antigravity)
+
+By default, Aside → Antigravity messages push **immediately** (no waiting for your next turn) using `~/.gemini/antigravity/bin/agentapi send-message` — even when running the bridge from a normal terminal outside an Antigravity Sidecar.
+
+If a message ever shows `queued` instead of `delivered_push`:
+1. Make sure you ran **`pnpm setup`** (or clicked **1-Click Install Antigravity** in **Quickstart & Setup**) so Antigravity's hooks keep live language-server credentials refreshed in `~/.agaside-bridge/runtime.json`.
+2. Restart the bridge daemon (`Ctrl+C`, then `pnpm start:lan`) so it runs the latest build with automatic `~/.gemini/antigravity/bin/agentapi` discovery.
+3. Open **Quickstart & Setup → Connection Health** and confirm:
+   - **Antigravity ConversationService**: `Connected`
+   - **Antigravity Push Wake (`agentapi`)**: `Active Push`
+4. *(Optional)* Enable **AgAside Session Bridge** in Antigravity's **Automations / Sidecars** dashboard to auto-start the bridge with Antigravity and use `--as-user` delivery.
+
+---
+
 ## Easier HTTPS Setup (Recommended for Mobile & Aside `Remote HTTPS`)
 
 Mobile PWA notifications, clipboard paste, and Aside's **Remote HTTPS** connector all prefer a **trusted HTTPS** origin.

@@ -267,11 +267,11 @@ export class AntigravityAdapter {
       };
     }
 
-    // Verified syntax: agentapi send-message [--title=...] [--as-user] <recipient_id> <content>
-    // --as-user works when running as a Sidecar; plain send-message works in standard shells too.
+    // Verified syntax:
+    // 1. Sidecar mode: `agentapi send-message --as-user <recipient_id> <content>` (note: --title cannot be used with --as-user)
+    // 2. Standalone mode: `agentapi send-message --title=... <recipient_id> <content>` (delivers immediately as HIGH priority message)
     const attempt1 = await this.execAgentApi([
       'send-message',
-      '--title=AgAside Bridge',
       '--as-user',
       conversationId,
       prompt,

@@ -758,6 +758,20 @@ export function createBridgeHttpServer(
         return;
       }
 
+      const reconnectMatch = pathname.match(
+        /^\/api\/bindings\/([^/]+)\/reconnect$/,
+      );
+      if (method === 'POST' && reconnectMatch) {
+        const body = await readJsonBody(req);
+        const result = await router.reconnectBinding(
+          decodeURIComponent(reconnectMatch[1]),
+          auth.actor,
+          body.notifyAside !== false,
+        );
+        sendJson(res, result.ok ? 200 : 404, result);
+        return;
+      }
+
       // Binding messages & direct relay
       const msgListMatch = pathname.match(
         /^\/api\/bindings\/([^/]+)\/messages$/,

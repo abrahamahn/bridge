@@ -262,6 +262,68 @@ export class BridgeRouter extends EventEmitter {
     return updated;
   }
 
+  /**
+   * Reconnects a paused/revoked binding with a fresh channel token and
+   * automatically notifies the bound Aside session of its new token so Aside
+   * can resume calling bridge_send_to_antigravity immediately.
+   */
+  async reconnectBinding(
+    id: string,
+    actor = 'operator',
+    notifyAside = true,
+  ): Promise<{
+    ok: boolean;
+    binding?: SessionBinding;
+    handshakeDetail?: string;
+    error?: string;
+  }> {
+    const updated = this.updateBinding(id, { status: 'active' }, actor);
+    if (!updated) {
+      return { ok: false, error: `Binding "${id}" not found.` };
+    }
+    this.resetAutoHops(updated.id);
+
+    if (!notifyAside || updated.asideDeliveryMode === 'inbox') {
+      return {
+        ok: true,
+        binding: updated,
+        handshakeDetail: 'Reconnected (inbox mode — no push sent).',
+      };
+    }
+
+    const handshakePrompt = [
+      `[AgAside Bridge | Channel: ${updated.name} | Reconnected]`,
+      `This binding ("${updated.name}") has been reconnected with a fresh scoped token.`,
+      `New channelToken="${updated.channelToken}".`,
+      `You can now resume calling \`bridge_send_to_antigravity(channelToken="${updated.channelToken}", message="...")\` or reply normally here. If no action is pending, no reply is required.`,
+    ].join('\n');
+
+    // Use queue if running, or short non-blocking resume so reconnect stays snappy
+    const push = await this.aside.pushToSession(
+      updated.asideSessionId,
+      handshakePrompt,
+      'push_resume',
+      { waitSeconds: 10 },
+    );
+
+    const msg = this.store.createMessage({
+      bindingId: updated.id,
+      sender: 'system',
+      recipient: 'aside',
+      kind: 'context_handoff',
+      body: `Reconnected "${updated.name}" and delivered fresh channel token to Aside.`,
+      deliveryStatus: push.delivered ? 'delivered_push' : 'queued',
+      deliveryDetail: push.detail,
+    });
+    this.emitEvent('message:created', msg);
+
+    return {
+      ok: true,
+      binding: updated,
+      handshakeDetail: push.detail,
+    };
+  }
+
   deleteBinding(id: string, actor = 'operator'): boolean {
     const existing = this.store.getBindingById(id);
     if (!existing) return false;

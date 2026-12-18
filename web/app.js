@@ -542,7 +542,9 @@ function renderBindings() {
             ${
               b.status === 'active'
                 ? `<button type="button" class="btn btn-xs" data-set-status="${escapeHtml(b.id)}" data-status="paused">Pause</button>`
-                : `<button type="button" class="btn btn-xs" data-set-status="${escapeHtml(b.id)}" data-status="active">${b.status === 'revoked' ? 'Reconnect' : 'Resume'}</button>`
+                : b.status === 'revoked'
+                  ? `<button type="button" class="btn btn-xs" data-reconnect-binding="${escapeHtml(b.id)}">Reconnect</button>`
+                  : `<button type="button" class="btn btn-xs" data-set-status="${escapeHtml(b.id)}" data-status="active">Resume</button>`
             }
             <button type="button" class="btn btn-xs btn-danger" data-delete-binding="${escapeHtml(b.id)}" title="Delete">×</button>
           </div>
@@ -565,6 +567,24 @@ function renderBindings() {
         .writeText(btn.dataset.copyToken)
         .catch(() => undefined);
       showToast('Token copied');
+    });
+  });
+
+  listEl.querySelectorAll('[data-reconnect-binding]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api(`/api/bindings/${encodeURIComponent(btn.dataset.reconnectBinding)}/reconnect`, {
+          method: 'POST',
+          body: { notifyAside: true },
+        });
+        showToast('Reconnected & sent fresh token to Aside');
+        await Promise.all([refreshAll(), loadDashboard()]);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
     });
   });
 
@@ -1035,11 +1055,20 @@ function wireEvents() {
   });
 
   document.querySelectorAll('[data-quick-cmd]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       if (!state.activeRelayBindingId) return;
       let action = btn.dataset.quickCmd;
       if (action === 'toggle_pause') {
         const b = state.bindings.find((x) => x.id === state.activeRelayBindingId);
+        if (b?.status === 'revoked') {
+          await api(`/api/bindings/${encodeURIComponent(b.id)}/reconnect`, {
+            method: 'POST',
+            body: { notifyAside: true },
+          });
+          showToast('Reconnected & sent fresh token to Aside');
+          await Promise.all([refreshAll(), loadDashboard()]);
+          return;
+        }
         action = b?.status === 'active' ? 'pause' : 'resume';
       }
       void runBridgeCommand(state.activeRelayBindingId, { action });

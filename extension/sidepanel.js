@@ -1,0 +1,476 @@
+const $ = (id) => document.getElementById(id);
+
+const ui = {
+  ext: {
+    daemonUrl: 'http://127.0.0.1:4890',
+    transportMode: 'auto',
+    activeTransport: null,
+    connected: false,
+    attachedTabs: [],
+  },
+  status: null,
+  sessions: [],
+  approvals: [],
+  connectors: [],
+  audit: [],
+  eventsWs: null,
+};
+
+function esc(s) {
+  return String(s ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+let toastTimer;
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 2200);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(`${ui.ext.daemonUrl}${path}`, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function setupTabs() {
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      $(`tab-${btn.dataset.tab}`).classList.add('active');
+    });
+  });
+}
+
+function renderExtState() {
+  const pill = $('ext-pill');
+  if (ui.ext.connected) {
+    const label = ui.ext.activeTransport === 'native' ? 'Native' : 'WS';
+    pill.innerHTML = `<i class="dot green"></i><span>${label}</span>`;
+  } else {
+    pill.innerHTML = `<i class="dot"></i><span>Offline</span>`;
+  }
+
+  const count = (ui.ext.attachedTabs || []).length;
+  const detBtn = $('detach-btn');
+  detBtn.classList.toggle('hidden', count === 0);
+  detBtn.textContent = `Detach (${count})`;
+
+  $('cfg-url').value = ui.ext.daemonUrl;
+  $('cfg-transport').value = ui.ext.transportMode;
+  $('conn-mode-label').textContent = ui.ext.activeTransport || ui.ext.transportMode;
+}
+
+function renderDaemonState() {
+  const s = ui.status;
+  if (s) {
+    $('mcp-url').value = s.mcpUrl || `${ui.ext.daemonUrl}/mcp`;
+    $('ses-count').textContent = s.counts?.sessions ?? 0;
+    $('mcp-count').textContent = s.counts?.connectors ?? 0;
+
+    const pending = s.counts?.pendingApprovals ?? 0;
+    const badge = $('apr-badge');
+    badge.textContent = pending;
+    badge.classList.toggle('hidden', pending === 0);
+
+    const killBtn = $('kill-btn');
+    if (s.killSwitch?.tripped) {
+      killBtn.classList.add('active-kill');
+      killBtn.textContent = 'Resume';
+    } else {
+      killBtn.classList.remove('active-kill');
+      killBtn.textContent = 'Kill';
+    }
+  }
+
+  renderAudit();
+  renderSessions();
+  renderApprovals();
+  renderConnectors();
+}
+
+function renderAudit() {
+  const el = $('audit-list');
+  $('log-count').textContent = ui.audit.length;
+  if (!ui.audit.length) {
+    el.innerHTML = '<div class="subtle">No actions recorded yet.</div>';
+    return;
+  }
+  el.innerHTML = ui.audit
+    .slice(0, 35)
+    .map(
+      (e) => `
+      <div class="item">
+        <div class="item-top">
+          <span class="item-title"><i class="dot ${e.allowed ? 'green' : 'red'}"></i> ${esc(e.toolName || e.eventType)}</span>
+          <span class="subtle mono">${esc((e.createdAt || '').slice(11, 19))}</span>
+        </div>
+        <div class="item-sub">${esc(e.reason)}</div>
+      </div>`
+    )
+    .join('');
+}
+
+function renderSessions() {
+  const el = $('session-list');
+  if (!ui.sessions.length) {
+    el.innerHTML = '<div class="subtle">No sessions yet.</div>';
+    return;
+  }
+  el.innerHTML = ui.sessions
+    .map((s) => {
+      const dot = s.status === 'active' ? 'green' : s.status === 'paused' ? 'amber' : 'red';
+      const sites = (s.allowedSites || ['*']).join(',');
+      return `
+        <div class="item">
+          <div class="item-top">
+            <span class="item-title"><i class="dot ${dot}"></i> ${esc(s.name)}</span>
+            <span class="subtle">${esc(s.status)}</span>
+          </div>
+          <div class="item-sub">sites:${esc(sites)} · peers:${s.peerSessionIds.length}</div>
+          <div class="item-actions">
+            <select class="select-xs" data-mode="${esc(s.id)}">
+              <option value="guard" ${s.permissionMode === 'guard' ? 'selected' : ''}>Guard</option>
+              <option value="ask" ${s.permissionMode === 'ask' ? 'selected' : ''}>Ask</option>
+              <option value="auto" ${s.permissionMode === 'auto' ? 'selected' : ''}>Auto</option>
+            </select>
+            <button class="btn btn-xs" data-token="${esc(s.token)}">Token</button>
+            <button class="btn btn-xs" data-toggle="${esc(s.id)}" data-next="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
+            <button class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}">×</button>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  el.querySelectorAll('[data-mode]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      await api(`/api/sessions/${encodeURIComponent(sel.dataset.mode)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ permissionMode: sel.value }),
+      });
+      toast(`Mode → ${sel.value}`);
+      refreshDaemon();
+    });
+  });
+
+  el.querySelectorAll('[data-token]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(b.dataset.token);
+      toast('Token copied');
+    });
+  });
+
+  el.querySelectorAll('[data-toggle]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/sessions/${encodeURIComponent(b.dataset.toggle)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: b.dataset.next }),
+      });
+      refreshDaemon();
+    });
+  });
+
+  el.querySelectorAll('[data-del-ses]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/sessions/${encodeURIComponent(b.dataset.delSes)}`, { method: 'DELETE' });
+      refreshDaemon();
+    });
+  });
+}
+
+function renderApprovals() {
+  const el = $('approval-list');
+  if (!ui.approvals.length) {
+    el.innerHTML = '<div class="subtle">No approval requests.</div>';
+    return;
+  }
+  el.innerHTML = ui.approvals
+    .map(
+      (a) => `
+      <div class="item">
+        <div class="item-top">
+          <span class="item-title">${esc(a.title)}</span>
+          <span class="subtle">${esc(a.status)}</span>
+        </div>
+        <div class="item-sub">${esc(a.detail)}</div>
+        ${
+          a.status === 'pending'
+            ? `<div class="item-actions">
+                <button class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved">Approve</button>
+                <button class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Reject</button>
+              </div>`
+            : ''
+        }
+      </div>`
+    )
+    .join('');
+
+  el.querySelectorAll('[data-apr]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({ status: b.dataset.st }),
+      });
+      toast(b.dataset.st === 'approved' ? 'Approved' : 'Rejected');
+      refreshDaemon();
+    });
+  });
+}
+
+function renderConnectors() {
+  const el = $('connector-list');
+  if (!ui.connectors.length) {
+    el.innerHTML = '<div class="subtle">No external MCP servers connected.</div>';
+    return;
+  }
+  el.innerHTML = ui.connectors
+    .map(
+      ({ connector: c, toolCount }) => `
+      <div class="item">
+        <div class="item-top">
+          <span class="item-title">${esc(c.name)}</span>
+          <span class="subtle">${esc(c.transport)} · ${toolCount}</span>
+        </div>
+        <div class="item-sub">${esc(c.transport === 'http' ? c.url : `${c.command} ${(c.args || []).join(' ')}`)}</div>
+        <div class="item-actions">
+          <button class="btn btn-xs" data-disc="${esc(c.id)}">Discover</button>
+          <button class="btn btn-danger btn-xs" data-del-mcp="${esc(c.id)}">×</button>
+        </div>
+      </div>`
+    )
+    .join('');
+
+  el.querySelectorAll('[data-disc]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/connectors/${encodeURIComponent(b.dataset.disc)}/discover`, {
+          method: 'POST',
+        });
+        toast(`${(res.tools || []).length} tools discovered`);
+        refreshDaemon();
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+  });
+
+  el.querySelectorAll('[data-del-mcp]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/connectors/${encodeURIComponent(b.dataset.delMcp)}`, { method: 'DELETE' });
+      refreshDaemon();
+    });
+  });
+}
+
+async function refreshDaemon() {
+  try {
+    const [status, sesRes, aprRes, connRes, audRes] = await Promise.all([
+      api('/api/status'),
+      api('/api/sessions'),
+      api('/api/approvals'),
+      api('/api/connectors'),
+      api('/api/audit'),
+    ]);
+    ui.status = status;
+    ui.sessions = sesRes.sessions || [];
+    ui.approvals = aprRes.approvals || [];
+    ui.connectors = connRes.connectors || [];
+    ui.audit = audRes.events || [];
+    renderDaemonState();
+  } catch {
+    // Daemon offline; UI stays responsive
+  }
+}
+
+function connectEventsWs() {
+  if (ui.eventsWs) {
+    try {
+      ui.eventsWs.close();
+    } catch {}
+    ui.eventsWs = null;
+  }
+  const wsUrl = ui.ext.daemonUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/ws';
+  try {
+    const sock = new WebSocket(wsUrl);
+    ui.eventsWs = sock;
+    sock.onmessage = () => refreshDaemon();
+    sock.onclose = () => {
+      if (ui.eventsWs === sock) {
+        ui.eventsWs = null;
+        setTimeout(connectEventsWs, 3000);
+      }
+    };
+  } catch {
+    setTimeout(connectEventsWs, 3000);
+  }
+}
+
+function wireEvents() {
+  $('refresh-btn').addEventListener('click', refreshDaemon);
+
+  $('detach-btn').addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'uab:detachAll' });
+    toast('Detached chrome.debugger');
+  });
+
+  $('kill-btn').addEventListener('click', async () => {
+    const tripped = ui.status?.killSwitch?.tripped;
+    if (tripped) {
+      await api('/api/kill-switch/reset', { method: 'POST', body: '{}' });
+      toast('Kill switch reset');
+    } else {
+      await chrome.runtime.sendMessage({ type: 'uab:detachAll' });
+      await api('/api/kill-switch/trip', {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Tripped from Side Panel' }),
+      });
+      toast('Kill switch active — sessions paused & CDP detached');
+    }
+    refreshDaemon();
+  });
+
+  $('snap-active-btn').addEventListener('click', async () => {
+    const box = $('snap-preview');
+    box.textContent = 'Reading AXTree & DOM refs...';
+    const res = await chrome.runtime.sendMessage({ type: 'uab:snapshotActiveTab' });
+    if (!res?.ok) {
+      box.textContent = `Error: ${res?.error || 'Failed to snapshot'}`;
+      return;
+    }
+    const snap = res.snapshot;
+    const lines = [
+      `${snap.title || '(untitled)'} — ${snap.url || ''}`,
+      `${snap.elementCount || 0} interactive refs · ${snap.axNodeCount || 0} AX nodes`,
+      '---',
+      ...(snap.elements || []).slice(0, 25).map((e) => `${e.ref} <${e.tag}> ${e.label || e.href || ''}`),
+    ];
+    box.textContent = lines.join('\n');
+  });
+
+  $('cfg-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const res = await chrome.runtime.sendMessage({
+      type: 'uab:setConfig',
+      daemonUrl: $('cfg-url').value.trim(),
+      transportMode: $('cfg-transport').value,
+    });
+    if (res?.state) {
+      ui.ext = res.state;
+      renderExtState();
+      connectEventsWs();
+      refreshDaemon();
+      toast('Reconnecting...');
+    }
+  });
+
+  $('new-ses-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const csv = (v) =>
+      v
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+    try {
+      await api('/api/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: $('ses-name').value.trim(),
+          permissionMode: $('ses-mode').value,
+          allowedSites: csv($('ses-sites').value),
+          allowedPaths: csv($('ses-paths').value),
+          allowedMcps: ['*'],
+          allowBrowser: $('ses-browser').checked,
+          allowOsFs: $('ses-fs').checked,
+          allowOsShell: $('ses-shell').checked,
+          allowOsWindows: $('ses-win').checked,
+          allowBridge: $('ses-bridge').checked,
+        }),
+      });
+      ev.target.reset();
+      $('ses-sites').value = '*';
+      $('ses-browser').checked = true;
+      $('ses-bridge').checked = true;
+      toast('Session created');
+      refreshDaemon();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('copy-mcp-btn').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('mcp-url').value);
+    toast('MCP URL copied');
+  });
+
+  $('mcp-transport').addEventListener('change', (ev) => {
+    const isStdio = ev.target.value === 'stdio';
+    $('mcp-target-url').classList.toggle('hidden', isStdio);
+    $('mcp-cmd').classList.toggle('hidden', !isStdio);
+    $('mcp-args').classList.toggle('hidden', !isStdio);
+  });
+
+  $('add-mcp-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const transport = $('mcp-transport').value;
+    let args = [];
+    if (transport === 'stdio' && $('mcp-args').value.trim()) {
+      try {
+        args = JSON.parse($('mcp-args').value.trim());
+      } catch {
+        toast('Args must be a JSON array');
+        return;
+      }
+    }
+    try {
+      const res = await api('/api/connectors', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: $('mcp-name').value.trim(),
+          transport,
+          url: transport === 'http' ? $('mcp-target-url').value.trim() : null,
+          command: transport === 'stdio' ? $('mcp-cmd').value.trim() : null,
+          args,
+        }),
+      });
+      ev.target.reset();
+      $('mcp-transport').dispatchEvent(new Event('change'));
+      toast(`Connected (${res.discoveredTools || 0} tools)`);
+      refreshDaemon();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg?.type === 'uab:state' && msg.state) {
+      ui.ext = msg.state;
+      renderExtState();
+    }
+  });
+}
+
+async function boot() {
+  setupTabs();
+  wireEvents();
+  const res = await chrome.runtime.sendMessage({ type: 'uab:getState' }).catch(() => null);
+  if (res?.state) {
+    ui.ext = res.state;
+  }
+  renderExtState();
+  connectEventsWs();
+  refreshDaemon();
+}
+
+boot();

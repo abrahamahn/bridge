@@ -1,0 +1,665 @@
+// UAB MV3 Service Worker — chrome.debugger CDP driver + dual Native Messaging / WebSocket bridge
+
+const EXT_VERSION = '0.1.0';
+const NATIVE_HOST_NAME = 'dev.uab.host';
+const CDP_VERSION = '1.3';
+
+const state = {
+  daemonUrl: 'http://127.0.0.1:4890',
+  transportMode: 'auto', // 'auto' | 'websocket' | 'native'
+  activeTransport: null, // 'websocket' | 'native' | null
+  connected: false,
+  lastError: null,
+  attachedTabs: new Set(),
+};
+
+let ws = null;
+let nativePort = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+
+// ---------- Lifecycle & Keepalive ----------
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+  setupKeepalive();
+  initAndConnect();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+  setupKeepalive();
+  initAndConnect();
+});
+
+function setupKeepalive() {
+  chrome.alarms?.create?.('uab-keepalive', { periodInMinutes: 0.4 });
+}
+
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm.name !== 'uab-keepalive') return;
+  if (!state.connected) {
+    connectDaemon();
+  } else {
+    sendToDaemon({ type: 'ping' });
+  }
+});
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (typeof source.tabId === 'number') {
+    state.attachedTabs.delete(source.tabId);
+    publishExtensionStatus();
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (state.attachedTabs.delete(tabId)) {
+    publishExtensionStatus();
+  }
+});
+
+// Global Kill Switch hotkey (Alt+Shift+K)
+chrome.commands?.onCommand?.addListener(async (command) => {
+  if (command !== 'kill-switch') return;
+  await detachAll('Global kill hotkey');
+  try {
+    await fetch(`${state.daemonUrl}/api/kill-switch/trip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Global kill hotkey (Alt+Shift+K)' }),
+    });
+  } catch {
+    // Daemon may already be offline; debuggers are still detached.
+  }
+  notifySidePanel();
+});
+
+// ---------- Config & Connection Management ----------
+
+async function loadConfig() {
+  try {
+    const saved = await chrome.storage.local.get(['daemonUrl', 'transportMode']);
+    if (typeof saved.daemonUrl === 'string' && saved.daemonUrl.trim()) {
+      state.daemonUrl = saved.daemonUrl.trim().replace(/\/+$/, '');
+    }
+    if (['auto', 'websocket', 'native'].includes(saved.transportMode)) {
+      state.transportMode = saved.transportMode;
+    }
+  } catch {
+    // Keep defaults
+  }
+}
+
+async function initAndConnect() {
+  await loadConfig();
+  setupKeepalive();
+  connectDaemon();
+}
+
+function disconnectCurrent() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (ws) {
+    try {
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.close();
+    } catch {}
+    ws = null;
+  }
+  if (nativePort) {
+    try {
+      nativePort.disconnect();
+    } catch {}
+    nativePort = null;
+  }
+  state.connected = false;
+  state.activeTransport = null;
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delay = Math.min(10000, 1200 * Math.pow(1.4, Math.min(reconnectAttempts, 6)));
+  reconnectAttempts += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectDaemon();
+  }, delay);
+}
+
+function connectDaemon() {
+  disconnectCurrent();
+  if (state.transportMode === 'native') {
+    connectNative(false);
+  } else if (state.transportMode === 'websocket') {
+    connectWebSocket();
+  } else {
+    // 'auto': try Native Messaging first; immediately fall back to WebSocket if host isn't installed
+    connectNative(true);
+  }
+}
+
+function connectNative(fallbackToWs) {
+  if (!chrome.runtime?.connectNative) {
+    if (fallbackToWs) return connectWebSocket();
+    state.lastError = 'nativeMessaging API unavailable';
+    notifySidePanel();
+    return;
+  }
+
+  let opened = false;
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    nativePort = port;
+
+    port.onMessage.addListener((msg) => {
+      if (msg?.type === 'daemon_connected') {
+        opened = true;
+        reconnectAttempts = 0;
+        state.connected = true;
+        state.activeTransport = 'native';
+        state.lastError = null;
+        publishExtensionStatus('hello');
+        notifySidePanel();
+        return;
+      }
+      if (msg?.type === 'daemon_disconnected') {
+        state.connected = false;
+        state.lastError = 'uab-daemon offline';
+        notifySidePanel();
+        return;
+      }
+      handleDaemonMessage(msg);
+    });
+
+    port.onDisconnect.addListener(() => {
+      const errMsg = chrome.runtime.lastError?.message || 'Native host disconnected';
+      nativePort = null;
+      state.connected = false;
+      state.activeTransport = null;
+      if (!opened && fallbackToWs) {
+        connectWebSocket();
+        return;
+      }
+      state.lastError = errMsg;
+      notifySidePanel();
+      scheduleReconnect();
+    });
+
+    // Send hello right away
+    port.postMessage({
+      type: 'hello',
+      version: EXT_VERSION,
+      attachedTabs: Array.from(state.attachedTabs).map(String),
+    });
+  } catch (err) {
+    nativePort = null;
+    if (fallbackToWs) {
+      connectWebSocket();
+    } else {
+      state.lastError = String(err?.message || err);
+      notifySidePanel();
+      scheduleReconnect();
+    }
+  }
+}
+
+function connectWebSocket() {
+  const wsBase = state.daemonUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  const url = `${wsBase}/ws/extension?transport=websocket`;
+
+  try {
+    const socket = new WebSocket(url);
+    ws = socket;
+
+    socket.onopen = () => {
+      reconnectAttempts = 0;
+      state.connected = true;
+      state.activeTransport = 'websocket';
+      state.lastError = null;
+      publishExtensionStatus('hello');
+      notifySidePanel();
+    };
+
+    socket.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        handleDaemonMessage(msg);
+      } catch {
+        // Ignore malformed messages
+      }
+    };
+
+    socket.onerror = () => {
+      state.lastError = `Cannot reach ${state.daemonUrl}`;
+    };
+
+    socket.onclose = () => {
+      if (ws === socket) {
+        ws = null;
+      }
+      state.connected = false;
+      state.activeTransport = null;
+      notifySidePanel();
+      scheduleReconnect();
+    };
+  } catch (err) {
+    state.connected = false;
+    state.activeTransport = null;
+    state.lastError = String(err?.message || err);
+    notifySidePanel();
+    scheduleReconnect();
+  }
+}
+
+function sendToDaemon(payload) {
+  if (state.activeTransport === 'native' && nativePort) {
+    try {
+      nativePort.postMessage(payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (state.activeTransport === 'websocket' && ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function publishExtensionStatus(type = 'status') {
+  sendToDaemon({
+    type,
+    version: EXT_VERSION,
+    attachedTabs: Array.from(state.attachedTabs).map(String),
+  });
+  notifySidePanel();
+}
+
+function notifySidePanel() {
+  chrome.runtime
+    .sendMessage({
+      type: 'uab:state',
+      state: getPublicState(),
+    })
+    .catch(() => {});
+}
+
+function getPublicState() {
+  return {
+    daemonUrl: state.daemonUrl,
+    transportMode: state.transportMode,
+    activeTransport: state.activeTransport,
+    connected: state.connected,
+    lastError: state.lastError,
+    attachedTabs: Array.from(state.attachedTabs).map(String),
+  };
+}
+
+// ---------- Incoming Daemon RPC & Events ----------
+
+async function handleDaemonMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'event') {
+    if (msg.method === 'detach_all') {
+      await detachAll(msg.params?.reason || 'daemon event');
+    }
+    return;
+  }
+
+  if (msg.type === 'rpc' && msg.id && msg.method) {
+    try {
+      const result = await dispatchRpc(msg.method, msg.params || {});
+      sendToDaemon({ id: msg.id, result });
+    } catch (err) {
+      sendToDaemon({
+        id: msg.id,
+        error: String(err?.message || err),
+      });
+    }
+  }
+}
+
+async function dispatchRpc(method, params) {
+  switch (method) {
+    case 'browser_tabs':
+      return { tabs: await listTabs() };
+    case 'browser_open_tab':
+      return { tab: await openTab(params.url || 'about:blank') };
+    case 'browser_close_tab':
+      await closeTab(parseTabId(params.tabId));
+      return { closed: String(params.tabId) };
+    case 'browser_navigate':
+      return await navigateTab(parseTabId(params.tabId), params.url);
+    case 'browser_snapshot':
+      return await snapshotTab(parseTabId(params.tabId));
+    case 'browser_click':
+      return await clickInTab(parseTabId(params.tabId), params.target);
+    case 'browser_type':
+      return await typeInTab(
+        parseTabId(params.tabId),
+        params.target,
+        params.text || '',
+        Boolean(params.pressEnter)
+      );
+    case 'browser_scroll':
+      return await scrollTab(parseTabId(params.tabId), Number(params.deltaY ?? 600));
+    case 'browser_eval_js':
+      return await evalInTab(parseTabId(params.tabId), params.expression);
+    case 'browser_screenshot':
+      return await screenshotTab(parseTabId(params.tabId), Boolean(params.fullPage));
+    case 'detach_all':
+      return { detached: await detachAll(params.reason || 'rpc') };
+    default:
+      throw new Error(`Unsupported browser RPC method: ${method}`);
+  }
+}
+
+// ---------- Chrome Tabs & chrome.debugger Driver ----------
+
+function parseTabId(raw) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`Invalid Chrome tabId: "${raw}"`);
+  }
+  return n;
+}
+
+function serializeTab(tab) {
+  return {
+    id: String(tab.id),
+    title: tab.title || 'Untitled',
+    url: tab.url || tab.pendingUrl || '',
+    type: 'page',
+    active: Boolean(tab.active),
+    windowId: tab.windowId ?? null,
+  };
+}
+
+async function listTabs() {
+  const tabs = await chrome.tabs.query({});
+  return tabs
+    .filter((t) => typeof t.id === 'number' && !(t.url || '').startsWith('devtools://'))
+    .map(serializeTab);
+}
+
+async function openTab(url) {
+  const tab = await chrome.tabs.create({ url, active: true });
+  return serializeTab(tab);
+}
+
+async function closeTab(tabId) {
+  if (state.attachedTabs.has(tabId)) {
+    await detachTab(tabId);
+  }
+  await chrome.tabs.remove(tabId);
+}
+
+async function navigateTab(tabId, url) {
+  const updated = await chrome.tabs.update(tabId, { url });
+  return serializeTab(updated);
+}
+
+async function ensureAttached(tabId) {
+  if (state.attachedTabs.has(tabId)) return;
+  const target = { tabId };
+  try {
+    await chrome.debugger.attach(target, CDP_VERSION);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (!msg.includes('Already attached')) {
+      throw err;
+    }
+  }
+  state.attachedTabs.add(tabId);
+  publishExtensionStatus();
+}
+
+async function detachTab(tabId) {
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch {
+    // Already detached
+  }
+  state.attachedTabs.delete(tabId);
+}
+
+async function detachAll(reason = '') {
+  const ids = Array.from(state.attachedTabs);
+  for (const tabId of ids) {
+    await detachTab(tabId);
+  }
+  publishExtensionStatus();
+  return { count: ids.length, reason };
+}
+
+async function sendCdp(tabId, method, params = {}) {
+  await ensureAttached(tabId);
+  return await chrome.debugger.sendCommand({ tabId }, method, params);
+}
+
+async function evalInTab(tabId, expression) {
+  const res = await sendCdp(tabId, 'Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  if (res?.exceptionDetails) {
+    throw new Error(
+      res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        'JavaScript evaluation exception'
+    );
+  }
+  return res?.result?.value ?? null;
+}
+
+function compactAxTree(nodes, maxNodes = 160) {
+  if (!Array.isArray(nodes)) return [];
+  const skipRoles = new Set(['none', 'generic', 'InlineTextBox', 'StaticText', 'LineBreak']);
+  const out = [];
+  for (const node of nodes) {
+    if (out.length >= maxNodes) break;
+    if (node.ignored) continue;
+    const role = node.role?.value || '';
+    const name = String(node.name?.value || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+    const val = node.value?.value;
+    if (skipRoles.has(role) && !name) continue;
+    if (!name && role !== 'RootWebArea' && role !== 'main' && role !== 'navigation') continue;
+    const entry = { role };
+    if (name) entry.name = name;
+    if (val !== undefined && val !== null && val !== '') {
+      entry.value = String(val).slice(0, 80);
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+async function snapshotTab(tabId) {
+  let axTree = [];
+  try {
+    const axRes = await sendCdp(tabId, 'Accessibility.getFullAXTree', { depth: 8 });
+    axTree = compactAxTree(axRes?.nodes || [], 160);
+  } catch {
+    // Non-fatal on restricted pages; fall through to DOM snapshot
+  }
+
+  const domSnap = await evalInTab(
+    tabId,
+    `(() => {
+      const sel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
+      const nodes = Array.from(document.querySelectorAll(sel));
+      const items = [];
+      let idx = 0;
+      for (const el of nodes) {
+        if (idx >= 120) break;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) continue;
+        const style = window.getComputedStyle(el);
+        if (style.visibility === 'hidden' || style.display === 'none') continue;
+        const ref = 'e' + idx++;
+        el.setAttribute('data-uab-ref', ref);
+        const label = (
+          el.getAttribute('aria-label') ||
+          el.innerText ||
+          el.getAttribute('placeholder') ||
+          el.getAttribute('title') ||
+          el.getAttribute('name') ||
+          ''
+        ).trim().replace(/\\s+/g, ' ').slice(0, 80);
+        items.push({
+          ref,
+          tag: el.tagName.toLowerCase(),
+          type: el.getAttribute('type') || undefined,
+          role: el.getAttribute('role') || undefined,
+          label,
+          href: el.getAttribute('href') || undefined,
+          x: Math.round(rect.x + rect.width / 2),
+          y: Math.round(rect.y + rect.height / 2),
+        });
+      }
+      const textPreview = (document.body?.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 2500);
+      return {
+        url: location.href,
+        title: document.title,
+        elementCount: items.length,
+        elements: items,
+        textPreview,
+      };
+    })()`
+  );
+
+  return {
+    tabId: String(tabId),
+    ...(domSnap || {}),
+    axNodeCount: axTree.length,
+    axTree,
+  };
+}
+
+async function clickInTab(tabId, target) {
+  const q = JSON.stringify(String(target ?? ''));
+  return await evalInTab(
+    tabId,
+    `(() => {
+      const q = ${q};
+      let el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
+      if (!el) {
+        const lower = q.toLowerCase();
+        el = Array.from(document.querySelectorAll('a,button,[role="button"],[role="link"]'))
+          .find(n => (n.innerText || n.getAttribute('aria-label') || '').toLowerCase().includes(lower));
+      }
+      if (!el) return { clicked: false, error: 'Element not found: ' + q };
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      el.click();
+      return { clicked: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 80) };
+    })()`
+  );
+}
+
+async function typeInTab(tabId, target, text, pressEnter) {
+  const q = JSON.stringify(String(target ?? ''));
+  const val = JSON.stringify(String(text ?? ''));
+  const enter = pressEnter ? 'true' : 'false';
+  return await evalInTab(
+    tabId,
+    `(() => {
+      const q = ${q};
+      const val = ${val};
+      const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
+      if (!el) return { typed: false, error: 'Input not found: ' + q };
+      el.scrollIntoView({ block: 'center' });
+      el.focus();
+      if ('value' in el) {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, val); else el.value = val;
+      } else if (el.isContentEditable) {
+        el.textContent = val;
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      if (${enter}) {
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
+        if (el.form) el.form.requestSubmit?.();
+      }
+      return { typed: true, tag: el.tagName.toLowerCase(), length: val.length };
+    })()`
+  );
+}
+
+async function scrollTab(tabId, deltaY) {
+  return await evalInTab(
+    tabId,
+    `(() => {
+      window.scrollBy(0, ${Math.trunc(deltaY)});
+      return { scrollY: Math.round(window.scrollY), maxScrollY: document.documentElement.scrollHeight };
+    })()`
+  );
+}
+
+async function screenshotTab(tabId, fullPage) {
+  const res = await sendCdp(tabId, 'Page.captureScreenshot', {
+    format: 'png',
+    captureBeyondViewport: fullPage,
+  });
+  return { data: res?.data || '' };
+}
+
+// ---------- Side Panel Internal Messaging ----------
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    if (msg?.type === 'uab:getState') {
+      sendResponse({ ok: true, state: getPublicState() });
+      return;
+    }
+    if (msg?.type === 'uab:setConfig') {
+      if (typeof msg.daemonUrl === 'string' && msg.daemonUrl.trim()) {
+        state.daemonUrl = msg.daemonUrl.trim().replace(/\/+$/, '');
+      }
+      if (['auto', 'websocket', 'native'].includes(msg.transportMode)) {
+        state.transportMode = msg.transportMode;
+      }
+      await chrome.storage.local.set({
+        daemonUrl: state.daemonUrl,
+        transportMode: state.transportMode,
+      });
+      connectDaemon();
+      sendResponse({ ok: true, state: getPublicState() });
+      return;
+    }
+    if (msg?.type === 'uab:reconnect') {
+      connectDaemon();
+      sendResponse({ ok: true, state: getPublicState() });
+      return;
+    }
+    if (msg?.type === 'uab:detachAll') {
+      const res = await detachAll('sidepanel');
+      sendResponse({ ok: true, ...res, state: getPublicState() });
+      return;
+    }
+    if (msg?.type === 'uab:snapshotActiveTab') {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab?.id) throw new Error('No active tab');
+      const snap = await snapshotTab(tab.id);
+      sendResponse({ ok: true, snapshot: snap });
+      return;
+    }
+    sendResponse({ ok: false, error: 'Unknown message type' });
+  })().catch((err) => {
+    sendResponse({ ok: false, error: String(err?.message || err) });
+  });
+  return true;
+});
+
+// Boot immediately when service worker loads
+initAndConnect();

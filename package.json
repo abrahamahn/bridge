@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "homepage": "https://darii.dev",
-  "description": "Darii (다리) — Session-scoped bidirectional bridge between Antigravity, Aside, and a Mobile Companion PWA",
+  "description": "Bridge — Universal Agent Browser (Rust MCP/OS daemon + MV3 Chrome Extension + Chromium fork) and session-scoped Antigravity ⇄ Aside bridge",
   "bin": {
     "darii": "./dist/cli.js",
     "agaside": "./dist/cli.js"
@@ -20,7 +20,10 @@
     "mcp:antigravity": "tsx src/mcp/stdio.ts --role antigravity",
     "mcp:aside": "tsx src/mcp/stdio.ts --role aside",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "daemon:dev": "cargo run --manifest-path daemon/Cargo.toml -p uab-daemon -- --port 4890",
+    "daemon:build": "cargo build --manifest-path daemon/Cargo.toml -p uab-daemon",
+    "daemon:test": "cargo test --manifest-path daemon/Cargo.toml --workspace"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",

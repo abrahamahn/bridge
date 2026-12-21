@@ -1,0 +1,724 @@
+use crate::types::{
+    AgentSession, ApprovalRequest, AuditEvent, BridgeMessage, CreateConnectorInput,
+    CreateSessionInput, McpConnector, McpTransportKind, PermissionMode, SessionStatus,
+    UpdateSessionInput,
+};
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn new_id(prefix: &str) -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    format!("{}_{}", prefix, &raw[..14])
+}
+
+fn new_token() -> String {
+    let a = Uuid::new_v4().simple().to_string();
+    let b = Uuid::new_v4().simple().to_string();
+    format!("uab_ses_{}{}", a, &b[..16])
+}
+
+fn slugify(input: &str) -> String {
+    let s: String = input
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() {
+        format!("session-{}", &Uuid::new_v4().simple().to_string()[..6])
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create db dir {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'active',
+                token TEXT NOT NULL UNIQUE,
+                permission_mode TEXT NOT NULL DEFAULT 'guard',
+                allow_browser INTEGER NOT NULL DEFAULT 1,
+                allow_os_fs INTEGER NOT NULL DEFAULT 0,
+                allow_os_shell INTEGER NOT NULL DEFAULT 0,
+                allow_os_windows INTEGER NOT NULL DEFAULT 0,
+                allow_bridge INTEGER NOT NULL DEFAULT 1,
+                allowed_tabs_json TEXT NOT NULL DEFAULT '[\"*\"]',
+                allowed_sites_json TEXT NOT NULL DEFAULT '[\"*\"]',
+                allowed_mcps_json TEXT NOT NULL DEFAULT '[]',
+                allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+                peer_session_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_connectors (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                transport TEXT NOT NULL,
+                command TEXT,
+                args_json TEXT NOT NULL DEFAULT '[]',
+                env_json TEXT NOT NULL DEFAULT '{}',
+                url TEXT,
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bridge_messages (
+                id TEXT PRIMARY KEY,
+                from_session_id TEXT NOT NULL,
+                to_session_id TEXT NOT NULL,
+                body TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                read_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bridge_msgs_to
+                ON bridge_messages(to_session_id, read_at, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS approvals (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                response_note TEXT,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                session_id TEXT,
+                tool_name TEXT,
+                allowed INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
+            ",
+        )?;
+
+        // Backwards-compatible migration if allowed_sites_json is missing
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN allowed_sites_json TEXT NOT NULL DEFAULT '[\"*\"]'",
+            [],
+        );
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    // ---------- Sessions ----------
+
+    fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
+        let tabs_raw: String = row.get("allowed_tabs_json")?;
+        let sites_raw: String = row.get("allowed_sites_json")?;
+        let mcps_raw: String = row.get("allowed_mcps_json")?;
+        let paths_raw: String = row.get("allowed_paths_json")?;
+        let peers_raw: String = row.get("peer_session_ids_json")?;
+        let status_s: String = row.get("status")?;
+        let perm_s: String = row.get("permission_mode")?;
+
+        Ok(AgentSession {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            status: SessionStatus::parse(&status_s),
+            token: row.get("token")?,
+            permission_mode: PermissionMode::parse(&perm_s),
+            allow_browser: row.get::<_, i64>("allow_browser")? != 0,
+            allow_os_fs: row.get::<_, i64>("allow_os_fs")? != 0,
+            allow_os_shell: row.get::<_, i64>("allow_os_shell")? != 0,
+            allow_os_windows: row.get::<_, i64>("allow_os_windows")? != 0,
+            allow_bridge: row.get::<_, i64>("allow_bridge")? != 0,
+            allowed_tabs: serde_json::from_str(&tabs_raw).unwrap_or_default(),
+            allowed_sites: serde_json::from_str(&sites_raw).unwrap_or_else(|_| vec!["*".into()]),
+            allowed_mcps: serde_json::from_str(&mcps_raw).unwrap_or_default(),
+            allowed_paths: serde_json::from_str(&paths_raw).unwrap_or_default(),
+            peer_session_ids: serde_json::from_str(&peers_raw).unwrap_or_default(),
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
+    pub fn create_session(&self, input: CreateSessionInput) -> Result<AgentSession> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let id = new_id("ses");
+        let base_name = slugify(&input.name);
+        let mut name = base_name.clone();
+        let mut idx = 2u32;
+        while conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE name = ?1",
+                params![&name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        {
+            name = format!("{}-{}", base_name, idx);
+            idx += 1;
+        }
+
+        let token = new_token();
+        let now = now_iso();
+        let perm = input.permission_mode.unwrap_or_default();
+        let allowed_tabs = input.allowed_tabs.unwrap_or_else(|| vec!["*".to_string()]);
+        let allowed_sites = input
+            .allowed_sites
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["*".to_string()]);
+        let allowed_mcps = input.allowed_mcps.unwrap_or_default();
+        let allowed_paths = input.allowed_paths.unwrap_or_default();
+        let peer_ids = input.peer_session_ids.unwrap_or_default();
+
+        conn.execute(
+            "INSERT INTO sessions (
+                id, name, status, token, permission_mode,
+                allow_browser, allow_os_fs, allow_os_shell, allow_os_windows, allow_bridge,
+                allowed_tabs_json, allowed_sites_json, allowed_mcps_json, allowed_paths_json, peer_session_ids_json,
+                created_at, updated_at
+            ) VALUES (?1, ?2, 'active', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                &id,
+                &name,
+                &token,
+                perm.as_str(),
+                i64::from(input.allow_browser.unwrap_or(true)),
+                i64::from(input.allow_os_fs.unwrap_or(false)),
+                i64::from(input.allow_os_shell.unwrap_or(false)),
+                i64::from(input.allow_os_windows.unwrap_or(false)),
+                i64::from(input.allow_bridge.unwrap_or(true)),
+                serde_json::to_string(&allowed_tabs)?,
+                serde_json::to_string(&allowed_sites)?,
+                serde_json::to_string(&allowed_mcps)?,
+                serde_json::to_string(&allowed_paths)?,
+                serde_json::to_string(&peer_ids)?,
+                &now,
+                &now,
+            ],
+        )?;
+
+        drop(conn);
+        self.get_session_by_id(&id)?
+            .context("created session disappeared")
+    }
+
+    pub fn get_session_by_id(&self, id: &str) -> Result<Option<AgentSession>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT * FROM sessions WHERE id = ?1 OR name = ?1",
+                params![id],
+                Self::map_session,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_session_by_token(&self, token: &str) -> Result<Option<AgentSession>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT * FROM sessions WHERE token = ?1",
+                params![token],
+                Self::map_session,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<AgentSession>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare("SELECT * FROM sessions ORDER BY updated_at DESC")?;
+        let rows = stmt
+            .query_map([], Self::map_session)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_session(
+        &self,
+        id: &str,
+        patch: UpdateSessionInput,
+    ) -> Result<Option<AgentSession>> {
+        let Some(cur) = self.get_session_by_id(id)? else {
+            return Ok(None);
+        };
+        let next_status = patch.status.unwrap_or(cur.status);
+        let next_token =
+            if cur.status == SessionStatus::Revoked && next_status == SessionStatus::Active {
+                new_token()
+            } else {
+                cur.token.clone()
+            };
+
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE sessions SET
+                name = ?1, status = ?2, token = ?3, permission_mode = ?4,
+                allow_browser = ?5, allow_os_fs = ?6, allow_os_shell = ?7,
+                allow_os_windows = ?8, allow_bridge = ?9,
+                allowed_tabs_json = ?10, allowed_sites_json = ?11, allowed_mcps_json = ?12,
+                allowed_paths_json = ?13, peer_session_ids_json = ?14,
+                updated_at = ?15
+            WHERE id = ?16",
+            params![
+                patch.name.map(|n| slugify(&n)).unwrap_or(cur.name),
+                next_status.as_str(),
+                next_token,
+                patch.permission_mode.unwrap_or(cur.permission_mode).as_str(),
+                i64::from(patch.allow_browser.unwrap_or(cur.allow_browser)),
+                i64::from(patch.allow_os_fs.unwrap_or(cur.allow_os_fs)),
+                i64::from(patch.allow_os_shell.unwrap_or(cur.allow_os_shell)),
+                i64::from(patch.allow_os_windows.unwrap_or(cur.allow_os_windows)),
+                i64::from(patch.allow_bridge.unwrap_or(cur.allow_bridge)),
+                serde_json::to_string(&patch.allowed_tabs.unwrap_or(cur.allowed_tabs))?,
+                serde_json::to_string(&patch.allowed_sites.unwrap_or(cur.allowed_sites))?,
+                serde_json::to_string(&patch.allowed_mcps.unwrap_or(cur.allowed_mcps))?,
+                serde_json::to_string(&patch.allowed_paths.unwrap_or(cur.allowed_paths))?,
+                serde_json::to_string(&patch.peer_session_ids.unwrap_or(cur.peer_session_ids))?,
+                now_iso(),
+                cur.id,
+            ],
+        )?;
+        drop(conn);
+        self.get_session_by_id(&cur.id)
+    }
+
+    pub fn pair_sessions_bidirectional(&self, id_a: &str, id_b: &str) -> Result<bool> {
+        let (Some(mut a), Some(mut b)) =
+            (self.get_session_by_id(id_a)?, self.get_session_by_id(id_b)?)
+        else {
+            return Ok(false);
+        };
+        if !a.peer_session_ids.contains(&b.id) {
+            a.peer_session_ids.push(b.id.clone());
+        }
+        if !b.peer_session_ids.contains(&a.id) {
+            b.peer_session_ids.push(a.id.clone());
+        }
+        self.update_session(
+            &a.id,
+            UpdateSessionInput {
+                peer_session_ids: Some(a.peer_session_ids),
+                ..Default::default()
+            },
+        )?;
+        self.update_session(
+            &b.id,
+            UpdateSessionInput {
+                peer_session_ids: Some(b.peer_session_ids),
+                ..Default::default()
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Pauses every active session (invoked by the global Kill Switch per UAB §3.2).
+    pub fn pause_all_active_sessions(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn.execute(
+            "UPDATE sessions SET status = 'paused', updated_at = ?1 WHERE status = 'active'",
+            params![now_iso()],
+        )?;
+        Ok(changed)
+    }
+
+    /// Revokes & rotates tokens for every active/paused session on clean daemon quit.
+    pub fn disconnect_all_active_sessions(&self) -> Result<usize> {
+        let active: Vec<AgentSession> = self
+            .list_sessions()?
+            .into_iter()
+            .filter(|s| s.status == SessionStatus::Active)
+            .collect();
+        if active.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let now = now_iso();
+        for s in &active {
+            conn.execute(
+                "UPDATE sessions SET status = 'revoked', token = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_token(), &now, &s.id],
+            )?;
+        }
+        Ok(active.len())
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn.execute(
+            "DELETE FROM sessions WHERE id = ?1 OR name = ?1",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // ---------- External MCP Connectors ----------
+
+    fn map_connector(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpConnector> {
+        let t: String = row.get("transport")?;
+        let args_raw: String = row.get("args_json")?;
+        let env_raw: String = row.get("env_json")?;
+        let headers_raw: String = row.get("headers_json")?;
+        Ok(McpConnector {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            transport: McpTransportKind::parse(&t),
+            command: row.get("command")?,
+            args: serde_json::from_str(&args_raw).unwrap_or_default(),
+            env: serde_json::from_str::<HashMap<String, String>>(&env_raw).unwrap_or_default(),
+            url: row.get("url")?,
+            headers: serde_json::from_str::<HashMap<String, String>>(&headers_raw)
+                .unwrap_or_default(),
+            enabled: row.get::<_, i64>("enabled")? != 0,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
+    pub fn upsert_connector(&self, input: CreateConnectorInput) -> Result<McpConnector> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let name = slugify(&input.name);
+        let now = now_iso();
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM mcp_connectors WHERE name = ?1",
+                params![&name],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let id = existing_id.unwrap_or_else(|| new_id("mcp"));
+        conn.execute(
+            "INSERT INTO mcp_connectors (
+                id, name, transport, command, args_json, env_json, url, headers_json, enabled, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(name) DO UPDATE SET
+                transport = excluded.transport,
+                command = excluded.command,
+                args_json = excluded.args_json,
+                env_json = excluded.env_json,
+                url = excluded.url,
+                headers_json = excluded.headers_json,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at",
+            params![
+                &id,
+                &name,
+                input.transport.as_str(),
+                input.command,
+                serde_json::to_string(&input.args)?,
+                serde_json::to_string(&input.env)?,
+                input.url,
+                serde_json::to_string(&input.headers)?,
+                i64::from(input.enabled.unwrap_or(true)),
+                &now,
+                &now,
+            ],
+        )?;
+        drop(conn);
+        self.get_connector(&name)?
+            .context("connector disappeared after upsert")
+    }
+
+    pub fn get_connector(&self, id_or_name: &str) -> Result<Option<McpConnector>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT * FROM mcp_connectors WHERE id = ?1 OR name = ?1",
+                params![id_or_name],
+                Self::map_connector,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_connectors(&self) -> Result<Vec<McpConnector>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare("SELECT * FROM mcp_connectors ORDER BY name ASC")?;
+        let rows = stmt
+            .query_map([], Self::map_connector)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_connector(&self, id_or_name: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn.execute(
+            "DELETE FROM mcp_connectors WHERE id = ?1 OR name = ?1",
+            params![id_or_name],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // ---------- Peer-to-Peer Bridge Messages ----------
+
+    pub fn create_message(
+        &self,
+        from_session_id: &str,
+        to_session_id: &str,
+        body: &str,
+        metadata: serde_json::Value,
+    ) -> Result<BridgeMessage> {
+        let id = new_id("msg");
+        let now = now_iso();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO bridge_messages (id, from_session_id, to_session_id, body, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &id,
+                from_session_id,
+                to_session_id,
+                body,
+                serde_json::to_string(&metadata)?,
+                &now
+            ],
+        )?;
+        Ok(BridgeMessage {
+            id,
+            from_session_id: from_session_id.to_string(),
+            to_session_id: to_session_id.to_string(),
+            body: body.to_string(),
+            metadata,
+            read_at: None,
+            created_at: now,
+        })
+    }
+
+    pub fn list_messages_for_session(
+        &self,
+        session_id: &str,
+        unread_only: bool,
+        mark_read: bool,
+        limit: usize,
+    ) -> Result<Vec<BridgeMessage>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let sql = if unread_only {
+            "SELECT * FROM bridge_messages WHERE to_session_id = ?1 AND read_at IS NULL ORDER BY created_at DESC LIMIT ?2"
+        } else {
+            "SELECT * FROM bridge_messages WHERE to_session_id = ?1 OR from_session_id = ?1 ORDER BY created_at DESC LIMIT ?2"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt
+            .query_map(params![session_id, limit as i64], |r| {
+                let meta_raw: String = r.get("metadata_json")?;
+                Ok(BridgeMessage {
+                    id: r.get("id")?,
+                    from_session_id: r.get("from_session_id")?,
+                    to_session_id: r.get("to_session_id")?,
+                    body: r.get("body")?,
+                    metadata: serde_json::from_str(&meta_raw)
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    read_at: r.get("read_at")?,
+                    created_at: r.get("created_at")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if mark_read && !rows.is_empty() {
+            let now = now_iso();
+            for m in &mut rows {
+                if m.to_session_id == session_id && m.read_at.is_none() {
+                    conn.execute(
+                        "UPDATE bridge_messages SET read_at = ?1 WHERE id = ?2",
+                        params![&now, &m.id],
+                    )?;
+                    m.read_at = Some(now.clone());
+                }
+            }
+        }
+        rows.reverse();
+        Ok(rows)
+    }
+
+    // ---------- Approvals / Verifications ----------
+
+    pub fn create_approval(
+        &self,
+        session_id: &str,
+        category: &str,
+        title: &str,
+        detail: &str,
+    ) -> Result<ApprovalRequest> {
+        let id = new_id("apr");
+        let now = now_iso();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO approvals (id, session_id, category, title, detail, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![&id, session_id, category, title, detail, &now],
+        )?;
+        Ok(ApprovalRequest {
+            id,
+            session_id: session_id.to_string(),
+            category: category.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            status: "pending".to_string(),
+            response_note: None,
+            created_at: now,
+            resolved_at: None,
+        })
+    }
+
+    pub fn list_approvals(&self, pending_only: bool, limit: usize) -> Result<Vec<ApprovalRequest>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let sql = if pending_only {
+            "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at DESC LIMIT ?1"
+        } else {
+            "SELECT * FROM approvals ORDER BY created_at DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(ApprovalRequest {
+                    id: r.get("id")?,
+                    session_id: r.get("session_id")?,
+                    category: r.get("category")?,
+                    title: r.get("title")?,
+                    detail: r.get("detail")?,
+                    status: r.get("status")?,
+                    response_note: r.get("response_note")?,
+                    created_at: r.get("created_at")?,
+                    resolved_at: r.get("resolved_at")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn resolve_approval(
+        &self,
+        id: &str,
+        status: &str,
+        response_note: Option<String>,
+    ) -> Result<Option<ApprovalRequest>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE approvals SET status = ?1, response_note = ?2, resolved_at = ?3 WHERE id = ?4",
+            params![status, response_note, &now, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row("SELECT * FROM approvals WHERE id = ?1", params![id], |r| {
+                Ok(ApprovalRequest {
+                    id: r.get("id")?,
+                    session_id: r.get("session_id")?,
+                    category: r.get("category")?,
+                    title: r.get("title")?,
+                    detail: r.get("detail")?,
+                    status: r.get("status")?,
+                    response_note: r.get("response_note")?,
+                    created_at: r.get("created_at")?,
+                    resolved_at: r.get("resolved_at")?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    // ---------- Audit Events ----------
+
+    pub fn record_audit(
+        &self,
+        event_type: &str,
+        session_id: Option<&str>,
+        tool_name: Option<&str>,
+        allowed: bool,
+        reason: &str,
+    ) -> Result<AuditEvent> {
+        let id = new_id("aud");
+        let now = now_iso();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO audit_events (id, event_type, session_id, tool_name, allowed, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &id,
+                event_type,
+                session_id,
+                tool_name,
+                i64::from(allowed),
+                reason,
+                &now
+            ],
+        )?;
+        Ok(AuditEvent {
+            id,
+            event_type: event_type.to_string(),
+            session_id: session_id.map(str::to_string),
+            tool_name: tool_name.map(str::to_string),
+            allowed,
+            reason: reason.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEvent>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt =
+            conn.prepare("SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?1")?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(AuditEvent {
+                    id: r.get("id")?,
+                    event_type: r.get("event_type")?,
+                    session_id: r.get("session_id")?,
+                    tool_name: r.get("tool_name")?,
+                    allowed: r.get::<_, i64>("allowed")? != 0,
+                    reason: r.get("reason")?,
+                    created_at: r.get("created_at")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}

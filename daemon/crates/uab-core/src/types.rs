@@ -1,0 +1,234 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Read-only inspection allowed; mutating actions are blocked.
+    Guard,
+    /// Mutating actions enqueue an approval item in the Side Panel / Control Center.
+    Ask,
+    /// Scoped mutations execute automatically within this session's allowlists.
+    Auto,
+}
+
+impl Default for PermissionMode {
+    fn default() -> Self {
+        Self::Guard
+    }
+}
+
+impl PermissionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Guard => "guard",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "ask" => Self::Ask,
+            "auto" => Self::Auto,
+            _ => Self::Guard,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Active,
+    Paused,
+    Revoked,
+}
+
+impl SessionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Revoked => "revoked",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "paused" => Self::Paused,
+            "revoked" => Self::Revoked,
+            _ => Self::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSession {
+    pub id: String,
+    pub name: String,
+    pub status: SessionStatus,
+    pub token: String,
+    pub permission_mode: PermissionMode,
+    pub allow_browser: bool,
+    pub allow_os_fs: bool,
+    pub allow_os_shell: bool,
+    pub allow_os_windows: bool,
+    pub allow_bridge: bool,
+    /// Specific tab IDs or ["*"] when unrestricted for this session.
+    pub allowed_tabs: Vec<String>,
+    /// Allowed browser hostnames/URL prefixes or ["*"].
+    pub allowed_sites: Vec<String>,
+    /// External MCP connector names or ["*"].
+    pub allowed_mcps: Vec<String>,
+    /// Allowed filesystem root directories for OS FS tools.
+    pub allowed_paths: Vec<String>,
+    /// Explicitly paired peer session IDs allowed to exchange bridge messages.
+    pub peer_session_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionInput {
+    pub name: String,
+    pub permission_mode: Option<PermissionMode>,
+    pub allow_browser: Option<bool>,
+    pub allow_os_fs: Option<bool>,
+    pub allow_os_shell: Option<bool>,
+    pub allow_os_windows: Option<bool>,
+    pub allow_bridge: Option<bool>,
+    pub allowed_tabs: Option<Vec<String>>,
+    pub allowed_sites: Option<Vec<String>>,
+    pub allowed_mcps: Option<Vec<String>>,
+    pub allowed_paths: Option<Vec<String>>,
+    pub peer_session_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSessionInput {
+    pub name: Option<String>,
+    pub status: Option<SessionStatus>,
+    pub permission_mode: Option<PermissionMode>,
+    pub allow_browser: Option<bool>,
+    pub allow_os_fs: Option<bool>,
+    pub allow_os_shell: Option<bool>,
+    pub allow_os_windows: Option<bool>,
+    pub allow_bridge: Option<bool>,
+    pub allowed_tabs: Option<Vec<String>>,
+    pub allowed_sites: Option<Vec<String>>,
+    pub allowed_mcps: Option<Vec<String>>,
+    pub allowed_paths: Option<Vec<String>>,
+    pub peer_session_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransportKind {
+    Stdio,
+    Http,
+}
+
+impl McpTransportKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "http" => Self::Http,
+            _ => Self::Stdio,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConnector {
+    pub id: String,
+    pub name: String,
+    pub transport: McpTransportKind,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub url: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateConnectorInput {
+    pub name: String,
+    pub transport: McpTransportKind,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeMessage {
+    pub id: String,
+    pub from_session_id: String,
+    pub to_session_id: String,
+    pub body: String,
+    pub metadata: serde_json::Value,
+    pub read_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub session_id: String,
+    pub category: String,
+    pub title: String,
+    pub detail: String,
+    pub status: String,
+    pub response_note: Option<String>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEvent {
+    pub id: String,
+    pub event_type: String,
+    pub session_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub allowed: bool,
+    pub reason: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillSwitchSnapshot {
+    pub tripped: bool,
+    pub reason: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveEvent {
+    pub event_type: String,
+    pub payload: serde_json::Value,
+    pub timestamp: String,
+}

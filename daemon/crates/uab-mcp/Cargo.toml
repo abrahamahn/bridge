@@ -1,0 +1,16 @@
+[package]
+name = "uab-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uab-core = { path = "../uab-core" }
+uab-browser = { path = "../uab-browser" }
+uab-os = { path = "../uab-os" }

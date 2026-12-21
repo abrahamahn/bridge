@@ -1,8 +1,24 @@
+# Node / TypeScript
 node_modules/
 dist/
+coverage/
+
+# Rust daemon build artifacts
+daemon/target/
+
+# SQLite databases
 *.db
 *.db-wal
 *.db-shm
+
+# Python
+__pycache__/
+*.pyc
+
+# Local environment / TLS / secrets
 .env
 .env.local
-coverage/
+*.pem
+*.key
+*.pfx
+.DS_Store

@@ -1,126 +1,117 @@
-# darii (`darii.dev`)
+# Bridge — Universal Agent Browser
 
-**Darii** (*다리*, Korean for *bridge*) is a **session-scoped**, deny-by-default bidirectional bridge connecting **Antigravity (WSL2/Linux)**, **Aside (Windows/macOS)**, and a **Mobile Companion PWA** (iOS / Android).
-
-Pair individual `Antigravity conversation ↔ Aside browser session` channels so they can cross-communicate back and forth automatically—without copying and pasting, and without exposing unrelated sessions.
+> Single monorepo for the **Universal Agent Browser** (Rust MCP/OS/Browser daemon + MV3 Chrome Extension + Chromium fork layout) and the **Antigravity ⇄ Aside Session Bridge & Mobile Verification PWA**.
+> See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture and M0–M6 roadmap.
 
 ---
 
-## 2-Minute Quickstart
+## Repository Structure
 
-### Step 1 — Install & Auto-Configure Antigravity (One Command)
+```text
+bridge/
+  daemon/         # Rust workspace: Universal MCP Hub, browser driver, WSL/Windows OS agent, Native Messaging host (:4890)
+  extension/      # MV3 Chrome Agent Extension: Side Panel UI + chrome.debugger AXTree/DOM driver (load unpacked today)
+  build/          # Windows Chromium M0 setup, args.dev.gn, patch runner, Chrome Native Messaging installer
+  BUILD.gn        # Chromium GN targets (Brave-style layout)
+  app/            # M1 browser branding placeholder
+  browser/        # M5 private C++ browser APIs placeholder
+  chromium_src/   # Compile-time upstream Chromium overrides (preferred over patches)
+  components/     # Shared C++ components
+  patches/series  # Explicit quilt-style Chromium patch series (empty in M0)
+  installer/      # M6 Windows installer & updater config
+  docs/           # Architecture & build plan (ARCHITECTURE.md)
+  src/ & web/     # Node/TypeScript Antigravity ⇄ Aside relay daemon + Mobile Companion PWA (:4789)
+  integrations/   # Antigravity hooks, skills & sidecar config
+```
+
+---
+
+## Part 1 — Universal Agent Browser (Stock Chrome Quickstart — M2 / M3 / M4)
+
+Runs immediately in **stock Chrome** while Chromium fork work runs in parallel.
+
+### 1. Start the Rust Daemon (`:4890`)
+
 ```bash
-git clone https://github.com/abrahamahn/bridge.git
-cd bridge
+pnpm daemon:dev
+# or directly:
+cd daemon && cargo run -p uab-daemon -- --port 4890
+```
+
+- **Control Center UI**: `http://127.0.0.1:4890`
+- **Universal MCP (Streamable HTTP)**: `http://127.0.0.1:4890/mcp`
+- **Extension WebSocket Bridge**: `ws://127.0.0.1:4890/ws/extension`
+- **MCP Stdio mode**: `uab-daemon --mcp-stdio` (set `UAB_SESSION_TOKEN`)
+- **Chrome Native Messaging Host**: `uab-daemon --native-host --port 4890`
+
+### 2. Load the MV3 Agent Extension in Chrome
+
+1. Open `chrome://extensions` in Chrome and enable **Developer mode**.
+2. Click **Load unpacked** and select this repo's `extension/` directory (on Windows via WSL: `\\wsl.localhost\Ubuntu-24.04\home\<user>\projects\main\bridge\extension`).
+3. Click the **UAB Agent** icon to open the Side Panel (status dot turns green **WS**).
+   - For Chrome Native Messaging (`dev.uab.host`), run in Windows PowerShell:
+     ```powershell
+     .\build\install-native-host.ps1 -ExtensionId <your-extension-id>
+     ```
+
+### 3. Pair Any MCP Client (Antigravity, Claude Code, Codex, Gemini CLI)
+
+Create or select a session in the Side Panel (defaults to read-only **Guard** mode; switch to **Ask** for per-write approvals or **Auto** within allowlists), copy its token, and connect to `http://127.0.0.1:4890/mcp` with header:
+
+```text
+X-UAB-Session-Token: uab_ses_...
+```
+
+- **22 built-in MCP tools**: `browser_*` (tabs, navigate, AXTree + DOM ref snapshot, click, type, scroll, eval, screenshot), `os_*` (scoped FS, WSL2/PowerShell shell, Windows desktop window list/focus & desktop screenshot), `bridge_*` (paired session relay & approvals).
+- **External MCP Hub**: connect any Stdio or Streamable HTTP/SSE MCP server and scope access per session.
+- **Global Kill Switch** (`Alt+Shift+K` or header button): pauses every active session and detaches all `chrome.debugger` targets immediately.
+
+### 4. Windows Chromium M0 Setup (Optional)
+
+Run from Windows PowerShell (not WSL):
+
+```powershell
+.\build\setup-windows-m0.ps1
+# Once Visual Studio C++ (with MFC/ATL) + depot_tools are installed:
+.\build\setup-windows-m0.ps1 -Fetch
+```
+
+---
+
+## Part 2 — Antigravity ⇄ Aside Session Bridge & Mobile Verification (`:4789`)
+
+Session-scoped, deny-by-default bidirectional relay connecting **Antigravity (WSL2/Linux)**, **Aside (Windows/macOS)**, and a **Mobile Companion PWA** (GitHub Mobile, Google Prompt, Apple, Google Authenticator, Facebook, Instagram).
+
+### 1. Install & Auto-Configure Antigravity
+
+```bash
 pnpm install
 pnpm setup
 ```
-`pnpm setup` automatically:
-- Builds the project (`tsc`)
-- Safely merges `agaside-bridge` MCP, identity-guard hooks, skill, and optional sidecar into `~/.gemini/config/` *(backs up existing files as `.bak`)*
-- Verifies Aside CLI (`aside.exe` / `aside`), Antigravity `ConversationService`, `agentapi`, and Tailscale HTTPS
-- Prints the exact 1-line command for Aside
 
-### Step 2 — Start the Bridge & Open Control Center
+`pnpm setup` builds the TypeScript bridge, safely merges `agaside-bridge` MCP + identity-guard hooks + skill into `~/.gemini/config/`, verifies Aside CLI & Antigravity `agentapi`, and prints the 1-line Aside connector command.
+
+### 2. Start the Relay Bridge
+
 ```bash
-pnpm start:lan
-```
-Open **`http://localhost:4789`** in **Chrome or Edge on Windows** *(do not open it inside an Aside browser tab; Edge/Chrome also lets you click **Install app** for a standalone desktop window)*.
-
-> You can also run the Antigravity setup anytime via the **1-Click Install** button inside **Quickstart & Setup** in the Control Center UI.
-
-### Step 3 — Pair Specific Sessions & Monitor Live
-1. Open the **Bindings** tab → pick one **Antigravity conversation** (left) and one **Aside session** (right) → click **Bind** (enforced unique per session pair — no duplicates).
-2. Switch to **Monitor** to watch live cross-communication across all channels, inspect live Antigravity ⇄ Aside context, and run in-bridge commands (`/steer`, `/queue`, `/both`, `/inspect`, `/stop`, `/pause`, `/reset-hops`, `/verify`).
-3. **Two-way sync already works with zero Aside MCP setup** (Aside replies are captured via `aside.exe` + `transcriptRevision` watcher and pushed directly into the paired Antigravity conversation via `agentapi`).
-
-### Step 4 — Optional: Add Direct Bridge Tools Inside Aside (1-Line Paste)
-If you also want Aside to call `bridge_send_to_antigravity` and `bridge_request_human_verification` directly:
-1. Open **Aside → Settings → Capabilities → Connectors → Add a custom connector**.
-2. Set **Name** to `Darii`, **Type** to **Command**.
-3. Copy the 1-line command from **Setup** in the Control Center (or `pnpm setup` output), paste into **Command**, leave **Environment variables** blank, and click **Add**.
-
----
-
-## Instant Delivery (Fixing `"queued"` Messages in Antigravity)
-
-By default, Aside → Antigravity messages push **immediately** (no waiting for your next turn) using `~/.gemini/antigravity/bin/agentapi send-message` — even when running the bridge from a normal terminal outside an Antigravity Sidecar.
-
-If a message ever shows `queued` instead of `delivered_push`:
-1. Make sure you ran **`pnpm setup`** (or clicked **1-Click Install Antigravity** in **Quickstart & Setup**) so Antigravity's hooks keep live language-server credentials refreshed in `~/.agaside-bridge/runtime.json`.
-2. Restart the bridge daemon (`Ctrl+C`, then `pnpm start:lan`) so it runs the latest build with automatic `~/.gemini/antigravity/bin/agentapi` discovery.
-3. Open **Quickstart & Setup → Connection Health** and confirm:
-   - **Antigravity ConversationService**: `Connected`
-   - **Antigravity Push Wake (`agentapi`)**: `Active Push`
-4. *(Optional)* Enable **AgAside Session Bridge** in Antigravity's **Automations / Sidecars** dashboard to auto-start the bridge with Antigravity and use `--as-user` delivery.
-
----
-
-## Easier HTTPS Setup (Recommended for Mobile & Aside `Remote HTTPS`)
-
-Mobile PWA notifications, clipboard paste, and Aside's **Remote HTTPS** connector all prefer a **trusted HTTPS** origin.
-
-### Option A — Trusted HTTPS via Tailscale Serve (Best, 1 Command)
-Keep the bridge running (`pnpm start:lan`) and expose it privately to your own Tailscale tailnet with an automatic Let's Encrypt certificate:
-```bash
+pnpm start:lan          # HTTP on 0.0.0.0:4789
+# or local HTTPS:
+pnpm start:https        # Self-signed HTTPS on 0.0.0.0:4789
+# or trusted Tailscale HTTPS:
 tailscale serve --bg 4789
 ```
-Now you get a trusted `https://<your-machine>.<tailnet>.ts.net` URL that works:
-- In **Aside → Add a custom connector → Remote HTTPS**: `https://<your-machine>.<tailnet>.ts.net/mcp/aside`
-- On your **iPhone / Android Mobile Companion PWA** (with Web Notifications, Clipboard Paste, and Add to Home Screen) from anywhere!
 
-### Option B — Local Self-Signed HTTPS (`--https`)
-```bash
-pnpm start:https
-# or provide trusted mkcert files:
-node dist/cli.js serve --lan --tls-cert ./cert.pem --tls-key ./key.pem
-```
+Open **`http://localhost:4789`** in Chrome/Edge to pair specific `Antigravity conversation ⇄ Aside session` channels, monitor live cross-communication, and pair your phone via QR code for 2FA verification handoffs.
 
 ---
 
-## Automatic Back-and-Forth Collaboration
-
-Once Antigravity is set up (`pnpm setup` or **1-Click Install**) and two sessions are paired:
-- **Start from Antigravity**: Tell your Antigravity session *"Cross-communicate with my bound Aside session to verify `<task>` and go back and forth until fixed."*
-- **Start from Relay Chat**: Send a task to **Aside** or **Antigravity** on a bound channel.
-- Each incoming message carries cross-communication instructions so Antigravity calls `bridge_send_to_aside` and Aside replies automatically back via `agentapi` / MCP.
-- **Safety Guard**: Automatic bursts cap at **6 consecutive hops** (reset whenever you send a new message) and stop immediately when a reply includes `[BRIDGE_DONE]`, preventing runaway AI-to-AI loops.
-
----
-
-## Mobile Companion & Verification Action Center
-
-1. Open **Quickstart & Setup → Pair Mobile Companion** (or run `node dist/cli.js pair-mobile`), scan the QR code on your phone, tap **Add to Home Screen** (iOS) / **Install App** (Android), and tap **Alerts**.
-2. First-class human-in-the-loop verification cards (auto-detected every 5s from bound Aside sessions or triggered via `bridge_request_human_verification`):
-   - **GitHub Mobile** & **Google Prompt** — displays the on-screen 2-digit number prominently on your phone
-   - **Apple Verification** & **Google Authenticator** — numeric keypad + Paste button; 6-digit codes are redacted from persistent audit logs and scrubbed after one-time delivery
-   - **Facebook** & **Instagram** — app approval or 2FA code entry
-3. **iOS Shortcuts / Android Tasker Webhook**:
-   ```http
-   POST https://<your-bridge>/api/mobile/shortcuts/resolve
-   Authorization: Bearer <paired-mobile-token>
-   Content-Type: application/json
-
-   { "status": "completed", "code": "123456" }
-   ```
-
----
-
-## Security & Isolation Guarantees
-
-- **Deny-by-Default Allowlist**: Only explicitly paired `(Antigravity conversationId ↔ Aside sessionId)` channels can communicate; all other sessions are rejected and logged in **Audit**.
-- **Tamper-Proof Antigravity Identity**: The `PreToolUse` hook stamps `_verifiedConversationId` directly from Antigravity's runtime payload so no session can spoof another session's ID.
-- **Per-Channel Controls**: Direction (`bidirectional`, `agy_to_aside`, `aside_to_agy`), Push vs Inbox delivery modes, TTL auto-expiry, Pause/Resume, Token Rotation, and Revocation.
-- **Auto-Disconnect on Quit & Token Handshake on Reconnect**: Whenever `darii` exits (`SIGINT`/`SIGTERM`/`SIGHUP`)—or restarts after a crash—all active bindings are automatically closed (`revoked`) and their channel tokens rotated (pass `--keep-bindings` to persist across restarts). Clicking **Reconnect** in the UI automatically delivers the fresh `channelToken` back to Aside.
-
-## CLI Cheat Sheet
+## Testing & Verification
 
 ```bash
-pnpm setup                      # Build + auto-configure Antigravity + print Aside command
-pnpm start:lan                  # Start bridge on 0.0.0.0:4789 (HTTP)
-pnpm start:https                # Start bridge on 0.0.0.0:4789 (local HTTPS)
-node dist/cli.js doctor         # Check Aside CLI, Antigravity API, agentapi, network URLs
-node dist/cli.js sessions       # List live Antigravity conversations & Aside sessions
-node dist/cli.js bind --agy <convId> --aside <asideId> --name my-pair
-node dist/cli.js pair-mobile    # Print terminal QR code to pair your phone
+pnpm typecheck && pnpm build && pnpm test   # Node/TypeScript bridge tests
+pnpm daemon:test && pnpm daemon:build       # Rust daemon workspace tests & build
 ```
+
+## License
+
+MIT / BSD-3 compatible only (do not import GPL-3.0 Chromium patches).

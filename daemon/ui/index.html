@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>UAB — Universal Agent Browser</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand">
+            <span class="brand-mark">◈</span>
+            <span>UAB</span>
+          </div>
+          <nav class="tabs">
+            <button class="tab active" data-tab="browser">Browser</button>
+            <button class="tab" data-tab="mcp">
+              <span>MCP Hub</span>
+              <span id="mcp-count" class="subtle">0</span>
+            </button>
+            <button class="tab" data-tab="sessions">
+              <span>Sessions</span>
+              <span id="ses-count" class="subtle">0</span>
+            </button>
+            <button class="tab" data-tab="os">
+              <span>Audit</span>
+              <span id="apr-badge" class="badge hidden">0</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="topbar-right">
+          <span id="browser-pill" class="chip-status"><i class="dot"></i><span>Offline</span></span>
+          <button id="detach-btn" class="btn btn-xs" title="Detach all chrome.debugger tabs">Detach</button>
+          <button id="kill-btn" class="btn btn-danger btn-xs" title="Pause all sessions & detach CDP">Kill Switch</button>
+          <button id="refresh-btn" class="btn btn-xs">Refresh</button>
+        </div>
+      </header>
+
+      <main class="main">
+        <!-- TAB 1: BROWSER + MCP CONSOLE -->
+        <section id="tab-browser" class="panel active">
+          <div class="workspace-3">
+            <aside class="rail">
+              <div class="rail-head">
+                <span class="label">Tabs</span>
+                <button id="launch-browser-btn" class="link-btn">Launch CDP</button>
+              </div>
+              <form id="open-tab-form" class="inline-mini">
+                <input id="open-tab-url" type="text" placeholder="https://..." />
+                <button type="submit" class="btn btn-xs">+</button>
+              </form>
+              <div id="tab-list" class="rail-list"></div>
+            </aside>
+
+            <div class="center">
+              <form id="nav-form" class="omnibox">
+                <input id="nav-url" type="text" placeholder="Select a tab..." />
+                <button type="submit" class="btn btn-xs">Go</button>
+                <button type="button" id="snap-btn" class="btn btn-xs">Snapshot</button>
+                <button type="button" id="shot-btn" class="btn btn-xs">Shot</button>
+                <button type="button" id="close-tab-btn" class="btn btn-danger btn-xs">×</button>
+              </form>
+              <div id="browser-view" class="viewport">
+                <div class="empty">Load <code>extension/</code> in Chrome or click <strong>Launch CDP</strong>.</div>
+              </div>
+            </div>
+
+            <aside class="sidepanel">
+              <div class="rail-head">
+                <span class="label">MCP Console</span>
+                <select id="active-session-select" class="select-xs"></select>
+              </div>
+              <div class="tool-runner">
+                <select id="tool-select"></select>
+                <textarea id="tool-args" rows="4" placeholder='{"tabId": "..."}'>{}</textarea>
+                <div class="row-end">
+                  <button id="run-tool-btn" class="btn btn-primary btn-xs">Run</button>
+                </div>
+              </div>
+              <div class="quick-row">
+                <button class="chip" data-quick-tool="browser_tabs" data-quick-args="{}">tabs</button>
+                <button class="chip" data-quick-tool="os_win_list" data-quick-args="{}">windows</button>
+                <button class="chip" data-quick-tool="os_shell_run" data-quick-args='{"command":"uname -a","target":"wsl"}'>wsl</button>
+                <button class="chip" data-quick-tool="bridge_list_peers" data-quick-args="{}">peers</button>
+              </div>
+              <pre id="tool-output" class="output">Ready.</pre>
+            </aside>
+          </div>
+        </section>
+
+        <!-- TAB 2: UNIVERSAL MCP HUB -->
+        <section id="tab-mcp" class="panel">
+          <div class="page">
+            <div class="surface">
+              <div class="surface-head">
+                <span>Hub Endpoint</span>
+                <button id="copy-mcp-url" class="btn btn-xs">Copy</button>
+              </div>
+              <input id="mcp-hub-url" type="text" readonly value="http://127.0.0.1:4890/mcp" />
+            </div>
+
+            <div class="surface">
+              <div class="surface-head"><span>Add External MCP Server</span></div>
+              <form id="add-connector-form" class="grid-form">
+                <input id="conn-name" type="text" placeholder="Name (e.g. github, notion, bridge)" required />
+                <select id="conn-transport">
+                  <option value="http">Streamable HTTP</option>
+                  <option value="stdio">Stdio Command</option>
+                </select>
+                <input id="conn-url" type="text" placeholder="URL (http://127.0.0.1:4789/mcp/aside)" />
+                <input id="conn-cmd" type="text" placeholder="Command (e.g. npx)" class="hidden" />
+                <input id="conn-args" type="text" placeholder='Args JSON (e.g. ["-y","@modelcontextprotocol/server-github"])' class="hidden span-2" />
+                <div class="span-2 row-end">
+                  <button type="submit" class="btn btn-primary btn-sm">Connect</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head"><span>Connected MCP Servers</span></div>
+              <div id="connector-list" class="list-rows"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: SESSIONS & ISOLATION -->
+        <section id="tab-sessions" class="panel">
+          <div class="page">
+            <div class="surface">
+              <div class="surface-head"><span>New Isolated Session</span></div>
+              <form id="create-session-form" class="grid-form">
+                <input id="ses-name" type="text" placeholder="Session name (e.g. antigravity, research)" required />
+                <select id="ses-perm">
+                  <option value="guard">Guard (read-only)</option>
+                  <option value="ask">Ask (approve writes)</option>
+                  <option value="auto">Auto (within allowlists)</option>
+                </select>
+                <input id="ses-sites" type="text" placeholder="Allowed sites (* or github.com, docs.rs)" value="*" />
+                <input id="ses-paths" type="text" placeholder="Allowed paths (comma-separated)" />
+                <input id="ses-mcps" type="text" placeholder="Allowed MCPs (* or comma-separated)" value="*" class="span-2" />
+                <div class="toggles span-2">
+                  <label><input type="checkbox" id="ses-browser" checked /> Browser</label>
+                  <label><input type="checkbox" id="ses-fs" /> OS Files</label>
+                  <label><input type="checkbox" id="ses-shell" /> OS Shell</label>
+                  <label><input type="checkbox" id="ses-win" /> OS Windows</label>
+                  <label><input type="checkbox" id="ses-bridge" checked /> Bridge</label>
+                </div>
+                <div class="span-2 row-end">
+                  <button type="submit" class="btn btn-primary btn-sm">Create</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head"><span>Pair Two Sessions</span></div>
+              <form id="pair-sessions-form" class="inline-3">
+                <select id="pair-a"></select>
+                <select id="pair-b"></select>
+                <button type="submit" class="btn btn-sm">Pair ⇄</button>
+              </form>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head"><span>Sessions</span></div>
+              <div id="session-list" class="list-rows"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: APPROVALS & AUDIT -->
+        <section id="tab-os" class="panel">
+          <div class="page">
+            <div class="surface">
+              <div class="surface-head"><span>Approvals</span></div>
+              <div id="approval-list" class="list-rows"></div>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head"><span>Live Audit Log</span></div>
+              <div id="audit-list" class="list-rows"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

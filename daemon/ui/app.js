@@ -1,0 +1,648 @@
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  status: null,
+  tabs: [],
+  selectedTabId: null,
+  sessions: [],
+  activeSessionId: null,
+  connectors: [],
+  tools: [],
+  approvals: [],
+  audit: [],
+};
+
+function esc(s) {
+  return String(s ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+let toastTimer;
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function setupTabs() {
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      $(`tab-${btn.dataset.tab}`).classList.add('active');
+    });
+  });
+}
+
+async function refreshAll() {
+  try {
+    const [status, sesRes, connRes, tabsRes, aprRes, audRes] = await Promise.all([
+      api('/api/status'),
+      api('/api/sessions'),
+      api('/api/connectors'),
+      api('/api/browser/tabs'),
+      api('/api/approvals'),
+      api('/api/audit'),
+    ]);
+
+    state.status = status;
+    state.sessions = sesRes.sessions || [];
+    state.connectors = connRes.connectors || [];
+    state.tabs = tabsRes.tabs || [];
+    state.approvals = aprRes.approvals || [];
+    state.audit = audRes.events || [];
+
+    if (!state.activeSessionId && state.sessions.length) {
+      state.activeSessionId = state.sessions[0].id;
+    }
+    if (state.selectedTabId && !state.tabs.some((t) => t.id === state.selectedTabId)) {
+      state.selectedTabId = null;
+    }
+    if (!state.selectedTabId && state.tabs.length) {
+      state.selectedTabId = state.tabs[0].id;
+    }
+
+    renderStatus();
+    renderTabs();
+    renderSessions();
+    renderConnectors();
+    renderApprovalsAndAudit();
+    await refreshTools();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function refreshTools() {
+  const q = state.activeSessionId ? `?sessionId=${encodeURIComponent(state.activeSessionId)}` : '';
+  const data = await api(`/api/tools/list${q}`);
+  state.tools = data.tools || [];
+  const sel = $('tool-select');
+  const prev = sel.value;
+  sel.innerHTML = state.tools
+    .map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`)
+    .join('');
+  if (prev && state.tools.some((t) => t.name === prev)) sel.value = prev;
+}
+
+function renderStatus() {
+  const s = state.status;
+  if (!s) return;
+  $('mcp-hub-url').value = s.mcpUrl;
+  $('mcp-count').textContent = s.counts.connectors;
+  $('ses-count').textContent = s.counts.sessions;
+
+  const pill = $('browser-pill');
+  const mode = s.browser?.mode || 'disconnected';
+  if (mode === 'extension') {
+    const attached = s.browser.extension?.attachedTabs?.length || 0;
+    const label = attached > 0 ? `Ext (${attached} dbg)` : 'Extension';
+    pill.innerHTML = `<i class="dot green"></i><span>${label}</span>`;
+  } else if (mode === 'cdp') {
+    pill.innerHTML = '<i class="dot amber"></i><span>CDP</span>';
+  } else {
+    pill.innerHTML = '<i class="dot"></i><span>Offline</span>';
+  }
+
+  const killBtn = $('kill-btn');
+  if (s.killSwitch?.tripped) {
+    killBtn.classList.add('active-kill');
+    killBtn.textContent = 'Resume';
+  } else {
+    killBtn.classList.remove('active-kill');
+    killBtn.textContent = 'Kill Switch';
+  }
+
+  const pending = s.counts.pendingApprovals || 0;
+  const badge = $('apr-badge');
+  badge.textContent = pending;
+  badge.classList.toggle('hidden', pending === 0);
+}
+
+function renderTabs() {
+  const el = $('tab-list');
+  if (!state.tabs.length) {
+    el.innerHTML = '<div class="subtle" style="padding:8px 4px">No tabs</div>';
+    return;
+  }
+  el.innerHTML = state.tabs
+    .map(
+      (t) => `
+      <button class="rail-item ${t.id === state.selectedTabId ? 'selected' : ''}" data-tab-id="${esc(t.id)}">
+        <span class="rail-title">${esc(t.title || 'Untitled')}</span>
+        <span class="rail-url">${esc(t.url)}</span>
+      </button>`
+    )
+    .join('');
+
+  el.querySelectorAll('[data-tab-id]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.selectedTabId = btn.dataset.tabId;
+      const tab = state.tabs.find((t) => t.id === state.selectedTabId);
+      if (tab) $('nav-url').value = tab.url;
+      renderTabs();
+    });
+  });
+
+  const cur = state.tabs.find((t) => t.id === state.selectedTabId);
+  if (cur && document.activeElement !== $('nav-url')) {
+    $('nav-url').value = cur.url;
+  }
+}
+
+function renderSessions() {
+  const activeSel = $('active-session-select');
+  activeSel.innerHTML = state.sessions
+    .map(
+      (s) =>
+        `<option value="${esc(s.id)}" ${s.id === state.activeSessionId ? 'selected' : ''}>${esc(s.name)} (${esc(s.permissionMode)})</option>`
+    )
+    .join('');
+
+  const opts = state.sessions
+    .map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`)
+    .join('');
+  $('pair-a').innerHTML = opts;
+  $('pair-b').innerHTML = opts;
+
+  const list = $('session-list');
+  if (!state.sessions.length) {
+    list.innerHTML = '<div class="subtle">No sessions</div>';
+    return;
+  }
+  list.innerHTML = state.sessions
+    .map((s) => {
+      const dot = s.status === 'active' ? 'green' : s.status === 'paused' ? 'amber' : 'red';
+      const caps = [
+        s.allowBrowser ? 'browser' : null,
+        s.allowOsFs ? 'fs' : null,
+        s.allowOsShell ? 'shell' : null,
+        s.allowOsWindows ? 'win' : null,
+        s.allowBridge ? 'bridge' : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const sites = (s.allowedSites || ['*']).join(',');
+      return `
+        <div class="row-item">
+          <div>
+            <div><i class="dot ${dot}"></i> <strong>${esc(s.name)}</strong> <span class="subtle">${esc(s.status)} · ${esc(s.permissionMode)}</span></div>
+            <div class="row-sub">${esc(caps)} · sites:${esc(sites)} · peers:${s.peerSessionIds.length}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <select class="select-xs" data-mode-ses="${esc(s.id)}">
+              <option value="guard" ${s.permissionMode === 'guard' ? 'selected' : ''}>Guard</option>
+              <option value="ask" ${s.permissionMode === 'ask' ? 'selected' : ''}>Ask</option>
+              <option value="auto" ${s.permissionMode === 'auto' ? 'selected' : ''}>Auto</option>
+            </select>
+            <button class="btn btn-xs" data-copy-token="${esc(s.token)}">Token</button>
+            <button class="btn btn-xs" data-toggle-ses="${esc(s.id)}" data-next-status="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
+            <button class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}">×</button>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  list.querySelectorAll('[data-mode-ses]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      await api(`/api/sessions/${encodeURIComponent(sel.dataset.modeSes)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ permissionMode: sel.value }),
+      });
+      toast(`Mode → ${sel.value}`);
+      refreshAll();
+    });
+  });
+
+  list.querySelectorAll('[data-copy-token]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(b.dataset.copyToken);
+      toast('Session token copied');
+    });
+  });
+
+  list.querySelectorAll('[data-toggle-ses]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/sessions/${encodeURIComponent(b.dataset.toggleSes)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: b.dataset.nextStatus }),
+      });
+      refreshAll();
+    });
+  });
+
+  list.querySelectorAll('[data-del-ses]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/sessions/${encodeURIComponent(b.dataset.delSes)}`, { method: 'DELETE' });
+      refreshAll();
+    });
+  });
+}
+
+function renderConnectors() {
+  const list = $('connector-list');
+  if (!state.connectors.length) {
+    list.innerHTML = '<div class="subtle">No external MCP servers connected yet</div>';
+    return;
+  }
+  list.innerHTML = state.connectors
+    .map(({ connector: c, toolCount }) => {
+      const target = c.transport === 'http' ? c.url : `${c.command} ${(c.args || []).join(' ')}`;
+      return `
+        <div class="row-item">
+          <div>
+            <div><strong>${esc(c.name)}</strong> <span class="subtle">${esc(c.transport)} · ${toolCount} tools</span></div>
+            <div class="row-sub">${esc(target)}</div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-xs" data-disc="${esc(c.id)}">Discover</button>
+            <button class="btn btn-danger btn-xs" data-del-conn="${esc(c.id)}">×</button>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  list.querySelectorAll('[data-disc]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/connectors/${encodeURIComponent(b.dataset.disc)}/discover`, {
+          method: 'POST',
+        });
+        toast(`Discovered ${(res.tools || []).length} tools`);
+        refreshAll();
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+  });
+
+  list.querySelectorAll('[data-del-conn]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/connectors/${encodeURIComponent(b.dataset.delConn)}`, { method: 'DELETE' });
+      refreshAll();
+    });
+  });
+}
+
+function renderApprovalsAndAudit() {
+  const aprEl = $('approval-list');
+  if (!state.approvals.length) {
+    aprEl.innerHTML = '<div class="subtle">No approval requests</div>';
+  } else {
+    aprEl.innerHTML = state.approvals
+      .map(
+        (a) => `
+        <div class="row-item">
+          <div>
+            <div><strong>${esc(a.title)}</strong> <span class="subtle">${esc(a.category)} · ${esc(a.status)}</span></div>
+            <div class="row-sub">${esc(a.detail)}</div>
+          </div>
+          ${
+            a.status === 'pending'
+              ? `<div style="display:flex;gap:6px">
+                  <button class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved">Approve</button>
+                  <button class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Reject</button>
+                </div>`
+              : ''
+          }
+        </div>`
+      )
+      .join('');
+
+    aprEl.querySelectorAll('[data-apr]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ status: b.dataset.st }),
+        });
+        refreshAll();
+      });
+    });
+  }
+
+  const audEl = $('audit-list');
+  if (!state.audit.length) {
+    audEl.innerHTML = '<div class="subtle">No audit events</div>';
+  } else {
+    audEl.innerHTML = state.audit
+      .slice(0, 50)
+      .map(
+        (e) => `
+        <div class="row-item">
+          <div>
+            <i class="dot ${e.allowed ? 'green' : 'red'}"></i>
+            <strong>${esc(e.toolName || e.eventType)}</strong>
+            <span class="subtle">${esc(e.reason)}</span>
+          </div>
+          <span class="row-sub">${esc(e.createdAt.slice(11, 19))}</span>
+        </div>`
+      )
+      .join('');
+  }
+}
+
+async function runTool(toolName, argsObj) {
+  if (!state.activeSessionId) {
+    toast('Create or select a session first');
+    return;
+  }
+  $('tool-output').textContent = `Running ${toolName}...`;
+  try {
+    const res = await api('/api/tools/call', {
+      method: 'POST',
+      body: JSON.stringify({
+        sessionId: state.activeSessionId,
+        toolName,
+        arguments: argsObj,
+      }),
+    });
+    const text = res.result?.content?.[0]?.text || JSON.stringify(res.result, null, 2);
+    $('tool-output').textContent = text;
+    refreshAll();
+  } catch (e) {
+    $('tool-output').textContent = `Error: ${e.message}`;
+  }
+}
+
+function wireEvents() {
+  $('refresh-btn').addEventListener('click', refreshAll);
+
+  $('detach-btn').addEventListener('click', async () => {
+    const res = await api('/api/browser/detach', { method: 'POST', body: '{}' });
+    toast(res.detachSent ? 'Detached debugger targets' : 'No extension connected');
+  });
+
+  $('kill-btn').addEventListener('click', async () => {
+    const tripped = state.status?.killSwitch?.tripped;
+    if (tripped) {
+      await api('/api/kill-switch/reset', { method: 'POST', body: '{}' });
+      toast('Kill switch reset');
+    } else {
+      await api('/api/kill-switch/trip', {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Tripped from Control Center' }),
+      });
+      toast('Kill switch active — all sessions paused & CDP detached');
+    }
+    refreshAll();
+  });
+
+  $('launch-browser-btn').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/browser/launch', { method: 'POST', body: '{}' });
+      toast(res.detail || 'Browser launched');
+      setTimeout(refreshAll, 1400);
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('open-tab-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const url = $('open-tab-url').value.trim() || 'https://example.com';
+    try {
+      const res = await api('/api/browser/tabs/open', {
+        method: 'POST',
+        body: JSON.stringify({ url }),
+      });
+      state.selectedTabId = res.tab?.id || state.selectedTabId;
+      $('open-tab-url').value = '';
+      refreshAll();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('nav-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (!state.selectedTabId) return;
+    let url = $('nav-url').value.trim();
+    if (url && !/^https?:\/\//i.test(url)) url = `https://${url}`;
+    try {
+      await api(`/api/browser/tabs/${encodeURIComponent(state.selectedTabId)}/navigate`, {
+        method: 'POST',
+        body: JSON.stringify({ url }),
+      });
+      setTimeout(refreshAll, 600);
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('snap-btn').addEventListener('click', async () => {
+    if (!state.selectedTabId) return;
+    const view = $('browser-view');
+    view.innerHTML = '<div class="empty">Reading AXTree &amp; DOM refs...</div>';
+    try {
+      const res = await api(
+        `/api/browser/tabs/${encodeURIComponent(state.selectedTabId)}/snapshot`,
+        { method: 'POST', body: '{}' }
+      );
+      const snap = res.snapshot || {};
+      const els = snap.elements || [];
+      view.innerHTML = `
+        <div class="surface">
+          <div class="surface-head">
+            <span>${esc(snap.title || snap.url)}</span>
+            <span class="subtle">${els.length} refs · ${(snap.axTree || []).length} AX nodes</span>
+          </div>
+          <div class="list-rows">
+            ${els
+              .slice(0, 50)
+              .map(
+                (el) => `
+                <div class="el-row">
+                  <span><code>${esc(el.ref)}</code> <strong>${esc(el.tag)}</strong> ${esc(el.label || el.href || '')}</span>
+                  <button class="btn btn-xs" data-click-ref="${esc(el.ref)}">Click</button>
+                </div>`
+              )
+              .join('')}
+          </div>
+        </div>`;
+      view.querySelectorAll('[data-click-ref]').forEach((b) => {
+        b.addEventListener('click', () =>
+          runTool('browser_click', { tabId: state.selectedTabId, target: b.dataset.clickRef })
+        );
+      });
+    } catch (e) {
+      view.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    }
+  });
+
+  $('shot-btn').addEventListener('click', async () => {
+    if (!state.selectedTabId || !state.activeSessionId) return;
+    const view = $('browser-view');
+    view.innerHTML = '<div class="empty">Capturing screenshot...</div>';
+    try {
+      const res = await api('/api/tools/call', {
+        method: 'POST',
+        body: JSON.stringify({
+          sessionId: state.activeSessionId,
+          toolName: 'browser_screenshot',
+          arguments: { tabId: state.selectedTabId, fullPage: false },
+        }),
+      });
+      const parsed = JSON.parse(res.result.content[0].text);
+      view.innerHTML = `<img class="shot-img" src="data:image/png;base64,${parsed.data}" alt="Tab screenshot" />`;
+    } catch (e) {
+      view.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    }
+  });
+
+  $('close-tab-btn').addEventListener('click', async () => {
+    if (!state.selectedTabId) return;
+    await api(`/api/browser/tabs/${encodeURIComponent(state.selectedTabId)}/close`, {
+      method: 'POST',
+      body: '{}',
+    });
+    state.selectedTabId = null;
+    refreshAll();
+  });
+
+  $('active-session-select').addEventListener('change', (ev) => {
+    state.activeSessionId = ev.target.value;
+    refreshTools();
+  });
+
+  $('run-tool-btn').addEventListener('click', () => {
+    let args = {};
+    try {
+      args = JSON.parse($('tool-args').value || '{}');
+    } catch {
+      toast('Invalid JSON arguments');
+      return;
+    }
+    runTool($('tool-select').value, args);
+  });
+
+  document.querySelectorAll('[data-quick-tool]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      $('tool-select').value = btn.dataset.quickTool;
+      $('tool-args').value = btn.dataset.quickArgs;
+      runTool(btn.dataset.quickTool, JSON.parse(btn.dataset.quickArgs));
+    });
+  });
+
+  $('copy-mcp-url').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('mcp-hub-url').value);
+    toast('MCP URL copied');
+  });
+
+  $('conn-transport').addEventListener('change', (ev) => {
+    const isStdio = ev.target.value === 'stdio';
+    $('conn-url').classList.toggle('hidden', isStdio);
+    $('conn-cmd').classList.toggle('hidden', !isStdio);
+    $('conn-args').classList.toggle('hidden', !isStdio);
+  });
+
+  $('add-connector-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const transport = $('conn-transport').value;
+    let args = [];
+    if (transport === 'stdio' && $('conn-args').value.trim()) {
+      try {
+        args = JSON.parse($('conn-args').value.trim());
+      } catch {
+        toast('Args must be a JSON array');
+        return;
+      }
+    }
+    try {
+      const res = await api('/api/connectors', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: $('conn-name').value.trim(),
+          transport,
+          url: transport === 'http' ? $('conn-url').value.trim() : null,
+          command: transport === 'stdio' ? $('conn-cmd').value.trim() : null,
+          args,
+        }),
+      });
+      toast(`Connected (${res.discoveredTools || 0} tools)`);
+      ev.target.reset();
+      $('conn-transport').dispatchEvent(new Event('change'));
+      refreshAll();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('create-session-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const splitCsv = (v) =>
+      v
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+    try {
+      await api('/api/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: $('ses-name').value.trim(),
+          permissionMode: $('ses-perm').value,
+          allowedSites: splitCsv($('ses-sites').value),
+          allowedPaths: splitCsv($('ses-paths').value),
+          allowedMcps: splitCsv($('ses-mcps').value),
+          allowBrowser: $('ses-browser').checked,
+          allowOsFs: $('ses-fs').checked,
+          allowOsShell: $('ses-shell').checked,
+          allowOsWindows: $('ses-win').checked,
+          allowBridge: $('ses-bridge').checked,
+        }),
+      });
+      toast('Session created');
+      ev.target.reset();
+      $('ses-sites').value = '*';
+      $('ses-mcps').value = '*';
+      $('ses-browser').checked = true;
+      $('ses-bridge').checked = true;
+      refreshAll();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('pair-sessions-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const a = $('pair-a').value;
+    const b = $('pair-b').value;
+    if (!a || !b || a === b) {
+      toast('Pick two distinct sessions');
+      return;
+    }
+    await api('/api/sessions/pair', {
+      method: 'POST',
+      body: JSON.stringify({ sessionA: a, sessionB: b }),
+    });
+    toast('Sessions paired');
+    refreshAll();
+  });
+}
+
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onmessage = () => refreshAll();
+  ws.onclose = () => setTimeout(connectWs, 2500);
+}
+
+setupTabs();
+wireEvents();
+connectWs();
+refreshAll();

@@ -1,0 +1,26 @@
+# Bridge (Universal Agent Browser) — GN build definitions
+#
+# Checked out inside Chromium at: chromium/src/bridge/ (or src/uab/)
+# Wired into Chromium's root BUILD.gn via a minimal patch in patches/series (M1+).
+
+group("uab") {
+  deps = [
+    ":uab_component_extension_resources",
+  ]
+}
+
+# Packages the MV3 agent extension so Chromium can load it as a bundled
+# component extension in M1 (mirroring chrome/browser/extensions/component_loader.cc).
+copy("uab_component_extension_resources") {
+  sources = [
+    "extension/background.js",
+    "extension/icons/icon128.png",
+    "extension/icons/icon16.png",
+    "extension/icons/icon48.png",
+    "extension/manifest.json",
+    "extension/sidepanel.css",
+    "extension/sidepanel.html",
+    "extension/sidepanel.js",
+  ]
+  outputs = [ "$root_out_dir/resources/uab_agent_extension/{{source_target_relative}}" ]
+}

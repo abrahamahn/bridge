@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>UAB Side Panel</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="head">
+        <div class="brand">
+          <span class="mark">◈</span>
+          <span>UAB</span>
+          <span id="ext-pill" class="pill"><i class="dot"></i><span>Offline</span></span>
+        </div>
+        <div class="head-actions">
+          <button id="detach-btn" class="btn btn-xs hidden" title="Detach all chrome.debugger tabs">Detach</button>
+          <button id="kill-btn" class="btn btn-danger btn-xs" title="Alt+Shift+K — Pause all sessions & detach CDP">Kill</button>
+        </div>
+      </header>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="log">Log</button>
+        <button class="tab" data-tab="sessions">
+          <span>Sessions</span>
+          <span id="ses-count" class="count">0</span>
+        </button>
+        <button class="tab" data-tab="approvals">
+          <span>Approvals</span>
+          <span id="apr-badge" class="badge hidden">0</span>
+        </button>
+        <button class="tab" data-tab="mcp">
+          <span>MCP</span>
+          <span id="mcp-count" class="count">0</span>
+        </button>
+      </nav>
+
+      <main class="main">
+        <!-- TAB 1: LIVE ACTION LOG & ACTIVE TAB SNAPSHOT -->
+        <section id="tab-log" class="panel active">
+          <div class="card">
+            <div class="card-head">
+              <span>Active Tab</span>
+              <div class="row-gap">
+                <button id="snap-active-btn" class="btn btn-primary btn-xs">Snapshot</button>
+                <button id="refresh-btn" class="btn btn-xs">↻</button>
+              </div>
+            </div>
+            <div id="snap-preview" class="snap-box subtle">Click Snapshot to inspect AXTree &amp; refs on current tab.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span>Live Action Log</span>
+              <span id="log-count" class="subtle">0</span>
+            </div>
+            <div id="audit-list" class="list"></div>
+          </div>
+
+          <details class="card">
+            <summary class="card-head clickable">
+              <span>Daemon Connection</span>
+              <span id="conn-mode-label" class="subtle">auto</span>
+            </summary>
+            <form id="cfg-form" class="stack" style="margin-top:8px">
+              <input id="cfg-url" type="text" placeholder="http://127.0.0.1:4890" />
+              <select id="cfg-transport">
+                <option value="auto">Auto (Native → WS)</option>
+                <option value="websocket">WebSocket (Dev)</option>
+                <option value="native">Native Messaging</option>
+              </select>
+              <div class="row-end">
+                <button type="submit" class="btn btn-xs">Save &amp; Reconnect</button>
+              </div>
+            </form>
+          </details>
+        </section>
+
+        <!-- TAB 2: SESSIONS -->
+        <section id="tab-sessions" class="panel">
+          <details class="card">
+            <summary class="card-head clickable">
+              <span>New Session</span>
+              <span class="subtle">+</span>
+            </summary>
+            <form id="new-ses-form" class="stack" style="margin-top:8px">
+              <input id="ses-name" type="text" placeholder="Name (e.g. antigravity, claude)" required />
+              <select id="ses-mode">
+                <option value="guard">Guard (read-only)</option>
+                <option value="ask">Ask (approve writes)</option>
+                <option value="auto">Auto (within allowlists)</option>
+              </select>
+              <input id="ses-sites" type="text" placeholder="Allowed sites (* or github.com)" value="*" />
+              <input id="ses-paths" type="text" placeholder="Allowed paths (optional)" />
+              <div class="checks">
+                <label><input type="checkbox" id="ses-browser" checked /> Browser</label>
+                <label><input type="checkbox" id="ses-fs" /> FS</label>
+                <label><input type="checkbox" id="ses-shell" /> Shell</label>
+                <label><input type="checkbox" id="ses-win" /> Win</label>
+                <label><input type="checkbox" id="ses-bridge" checked /> Bridge</label>
+              </div>
+              <div class="row-end">
+                <button type="submit" class="btn btn-primary btn-xs">Create</button>
+              </div>
+            </form>
+          </details>
+
+          <div id="session-list" class="list"></div>
+        </section>
+
+        <!-- TAB 3: APPROVALS -->
+        <section id="tab-approvals" class="panel">
+          <div id="approval-list" class="list"></div>
+        </section>
+
+        <!-- TAB 4: MCP HUB -->
+        <section id="tab-mcp" class="panel">
+          <div class="card">
+            <div class="card-head">
+              <span>MCP Endpoint</span>
+              <button id="copy-mcp-btn" class="btn btn-xs">Copy</button>
+            </div>
+            <input id="mcp-url" type="text" readonly value="http://127.0.0.1:4890/mcp" />
+          </div>
+
+          <details class="card">
+            <summary class="card-head clickable">
+              <span>Add External MCP</span>
+              <span class="subtle">+</span>
+            </summary>
+            <form id="add-mcp-form" class="stack" style="margin-top:8px">
+              <input id="mcp-name" type="text" placeholder="Name (e.g. github, notion)" required />
+              <select id="mcp-transport">
+                <option value="http">Streamable HTTP</option>
+                <option value="stdio">Stdio Command</option>
+              </select>
+              <input id="mcp-target-url" type="text" placeholder="https://... or http://127.0.0.1:4789/mcp/aside" />
+              <input id="mcp-cmd" type="text" placeholder="Command (e.g. npx)" class="hidden" />
+              <input id="mcp-args" type="text" placeholder='Args JSON (e.g. ["-y","..."])' class="hidden" />
+              <div class="row-end">
+                <button type="submit" class="btn btn-primary btn-xs">Connect</button>
+              </div>
+            </form>
+          </details>
+
+          <div id="connector-list" class="list"></div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

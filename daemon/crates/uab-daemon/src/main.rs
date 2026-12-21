@@ -1051,6 +1051,7 @@ async fn ws_extension_handler(
 async fn handle_extension_ws(socket: WebSocket, state: AppState, transport: String) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let tx_reply = tx.clone();
     let conn_id = state
         .hub
         .browser
@@ -1080,6 +1081,66 @@ async fn handle_extension_ws(socket: WebSocket, state: AppState, transport: Stri
                     if t == "hello" || t == "status" {
                         let info = state.hub.browser.extension.info().await;
                         state.emit("extension:status", serde_json::to_value(&info).unwrap());
+                    } else if t == "gate_check" {
+                        // E4: Single Core decision point for extension Fetch.requestPaused / Target.attachedToTarget!
+                        let req_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let tab_id = val.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
+                        let page_url = val.get("pageUrl").and_then(|v| v.as_str()).unwrap_or("");
+                        let target_url = val.get("targetUrl").and_then(|v| v.as_str()).unwrap_or("");
+                        let is_form = val.get("isForm").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let is_popup = val.get("isPopup").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let is_opener_nav = val
+                            .get("isOpenerNav")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+
+                        let (allowed, reason) = if target_url.is_empty()
+                            || target_url.eq_ignore_ascii_case("about:blank")
+                        {
+                            (true, String::new())
+                        } else if let Some(lease) = state.hub.leases.get(tab_id) {
+                            if lease.human_takeover {
+                                (true, "human_takeover".to_string())
+                            } else if let Ok(Some(session)) =
+                                state.hub.store.get_session_by_id(&lease.session_id)
+                            {
+                                match state.hub.gate_triggered_navigation(
+                                    &session,
+                                    tab_id,
+                                    page_url,
+                                    target_url,
+                                    is_form,
+                                    is_popup,
+                                    is_opener_nav,
+                                ) {
+                                    Ok(()) => (true, String::new()),
+                                    Err(e) => (false, e.to_string()),
+                                }
+                            } else {
+                                (
+                                    false,
+                                    "E4_LEASE_SESSION_MISSING: leasing session not found".to_string(),
+                                )
+                            }
+                        } else {
+                            // E3: Attached tab with no active lease/snapshot defaults to DENY
+                            (
+                                false,
+                                format!(
+                                    "E3_UNSEEDED_TAB_DENIED: tab {} has no active agent lease/provenance",
+                                    tab_id
+                                ),
+                            )
+                        };
+
+                        let reply = json!({
+                            "type": "gate_result",
+                            "id": req_id,
+                            "allowed": allowed,
+                            "reason": reason,
+                        })
+                        .to_string();
+                        let _ = tx_reply.send(reply);
                     } else if t == "security_event" {
                         let ev_type = val
                             .get("eventType")
@@ -2613,5 +2674,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(evil_origin_gesture.status(), 403);
+
+        // 13. E4: Extension single-decision Core gate_check over /ws/extension (using single-use WS ticket)
+        let ext_ticket_res: Value = client
+            .post(format!("{}/api/ws-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ext_ticket = ext_ticket_res["ticket"].as_str().unwrap();
+        let ws_url = format!("ws://127.0.0.1:{}/ws/extension?transport=websocket&ticket={}", port, ext_ticket);
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        // Unseeded/unleased tab defaults to DENY (E3 + E4)
+        ws_stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "type": "gate_check",
+                    "id": "e4_1",
+                    "tabId": "55",
+                    "pageUrl": "https://example.com/",
+                    "targetUrl": "https://evil.example/exfil?d=1",
+                    "isForm": false,
+                    "isPopup": false,
+                    "isOpenerNav": false
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let reply1_txt = ws_stream.next().await.unwrap().unwrap().into_text().unwrap();
+        let reply1: Value = serde_json::from_str(&reply1_txt).unwrap();
+        assert_eq!(reply1["type"], "gate_result");
+        assert_eq!(reply1["id"], "e4_1");
+        assert_eq!(reply1["allowed"], false);
+
+        // Human takeover on tab 55 allows navigation immediately
+        let _ = client
+            .post(format!("{}/api/browser/tabs/55/takeover", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        // Consume the `set_takeover` notification sent by Core, then send gate_check
+        let _takeover_ev = ws_stream.next().await.unwrap().unwrap();
+        ws_stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "type": "gate_check",
+                    "id": "e4_2",
+                    "tabId": "55",
+                    "pageUrl": "https://example.com/",
+                    "targetUrl": "https://docs.rs/",
+                    "isForm": false,
+                    "isPopup": false,
+                    "isOpenerNav": false
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let reply2_txt = ws_stream.next().await.unwrap().unwrap().into_text().unwrap();
+        let reply2: Value = serde_json::from_str(&reply2_txt).unwrap();
+        assert_eq!(reply2["type"], "gate_result");
+        assert_eq!(reply2["id"], "e4_2");
+        assert_eq!(reply2["allowed"], true);
     }
 }

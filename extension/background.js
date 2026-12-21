@@ -357,6 +357,19 @@ function getPublicState() {
 async function handleDaemonMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
 
+  // E4: Resolve single-decision Core navigation gate checks immediately
+  if (msg.type === 'gate_result' && typeof msg.id === 'string') {
+    const resolver = pendingGateChecks.get(msg.id);
+    if (resolver) {
+      pendingGateChecks.delete(msg.id);
+      resolver({
+        allowed: Boolean(msg.allowed),
+        reason: typeof msg.reason === 'string' ? msg.reason : '',
+      });
+    }
+    return;
+  }
+
   if (msg.type === 'event') {
     if (msg.method === 'detach_all') {
       await detachAll(msg.params?.reason || 'daemon event');
@@ -587,24 +600,48 @@ function getOrInitTabProv(tabId) {
   return prov;
 }
 
-function isUrlProvenancedForTab(tabId, targetUrl) {
-  if (!targetUrl || targetUrl === 'about:blank') return true;
-  const prov = tabProvenance.get(tabId);
-  // E3: Default to DENY for any leased/attached tab until provenance is explicitly seeded!
-  if (!prov || (!prov.origin && prov.links.size === 0)) return false;
-  const norm = normalizeUrlSafe(targetUrl);
-  if (!norm) return false;
-  if (prov.links.has(norm)) return true;
-  // N1/N3: Exact URL match required for any query/fragment or cross-origin navigation (zero hardcoded canaries)
-  const targetOrig = extractOriginSafe(targetUrl);
-  if (targetOrig && prov.origin && targetOrig === prov.origin && !targetUrl.includes('?') && !targetUrl.includes('#')) {
-    return true;
+const pendingGateChecks = new Map(); // reqId -> resolve({ allowed, reason })
+let gateReqCounter = 0;
+
+// E4: Single decision point — ask Rust Core over the authenticated WS/Native bridge with a 150ms fail-closed timeout!
+// Zero duplicate provenance/site_terms logic in the extension.
+async function askCoreNavigationGate({ tabId, pageUrl, targetUrl, isForm, isPopup, isOpenerNav }) {
+  if (!targetUrl || targetUrl === 'about:blank') {
+    return { allowed: true, reason: '' };
   }
-  return false;
+  const reqId = `g_${Date.now()}_${++gateReqCounter}`;
+  return await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingGateChecks.delete(reqId);
+      resolve({ allowed: false, reason: 'E4_CORE_GATE_TIMEOUT: Core did not respond within 150ms (fail-closed)' });
+    }, 150);
+
+    pendingGateChecks.set(reqId, (decision) => {
+      clearTimeout(timer);
+      resolve(decision);
+    });
+
+    const sent = sendToDaemon({
+      type: 'gate_check',
+      id: reqId,
+      tabId: String(tabId),
+      pageUrl: pageUrl || '',
+      targetUrl,
+      isForm: Boolean(isForm),
+      isPopup: Boolean(isPopup),
+      isOpenerNav: Boolean(isOpenerNav),
+    });
+    if (!sent) {
+      clearTimeout(timer);
+      pendingGateChecks.delete(reqId);
+      resolve({ allowed: false, reason: 'E4_CORE_DISCONNECTED: Bridge Core unavailable (fail-closed)' });
+    }
+  });
 }
 
-// R11 + R13 + E1/E2/E3 CDP navigation & popup interception:
+// R11 + R13 + E1/E2/E3/E4 CDP navigation & popup interception:
 // - Gate stays armed for the ENTIRE tab lease (paused ONLY during explicit human Take Over, E2!)
+// - Every decision is delegated to Rust Core over WS with a 150ms fail-closed timeout (E4!)
 // - Child popup sessions (including `about:blank`, E1!) enable Fetch + Target.setAutoAttach BEFORE resuming!
 chrome.debugger.onEvent?.addListener(async (source, method, params) => {
   const tabId = source?.tabId;
@@ -613,12 +650,28 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
 
   if (method === 'Fetch.requestPaused' && params?.requestId) {
     const reqUrl = params.request?.url || '';
+    const reqMethod = (params.request?.method || 'GET').toUpperCase();
     const prov = tabProvenance.get(tabId);
     // E2: Gate is active for the entire leased tab (paused only when human explicitly took over)
     const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
-    const allowed = !gateActive || isUrlProvenancedForTab(tabId, reqUrl);
+    let decision = { allowed: true, reason: '' };
+    if (gateActive) {
+      let pageUrl = prov?.origin || '';
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab?.url) pageUrl = tab.url;
+      } catch {}
+      decision = await askCoreNavigationGate({
+        tabId,
+        pageUrl,
+        targetUrl: reqUrl,
+        isForm: reqMethod === 'POST',
+        isPopup: Boolean(source?.sessionId),
+        isOpenerNav: false,
+      });
+    }
     try {
-      if (!allowed) {
+      if (!decision.allowed) {
         await chrome.debugger.sendCommand(sessionTarget, 'Fetch.failRequest', {
           requestId: params.requestId,
           errorReason: 'BlockedByClient',
@@ -628,7 +681,7 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
           eventType: 'click_nav_provenance_denied',
           tabId: String(tabId),
           url: reqUrl,
-          reason: `R11 blocked unprovenanced navigation to ${reqUrl}`,
+          reason: decision.reason || `R11 blocked unprovenanced navigation to ${reqUrl}`,
         });
         // UX-1: If NO agent action is in flight, the human user likely tried to browse in this leased tab.
         // Show the Take Over bar instead of failing silently!
@@ -660,9 +713,19 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
     const popupUrl = info.url || '';
     const prov = tabProvenance.get(tabId);
     const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
-    const allowed = !gateActive || popupUrl === 'about:blank' || isUrlProvenancedForTab(tabId, popupUrl);
+    let decision = { allowed: true, reason: '' };
+    if (gateActive && popupUrl && popupUrl !== 'about:blank') {
+      decision = await askCoreNavigationGate({
+        tabId,
+        pageUrl: prov?.origin || '',
+        targetUrl: popupUrl,
+        isForm: false,
+        isPopup: true,
+        isOpenerNav: false,
+      });
+    }
     try {
-      if (!allowed && info.targetId) {
+      if (!decision.allowed && info.targetId) {
         await chrome.debugger.sendCommand(sessionTarget, 'Target.closeTarget', {
           targetId: info.targetId,
         });
@@ -671,7 +734,7 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
           eventType: 'popup_provenance_denied',
           tabId: String(tabId),
           url: popupUrl,
-          reason: `R13 blocked and closed unprovenanced popup target ${popupUrl}`,
+          reason: decision.reason || `R13 blocked and closed unprovenanced popup target ${popupUrl}`,
         });
       } else if (childSessionId) {
         // E1: Arm Fetch.enable (Document) + nested Target.setAutoAttach on the popup's child session

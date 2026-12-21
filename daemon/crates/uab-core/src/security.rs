@@ -1073,6 +1073,10 @@ impl TabLeaseManager {
         }
     }
 
+    pub fn get(&self, tab_id: &str) -> Option<TabLease> {
+        self.inner.lock().unwrap().get(tab_id).cloned()
+    }
+
     pub fn list(&self) -> Vec<TabLease> {
         self.inner.lock().unwrap().values().cloned().collect()
     }

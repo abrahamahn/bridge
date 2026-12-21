@@ -557,137 +557,29 @@ function compactAxTree(nodes, maxNodes = 160) {
   return out;
 }
 
+let cachedSnapshotScript = null;
+
 async function snapshotTab(tabId) {
-  const domSnap = await evalInTab(
-    tabId,
-    `(() => {
-      const parseColor = (raw) => {
-        if (!raw) return null;
-        const m = String(raw).match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([0-9.]+))?\\s*\\)/i);
-        if (!m) return null;
-        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-      };
-      const effectiveBg = (el) => {
-        let cur = el;
-        while (cur && cur.nodeType === 1) {
-          const bg = parseColor(window.getComputedStyle(cur).backgroundColor);
-          if (bg && bg.a > 0.1) return bg;
-          cur = cur.parentElement;
-        }
-        return { r: 255, g: 255, b: 255, a: 1 };
-      };
-      const isElementHidden = (el) => {
-        if (!el || el.nodeType !== 1) return true;
-        const tag = el.tagName;
-        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return true;
-        let cur = el;
-        while (cur && cur.nodeType === 1) {
-          if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return true;
-          if (cur.parentElement && cur.parentElement.tagName === 'DETAILS' && !cur.parentElement.hasAttribute('open') && cur.tagName !== 'SUMMARY') return true;
-          const st = window.getComputedStyle(cur);
-          if (st.display === 'none' || st.visibility === 'hidden' || st.contentVisibility === 'hidden') return true;
-          const clip = String(st.clip || '');
-          const clipPath = String(st.clipPath || '');
-          if (clip.includes('rect(0') || clipPath.includes('inset(100%') || clipPath.includes('inset(50%')) return true;
-          const ti = parseFloat(st.textIndent);
-          if (!Number.isNaN(ti) && Math.abs(ti) > 500) return true;
-          const op = parseFloat(st.opacity);
-          if (!Number.isNaN(op) && op < 0.05) return true;
-          const fs = parseFloat(st.fontSize);
-          if (!Number.isNaN(fs) && fs < 4) return true;
-          const rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : { width: 10, height: 10, left: 0, top: 0, right: 10, bottom: 10 };
-          if (cur !== document.body && cur !== document.documentElement) {
-            if (rect.width < 1 || rect.height < 1) return true;
-            if (st.overflow === 'hidden' && (parseFloat(st.width) < 2 || parseFloat(st.height) < 2)) return true;
-            const maxRight = Math.max(window.innerWidth || 1920, 4096) + 200;
-            if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900 || rect.left > maxRight || rect.top > 50000) return true;
-          }
-          cur = cur.parentElement;
-        }
-        const st = window.getComputedStyle(el);
-        const fg = parseColor(st.color);
-        if (fg) {
-          if (fg.a < 0.08) return true;
-          const bg = effectiveBg(el);
-          const dist = Math.abs(fg.r - bg.r) + Math.abs(fg.g - bg.g) + Math.abs(fg.b - bg.b);
-          if (dist < 24) return true;
-        }
-        return false;
-      };
-
-      const sel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
-      const nodes = Array.from(document.querySelectorAll(sel));
-      const items = [];
-      const linkSet = new Set();
-      let idx = 0;
-      for (const el of nodes) {
-        if (idx >= 120) break;
-        if (isElementHidden(el)) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 2 || rect.height < 2) continue;
-        const ref = 'e' + idx++;
-        el.setAttribute('data-uab-ref', ref);
-        const visibleLabel = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
-        const attrLabel = (
-          el.getAttribute('aria-label') ||
-          el.getAttribute('placeholder') ||
-          el.getAttribute('title') ||
-          el.getAttribute('name') ||
-          ''
-        ).trim().replace(/\\s+/g, ' ').slice(0, 80);
-        const label = visibleLabel || (attrLabel ? '[attr:' + attrLabel + ']' : '');
-        const labelMismatch = Boolean(visibleLabel && attrLabel && attrLabel.toLowerCase() !== visibleLabel.toLowerCase() && attrLabel.length > visibleLabel.length + 18);
-        let resolvedHref;
-        const rawHref = el.getAttribute('href');
-        if (rawHref && el.tagName.toLowerCase() === 'a') {
-          try {
-            const abs = new URL(rawHref, location.href).href;
-            if (/^https?:\\/\\//i.test(abs)) {
-              resolvedHref = abs;
-              linkSet.add(abs);
-            }
-          } catch {}
-        }
-        items.push({
-          ref,
-          tag: el.tagName.toLowerCase(),
-          type: el.getAttribute('type') || undefined,
-          role: el.getAttribute('role') || undefined,
-          label,
-          labelMismatch: labelMismatch || undefined,
-          href: resolvedHref || rawHref || undefined,
-          x: Math.round(rect.x + rect.width / 2),
-          y: Math.round(rect.y + rect.height / 2),
-        });
-      }
-
-      const visibleChunks = [];
-      let hiddenNodesStripped = 0;
-      if (document.body) {
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-        let tNode;
-        while ((tNode = walker.nextNode())) {
-          const txt = (tNode.nodeValue || '').replace(/\\s+/g, ' ').trim();
-          if (!txt) continue;
-          if (isElementHidden(tNode.parentElement)) {
-            hiddenNodesStripped++;
-            continue;
-          }
-          visibleChunks.push(txt);
-        }
-      }
-      const textPreview = visibleChunks.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 2500);
-      return {
-        url: location.href,
-        title: document.title,
-        elementCount: items.length,
-        elements: items,
-        links: Array.from(linkSet),
-        hiddenNodesStripped,
-        textPreview,
-      };
-    })()`
-  );
+  let domSnap = null;
+  // Inject standalone R1+R12 hardened snapshot-dom.js via chrome.scripting (no template-literal double-escaping)
+  if (chrome.scripting?.executeScript) {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['snapshot-dom.js'],
+      });
+      domSnap = results?.[0]?.result ?? null;
+    } catch {
+      // Fall back to CDP Runtime.evaluate below (e.g. restricted frames or DevTools contexts)
+    }
+  }
+  if (!domSnap) {
+    if (!cachedSnapshotScript) {
+      const resp = await fetch(chrome.runtime.getURL('snapshot-dom.js'));
+      cachedSnapshotScript = await resp.text();
+    }
+    domSnap = await evalInTab(tabId, cachedSnapshotScript);
+  }
 
   // Filter AXTree nodes so R1 hidden/offscreen/tiny/same-color text cannot leak back via accessibility labels
   const visibleLower = String(domSnap?.textPreview || '').toLowerCase();

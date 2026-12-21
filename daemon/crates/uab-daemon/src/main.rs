@@ -37,7 +37,8 @@ use uuid::Uuid;
 struct AuthRuntime {
     ui_sessions: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
     ui_login_codes: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
-    ws_tickets: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    /// Ticket -> (expires_at_unix, optional bound session cookie ID)
+    ws_tickets: std::sync::Arc<std::sync::Mutex<HashMap<String, (i64, Option<String>)>>>,
     login_attempts: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
 }
 
@@ -69,49 +70,67 @@ impl AuthRuntime {
         (sid, header)
     }
 
-    fn verify_session_cookie(&self, headers: &HeaderMap) -> bool {
-        let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
-            return false;
-        };
-        let now = Utc::now().timestamp();
+    fn extract_session_cookie_id(&self, headers: &HeaderMap) -> Option<String> {
+        let raw = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
         for part in raw.split(';') {
             if let Some((k, v)) = part.split_once('=') {
                 if k.trim() == "bridge_core_session" {
                     let sid = v.trim();
-                    let mut map = self.ui_sessions.lock().unwrap();
-                    if let Some(&exp) = map.get(sid) {
-                        if exp > now {
-                            return true;
-                        }
-                        map.remove(sid);
+                    if !sid.is_empty() {
+                        return Some(sid.to_string());
                     }
                 }
             }
         }
+        None
+    }
+
+    fn verify_session_cookie(&self, headers: &HeaderMap) -> bool {
+        let Some(sid) = self.extract_session_cookie_id(headers) else {
+            return false;
+        };
+        let now = Utc::now().timestamp();
+        let mut map = self.ui_sessions.lock().unwrap();
+        if let Some(&exp) = map.get(&sid) {
+            if exp > now {
+                return true;
+            }
+            map.remove(&sid);
+        }
         false
     }
 
-    fn issue_ws_ticket(&self) -> String {
-        let ticket = format!("wst_{}{}", Uuid::new_v4().simple(), &Uuid::new_v4().simple().to_string()[..16]);
+    fn issue_ws_ticket(&self, bound_session_id: Option<String>) -> String {
+        let ticket = format!(
+            "wst_{}{}",
+            Uuid::new_v4().simple(),
+            &Uuid::new_v4().simple().to_string()[..16]
+        );
         let now = Utc::now().timestamp();
         let mut map = self.ws_tickets.lock().unwrap();
-        map.retain(|_, exp| *exp > now);
-        map.insert(ticket.clone(), now + 30);
+        map.retain(|_, (exp, _)| *exp > now);
+        map.insert(ticket.clone(), (now + 30, bound_session_id));
         ticket
     }
 
-    fn consume_ws_ticket(&self, ticket: &str) -> bool {
+    fn consume_ws_ticket(&self, ticket: &str, req_session_id: Option<&str>) -> bool {
         let now = Utc::now().timestamp();
         let mut map = self.ws_tickets.lock().unwrap();
-        map.retain(|_, exp| *exp > now);
-        map.remove(ticket.trim()).map(|exp| exp > now).unwrap_or(false)
+        map.retain(|_, (exp, _)| *exp > now);
+        match map.remove(ticket.trim()) {
+            Some((exp, bound_sid)) if exp > now => match bound_sid {
+                Some(ref expected) => req_session_id == Some(expected.as_str()),
+                None => true,
+            },
+            _ => false,
+        }
     }
 
     fn allow_login_attempt(&self) -> bool {
         let now = Utc::now().timestamp();
         let mut list = self.login_attempts.lock().unwrap();
         list.retain(|&ts| now - ts < 60);
-        if list.len() >= 10 {
+        if list.len() >= 5 {
             return false;
         }
         list.push(now);
@@ -476,16 +495,29 @@ async fn security_middleware(
             );
         }
     } else if path == "/ws" || path == "/ws/extension" {
-        let header_ok = extract_operator_token_header_only(headers)
-            .as_deref()
-            .map(|t| constant_time_eq(t, &state.admin_token))
-            .unwrap_or(false);
-        let cookie_ok = state.auth.verify_session_cookie(headers);
-        let ticket_ok = extract_query_param(query.as_deref(), "ticket")
-            .as_deref()
-            .map(|t| state.auth.consume_ws_ticket(t))
-            .unwrap_or(false);
-        if !header_ok && !cookie_ok && !ticket_ok {
+        let req_sid = state.auth.extract_session_cookie_id(headers);
+        let raw_ticket = extract_query_param(query.as_deref(), "ticket");
+        let authed = if let Some(ref ticket) = raw_ticket {
+            let ok = state.auth.consume_ws_ticket(ticket, req_sid.as_deref());
+            if !ok {
+                let _ = state.hub.store.record_audit(
+                    "ws_ticket_rejected",
+                    None,
+                    None,
+                    false,
+                    &format!("Rejected invalid/reused/mismatched WS ticket on {}", path),
+                );
+            }
+            ok
+        } else {
+            let header_ok = extract_operator_token_header_only(headers)
+                .as_deref()
+                .map(|t| constant_time_eq(t, &state.admin_token))
+                .unwrap_or(false);
+            let cookie_ok = state.auth.verify_session_cookie(headers);
+            header_ok || cookie_ok
+        };
+        if !authed {
             let _ = state.hub.store.record_audit(
                 "auth_denied",
                 None,
@@ -524,6 +556,23 @@ async fn security_middleware(
     }
 
     let mut resp = next.run(req).await;
+    // U5: Defense-in-depth anti-clickjacking & XSS headers on every response
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    resp.headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     if let Some(ref origin) = origin_header {
         if origin_allowed {
             if let Ok(val) = HeaderValue::from_str(origin) {
@@ -536,7 +585,7 @@ async fn security_middleware(
     resp
 }
 
-// M1: NEVER embed admin tokens in HTML! Serve clean index.html with frame protection;
+// M1: NEVER embed admin tokens in HTML! Serve clean index.html with strict CSP + frame protection;
 // operator authenticates via POST /api/auth/login (HttpOnly SameSite=Strict cookie).
 async fn index_html_handler(State(state): State<AppState>) -> Response {
     let index_path = state.ui_dir.join("index.html");
@@ -552,14 +601,6 @@ async fn index_html_handler(State(state): State<AppState>) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
-    resp.headers_mut().insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
-    resp.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("frame-ancestors 'none'"),
-    );
     resp
 }
 
@@ -572,8 +613,28 @@ struct UiLoginInput {
 
 async fn auth_login_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<UiLoginInput>,
 ) -> Response {
+    // M1-Note1: Operator login is strictly loopback-only
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| matches!(extract_hostname(h).as_str(), "127.0.0.1" | "localhost" | "::1"))
+        .unwrap_or(false);
+    if !host_ok {
+        let _ = state.hub.store.record_audit(
+            "ui_login_remote_blocked",
+            None,
+            None,
+            false,
+            "Blocked non-loopback /api/auth/login request",
+        );
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "Operator login is restricted to loopback (127.0.0.1/localhost).",
+        );
+    }
     if !state.auth.allow_login_attempt() {
         return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many login attempts.");
     }
@@ -620,8 +681,9 @@ async fn auth_logout_handler() -> Response {
     resp
 }
 
-async fn ws_ticket_handler(State(state): State<AppState>) -> Json<Value> {
-    let ticket = state.auth.issue_ws_ticket();
+async fn ws_ticket_handler(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let bound_sid = state.auth.extract_session_cookie_id(&headers);
+    let ticket = state.auth.issue_ws_ticket(bound_sid);
     Json(json!({ "ok": true, "ticket": ticket, "expiresInSeconds": 30 }))
 }
 

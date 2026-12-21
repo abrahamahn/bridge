@@ -272,8 +272,35 @@ function renderThreadDigest() {
     });
   }
 
-  if (isGlobal || !state.activeRelayBindingId || !state.activeDigest) {
+  if (isGlobal || !state.activeRelayBindingId) {
     panel.classList.add('hidden');
+    return;
+  }
+
+  // U7: If digest hasn't loaded or older relay has no /digest route, show clean empty state with Generate action
+  if (!state.activeDigest) {
+    panel.classList.remove('hidden');
+    panel.innerHTML = `
+      <div class="digest-inner">
+        <div class="digest-head">
+          <div class="digest-goal">
+            <span class="type-chip">Digest</span>
+            <span class="muted">No thread digest yet for this channel.</span>
+          </div>
+          <button type="button" class="btn btn-xs" id="digest-generate-btn">Generate</button>
+        </div>
+      </div>`;
+    $('digest-generate-btn')?.addEventListener('click', async () => {
+      try {
+        const res = await api(
+          `/api/bindings/${encodeURIComponent(state.activeRelayBindingId)}/digest`,
+        );
+        state.activeDigest = res.digest || buildClientFallbackDigest();
+      } catch {
+        state.activeDigest = buildClientFallbackDigest();
+      }
+      renderThreadDigest();
+    });
     return;
   }
 
@@ -425,10 +452,96 @@ function renderThreadDigest() {
   });
 }
 
+function stripSummaryPrefixAndMd(raw) {
+  return String(raw ?? '')
+    .replace(/^\[(?:Darii|Bridge)\s*\|\s*Channel:[^\]]*\]\s*/i, '')
+    .replace(/\[Cross-Communication (?:Instructions|Notice):[\s\S]*?\]\s*$/i, '')
+    .replace(/^(?:\*\*)?Summary:(?:\*\*)?\s*/im, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/\[BRIDGE_DONE\]/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function truncateCleanWord(text, max = 140) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= max) return clean;
+  const win = clean.slice(0, max - 1);
+  const sent = Math.max(win.lastIndexOf('. '), win.lastIndexOf('! '), win.lastIndexOf('? '));
+  if (sent >= Math.floor(max * 0.45)) return win.slice(0, sent + 1).trimEnd();
+  const space = win.lastIndexOf(' ');
+  const cut = space >= Math.floor(max * 0.5) ? win.slice(0, space) : win;
+  return `${cut.replace(/[,;:\-–—\s]+$/, '')}…`;
+}
+
+// U1/U3: Client-side fallback summary when talking to an older relay that omits summaryInfo
+function deriveFallbackSummary(m) {
+  const raw = String(m.body || '');
+  const firstLine =
+    raw
+      .replace(/```[\s\S]*?```/g, ' ')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l && !/^[-=_*]{3,}$/.test(l)) || raw;
+  const cleaned = stripSummaryPrefixAndMd(firstLine);
+  let messageType = 'status';
+  if (m.sender === 'operator' || m.sender === 'mobile') messageType = 'directive';
+  else if (/\[BRIDGE_DONE\]/i.test(raw)) messageType = 'done';
+  else if (/^(?:\*\*)?Decision:/im.test(raw) || /\b(?:DECIDED|decided D\d+)\b/i.test(raw))
+    messageType = 'decision';
+  else if (/^(?:\*\*)?Block(?:ed|er):/im.test(raw) || /\bP0\b|\bblocker\b/i.test(raw))
+    messageType = 'blocker';
+  else if (/^(?:\*\*)?Proposal:/im.test(raw)) messageType = 'proposal';
+  else if (/^(?:\*\*)?Critique:/im.test(raw)) messageType = 'critique';
+  else if (raw.trim().endsWith('?')) messageType = 'question';
+  return {
+    headline: truncateCleanWord(cleaned || '(empty message)', 140),
+    messageType,
+    chips: /\[BRIDGE_DONE\]/i.test(raw) ? [{ kind: 'done', label: 'DONE', value: '[BRIDGE_DONE]' }] : [],
+  };
+}
+
+function buildClientFallbackDigest() {
+  const msgs = state.relayMessages || [];
+  const decisions = [];
+  const blockers = [];
+  for (const m of msgs) {
+    const info = m.summaryInfo || deriveFallbackSummary(m);
+    if (info.messageType === 'decision') {
+      decisions.push({ text: info.headline, who: m.sender, when: formatTime(m.createdAt) });
+    } else if (info.messageType === 'blocker') {
+      blockers.push({ text: info.headline, who: m.sender, when: formatTime(m.createdAt) });
+    }
+  }
+  const latestDirective = [...msgs].reverse().find((m) => m.sender === 'operator' || m.sender === 'mobile');
+  const firstSubstantive = msgs.find((m) => (m.body || '').trim().length > 8);
+  const goal = latestDirective
+    ? deriveFallbackSummary(latestDirective).headline
+    : firstSubstantive
+      ? deriveFallbackSummary(firstSubstantive).headline
+      : 'Channel digest';
+  return {
+    bindingId: state.activeRelayBindingId,
+    goal,
+    decisions: decisions.slice(-4),
+    openQuestions: [],
+    blockers: blockers.slice(-4),
+    nextActions: { antigravity: [], aside: [], operator: [] },
+    lastActivityAt: msgs.at(-1)?.createdAt || new Date().toISOString(),
+    pinned: false,
+  };
+}
+
 function matchesMessageFilter(m) {
   const f = state.msgFilter;
   if (f === 'all') return true;
-  const type = m.summaryInfo?.messageType || 'status';
+  const info = m.summaryInfo || deriveFallbackSummary(m);
+  const type = info.messageType || 'status';
   if (f === 'decisions') return type === 'decision';
   if (f === 'blockers') return type === 'blocker';
   if (f === 'abe') return m.sender === 'operator' || m.sender === 'mobile';
@@ -469,53 +582,93 @@ function renderStream() {
             ? 'Abe'
             : 'System';
 
-  el.innerHTML = list
-    .map((m) => {
-      const statusShort =
-        m.deliveryStatus === 'delivered_push'
-          ? 'pushed'
-          : m.deliveryStatus === 'failed'
-            ? 'failed'
-            : m.deliveryStatus;
-      const info = m.summaryInfo || {
-        headline: String(m.body || '').slice(0, 140),
-        messageType: 'status',
-        chips: [],
-      };
-      const isExpanded = viewMode === 'full' || state.expandedMsgIds.has(m.id);
-      const isLongBody =
-        String(m.body || '').length > 160 || String(m.body || '').includes('\n');
-      const showSummaryHeader = viewMode === 'summary';
+  const recipientLabelFor = (m) => {
+    if (
+      (m.sender === 'operator' || m.sender === 'mobile') &&
+      (!m.recipient || m.recipient === 'system' || m.recipient === 'both')
+    ) {
+      return 'Aside + Antigravity';
+    }
+    return labelFor(m.recipient);
+  };
 
-      const chipsHtml = (info.chips || [])
-        .map((c) => {
-          if (c.kind === 'done') {
-            return `<span class="detail-chip detail-chip-done" title="Exchange complete">DONE</span>`;
-          }
-          if (c.kind === 'meta') {
-            return `<span class="detail-chip detail-chip-meta">${escapeHtml(c.label)}</span>`;
-          }
-          return `<button type="button" class="detail-chip" data-copy-chip="${escapeHtml(c.value)}" title="Copy ${escapeHtml(c.value)}">${escapeHtml(c.label)}</button>`;
-        })
-        .join('');
+  // U3: Pin Abe's latest active directive until a subsequent message carries [BRIDGE_DONE]
+  let pinnedDirectiveHtml = '';
+  const lastDirIdx = [...rawList]
+    .map((x, idx) => ({ x, idx }))
+    .reverse()
+    .find(({ x }) => x.sender === 'operator' || x.sender === 'mobile')?.idx;
+  if (typeof lastDirIdx === 'number') {
+    const resolvedAfter = rawList
+      .slice(lastDirIdx + 1)
+      .some((x) => /\[BRIDGE_DONE\]/i.test(String(x.body || '')));
+    if (!resolvedAfter) {
+      const dirMsg = rawList[lastDirIdx];
+      const dirInfo = dirMsg.summaryInfo || deriveFallbackSummary(dirMsg);
+      pinnedDirectiveHtml = `
+        <div class="pinned-directive">
+          <span class="type-chip type-directive">Directive</span>
+          <span class="pinned-directive-text">${escapeHtml(dirInfo.headline)}</span>
+          <span class="muted">Abe → ${escapeHtml(recipientLabelFor(dirMsg))} · ${formatTime(dirMsg.createdAt)}</span>
+        </div>`;
+    }
+  }
 
-      const toggleBtn =
-        showSummaryHeader && (isLongBody || true)
-          ? `<button type="button" class="btn btn-xs" data-toggle-msg="${escapeHtml(m.id)}">${isExpanded ? 'Collapse' : 'Show full'}</button>`
+  el.innerHTML =
+    pinnedDirectiveHtml +
+    list
+      .map((m) => {
+        const statusShort =
+          m.deliveryStatus === 'delivered_push'
+            ? 'pushed'
+            : m.deliveryStatus === 'failed'
+              ? 'failed'
+              : m.deliveryStatus;
+        const info = m.summaryInfo || deriveFallbackSummary(m);
+        const effectiveType =
+          m.sender === 'operator' || m.sender === 'mobile'
+            ? info.messageType === 'note' || info.messageType === 'status'
+              ? 'directive'
+              : info.messageType
+            : info.messageType;
+        const cleanBodyText = stripSummaryPrefixAndMd(m.body);
+        const isExpanded = viewMode === 'full' || state.expandedMsgIds.has(m.id);
+        // U2: Only show "Show full" when body has extra lines, markdown blocks, or exceeds the headline
+        const isLongBody =
+          cleanBodyText.length > info.headline.length + 12 ||
+          String(m.body || '').includes('\n') ||
+          /```|\|.+\|/.test(String(m.body || ''));
+        const showSummaryHeader = viewMode === 'summary';
+
+        const chipsHtml = (info.chips || [])
+          .map((c) => {
+            if (c.kind === 'done') {
+              return `<span class="detail-chip detail-chip-done" title="Exchange complete">DONE</span>`;
+            }
+            if (c.kind === 'meta') {
+              return `<span class="detail-chip detail-chip-meta">${escapeHtml(c.label)}</span>`;
+            }
+            return `<button type="button" class="detail-chip" data-copy-chip="${escapeHtml(c.value)}" title="Copy ${escapeHtml(c.value)}">${escapeHtml(c.label)}</button>`;
+          })
+          .join('');
+
+        const toggleBtn =
+          showSummaryHeader && isLongBody
+            ? `<button type="button" class="btn btn-xs" data-toggle-msg="${escapeHtml(m.id)}">${isExpanded ? 'Collapse' : 'Show full'}</button>`
+            : '';
+
+        const renderedBody = isExpanded
+          ? `<div class="md-body ${showSummaryHeader ? '' : 'md-direct'}">${renderSafeMarkdown(m.body)}</div>`
           : '';
 
-      const renderedBody = isExpanded
-        ? `<div class="md-body ${showSummaryHeader ? '' : 'md-direct'}">${renderSafeMarkdown(m.body)}</div>`
-        : '';
-
-      return `
+        return `
         <article class="msg msg-${escapeHtml(m.sender)}" data-msg-id="${escapeHtml(m.id)}">
           <div class="msg-head">
             <span class="msg-head-left">
               ${isGlobal && m.bindingName ? `<span class="mono-tag">${escapeHtml(m.bindingName)}</span>` : ''}
               <span class="msg-sender">${escapeHtml(labelFor(m.sender))}</span>
-              <span>→ ${escapeHtml(labelFor(m.recipient))}</span>
-              <span class="type-chip type-${escapeHtml(info.messageType)}">${escapeHtml(info.messageType)}</span>
+              <span>→ ${escapeHtml(recipientLabelFor(m))}</span>
+              <span class="type-chip type-${escapeHtml(effectiveType)}">${escapeHtml(effectiveType)}</span>
             </span>
             <span class="msg-head-right" title="${escapeHtml(m.deliveryDetail || '')}">
               <span>${escapeHtml(statusShort)} · ${formatTime(m.createdAt)}</span>
@@ -536,8 +689,8 @@ function renderStream() {
           }
           ${renderedBody}
         </article>`;
-    })
-    .join('');
+      })
+      .join('');
 
   el.querySelectorAll('[data-toggle-msg]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1257,6 +1410,9 @@ function setWsPill(mode) {
   if (!el) return;
   if (mode === 'live') {
     el.innerHTML = '<i class="dot green"></i><span>Live</span>';
+  } else if (mode === 'outdated') {
+    el.innerHTML =
+      '<i class="dot amber"></i><span title="Restart the Bridge relay process to enable single-use WS tickets and security headers">Relay out of date (Polling)</span>';
   } else if (mode === 'connecting') {
     el.innerHTML = '<i class="dot amber"></i><span>Connecting</span>';
   } else {
@@ -1272,7 +1428,30 @@ async function connectWs() {
   // M2: Obtain single-use 30-second WebSocket ticket via authenticated POST (zero tokens in WS URL!)
   let ticket = '';
   try {
-    const res = await api('/api/ws-ticket', { method: 'POST', body: {} });
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
+    const rawRes = await fetch('/api/ws-ticket', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: '{}',
+    });
+    // U4: Old pre-M2 relay returns 404 for /api/ws-ticket -> show clear outdated/polling status
+    if (rawRes.status === 404) {
+      setWsPill('outdated');
+      state.wsReconnectTimer = setTimeout(() => {
+        void refreshAll();
+        void connectWs();
+      }, 6000);
+      return;
+    }
+    if (rawRes.status === 401) {
+      $('pair-gate').classList.remove('hidden');
+      setWsPill('offline');
+      return;
+    }
+    if (!rawRes.ok) throw new Error(`HTTP ${rawRes.status}`);
+    const res = await rawRes.json();
     ticket = res.ticket || '';
   } catch {
     setWsPill('offline');
@@ -1335,9 +1514,13 @@ async function connectWs() {
 // ---------- Events ----------
 
 async function handleAutoPairFromUrl() {
-  const params = new URLSearchParams(location.search);
-  const code = params.get('pairCode');
+  // M2-Note3: Prefer #pairCode= fragment (never sent to server/proxy logs), fallback to legacy ?pairCode=
+  const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const queryParams = new URLSearchParams(location.search);
+  const code = hashParams.get('pairCode') || queryParams.get('pairCode');
   if (!code) return;
+  // Strip pairing code from address bar immediately
+  history.replaceState({}, '', location.pathname);
   try {
     const res = await fetch('/api/mobile/pair/redeem', {
       method: 'POST',

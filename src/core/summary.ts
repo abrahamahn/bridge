@@ -1,6 +1,7 @@
 import type { BridgeMessage, SessionBinding } from '../types.js';
 
 export type MessageSummaryType =
+  | 'directive'
   | 'decision'
   | 'blocker'
   | 'proposal'
@@ -62,6 +63,7 @@ export interface ThreadDigest {
 }
 
 const VALID_TYPES = new Set<MessageSummaryType>([
+  'directive',
   'decision',
   'blocker',
   'proposal',
@@ -93,7 +95,19 @@ function stripMarkdownSyntax(input: string): string {
 function truncateHeadline(text: string, max = 140): string {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (clean.length <= max) return clean;
-  return `${clean.slice(0, max - 1).trimEnd()}…`;
+  // U1: Cut cleanly at a sentence or word boundary instead of mid-word
+  const window = clean.slice(0, max - 1);
+  const sentenceBreak = Math.max(
+    window.lastIndexOf('. '),
+    window.lastIndexOf('! '),
+    window.lastIndexOf('? '),
+  );
+  if (sentenceBreak >= Math.floor(max * 0.45)) {
+    return window.slice(0, sentenceBreak + 1).trimEnd();
+  }
+  const lastSpace = window.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(max * 0.5) ? window.slice(0, lastSpace) : window;
+  return `${cut.replace(/[,;:\-–—\s]+$/, '')}…`;
 }
 
 function stripEnvelopeNoise(body: string): string {
@@ -198,7 +212,7 @@ function inferMessageType(
     return 'question';
   }
   if (sender === 'operator' || sender === 'mobile') {
-    return 'note';
+    return 'directive';
   }
   return 'status';
 }

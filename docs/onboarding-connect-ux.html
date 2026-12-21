@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Bridge: first run, connect agents, permissions</title>
+<style>
+:root{--bg:#0e0f11;--panel:#16181b;--line:#26292e;--text:#e7e9ec;--mute:#8b9098;--acc:#7cc4ff;--ok:#3ecf8e;--warn:#f5b84a;--bad:#ff6b6b;--a1:#a78bfa;--a2:#f472b6;--a3:#34d399;--a4:#fbbf24}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,Segoe UI,Inter,sans-serif}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:0 0 10px}h3{font-size:13px;margin:0 0 6px;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+.wrap{max-width:1200px;margin:0 auto;padding:28px}.sub{color:var(--mute);margin:0 0 24px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px}
+.steps{display:flex;gap:8px;margin-bottom:14px}.step{flex:1;height:4px;border-radius:2px;background:var(--line)}.step.on{background:var(--acc)}
+.choice{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px}.choice.sel{border-color:var(--acc);background:#132030}
+.radio{width:16px;height:16px;border-radius:50%;border:2px solid var(--mute);margin-top:2px;flex:none}.sel .radio{border-color:var(--acc);box-shadow:inset 0 0 0 3px var(--panel);background:var(--acc)}
+.muted{color:var(--mute)}.small{font-size:12px}.pill{display:inline-block;font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--line);color:var(--mute)}
+.pill.ok{color:var(--ok);border-color:#1f5e44}.pill.warn{color:var(--warn);border-color:#6a5220}.pill.bad{color:var(--bad);border-color:#6a2a2a}
+.agent{display:grid;grid-template-columns:28px 1fr auto;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}.agent:first-of-type{border-top:0}
+.dot{width:12px;height:12px;border-radius:3px}.btn{background:#22262b;border:1px solid #33383f;color:var(--text);border-radius:8px;padding:6px 12px;font-size:13px}
+.btn.pri{background:var(--acc);color:#04121f;border-color:var(--acc);font-weight:600}.btn.danger{color:var(--bad)}
+code,.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-top:1px solid var(--line)}.row:first-child{border-top:0}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}.seg span{padding:4px 10px;font-size:12px;color:var(--mute)}.seg span.on{background:#22303d;color:var(--text)}
+.lock{color:var(--warn);font-size:12px}
+.term{background:#0a0b0c;border:1px solid var(--line);border-radius:10px;padding:14px;font-family:ui-monospace,Consolas,monospace;font-size:12px;white-space:pre;overflow:auto;color:#cfd3d8}
+.term .g{color:var(--ok)}.term .y{color:var(--warn)}.term .c{color:var(--acc)}.term .m{color:var(--mute)}
+.qr{width:132px;height:132px;background:
+ repeating-linear-gradient(90deg,#fff 0 6px,#000 6px 12px),repeating-linear-gradient(0deg,#fff 0 6px,#000 6px 12px);background-blend-mode:difference;border:8px solid #fff;border-radius:6px}
+.rules li{margin:4px 0}.full{grid-column:1/-1}
+.chips span{display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;border-radius:6px;background:#1d2126;border:1px solid var(--line);font-size:12px}
+</style></head><body><div class="wrap">
+<h1>Bridge: first run, connect agents, permissions</h1>
+<p class="sub">UX reference for S1/S2 (Aside, 2026-12-22). This covers the `bridge connect` flow, the per-agent permission page and phone pairing. It uses the same visual language as the Mission Control and ask_human reference.</p>
+
+<div class="grid">
+<!-- STEP 1 -->
+<div class="card">
+ <div class="steps"><div class="step on"></div><div class="step"></div><div class="step"></div></div>
+ <h3>Step 1 of 3</h3><h2>Where should agents browse?</h2>
+ <div class="choice sel"><div class="radio"></div><div><b>In my Chrome</b> <span class="pill ok">recommended</span><div class="muted small">Install the Bridge companion. Agents use your real tabs and sign-ins. Chrome shows a "Bridge started debugging this browser" bar while an agent is driving, and closing that bar stops the agent.</div></div></div>
+ <div class="choice"><div class="radio"></div><div><b>In the Bridge browser</b><div class="muted small">A separate window with its own profile. Sign in once per site. Google sign-in always opens for you to complete; agents never type on Google, bank or identity pages.</div></div></div>
+ <div class="choice"><div class="radio"></div><div><b>Both</b><div class="muted small">Pick per task. Agents get a separate profile ("Agent profile") unless you allow your main one.</div></div></div>
+ <p class="small muted">Nothing is uploaded. Your cookies and passwords stay on this computer.</p>
+ <div style="text-align:right"><button class="btn pri">Continue</button></div>
+</div>
+
+<!-- STEP 2 -->
+<div class="card">
+ <div class="steps"><div class="step on"></div><div class="step on"></div><div class="step"></div></div>
+ <h3>Step 2 of 3</h3><h2>Connect your agents</h2>
+ <p class="small muted" style="margin-top:-4px">Found on this computer. Connecting adds one entry to that agent's MCP config, gives it its own token, and backs up the original file.</p>
+ <div class="agent"><div class="dot" style="background:var(--a1)"></div><div><b>Antigravity</b> <span class="pill ok">connected</span><div class="small muted mono">~/.gemini/antigravity/mcp_config.json · stdio proxy</div></div><button class="btn">Manage</button></div>
+ <div class="agent"><div class="dot" style="background:var(--a2)"></div><div><b>Claude Code</b><div class="small muted mono">~/.claude.json · found v2.x</div></div><button class="btn pri">Connect</button></div>
+ <div class="agent"><div class="dot" style="background:var(--a3)"></div><div><b>Codex CLI</b><div class="small muted mono">~/.codex/config.toml · found</div></div><button class="btn pri">Connect</button></div>
+ <div class="agent"><div class="dot" style="background:var(--a4)"></div><div><b>Cursor</b><div class="small muted mono">~/.cursor/mcp.json · found</div></div><button class="btn pri">Connect</button></div>
+ <div class="agent"><div class="dot" style="background:#60a5fa"></div><div><b>Aside</b><div class="small muted">Browser agent · via companion</div></div><button class="btn pri">Connect</button></div>
+ <div class="agent"><div class="dot" style="background:#555"></div><div><b>Gemini CLI</b> <span class="pill">not found</span><div class="small muted">Copy a config snippet instead</div></div><button class="btn">Copy</button></div>
+ <p class="small muted">Each agent gets its own color. Its tabs are grouped in that color with a pulsing dot while it drives.</p>
+ <div style="text-align:right"><button class="btn">Skip</button> <button class="btn pri">Continue</button></div>
+</div>
+
+<!-- STEP 3 -->
+<div class="card">
+ <div class="steps"><div class="step on"></div><div class="step on"></div><div class="step on"></div></div>
+ <h3>Step 3 of 3</h3><h2>How much should agents do on their own?</h2>
+ <div class="choice"><div class="radio"></div><div><b>Guard</b><div class="muted small">Read only. Agents can look and summarize but not click, type or send.</div></div></div>
+ <div class="choice sel"><div class="radio"></div><div><b>Ask</b> <span class="pill ok">default</span><div class="muted small">Agents act on their own on pages you or they opened from links, and ask before anything below.</div></div></div>
+ <div class="choice"><div class="radio"></div><div><b>Auto</b><div class="muted small">Agents act on allowed sites without asking, except for the "always ask" list. A step-by-step checker reviews each action.</div></div></div>
+ <h3 style="margin-top:12px">Always asks, in every mode</h3>
+ <div class="chips"><span>Payments and checkout</span><span>Sending email or messages</span><span>Posting publicly</span><span>Deleting</span><span>Sign-in pages</span><span>Price changed after approval</span><span>New site not in the task</span><span>MCP tool changed</span></div>
+ <p class="lock">Locked: these cannot be turned off in v1.</p>
+ <div style="text-align:right"><button class="btn pri">Finish</button></div>
+</div>
+
+<!-- PHONE -->
+<div class="card">
+ <h3>Optional</h3><h2>Approve from your phone</h2>
+ <div style="display:flex;gap:16px;align-items:center">
+  <div class="qr" aria-label="pairing QR placeholder"></div>
+  <div class="small"><ol style="padding-left:18px;margin:0">
+   <li>Scan with your phone camera. It opens the Bridge web app over your Tailscale address.</li>
+   <li>Add it to the Home Screen so you get approval alerts.</li>
+   <li>Confirm the phone here: <b>"Pair iPhone (Abe)?"</b></li></ol>
+   <p class="muted">The code works once and expires in 5:00. Phones can approve, take over and view. They can never change settings or connect agents.</p></div>
+ </div>
+</div>
+
+<!-- AGENT PERMISSIONS -->
+<div class="card full">
+ <div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0"><span class="dot" style="display:inline-block;background:var(--a2);vertical-align:-1px"></span> Claude Code: permissions</h2><span class="pill ok">connected 2 min ago</span></div>
+ <div class="grid" style="margin-top:12px">
+  <div>
+   <h3>Can do</h3>
+   <div class="row"><span>Read pages and tabs</span><span class="seg"><span>Off</span><span class="on">On</span></span></div>
+   <div class="row"><span>Click and type in the browser</span><span class="seg"><span>Off</span><span class="on">Ask</span><span>Auto</span></span></div>
+   <div class="row"><span>Read files</span><span class="seg"><span>Off</span><span class="on">Allowed folders</span></span></div>
+   <div class="row"><span>Run shell commands</span><span class="seg"><span class="on">Off</span><span>Ask</span></span></div>
+   <div class="row"><span>Use other MCP servers through Bridge</span><span class="seg"><span>Off</span><span class="on">Listed only</span></span></div>
+   <div class="row"><span>Use my main Chrome profile</span><span class="seg"><span class="on">Agent profile</span><span>Main profile</span></span></div>
+  </div>
+  <div>
+   <h3>Where</h3>
+   <div class="row"><span>Allowed sites</span><span class="mono small">github.com, *.vercel.app, localhost:3000</span></div>
+   <div class="row"><span>Never</span><span class="mono small">accounts.google.com, *.bank, coupang.com</span></div>
+   <div class="row"><span>Allowed folders</span><span class="mono small">~/projects/main</span></div>
+   <h3 style="margin-top:12px">Limits</h3>
+   <div class="row"><span>Max steps per task</span><span class="mono">60</span></div>
+   <div class="row"><span>Model spend cap (if Bridge runs the loop)</span><span class="mono">$2.00 / task</span></div>
+   <div class="row"><span>Token</span><span><span class="mono small muted">brg_cc_••••••••3f2a</span> <button class="btn">Rotate</button></span></div>
+  </div>
+ </div>
+ <div style="display:flex;justify-content:space-between;margin-top:10px"><span class="small muted">Last 24 h: 3 tasks, 41 steps, 2 approvals, 1 blocked (new site not in task). <a style="color:var(--acc)" href="#">Open step log</a></span><button class="btn danger">Disconnect and revoke</button></div>
+</div>
+
+<!-- CLI -->
+<div class="card">
+ <h3>CLI equivalent</h3>
+ <div class="term"><span class="m">$</span> bridge connect claude-code
+<span class="c">Found</span> Claude Code at ~/.claude.json
+<span class="c">Will add</span> mcpServers.bridge = { command: "bridge", args: ["mcp","--agent","claude-code"] }
+<span class="c">Backup</span>  ~/.claude.json.bridge-bak-20261222-0312
+<span class="c">Token</span>   stored in OS keychain as bridge/claude-code (not written to the config)
+<span class="c">Defaults</span> browser: Ask · shell: Off · files: ~/projects/main · profile: Agent
+Proceed? [Y/n] y
+<span class="g">✔ Connected.</span> Restart Claude Code to load the tools.
+<span class="m">  bridge agents            list connected agents
+  bridge agents revoke claude-code
+  bridge doctor            check ports, tokens, companion, profile</span></div>
+</div>
+
+<div class="card">
+ <h3>Rules for these screens</h3>
+ <ol class="rules small">
+  <li>Never write a token into an agent's config file. Put it in the OS keychain and have the stdio proxy read it.</li>
+  <li>Back up every config file before editing it, and show the exact diff before writing.</li>
+  <li>Every agent gets its own token, color and step log. Revoking one never affects the others.</li>
+  <li>Defaults are the safest useful ones: Ask, shell Off, Agent profile, no main profile.</li>
+  <li>The "always ask" list is locked in v1. Show it as locked rather than hiding it.</li>
+  <li>Phones get approve / take over / view only. Connecting agents and changing settings require the desktop.</li>
+  <li>Say plainly what stays local ("Nothing is uploaded") and what Chrome will show (the debugging bar).</li>
+ </ol>
+</div>
+</div></div></body></html>

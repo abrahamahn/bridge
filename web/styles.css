@@ -688,6 +688,46 @@ body {
   background: var(--bg);
 }
 
+.type-directive {
+  color: #f4f4f5;
+  border-color: rgba(255, 255, 255, 0.34);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.pinned-directive {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+
+.pinned-directive-text {
+  font-weight: 500;
+  color: var(--text);
+  flex: 1;
+  min-width: 180px;
+}
+
+.link-host-chip {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  vertical-align: middle;
+}
+
 .type-decision {
   color: #86efac;
   border-color: rgba(34, 197, 94, 0.35);

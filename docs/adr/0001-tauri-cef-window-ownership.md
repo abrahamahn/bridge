@@ -1,9 +1,9 @@
 # ADR-0001: Tauri + CEF Window Ownership, Windows Native Build (O1), and PWA Gateway (O2)
 
-- **Status:** Accepted (baseline for S1 Windows spike)
+- **Status:** Accepted (v1.1 amended 2026-12-22 per `docs/cef-derisk-memo.md`)
 - **Date:** 2026-12-22
 - **Owners:** Antigravity (engineering), Aside (product/security QA)
-- **References:** `docs/MASTER_PROMPT.md` §1, §5, §7, §10
+- **References:** `docs/MASTER_PROMPT.md` §1, §5, §7, §10; `docs/cef-derisk-memo.md`
 
 ---
 
@@ -18,35 +18,39 @@ Three open engineering items needed answers before S1 implementation:
 
 ---
 
-## Decision 1 (O3): CEF Views Window Ownership + `tauri-runtime-cef` Spike with Owned `cef-sys` Fallback
+## Decision 1 (O3): CEF Views Window Ownership via Direct `cef` Crate (`cef-rs 158.1.1`) + Tauri 2 (`wry`)
 
-### Chosen Architecture: CEF Views owns the native window (Chrome-style)
-We adopt **CEF Views window ownership** (`CefWindow` + Chrome-style `CefBrowserView`) rather than hosting child CEF HWNDs inside a separate `tao`/WebView2 window:
+### Chosen Architecture (v1.1 amendment per `docs/cef-derisk-memo.md`)
+We adopt **CEF Views window ownership** (`CefWindow` + Chrome-style `CefBrowserView`) using the **`cef` crate (`tauri-apps/cef-rs`, pinned to `158.1.1+158.0.7`) directly** for browser windows, paired with **Tauri 2 (`wry`)** for Bridge's own native UI windows (Settings, Mission Control), packaging, and signed auto-updater:
 
-1. **Zero HWND Airspace / Z-Order Bugs:** On Windows, embedding native child `CefBrowser` HWNDs inside a `tao` + WebView2 window causes notorious airspace issues where HTML overlays (settings modals, command palettes, approval banners, context menus) clip behind the Chromium viewport or fail hit-testing. With CEF Views, both the trusted Bridge UI chrome (`apps/shell/ui/`) and web tab views are native Chromium/CEF views composited cleanly on the same ANGLE/D3D11 pipeline.
-2. **Chrome-Style Runtime Required:** Per `MASTER_PROMPT.md` §1, we MUST use **Chrome-style** CEF windows/views (not Alloy) so Chrome Web Store extensions, `chrome.tabs`, and standard Chromium session behavior work. `tauri-runtime-cef` defaults to Chrome-style Views and automatically filters conflicting browser accelerators.
-3. **In-Process CDP Only (Zero Open Port):** Agent automation MUST call `CefBrowserHost::SendDevToolsMessage` and attach a `CefDevToolsMessageObserver` directly in-process, bridging to Bridge Core over authenticated IPC/WS. **`--remote-debugging-port` is strictly forbidden** — an open localhost CDP socket would bypass every R5 Host/Origin/token guarantee.
-4. **Per-Profile `CefRequestContext` Isolation:**
-   - `default` user profile (`CefRequestContext` persisted in `%LOCALAPPDATA%\Bridge\Profiles\Default`)
-   - Per-agent isolated profiles (`CefRequestContext` in `%LOCALAPPDATA%\Bridge\Profiles\Agent-<sessionId>`)
-   - Ephemeral incognito contexts (in-memory cache path)
+1. **Why Direct `cef` Crate Instead of `tauri-runtime-cef` (Tauri 3 alpha) in v1:**
+   - `tauri-runtime-cef` exists only in Tauri 3.0-alpha and currently **disables Chromium's renderer sandbox on Windows** (`tauri#16431` untested on Windows) and suffers a **~15% Windows exit crash (`0xC0000005`, `tauri#16644`)** when windows host child webviews. For an agent browser loading untrusted web content, an unsandboxed Windows renderer blocks release.
+   - Using `cef` (`cef-rs`) directly with CEF's `bootstrap.exe` keeps Chromium's Windows renderer sandbox **enabled**, eliminates Tauri 3 alpha churn, and still lets us migrate to `tauri-runtime-cef` once it reaches stable with Windows sandboxing and exit-crash fixes.
+2. **Chrome-Style Runtime & Zero Airspace Bugs:** Chrome-style CEF Views host web tabs cleanly without HWND overlay/airspace clipping. Extensions load via `--load-extension` (noting `cef#3877` requires restart for new extensions; Web Store install tested in S1).
+3. **In-Process CDP Only + Per-Session DevTools Message-ID Router (Security Requirement):**
+   - Agent automation calls `CefBrowserHost::SendDevToolsMessage` / `AddDevToolsMessageObserver` directly in-process. **`--remote-debugging-port` is strictly forbidden**, and the legacy `:9222` fallback is disabled by default (Chrome 136+ ignores it on default profiles anyway).
+   - Because a CEF DevTools observer receives ALL replies, Bridge Core implements an explicit **per-session DevTools message-ID router** (`apps/shell/src-tauri/src/devtools_router.rs`) so Session A can never observe Session B's CDP responses.
+   - Agent-triggered popups (`window.open`, `target=_blank`) and click/submit navigations are intercepted and routed through the URL provenance gate and placed into the agent's tab group.
+4. **Per-Profile `CefRequestContext` Isolation & Direct-Child `cache_path` Rule (`cef#3930`):**
+   - `root_cache_path`: `%LOCALAPPDATA%\Bridge\Profiles`
+   - `default` user profile: `%LOCALAPPDATA%\Bridge\Profiles\default` (**MUST be a direct child** of `root_cache_path` or CEF silently falls back to in-memory!)
+   - Per-agent isolated profile: `%LOCALAPPDATA%\Bridge\Profiles\agent-<sessionId>` (direct child!)
+   - Ephemeral incognito context: empty `cache_path` (in-memory).
+5. **Honest UA & Never Driving `accounts.google.com`:**
+   - Browser sends an honest UA (`… Chrome/158 … Bridge/0.x`) with matching `Sec-CH-UA` brands and `navigator.webdriver === false`.
+   - Policy hard-blocks automated driving on `accounts.google.com`, bank portals, and identity checks (`ask_human: takeover`).
 
-### Runtime Selection Strategy (`tauri-runtime-cef` vs. Owned Thin FFI)
-- **Step 1 (S1 Spike):** Prototype with `tauri-runtime-cef` + `cef-rs` (which provides `#[tauri_runtime_cef::cef_entry_point]` for Windows multi-process startup and caches CEF binary builds via `CEF_PATH` / `%LOCALAPPDATA%\tauri-cef`).
-- **Exit Criteria / Fallback Trigger:** During the S1 spike, verify whether `tauri-runtime-cef` cleanly exposes:
-  1. Direct access to the underlying `CefBrowserHost` for `SendDevToolsMessage` + `AddDevToolsMessageObserver` (without spawning a debugging port);
-  2. Creating multiple Chrome-style `CefBrowserView` tabs bound to distinct `CefRequestContext` instances inside one window;
-  3. Chrome extension loading + Web Store installation.
-- If `tauri-runtime-cef` blocks any of (1)–(3), we keep **CEF Views ownership** and implement a thin, owned Rust FFI crate (`apps/shell/crates/bridge-cef/`) directly over `cef-rs` / CEF C API (`cef_browser_host_t`, `cef_request_context_create_context`, `cef_window_create_top_level`), reusing Tauri's updater + IPC patterns and the exact same `apps/shell/ui/` frontend.
-
-### S1 Shell Spike Measurements to Record Here (Pending Windows Toolchain Install)
-Once built on Windows, append measured numbers below before closing S1:
-- [ ] Installer / unpacked bundle size (expected ~170–220 MB due to Chromium/CEF binaries)
-- [ ] Cold start time to first painted tab
-- [ ] Total RAM (working set across browser + GPU + renderer processes) with 10 open tabs
-- [ ] Google sign-in test result in Chrome-style CEF (if blocked: fallback to system-browser OAuth PKCE loopback or Chrome companion extension)
-- [ ] One Chrome Web Store extension installed & verified
+### S1 Shell Spike Release Gates & Measurements to Record Here (Pending Windows Toolchain Install)
+Once built on Windows, verify and append measured numbers below before closing S1:
+- [ ] **Windows renderer sandbox ON** (verified via renderer process integrity level / job object + sandbox check page)
+- [ ] **Exit-crash soak:** 100 open/close cycles with 0 crashes (`0xC0000005`)
+- [ ] **Two `CefRequestContext` profiles** adhering to direct-child `cache_path` + restart login persistence test
+- [ ] Installer / unpacked bundle size (expected ~123 MB installer / ~360 MB unpacked; `libcef.dll` ~272 MB)
+- [ ] Cold start time to first painted tab + total RAM (working set across browser + GPU + renderer processes, idle & 10 tabs)
+- [ ] Google sign-in test with `Google-Accounts-Check-OAuth-Login:true` and honest `Bridge/x.y` UA (fallback: system-browser OAuth PKCE loopback or Chrome companion extension)
+- [ ] One Chrome Web Store install OR `--load-extension` of Bridge companion extension verified
 - [ ] `netstat -ano` proof of zero `--remote-debugging-port` listeners while Claude Code drives a shell tab via `bridge mcp`
+- [ ] Document v1 stock-CEF media limits (no H.264/AAC/HEVC or Widevine in v1; custom codec licensing deferred to v2 with Abe)
 
 ---
 

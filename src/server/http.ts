@@ -300,11 +300,22 @@ export function createBridgeHttpServer(
   >();
   const uiLoginCodes = new Map<string, { expiresAt: number }>();
 
-  // M2: Single-use 30-second WebSocket tickets
+  // M2: Single-use 30-second WebSocket tickets (bound to originating cookie session when applicable)
   const wsTickets = new Map<
     string,
-    { actor: string; isAdmin: boolean; expiresAt: number }
+    { actor: string; isAdmin: boolean; boundSessionId: string | null; expiresAt: number }
   >();
+
+  const isLoopbackPeer = (addr: string | undefined): boolean => {
+    if (!addr) return false;
+    const norm = addr.trim().toLowerCase();
+    return norm === '127.0.0.1' || norm === '::1' || norm === '::ffff:127.0.0.1';
+  };
+
+  const isLoopbackHost = (hostHeader: string | undefined): boolean => {
+    const hn = extractHostnameFromHostHeader(hostHeader);
+    return hn === '127.0.0.1' || hn === 'localhost' || hn === '::1';
+  };
 
   // L2: Sliding-window rate limiter + failure lockout for auth/pair endpoints
   const rateBuckets = new Map<string, number[]>();
@@ -496,6 +507,16 @@ export function createBridgeHttpServer(
     await transport.handleRequest(req, res, parsedBody);
   };
 
+  const SECURITY_CSP =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+  const applySecurityHeaders = (res: ServerResponse) => {
+    res.setHeader('Content-Security-Policy', SECURITY_CSP);
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+  };
+
   const serveStatic = (
     urlPath: string,
     _req: IncomingMessage,
@@ -511,13 +532,16 @@ export function createBridgeHttpServer(
       return false;
     }
     const ext = path.extname(resolved).toLowerCase();
+    applySecurityHeaders(res);
     // M1: NEVER embed admin token in HTML! Authentication uses HttpOnly SameSite=Strict cookies via POST /api/auth/login.
     if (rel === 'index.html') {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
+        'Content-Security-Policy': SECURITY_CSP,
         'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': "frame-ancestors 'none'",
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
       });
       fs.createReadStream(resolved).pipe(res);
       return true;
@@ -540,6 +564,7 @@ export function createBridgeHttpServer(
   }
 
   const requestHandler = async (req: IncomingMessage, res: ServerResponse) => {
+    applySecurityHeaders(res);
     const method = req.method ?? 'GET';
     const hostHeader = req.headers.host;
     const originHeader =
@@ -632,8 +657,23 @@ export function createBridgeHttpServer(
 
       if (method === 'POST' && pathname === '/api/auth/login') {
         const ip = req.socket.remoteAddress || 'unknown';
-        const ipLimit = checkAuthRateLimit(`login:${ip}`, 10);
-        const globalLimit = checkAuthRateLimit('login:global', 30);
+        // M1-Note1: Operator adminToken / startup-code login is STRICTLY loopback-only (never over Tailscale/Funnel/LAN!)
+        if (!isLoopbackPeer(req.socket.remoteAddress) || !isLoopbackHost(hostHeader)) {
+          router.store.recordAudit({
+            eventType: 'ui_login_remote_blocked',
+            actor: 'anonymous',
+            allowed: false,
+            reason: `Blocked non-loopback /api/auth/login attempt from ${ip} (Host: ${String(hostHeader ?? '')})`,
+          });
+          sendJson(res, 403, {
+            ok: false,
+            error:
+              'Operator login is restricted to loopback (127.0.0.1/localhost). Use mobile pairing for remote devices.',
+          });
+          return;
+        }
+        const ipLimit = checkAuthRateLimit(`login:${ip}`, 5);
+        const globalLimit = checkAuthRateLimit('login:global', 15);
         if (!ipLimit.allowed || !globalLimit.allowed) {
           sendJson(res, 429, {
             ok: false,
@@ -785,7 +825,7 @@ export function createBridgeHttpServer(
         return;
       }
 
-      // M2: Single-use 30-second WebSocket ticket (eliminates query-string bearer tokens)
+      // M2: Single-use 30-second WebSocket ticket bound to originating session cookie
       if (method === 'POST' && pathname === '/api/ws-ticket') {
         const ticket = `wst_${crypto.randomBytes(24).toString('hex')}`;
         const now = Date.now();
@@ -793,9 +833,11 @@ export function createBridgeHttpServer(
         for (const [k, v] of wsTickets.entries()) {
           if (v.expiresAt <= now) wsTickets.delete(k);
         }
+        const callerCookieSid = parseCookieHeader(req.headers.cookie).get('bridge_session') ?? null;
         wsTickets.set(ticket, {
           actor: auth.actor,
           isAdmin: auth.isAdmin,
+          boundSessionId: callerCookieSid,
           expiresAt: now + 30_000,
         });
         sendJson(res, 200, { ok: true, ticket, expiresInSeconds: 30 });
@@ -1442,8 +1484,9 @@ export function createBridgeHttpServer(
                 (u) => !u.includes('127.0.0.1'),
               ) ?? `http://127.0.0.1:${config.port}`;
 
-        const pair = router.store.createMobilePairCode(label, 10);
-        const pairUrl = `${baseUrl}/?pairCode=${encodeURIComponent(pair.code)}`;
+        // M2-Note3: 5-min expiry + pass pairing code in URL fragment (#pairCode=) so it never hits server/proxy logs
+        const pair = router.store.createMobilePairCode(label, 5);
+        const pairUrl = `${baseUrl}/#pairCode=${encodeURIComponent(pair.code)}`;
         const qrDataUrl = await QRCode.toDataURL(pairUrl, {
           width: 260,
           margin: 2,
@@ -1559,17 +1602,27 @@ export function createBridgeHttpServer(
       socket.destroy();
       return;
     }
-    // M2: WebSocket accepts ONLY single-use ?ticket= OR header/cookie auth (NEVER ?token=)
-    let wsAuthorized = authorizeRequest(req).authorized;
-    if (!wsAuthorized) {
-      const ticket = url.searchParams.get('ticket')?.trim();
-      if (ticket) {
-        const entry = wsTickets.get(ticket);
-        if (entry && entry.expiresAt > Date.now()) {
-          wsTickets.delete(ticket); // single-use
-          wsAuthorized = true;
-        }
+    // M2: WebSocket accepts ONLY single-use session-bound ?ticket= OR header/cookie auth (NEVER ?token=)
+    const ticket = url.searchParams.get('ticket')?.trim();
+    let wsAuthorized = false;
+    if (ticket) {
+      const entry = wsTickets.get(ticket);
+      const reqCookieSid = parseCookieHeader(req.headers.cookie).get('bridge_session') ?? null;
+      const cookieMatches = !entry?.boundSessionId || entry.boundSessionId === reqCookieSid;
+      if (entry && entry.expiresAt > Date.now() && cookieMatches) {
+        wsTickets.delete(ticket); // single-use
+        wsAuthorized = true;
+      } else {
+        wsTickets.delete(ticket);
+        router.store.recordAudit({
+          eventType: 'ws_ticket_rejected',
+          actor: 'anonymous',
+          allowed: false,
+          reason: `Rejected invalid, expired, reused, or session-mismatched WebSocket ticket on /ws`,
+        });
       }
+    } else {
+      wsAuthorized = authorizeRequest(req).authorized;
     }
     if (!wsAuthorized) {
       router.store.recordAudit({

@@ -103,7 +103,7 @@ export function renderSafeMarkdown(rawText, opts = {}) {
   tpl.innerHTML = cleanHtml;
   const root = tpl.content;
 
-  // 1. Links: verify protocol + force target/rel/title
+  // 1. Links: verify protocol + force target/rel/title + U6 inline host chip when link text differs from URL host
   root.querySelectorAll('a').forEach((a) => {
     const href = (a.getAttribute('href') || '').trim();
     if (!ALLOWED_SCHEMES.test(href)) {
@@ -115,6 +115,22 @@ export function renderSafeMarkdown(rawText, opts = {}) {
     a.setAttribute('target', '_blank');
     a.setAttribute('rel', 'noopener noreferrer');
     a.setAttribute('title', href);
+    if (/^https?:/i.test(href)) {
+      try {
+        const parsed = new URL(href);
+        const host = parsed.host.toLowerCase();
+        const visibleText = (a.textContent || '').trim().toLowerCase();
+        if (host && visibleText && !visibleText.includes(host) && !visibleText.includes(parsed.hostname.toLowerCase())) {
+          const hostChip = doc.createElement('span');
+          hostChip.className = 'link-host-chip';
+          hostChip.textContent = host;
+          hostChip.title = `Destination host: ${host}`;
+          a.insertAdjacentElement('afterend', hostChip);
+        }
+      } catch {
+        // ignore unparseable URL
+      }
+    }
   });
 
   // 2. Wrap tables in scrollable containers

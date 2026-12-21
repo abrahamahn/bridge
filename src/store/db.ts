@@ -9,6 +9,7 @@ import type {
   BridgeMessage,
   CreateBindingInput,
   CreateHandoffInput,
+  DeliveryState,
   DeliveryStatus,
   HandoffStatus,
   LiveAntigravityConversation,
@@ -201,6 +202,63 @@ export class BridgeStore {
     this.db.exec(
       'CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_unique_pair ON bindings(antigravity_conversation_id, aside_session_id);',
     );
+    this.migrateDeliveryQueueColumns();
+  }
+
+  /**
+   * Q1 migration: adds persistent delivery queue columns to `messages` idempotently
+   * and migrates any previously stuck `delivery_status='queued'` rows so they drain on first boot.
+   */
+  private migrateDeliveryQueueColumns(): void {
+    const cols = this.db
+      .prepare('PRAGMA table_info(messages)')
+      .all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has('delivery_state')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN delivery_state TEXT');
+    }
+    if (!existing.has('attempts')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!existing.has('next_attempt_at')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN next_attempt_at INTEGER');
+    }
+    if (!existing.has('handed_off_rev')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN handed_off_rev INTEGER');
+    }
+    if (!existing.has('handed_off_at')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN handed_off_at INTEGER');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_messages_delivery_queue ON messages(delivery_state, next_attempt_at, created_at);',
+    );
+    // Migrate legacy stuck `queued` rows into the active DeliveryWorker queue
+    const nowMs = Date.now();
+    this.db
+      .prepare(
+        `UPDATE messages
+         SET delivery_state = 'queued', next_attempt_at = COALESCE(next_attempt_at, ?)
+         WHERE delivery_state IS NULL
+           AND delivery_status = 'queued'
+           AND read_at IS NULL
+           AND recipient IN ('aside', 'antigravity', 'both')`,
+      )
+      .run(nowMs);
+    this.db
+      .prepare(
+        `UPDATE messages
+         SET delivery_state = 'delivered'
+         WHERE delivery_state IS NULL
+           AND (delivery_status IN ('delivered', 'delivered_push', 'read') OR read_at IS NOT NULL)`,
+      )
+      .run();
+    this.db
+      .prepare(
+        `UPDATE messages
+         SET delivery_state = 'failed'
+         WHERE delivery_state IS NULL AND delivery_status = 'failed'`,
+      )
+      .run();
   }
 
   /**
@@ -587,6 +645,22 @@ export class BridgeStore {
       ),
       deliveryStatus: row.delivery_status as DeliveryStatus,
       deliveryDetail: row.delivery_detail ? String(row.delivery_detail) : null,
+      deliveryState: row.delivery_state
+        ? (String(row.delivery_state) as DeliveryState)
+        : null,
+      attempts: typeof row.attempts === 'number' ? row.attempts : Number(row.attempts ?? 0),
+      nextAttemptAt:
+        row.next_attempt_at !== null && row.next_attempt_at !== undefined
+          ? Number(row.next_attempt_at)
+          : null,
+      handedOffRev:
+        row.handed_off_rev !== null && row.handed_off_rev !== undefined
+          ? Number(row.handed_off_rev)
+          : null,
+      handedOffAt:
+        row.handed_off_at !== null && row.handed_off_at !== undefined
+          ? Number(row.handed_off_at)
+          : null,
       createdAt: String(row.created_at),
       readAt: row.read_at ? String(row.read_at) : null,
     };
@@ -602,15 +676,41 @@ export class BridgeStore {
     attachments?: AttachmentRef[];
     deliveryStatus?: DeliveryStatus;
     deliveryDetail?: string | null;
+    deliveryState?: DeliveryState | null;
+    attempts?: number;
+    nextAttemptAt?: number | null;
+    handedOffRev?: number | null;
+    handedOffAt?: number | null;
   }): BridgeMessage {
     const id = `msg_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const now = nowIso();
+    const deliveryStatus = input.deliveryStatus ?? 'queued';
+    const deliveryState: DeliveryState | null =
+      input.deliveryState !== undefined
+        ? input.deliveryState
+        : deliveryStatus === 'queued'
+          ? 'queued'
+          : deliveryStatus === 'handed_off'
+            ? 'handed_off'
+            : deliveryStatus === 'started'
+              ? 'started'
+              : deliveryStatus === 'failed'
+                ? 'failed'
+                : 'delivered';
+    const nextAttemptAt =
+      input.nextAttemptAt !== undefined
+        ? input.nextAttemptAt
+        : deliveryState === 'queued'
+          ? Date.now()
+          : null;
     this.db
       .prepare(
         `INSERT INTO messages (
           id, binding_id, sender, recipient, kind, body,
-          metadata_json, attachments_json, delivery_status, delivery_detail, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          metadata_json, attachments_json, delivery_status, delivery_detail,
+          delivery_state, attempts, next_attempt_at, handed_off_rev, handed_off_at,
+          created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -621,8 +721,13 @@ export class BridgeStore {
         input.body,
         JSON.stringify(input.metadata ?? {}),
         JSON.stringify(input.attachments ?? []),
-        input.deliveryStatus ?? 'queued',
+        deliveryStatus,
         input.deliveryDetail ?? null,
+        deliveryState,
+        input.attempts ?? 0,
+        nextAttemptAt,
+        input.handedOffRev ?? null,
+        input.handedOffAt ?? null,
         now,
       );
     this.db
@@ -643,12 +748,145 @@ export class BridgeStore {
     deliveryStatus: DeliveryStatus,
     deliveryDetail?: string | null,
   ): BridgeMessage | null {
+    const state: DeliveryState =
+      deliveryStatus === 'queued'
+        ? 'queued'
+        : deliveryStatus === 'handed_off'
+          ? 'handed_off'
+          : deliveryStatus === 'started'
+            ? 'started'
+            : deliveryStatus === 'failed'
+              ? 'failed'
+              : 'delivered';
     this.db
       .prepare(
-        'UPDATE messages SET delivery_status = ?, delivery_detail = ? WHERE id = ?',
+        'UPDATE messages SET delivery_status = ?, delivery_state = ?, delivery_detail = ? WHERE id = ?',
       )
-      .run(deliveryStatus, deliveryDetail ?? null, id);
+      .run(deliveryStatus, state, deliveryDetail ?? null, id);
     return this.getMessageById(id);
+  }
+
+  updateDelivery(
+    id: string,
+    patch: {
+      deliveryState?: DeliveryState | null;
+      deliveryStatus?: DeliveryStatus;
+      attempts?: number;
+      nextAttemptAt?: number | null;
+      handedOffRev?: number | null;
+      handedOffAt?: number | null;
+      deliveryDetail?: string | null;
+    },
+  ): BridgeMessage | null {
+    const current = this.getMessageById(id);
+    if (!current) return null;
+    const nextState =
+      patch.deliveryState !== undefined ? patch.deliveryState : current.deliveryState;
+    const nextStatus =
+      patch.deliveryStatus ??
+      (nextState ?? current.deliveryStatus);
+    this.db
+      .prepare(
+        `UPDATE messages SET
+          delivery_state = ?,
+          delivery_status = ?,
+          attempts = ?,
+          next_attempt_at = ?,
+          handed_off_rev = ?,
+          handed_off_at = ?,
+          delivery_detail = ?
+        WHERE id = ?`,
+      )
+      .run(
+        nextState,
+        nextStatus,
+        patch.attempts !== undefined ? patch.attempts : current.attempts,
+        patch.nextAttemptAt !== undefined ? patch.nextAttemptAt : current.nextAttemptAt,
+        patch.handedOffRev !== undefined ? patch.handedOffRev : current.handedOffRev,
+        patch.handedOffAt !== undefined ? patch.handedOffAt : current.handedOffAt,
+        patch.deliveryDetail !== undefined ? patch.deliveryDetail : current.deliveryDetail,
+        id,
+      );
+    return this.getMessageById(id);
+  }
+
+  updateMessageMetadata(
+    id: string,
+    metadata: Record<string, unknown>,
+  ): BridgeMessage | null {
+    this.db
+      .prepare('UPDATE messages SET metadata_json = ? WHERE id = ?')
+      .run(JSON.stringify(metadata), id);
+    return this.getMessageById(id);
+  }
+
+  /**
+   * Lists all messages currently in the active delivery queue (`queued` or `handed_off`),
+   * ordered strictly FIFO (`created_at ASC, rowid ASC`).
+   */
+  listPendingDeliveries(): BridgeMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE delivery_state IN ('queued', 'handed_off')
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => this.mapMessage(row));
+  }
+
+  listFailedDeliveries(limit = 30): BridgeMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE delivery_state = 'failed' OR delivery_status = 'failed'
+         ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((row) => this.mapMessage(row));
+  }
+
+  retryFailedDelivery(id: string, nowMs = Date.now()): BridgeMessage | null {
+    const msg = this.getMessageById(id);
+    if (!msg) return null;
+    this.db
+      .prepare(
+        `UPDATE messages SET
+          delivery_state = 'queued',
+          delivery_status = 'queued',
+          attempts = 0,
+          next_attempt_at = ?,
+          handed_off_rev = NULL,
+          handed_off_at = NULL,
+          created_at = ?,
+          delivery_detail = 'Queued for manual retry.'
+        WHERE id = ?`,
+      )
+      .run(nowMs, new Date(nowMs).toISOString(), id);
+    return this.getMessageById(id);
+  }
+
+  getDeliveryQueueStats(): {
+    queued: number;
+    handedOff: number;
+    started: number;
+    failed: number;
+  } {
+    const rows = this.db
+      .prepare(
+        `SELECT delivery_state AS st, COUNT(*) AS cnt
+         FROM messages
+         WHERE delivery_state IN ('queued', 'handed_off', 'started', 'failed')
+         GROUP BY delivery_state`,
+      )
+      .all() as Array<{ st: string; cnt: number }>;
+    const map = new Map(rows.map((r) => [r.st, Number(r.cnt)]));
+    return {
+      queued: map.get('queued') ?? 0,
+      handedOff: map.get('handed_off') ?? 0,
+      started: map.get('started') ?? 0,
+      failed: map.get('failed') ?? 0,
+    };
   }
 
   listMessages(opts: {
@@ -688,7 +926,12 @@ export class BridgeStore {
     const placeholders = messageIds.map(() => '?').join(', ');
     const result = this.db
       .prepare(
-        `UPDATE messages SET read_at = COALESCE(read_at, ?), delivery_status = CASE WHEN delivery_status = 'queued' THEN 'read' ELSE delivery_status END WHERE id IN (${placeholders})`,
+        `UPDATE messages
+         SET read_at = COALESCE(read_at, ?),
+             delivery_status = CASE WHEN delivery_status = 'queued' AND recipient != 'both' THEN 'delivered' ELSE delivery_status END,
+             delivery_state = CASE WHEN delivery_state IN ('queued', 'handed_off') AND recipient != 'both' THEN 'delivered' ELSE delivery_state END,
+             next_attempt_at = CASE WHEN delivery_state IN ('queued', 'handed_off') AND recipient != 'both' THEN NULL ELSE next_attempt_at END
+         WHERE id IN (${placeholders})`,
       )
       .run(now, ...messageIds);
     return Number(result.changes);

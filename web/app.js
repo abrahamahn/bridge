@@ -620,16 +620,63 @@ function renderStream() {
     }
   }
 
+  const failedBanner = $('failed-delivery-banner');
+  if (failedBanner) {
+    const failedList = state.status?.failedDeliveries || [];
+    if (failedList.length > 0) {
+      failedBanner.classList.remove('hidden');
+      failedBanner.innerHTML = `
+        <span><strong>${failedList.length}</strong> message(s) failed delivery after 10 min retries.</span>
+        <div class="failed-banner-actions">
+          ${failedList
+            .slice(0, 3)
+            .map(
+              (f) =>
+                `<button type="button" class="btn btn-xs" data-retry-msg="${escapeHtml(f.id)}" title="${escapeHtml(f.deliveryDetail || '')}">Retry now (${escapeHtml(f.id.slice(-6))})</button>`,
+            )
+            .join('')}
+        </div>`;
+      failedBanner.querySelectorAll('[data-retry-msg]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            await api(`/api/messages/${encodeURIComponent(btn.dataset.retryMsg)}/retry`, {
+              method: 'POST',
+              body: '{}',
+            });
+            showToast('Re-queued for delivery');
+            await Promise.all([refreshAll(), loadDashboard()]);
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+    } else {
+      failedBanner.classList.add('hidden');
+      failedBanner.innerHTML = '';
+    }
+  }
+
   el.innerHTML =
     pinnedDirectiveHtml +
     list
       .map((m) => {
+        const st = m.deliveryState || m.deliveryStatus;
         const statusShort =
-          m.deliveryStatus === 'delivered_push'
-            ? 'pushed'
-            : m.deliveryStatus === 'failed'
-              ? 'failed'
-              : m.deliveryStatus;
+          st === 'delivered_push' || st === 'delivered'
+            ? 'delivered'
+            : st === 'handed_off'
+              ? 'handed off'
+              : st === 'started'
+                ? 'started'
+                : st === 'failed'
+                  ? 'failed'
+                  : st === 'read'
+                    ? 'read'
+                    : 'queued';
+        const retryBtn =
+          st === 'failed'
+            ? `<button type="button" class="btn btn-xs" data-retry-msg="${escapeHtml(m.id)}">Retry now</button>`
+            : '';
         const info = m.summaryInfo || deriveFallbackSummary(m);
         const effectiveType =
           m.sender === 'operator' || m.sender === 'mobile'
@@ -693,10 +740,10 @@ function renderStream() {
               : ''
           }
           ${
-            chipsHtml || toggleBtn
+            chipsHtml || toggleBtn || retryBtn
               ? `<div class="msg-meta-row">
                    <div class="msg-chips">${chipsHtml}</div>
-                   ${toggleBtn}
+                   <div style="display:flex;gap:6px;align-items:center">${retryBtn}${toggleBtn}</div>
                  </div>`
               : ''
           }
@@ -714,6 +761,21 @@ function renderStream() {
         state.expandedMsgIds.add(id);
       }
       renderStream();
+    });
+  });
+
+  el.querySelectorAll('[data-retry-msg]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/messages/${encodeURIComponent(btn.dataset.retryMsg)}/retry`, {
+          method: 'POST',
+          body: '{}',
+        });
+        showToast('Re-queued for delivery');
+        await Promise.all([refreshAll(), loadDashboard()]);
+      } catch (err) {
+        showToast(err.message);
+      }
     });
   });
 
@@ -1511,6 +1573,9 @@ async function connectWs() {
         msg.type === 'binding:updated' ||
         msg.type === 'binding:deleted'
       ) {
+        void Promise.all([refreshAll(), loadDashboard()]);
+      } else if (msg.type === 'delivery:failed') {
+        showToast('Delivery failed after retries — use Retry now');
         void Promise.all([refreshAll(), loadDashboard()]);
       } else if (msg.type === 'message:created' || msg.type === 'message:updated') {
         void loadDashboard();

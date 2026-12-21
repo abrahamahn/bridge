@@ -56,7 +56,7 @@ export class AsideAdapter {
     this.binPath = binPath;
   }
 
-  private run(
+  public run(
     args: string[],
     timeoutMs = 20_000,
   ): Promise<AsideCommandResult> {
@@ -225,6 +225,13 @@ export class AsideAdapter {
         typeof res.json?.answer === 'string' ? res.json.answer : undefined,
       raw: res.json,
     };
+  }
+
+  async transcriptRevision(sessionId: string): Promise<number | null> {
+    const inspected = await this.inspectSession(sessionId);
+    if (!inspected.ok) return null;
+    const rev = inspected.session?.transcriptRevision;
+    return typeof rev === 'number' && Number.isFinite(rev) ? rev : null;
   }
 
   async stopSession(sessionId: string): Promise<{

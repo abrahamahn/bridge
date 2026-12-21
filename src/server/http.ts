@@ -862,6 +862,42 @@ export function createBridgeHttpServer(
       }
 
       // Status / Doctor
+      if (method === 'GET' && pathname === '/api/doctor') {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const [asideHealth, agyHealth] = await Promise.all([
+          router.aside.checkHealth(),
+          router.antigravity.checkHealth(),
+        ]);
+        const deliveryQueue = router.store.getDeliveryQueueStats();
+        const failedDeliveries = router.store.listFailedDeliveries(20);
+        const warnings: string[] = [];
+        if (failedDeliveries.length > 0) {
+          warnings.push(
+            `${failedDeliveries.length} message(s) failed delivery after 10 min retries — retry in Control Center or POST /api/messages/:id/retry.`,
+          );
+        }
+        sendJson(res, 200, {
+          ok: failedDeliveries.length === 0,
+          service: 'bridge-relay',
+          aside: asideHealth,
+          antigravity: agyHealth,
+          deliveryQueue,
+          failedDeliveries: failedDeliveries.map((m) => ({
+            id: m.id,
+            bindingId: m.bindingId,
+            recipient: m.recipient,
+            attempts: m.attempts,
+            deliveryDetail: m.deliveryDetail,
+            createdAt: m.createdAt,
+          })),
+          warnings,
+        });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/status') {
         const [asideHealth, agyHealth] = await Promise.all([
           router.aside.checkHealth(),
@@ -906,6 +942,15 @@ export function createBridgeHttpServer(
             bindingsActive: bindings.filter((b) => b.status === 'active').length,
             pendingHandoffs: pendingHandoffs.length,
           },
+          deliveryQueue: router.store.getDeliveryQueueStats(),
+          failedDeliveries: router.store.listFailedDeliveries(15).map((m) => ({
+            id: m.id,
+            bindingId: m.bindingId,
+            recipient: m.recipient,
+            attempts: m.attempts,
+            deliveryDetail: m.deliveryDetail,
+            createdAt: m.createdAt,
+          })),
         });
         return;
       }
@@ -1425,6 +1470,19 @@ export function createBridgeHttpServer(
           push: body.push !== false,
         });
         sendJson(res, result.ok ? 200 : 400, result);
+        return;
+      }
+
+      // Q1: Manual "Retry now" endpoint for failed delivery messages
+      const retryMsgMatch = pathname.match(/^\/api\/messages\/([^/]+)\/retry$/);
+      if (method === 'POST' && retryMsgMatch) {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const msgId = decodeURIComponent(retryMsgMatch[1]);
+        const result = router.retryFailedMessage(msgId, auth.actor);
+        sendJson(res, result.ok ? 200 : 404, result);
         return;
       }
 

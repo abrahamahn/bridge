@@ -8,6 +8,7 @@ import {
   detectTailscaleHttps,
   installAntigravityIntegration,
 } from './core/installer.js';
+import { DeliveryWorker } from './core/delivery.js';
 import { BridgeRouter } from './core/router.js';
 import { VerificationAutoWatcher } from './core/watcher.js';
 import { createBridgeHttpServer } from './server/http.js';
@@ -187,6 +188,8 @@ async function main() {
 
       const httpServer = createBridgeHttpServer(config, router);
       const watcher = new VerificationAutoWatcher(router, 5000);
+      const deliveryWorker = new DeliveryWorker(router, 2000);
+      router.attachDeliveryWorker(deliveryWorker);
       let bound: { host: string; port: number; scheme: 'http' | 'https' };
       try {
         bound = await httpServer.start();
@@ -201,6 +204,7 @@ async function main() {
         }
         throw err;
       }
+      deliveryWorker.start();
       watcher.start();
       const urls = listReachableNetworkAddresses(bound.port, bound.scheme);
       const tailscale = detectTailscaleHttps(bound.port);
@@ -214,6 +218,7 @@ async function main() {
       console.log(`  SQLite DB         : ${config.dbPath}`);
       console.log(`  Aside CLI         : ${config.asideBin ?? 'not detected (MCP inbox mode still works)'}`);
       console.log(`  Auto-Sync Watcher : syncing Aside replies + auth prompts every 5s (zero Aside MCP needed)`);
+      console.log(`  Delivery Queue    : FIFO persistent worker every 2s (reconciles stuck handoffs, 10m retry backoff)`);
       console.log(`  Binding Lifecycle : ${disconnectOnExit ? 'disconnect & revoke active bindings on quit (--disconnect-on-exit)' : 'permanent (retained across restarts; pass --disconnect-on-exit to revoke on quit)'}`);
       if (httpServer.tlsCertPath) {
         console.log(`  TLS Certificate   : ${httpServer.tlsCertPath}`);
@@ -232,6 +237,7 @@ async function main() {
         if (shuttingDown) return;
         shuttingDown = true;
         console.log(`\nShutting down Bridge (${signal})...`);
+        deliveryWorker.stop();
         watcher.stop();
         if (disconnectOnExit) {
           const closed = router.disconnectAllActiveBindings(`app_quit:${signal}`);
@@ -256,14 +262,26 @@ async function main() {
         aside.checkHealth(),
         antigravity.checkHealth(),
       ]);
+      const deliveryQueue = store.getDeliveryQueueStats();
+      const failedDeliveries = store.listFailedDeliveries(20);
       console.log(
         JSON.stringify(
           {
+            ok: failedDeliveries.length === 0,
             node: process.version,
             dataDir: config.dataDir,
             dbPath: config.dbPath,
             aside: asideHealth,
             antigravity: agyHealth,
+            deliveryQueue,
+            failedDeliveries: failedDeliveries.map((m) => ({
+              id: m.id,
+              bindingId: m.bindingId,
+              recipient: m.recipient,
+              attempts: m.attempts,
+              detail: m.deliveryDetail,
+              createdAt: m.createdAt,
+            })),
             reachableUrls: listReachableNetworkAddresses(config.port),
           },
           null,

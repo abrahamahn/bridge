@@ -17,7 +17,21 @@ export type MessageKind =
   | 'verification_request'
   | 'verification_response';
 
-export type DeliveryStatus = 'queued' | 'delivered_push' | 'read' | 'failed';
+export type DeliveryState =
+  | 'queued'
+  | 'handed_off'
+  | 'started'
+  | 'delivered'
+  | 'failed';
+
+export type DeliveryStatus =
+  | 'queued'
+  | 'handed_off'
+  | 'started'
+  | 'delivered'
+  | 'delivered_push'
+  | 'read'
+  | 'failed';
 
 export type HandoffCategory =
   | 'github_mobile'
@@ -94,6 +108,11 @@ export interface BridgeMessage {
   attachments: AttachmentRef[];
   deliveryStatus: DeliveryStatus;
   deliveryDetail: string | null;
+  deliveryState: DeliveryState | null;
+  attempts: number;
+  nextAttemptAt: number | null;
+  handedOffRev: number | null;
+  handedOffAt: number | null;
   createdAt: string;
   readAt: string | null;
 }
@@ -188,6 +207,7 @@ export interface BridgeWsEvent {
     | 'binding:deleted'
     | 'message:created'
     | 'message:updated'
+    | 'delivery:failed'
     | 'handoff:created'
     | 'handoff:resolved'
     | 'audit:created';

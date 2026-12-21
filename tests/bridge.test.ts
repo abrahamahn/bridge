@@ -12,6 +12,7 @@ import {
   installAntigravityIntegration,
 } from '../src/core/installer.js';
 import { BridgeRouter } from '../src/core/router.js';
+import { DeliveryWorker } from '../src/core/delivery.js';
 import { VERIFICATION_PRESETS } from '../src/core/verifiers.js';
 import {
   detectVerificationPrompt,
@@ -99,14 +100,15 @@ describe('Session-Scoped Policy & Isolation', () => {
       asideDeliveryMode: 'push_resume',
     });
 
-    // Authorized Antigravity session A -> Aside X succeeds
+    // Authorized Antigravity session A -> Aside X succeeds (non-blocking enqueue)
     const okSend = await router.sendFromAntigravity({
       conversationId: 'conv-A',
       bindingRef: binding.name,
       body: 'Open checkout page and verify discount code',
     });
     expect(okSend.ok).toBe(true);
-    expect(okSend.asideAnswer).toBe('Aside verified staging page OK');
+    expect(okSend.message?.deliveryStatus).toBe('queued');
+    expect(okSend.message?.deliveryState).toBe('queued');
 
     // Unauthorized Antigravity session B -> binding A<->X MUST BE DENIED
     const blockedSend = await router.sendFromAntigravity({
@@ -126,13 +128,19 @@ describe('Session-Scoped Policy & Isolation', () => {
     expect(blockedAside.ok).toBe(false);
     expect(blockedAside.policyCode).toBe('UNBOUND_SESSION');
 
-    // Authorized Aside session X using scoped channelToken succeeds
+    // Authorized Aside session X using scoped channelToken succeeds (non-blocking enqueue)
     const okAside = await router.sendFromAside({
       channelToken: binding.channelToken,
       body: 'Checkout total verified: $42.00',
     });
     expect(okAside.ok).toBe(true);
-    expect(okAside.message?.deliveryStatus).toBe('delivered_push');
+    expect(okAside.message?.deliveryStatus).toBe('queued');
+    expect(okAside.message?.deliveryState).toBe('queued');
+
+    // DeliveryWorker delivers the queued Antigravity message cleanly
+    const worker = new DeliveryWorker(router, 60_000);
+    await worker.tick();
+    expect(store.getMessageById(okAside.message!.id)?.deliveryState).toBe('delivered');
 
     // Confirm denied attempts were recorded in security audit log
     const denials = store.listAuditEvents(50).filter((e) => !e.allowed);
@@ -374,7 +382,7 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
       asideDeliveryMode: 'push_resume',
     });
 
-    // 1. Synchronous reply capture when sending from Control Center Relay Chat
+    // 1. Non-blocking enqueue from Control Center Relay Chat
     const opRes = await router.sendFromOperator({
       bindingRef: binding.name,
       sender: 'operator',
@@ -382,9 +390,7 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
       body: 'Check page status',
     });
     expect(opRes.ok).toBe(true);
-    expect(opRes.asideAnswer).toBe('Aside verified staging page OK');
-    expect(opRes.replyMessage?.sender).toBe('aside');
-    expect(antigravity.pushMessage).toHaveBeenCalledTimes(1);
+    expect(opRes.message?.deliveryState).toBe('queued');
 
     // 2. Asynchronous reply sync when Aside finishes a new turn later
     const inspectSpy = vi.spyOn(aside, 'inspectSession');
@@ -394,7 +400,8 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
       answer: 'Aside verified staging page OK',
     });
     const watcher = new VerificationAutoWatcher(router, 60_000);
-    // First poll seeds baseline — does not duplicate already-seen synchronous answer
+    const worker = new DeliveryWorker(router, 60_000);
+    // First poll seeds baseline — does not duplicate existing answer
     expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
 
     // New turn arrives in Aside directly (revision 11, new answer)
@@ -405,7 +412,12 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
     });
     const synced = await watcher.pollOnce();
     expect(synced.repliesRelayed).toBe(1);
-    expect(antigravity.pushMessage).toHaveBeenCalledTimes(2);
+    await worker.tick();
+    expect(antigravity.pushMessage).toHaveBeenCalledTimes(1);
+    expect(antigravity.pushMessage).toHaveBeenCalledWith(
+      'conv-gta6',
+      expect.stringContaining('Found 3 new links on the page and saved summary.'),
+    );
 
     // Third poll with same revision/answer does NOT duplicate
     inspectSpy.mockResolvedValueOnce({
@@ -573,7 +585,8 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     });
     const ownerText = await ownerRes.text();
     expect(ownerRes.status).toBe(200);
-    expect(ownerText).toContain('Aside verified staging page OK');
+    expect(ownerText).toContain('\\"ok\\": true');
+    expect(ownerText).toContain('\\"deliveryState\\": \\"queued\\"');
   });
 
   it('PreToolUse hook stamps _verifiedConversationId onto call_mcp_tool payloads', () => {
@@ -666,6 +679,8 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
       channelToken: binding.channelToken,
       body: 'All done on staging! [BRIDGE_DONE]',
     });
+    const worker = new DeliveryWorker(harness.router, 60_000);
+    await worker.tick();
 
     const lastPrompt = pushSpy.mock.calls.at(-1)?.[1] ?? '';
     expect(lastPrompt).toContain('do NOT call bridge_send_to_aside again');
@@ -1582,25 +1597,49 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(injectedText).toContain('[tag removed]');
     expect(injectedText).not.toContain('<system>');
 
-    // In-place token rotation invalidates old token, keeps binding active (no unbinding!), and notifies Aside
+    // In-place token rotation invalidates old token, keeps binding active (no unbinding!),
+    // queues a token-free notice (Q1 #9: never leaks channelToken into chat), and delivers via DeliveryWorker
     const rotHarness = makeTestHarness();
     const rotB = rotHarness.router.createBinding({
       name: 'rot-pair',
       antigravityConversationId: 'conv-rot',
       asideSessionId: 'aside-rot',
     });
+    vi.spyOn(rotHarness.aside, 'listSessions').mockResolvedValue({
+      sessions: [
+        {
+          id: 'aside-rot',
+          title: 'rot-sess',
+          status: 'idle',
+          incognito: false,
+          ephemeral: false,
+          createdAt: null,
+          updatedAt: null,
+          source: 'sidepanel',
+        },
+      ],
+    });
+    const runSpy = vi.spyOn(rotHarness.aside, 'run').mockResolvedValue({
+      ok: true,
+      stdout: '{"outcome":"timed_out"}',
+      stderr: '',
+      json: { outcome: 'timed_out' },
+    });
     const prevTok = rotB.channelToken;
     const rotRes = await rotHarness.router.rotateAllChannelTokensAndNotify('operator', true);
     expect(rotRes.rotated.length).toBe(1);
     expect(rotRes.rotated[0].status).toBe('active');
     expect(rotRes.rotated[0].channelToken).not.toBe(prevTok);
-    expect(rotRes.notified[0]?.delivered).toBe(true);
-    expect(rotHarness.aside.pushToSession).toHaveBeenCalledWith(
-      'aside-rot',
-      expect.stringContaining(rotRes.rotated[0].channelToken),
-      'push_queue',
-      expect.anything(),
-    );
+    expect(rotRes.notified[0]?.queued).toBe(true);
+    const rotWorker = new DeliveryWorker(rotHarness.router, 60_000);
+    await rotWorker.tick();
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    const rotArgs = runSpy.mock.calls[0][0];
+    expect(rotArgs.slice(0, 5)).toEqual(['session', 'resume', '--json', '--timeout', '5s']);
+    const rotPrompt = rotArgs[6] ?? '';
+    expect(rotPrompt).toContain('asideSessionId="aside-rot"');
+    expect(rotPrompt).not.toContain(rotRes.rotated[0].channelToken);
+    expect(rotPrompt).not.toContain(prevTok);
     const oldDenied = await rotHarness.router.sendFromAside({
       channelToken: prevTok,
       body: 'Leaked token must fail immediately',

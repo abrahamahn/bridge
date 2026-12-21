@@ -14,6 +14,7 @@ import type {
   UpdateBindingInput,
   VerificationHandoff,
 } from '../types.js';
+import type { DeliveryWorker } from './delivery.js';
 import { SessionPolicyEngine } from './policy.js';
 
 export interface SendResult {
@@ -26,96 +27,11 @@ export interface SendResult {
   asideAnswer?: string;
 }
 
-function formatBridgePromptForAside(
-  binding: SessionBinding,
-  senderLabel: string,
-  body: string,
-  attachments: AttachmentRef[],
-  opts?: { autoTurnsLeft?: number; summary?: string; messageType?: string },
-): string {
-  const metaSuffix = [
-    opts?.messageType ? `Type: ${opts.messageType}` : '',
-    opts?.summary ? `Summary: ${opts.summary}` : '',
-  ]
-    .filter(Boolean)
-    .join(' | ');
-  const lines = [
-    `[Bridge | Channel: ${binding.name} | From: ${senderLabel}${metaSuffix ? ` | ${metaSuffix}` : ''}]`,
-    body,
-  ];
-  if (attachments.length > 0) {
-    lines.push(
-      '',
-      'Attachments:',
-      ...attachments.map(
-        (a) => `- ${a.name}${a.path ? ` (${a.path})` : ''}${a.url ? ` ${a.url}` : ''}${a.note ? ` — ${a.note}` : ''}`,
-      ),
-    );
-  }
-  const turnsNote =
-    typeof opts?.autoTurnsLeft === 'number'
-      ? ` Auto-relay hops remaining in this burst: ${opts.autoTurnsLeft}.`
-      : '';
-  lines.push(
-    '',
-    `[Cross-Communication Instructions: Complete the browser task and reply normally here — Bridge will automatically capture your reply and send it back to the paired Antigravity conversation (or you may call MCP tool \`bridge_send_to_antigravity\` with channelToken="${binding.channelToken}"). Include [BRIDGE_DONE] in your final message once no further back-and-forth with Antigravity is needed.${turnsNote}]`,
-  );
-  return lines.join('\n');
-}
-
-function formatBridgePromptForAntigravity(
-  binding: SessionBinding,
-  senderLabel: string,
-  body: string,
-  attachments: AttachmentRef[],
-  opts?: {
-    autoTurnsLeft?: number;
-    stopped?: boolean;
-    summary?: string;
-    messageType?: string;
-  },
-): string {
-  const metaSuffix = [
-    opts?.messageType ? `Type: ${opts.messageType}` : '',
-    opts?.summary ? `Summary: ${opts.summary}` : '',
-  ]
-    .filter(Boolean)
-    .join(' | ');
-  const lines = [
-    `[Bridge | Channel: ${binding.name} | From: ${senderLabel} (Aside session ${binding.asideSessionId})${metaSuffix ? ` | ${metaSuffix}` : ''}]`,
-    body,
-  ];
-  if (attachments.length > 0) {
-    lines.push(
-      '',
-      'Attachments:',
-      ...attachments.map(
-        (a) => `- ${a.name}${a.path ? ` (${a.path})` : ''}${a.url ? ` ${a.url}` : ''}${a.note ? ` — ${a.note}` : ''}`,
-      ),
-    );
-  }
-  if (opts?.stopped) {
-    lines.push(
-      '',
-      '[Cross-Communication Notice: The Aside session marked this exchange complete (or the automatic turn cap was reached). Summarize the outcome for the user — do NOT call bridge_send_to_aside again unless the user asks.]',
-    );
-  } else {
-    const turnsNote =
-      typeof opts?.autoTurnsLeft === 'number'
-        ? ` (${opts.autoTurnsLeft} automatic hop(s) remaining in this burst.)`
-        : '';
-    lines.push(
-      '',
-      `[Cross-Communication Instructions: You are cross-communicating with your paired Aside browser session on channel "${binding.name}". If more browser actions or a reply back to Aside are needed to complete the task, call MCP tool \`bridge_send_to_aside(binding="${binding.name}", message="...")\` automatically.${turnsNote} Once the goal is done or you need human input, summarize for the user without calling \`bridge_send_to_aside\`.]`,
-    );
-  }
-  return lines.join('\n');
-}
-
 const MAX_AUTO_HOPS_PER_BURST = 6;
 
 export class BridgeRouter extends EventEmitter {
   readonly policy: SessionPolicyEngine;
+  private deliveryWorker: DeliveryWorker | null = null;
   private readonly ephemeralHandoffPayloads = new Map<
     string,
     { value: string; expiresAt: number }
@@ -130,6 +46,57 @@ export class BridgeRouter extends EventEmitter {
   ) {
     super();
     this.policy = new SessionPolicyEngine(store);
+  }
+
+  attachDeliveryWorker(worker: DeliveryWorker): void {
+    this.deliveryWorker = worker;
+  }
+
+  alertOperatorFailedDelivery(msg: BridgeMessage, reason: string): void {
+    const binding = this.store.getBindingById(msg.bindingId);
+    const audit = this.store.recordAudit({
+      eventType: 'delivery_failed',
+      actor: 'delivery_worker',
+      bindingId: msg.bindingId,
+      allowed: false,
+      reason: `Delivery failed for ${msg.id} on "${binding?.name ?? msg.bindingId}" after retries: ${reason}`,
+      details: {
+        messageId: msg.id,
+        recipient: msg.recipient,
+        attempts: msg.attempts,
+        error: reason,
+      },
+    });
+    this.emitEvent('message:updated', msg);
+    this.emitEvent('delivery:failed', { message: msg, bindingName: binding?.name ?? null, reason });
+    this.emitEvent('audit:created', audit);
+  }
+
+  retryFailedMessage(
+    messageId: string,
+    actor = 'operator',
+    nowMs = Date.now(),
+  ): { ok: boolean; message?: BridgeMessage; error?: string } {
+    const existing = this.store.getMessageById(messageId);
+    if (!existing) {
+      return { ok: false, error: `Message "${messageId}" not found.` };
+    }
+    const requeued = this.store.retryFailedDelivery(messageId, nowMs);
+    if (!requeued) {
+      return { ok: false, error: `Could not re-queue message "${messageId}".` };
+    }
+    const audit = this.store.recordAudit({
+      eventType: 'delivery_retry_requested',
+      actor,
+      bindingId: requeued.bindingId,
+      allowed: true,
+      reason: `Re-queued message ${requeued.id} for immediate delivery`,
+      details: { messageId: requeued.id },
+    });
+    this.emitEvent('message:updated', requeued);
+    this.emitEvent('audit:created', audit);
+    void this.deliveryWorker?.tick();
+    return { ok: true, message: requeued };
   }
 
   resetAutoHops(bindingId: string): void {
@@ -304,20 +271,29 @@ export class BridgeRouter extends EventEmitter {
 
   /**
    * Rotates every binding's channel token IN-PLACE without unbinding or pausing active channels,
-   * invalidating all previous tokens immediately, and delivers fresh tokens to active Aside sessions.
+   * invalidating all previous tokens immediately, and queues token-free notices to active Aside sessions.
    */
   async rotateAllChannelTokensAndNotify(
     actor = 'operator',
     notifyAside = true,
   ): Promise<{
     rotated: SessionBinding[];
-    notified: Array<{ bindingId: string; name: string; delivered: boolean; detail: string }>;
+    notified: Array<{
+      bindingId: string;
+      name: string;
+      delivered: boolean;
+      queued: boolean;
+      messageId?: string;
+      detail: string;
+    }>;
   }> {
     const rotated = this.rotateAllChannelTokens(actor);
     const notified: Array<{
       bindingId: string;
       name: string;
       delivered: boolean;
+      queued: boolean;
+      messageId?: string;
       detail: string;
     }> = [];
 
@@ -333,33 +309,48 @@ export class BridgeRouter extends EventEmitter {
       ) {
         continue;
       }
-      const prompt = [
-        `[Bridge | Channel: ${b.name} | Token Rotated]`,
-        `Your channel token for "${b.name}" was rotated in-place (channel stayed active; previous token invalidated).`,
-        `New channelToken="${b.channelToken}".`,
-        `Use this new channelToken on future \`bridge_send_to_antigravity\` calls. No reply is needed unless you have pending work.`,
+      // Security (Q1 #9): NEVER include the raw channelToken in chat transcripts;
+      // Aside resolves its binding by asideSessionId on MCP tool calls.
+      const noticeBody = [
+        `Channel token for "${b.name}" was rotated in-place (channel stayed active; previous token invalidated).`,
+        `Continue calling \`bridge_send_to_antigravity\` using asideSessionId="${b.asideSessionId}" (no channelToken needed in chat). No reply is needed unless you have pending work.`,
       ].join('\n');
-      const push = await this.aside.pushToSession(
-        b.asideSessionId,
-        prompt,
-        'push_queue',
-        { waitSeconds: 8 },
-      );
+      const msg = this.store.createMessage({
+        bindingId: b.id,
+        sender: 'system',
+        recipient: 'aside',
+        kind: 'context_handoff',
+        body: noticeBody,
+        metadata: {
+          asideSessionId: b.asideSessionId,
+          noticeType: 'token_rotated',
+        },
+        deliveryStatus: 'queued',
+        deliveryState: 'queued',
+        nextAttemptAt: Date.now(),
+        deliveryDetail: 'Queued for Aside delivery.',
+      });
+      this.emitEvent('message:created', msg);
       notified.push({
         bindingId: b.id,
         name: b.name,
-        delivered: push.delivered,
-        detail: push.detail,
+        delivered: false,
+        queued: true,
+        messageId: msg.id,
+        detail: 'Queued for Aside delivery.',
       });
+    }
+
+    if (notified.length > 0) {
+      void this.deliveryWorker?.tick();
     }
 
     return { rotated, notified };
   }
 
   /**
-   * Reconnects a paused/revoked binding with a fresh channel token and
-   * automatically notifies the bound Aside session of its new token so Aside
-   * can resume calling bridge_send_to_antigravity immediately.
+   * Reconnects a paused/revoked binding with a fresh channel token and queues
+   * a token-free reconnect notice for the bound Aside session.
    */
   async reconnectBinding(
     id: string,
@@ -385,36 +376,29 @@ export class BridgeRouter extends EventEmitter {
       };
     }
 
-    const handshakePrompt = [
-      `[Bridge | Channel: ${updated.name} | Reconnected]`,
-      `This binding ("${updated.name}") has been reconnected with a fresh scoped token.`,
-      `New channelToken="${updated.channelToken}".`,
-      `You can now resume calling \`bridge_send_to_antigravity(channelToken="${updated.channelToken}", message="...")\` or reply normally here. If no action is pending, no reply is required.`,
-    ].join('\n');
-
-    // Use queue if running, or short non-blocking resume so reconnect stays snappy
-    const push = await this.aside.pushToSession(
-      updated.asideSessionId,
-      handshakePrompt,
-      'push_resume',
-      { waitSeconds: 10 },
-    );
-
+    // Security (Q1 #9): omit raw channelToken from chat notice; Aside resolves by asideSessionId.
     const msg = this.store.createMessage({
       bindingId: updated.id,
       sender: 'system',
       recipient: 'aside',
       kind: 'context_handoff',
-      body: `Reconnected "${updated.name}" and delivered fresh channel token to Aside.`,
-      deliveryStatus: push.delivered ? 'delivered_push' : 'queued',
-      deliveryDetail: push.detail,
+      body: `Binding "${updated.name}" has been reconnected with a fresh scoped token. Resume calling \`bridge_send_to_antigravity\` with asideSessionId="${updated.asideSessionId}" (or reply normally here). If no action is pending, no reply is required.`,
+      metadata: {
+        asideSessionId: updated.asideSessionId,
+        noticeType: 'reconnected',
+      },
+      deliveryStatus: 'queued',
+      deliveryState: 'queued',
+      nextAttemptAt: Date.now(),
+      deliveryDetail: 'Queued reconnect notice for Aside delivery.',
     });
     this.emitEvent('message:created', msg);
+    void this.deliveryWorker?.tick();
 
     return {
       ok: true,
       binding: updated,
-      handshakeDetail: push.detail,
+      handshakeDetail: 'Queued reconnect notice for Aside delivery.',
     };
   }
 
@@ -469,6 +453,8 @@ export class BridgeRouter extends EventEmitter {
 
     const attachments = opts.attachments ?? [];
     const mode = opts.deliveryOverride ?? binding.asideDeliveryMode;
+    const isInbox = mode === 'inbox';
+    const hop = isInbox ? null : this.consumeAutoHop(binding.id);
 
     const msg = this.store.createMessage({
       bindingId: binding.id,
@@ -481,76 +467,27 @@ export class BridgeRouter extends EventEmitter {
         antigravityConversationId: binding.antigravityConversationId,
         asideSessionId: binding.asideSessionId,
         requestedMode: mode,
+        ...(hop ? { autoTurnsLeft: hop.remaining } : {}),
         ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
         ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
       },
       deliveryStatus: 'queued',
-      deliveryDetail:
-        mode === 'inbox' ? 'Queued in Aside MCP inbox.' : 'Dispatching to Aside...',
+      deliveryState: isInbox ? null : 'queued',
+      nextAttemptAt: isInbox ? null : Date.now(),
+      deliveryDetail: isInbox
+        ? 'Queued in Aside MCP inbox.'
+        : 'Queued for Aside delivery.',
     });
     this.emitEvent('message:created', msg);
 
-    if (mode === 'inbox') {
-      return { ok: true, binding, message: msg };
-    }
-
-    const hop = this.consumeAutoHop(binding.id);
-    const formatted = formatBridgePromptForAside(
-      binding,
-      `Antigravity (${binding.antigravityTitle || binding.antigravityConversationId.slice(0, 8)})`,
-      opts.body,
-      attachments,
-      {
-        autoTurnsLeft: hop.remaining,
-        summary: opts.summary,
-        messageType: opts.messageType,
-      },
-    );
-
-    const push = await this.aside.pushToSession(
-      binding.asideSessionId,
-      formatted,
-      mode,
-      { waitSeconds: opts.waitSeconds },
-    );
-
-    const updated = this.store.updateMessageDelivery(
-      msg.id,
-      push.delivered ? 'delivered_push' : 'queued',
-      push.delivered
-        ? push.detail
-        : `Push unavailable (${push.detail}); message remains queued in Aside inbox.`,
-    )!;
-    this.emitEvent('message:updated', updated);
-
-    let replyMessage: BridgeMessage | undefined;
-    if (push.answer && push.answer.trim()) {
-      const replyBody = push.answer.trim();
-      this.markAsideAnswerSeen(binding.asideSessionId, replyBody);
-      replyMessage = this.store.createMessage({
-        bindingId: binding.id,
-        sender: 'aside',
-        recipient: 'antigravity',
-        kind: 'task_result',
-        body: replyBody,
-        metadata: {
-          inReplyTo: msg.id,
-          asideSessionId: binding.asideSessionId,
-          outcome: push.outcome,
-        },
-        deliveryStatus: 'read',
-        deliveryDetail: 'Returned synchronously from Aside session resume.',
-      });
-      this.store.markMessagesRead([replyMessage.id]);
-      this.emitEvent('message:created', replyMessage);
+    if (!isInbox) {
+      void this.deliveryWorker?.tick();
     }
 
     return {
       ok: true,
       binding,
-      message: updated,
-      replyMessage,
-      asideAnswer: push.answer,
+      message: msg,
     };
   }
 
@@ -590,6 +527,9 @@ export class BridgeRouter extends EventEmitter {
 
     const attachments = opts.attachments ?? [];
     const mode = opts.deliveryOverride ?? binding.agyDeliveryMode;
+    const isInbox = mode === 'inbox';
+    const hasDoneMarker = /\[BRIDGE_DONE\]/i.test(opts.body);
+    const hop = isInbox ? null : this.consumeAutoHop(binding.id);
 
     const msg = this.store.createMessage({
       bindingId: binding.id,
@@ -602,49 +542,29 @@ export class BridgeRouter extends EventEmitter {
         asideSessionId: binding.asideSessionId,
         antigravityConversationId: binding.antigravityConversationId,
         requestedMode: mode,
+        ...(hop
+          ? {
+              autoTurnsLeft: hop.remaining,
+              stopped: hasDoneMarker || !hop.allowed,
+            }
+          : {}),
         ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
         ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
       },
       deliveryStatus: 'queued',
-      deliveryDetail:
-        mode === 'inbox'
-          ? 'Queued in Antigravity inbox (will auto-inject on next turn or MCP pull).'
-          : 'Attempting Antigravity delivery...',
+      deliveryState: isInbox ? null : 'queued',
+      nextAttemptAt: isInbox ? null : Date.now(),
+      deliveryDetail: isInbox
+        ? 'Queued in Antigravity inbox (will auto-inject on next turn or MCP pull).'
+        : 'Queued for Antigravity delivery.',
     });
     this.emitEvent('message:created', msg);
 
-    if (mode === 'inbox') {
-      return { ok: true, binding, message: msg };
+    if (!isInbox) {
+      void this.deliveryWorker?.tick();
     }
 
-    const hasDoneMarker = /\[BRIDGE_DONE\]/i.test(opts.body);
-    const hop = this.consumeAutoHop(binding.id);
-    const formatted = formatBridgePromptForAntigravity(
-      binding,
-      `Aside (${binding.asideTitle || binding.asideSessionId})`,
-      opts.body,
-      attachments,
-      {
-        autoTurnsLeft: hop.remaining,
-        stopped: hasDoneMarker || !hop.allowed,
-        summary: opts.summary,
-        messageType: opts.messageType,
-      },
-    );
-
-    const push = await this.antigravity.pushMessage(
-      binding.antigravityConversationId,
-      formatted,
-    );
-
-    const updated = this.store.updateMessageDelivery(
-      msg.id,
-      push.delivered ? 'delivered_push' : mode === 'push' ? 'failed' : 'queued',
-      push.detail,
-    )!;
-    this.emitEvent('message:updated', updated);
-
-    return { ok: true, binding, message: updated };
+    return { ok: true, binding, message: msg };
   }
 
   // ---------- Operator / Mobile Direct Relay ----------
@@ -683,6 +603,17 @@ export class BridgeRouter extends EventEmitter {
     this.resetAutoHops(binding.id);
 
     const attachments = opts.attachments ?? [];
+    const shouldPush = opts.push !== false;
+    const wantsAsidePush =
+      shouldPush &&
+      (opts.recipient === 'aside' || opts.recipient === 'both') &&
+      binding.asideDeliveryMode !== 'inbox';
+    const wantsAgyPush =
+      shouldPush &&
+      (opts.recipient === 'antigravity' || opts.recipient === 'both') &&
+      binding.agyDeliveryMode !== 'inbox';
+    const needsWorker = wantsAsidePush || wantsAgyPush;
+
     const msg = this.store.createMessage({
       bindingId: binding.id,
       sender: opts.sender,
@@ -690,94 +621,29 @@ export class BridgeRouter extends EventEmitter {
       kind: opts.kind ?? 'message',
       body: opts.body,
       attachments,
+      metadata: {
+        push: shouldPush,
+        ...(opts.recipient === 'both' && !wantsAsidePush
+          ? { asideDeliveryDone: true }
+          : {}),
+        ...(opts.recipient === 'both' && !wantsAgyPush
+          ? { agyDeliveryDone: true }
+          : {}),
+      },
       deliveryStatus: 'queued',
-      deliveryDetail: 'Submitted from Control Center.',
+      deliveryState: needsWorker ? 'queued' : null,
+      nextAttemptAt: needsWorker ? Date.now() : null,
+      deliveryDetail: needsWorker
+        ? 'Queued for delivery.'
+        : 'Queued in session inbox.',
     });
     this.emitEvent('message:created', msg);
 
-    const shouldPush = opts.push !== false;
-    const notes: string[] = [];
-    let anyPushDelivered = false;
-    let asideAnswer: string | undefined;
-    let replyMessage: BridgeMessage | undefined;
-
-    if (
-      shouldPush &&
-      (opts.recipient === 'aside' || opts.recipient === 'both') &&
-      binding.asideDeliveryMode !== 'inbox'
-    ) {
-      const formatted = formatBridgePromptForAside(
-        binding,
-        opts.sender === 'mobile' ? 'Mobile Companion' : 'Control Center',
-        opts.body,
-        attachments,
-      );
-      const push = await this.aside.pushToSession(
-        binding.asideSessionId,
-        formatted,
-        binding.asideDeliveryMode,
-        { waitSeconds: 45 },
-      );
-      if (push.delivered) anyPushDelivered = true;
-      if (push.answer && push.answer.trim()) {
-        asideAnswer = push.answer.trim();
-      }
-      notes.push(`Aside: ${push.detail}`);
+    if (needsWorker) {
+      void this.deliveryWorker?.tick();
     }
 
-    if (
-      shouldPush &&
-      (opts.recipient === 'antigravity' || opts.recipient === 'both') &&
-      binding.agyDeliveryMode !== 'inbox'
-    ) {
-      const formatted = formatBridgePromptForAntigravity(
-        binding,
-        opts.sender === 'mobile' ? 'Mobile Companion' : 'Control Center',
-        opts.body,
-        attachments,
-      );
-      const push = await this.antigravity.pushMessage(
-        binding.antigravityConversationId,
-        formatted,
-      );
-      if (push.delivered) anyPushDelivered = true;
-      notes.push(`Antigravity: ${push.detail}`);
-    }
-
-    const updated = this.store.updateMessageDelivery(
-      msg.id,
-      anyPushDelivered ? 'delivered_push' : 'queued',
-      notes.length > 0 ? notes.join(' | ') : 'Queued in session inbox.',
-    )!;
-    this.emitEvent('message:updated', updated);
-
-    // Automatically capture Aside's synchronous reply into Relay Chat and forward
-    // to Antigravity when the binding allows Aside -> Antigravity traffic.
-    if (asideAnswer) {
-      this.markAsideAnswerSeen(binding.asideSessionId, asideAnswer);
-      if (binding.direction !== 'agy_to_aside') {
-        const forwarded = await this.sendFromAside({
-          channelToken: binding.channelToken,
-          body: asideAnswer,
-          kind: 'task_result',
-        });
-        replyMessage = forwarded.message;
-      } else {
-        replyMessage = this.store.createMessage({
-          bindingId: binding.id,
-          sender: 'aside',
-          recipient: 'operator',
-          kind: 'task_result',
-          body: asideAnswer,
-          metadata: { inReplyTo: msg.id, asideSessionId: binding.asideSessionId },
-          deliveryStatus: 'read',
-          deliveryDetail: 'Captured synchronously from Aside session resume.',
-        });
-        this.emitEvent('message:created', replyMessage);
-      }
-    }
-
-    return { ok: true, binding, message: updated, replyMessage, asideAnswer };
+    return { ok: true, binding, message: msg };
   }
 
   /**
@@ -1022,34 +888,23 @@ export class BridgeRouter extends EventEmitter {
         recipient: 'aside',
         kind: 'message',
         body: `[/${action}] ${arg}`,
+        metadata: {
+          asideSessionId: binding.asideSessionId,
+          requestedMode: mode,
+          autoTurnsLeft: MAX_AUTO_HOPS_PER_BURST,
+        },
         deliveryStatus: 'queued',
-        deliveryDetail: `Sending via Aside ${mode}...`,
+        deliveryState: 'queued',
+        nextAttemptAt: Date.now(),
+        deliveryDetail: `Queued for Aside delivery (/${action}).`,
       });
       this.emitEvent('message:created', msg);
-      const formatted = formatBridgePromptForAside(
-        binding,
-        `${sender === 'mobile' ? 'Mobile' : 'Bridge Command'} (/${action})`,
-        arg,
-        [],
-        { autoTurnsLeft: MAX_AUTO_HOPS_PER_BURST },
-      );
-      const push = await this.aside.pushToSession(
-        binding.asideSessionId,
-        formatted,
-        mode,
-      );
-      const updated = this.store.updateMessageDelivery(
-        msg.id,
-        push.delivered ? 'delivered_push' : 'failed',
-        push.detail,
-      )!;
-      this.emitEvent('message:updated', updated);
+      void this.deliveryWorker?.tick();
       return {
-        ok: push.delivered,
+        ok: true,
         action,
-        summary: push.detail,
-        error: push.delivered ? undefined : push.detail,
-        data: { message: updated },
+        summary: `Queued for Aside delivery (/${action}).`,
+        data: { message: msg },
       };
     }
 
@@ -1281,6 +1136,8 @@ export class BridgeRouter extends EventEmitter {
           accountHint: handoff.accountHint,
         },
         deliveryStatus: 'queued',
+        deliveryState: null,
+        nextAttemptAt: null,
         deliveryDetail: 'Sent to Mobile Companion & Desktop Action Center.',
       });
       this.emitEvent('message:created', msg);
@@ -1426,6 +1283,8 @@ export class BridgeRouter extends EventEmitter {
           redacted: existing.redactResponse,
         },
         deliveryStatus: pushed ? 'delivered_push' : 'queued',
+        deliveryState: pushed ? 'delivered' : null,
+        nextAttemptAt: null,
         deliveryDetail:
           deliveryNotes.join(' | ') || 'Queued in session inbox.',
       });

@@ -393,18 +393,24 @@ async function dispatchRpc(method, params) {
       await closeTab(parseTabId(params.tabId));
       return { closed: String(params.tabId) };
     case 'browser_navigate':
-      return await navigateTab(parseTabId(params.tabId), params.url);
+      return await withAgentActionInFlight(parseTabId(params.tabId), () =>
+        navigateTab(parseTabId(params.tabId), params.url)
+      );
     case 'browser_snapshot':
       return await snapshotTab(parseTabId(params.tabId));
     case 'browser_click':
-      return await clickInTab(parseTabId(params.tabId), params.target);
+      return await withAgentActionInFlight(parseTabId(params.tabId), () =>
+        clickInTab(parseTabId(params.tabId), params.target)
+      );
     case 'browser_type':
-      return await typeInTab(
-        parseTabId(params.tabId),
-        params.target,
-        params.text || '',
-        Boolean(params.pressEnter),
-        typeof params.expectedOrigin === 'string' ? params.expectedOrigin : null
+      return await withAgentActionInFlight(parseTabId(params.tabId), () =>
+        typeInTab(
+          parseTabId(params.tabId),
+          params.target,
+          params.text || '',
+          Boolean(params.pressEnter),
+          typeof params.expectedOrigin === 'string' ? params.expectedOrigin : null
+        )
       );
     case 'browser_scroll':
       return await scrollTab(parseTabId(params.tabId), Number(params.deltaY ?? 600));
@@ -495,7 +501,63 @@ async function groupTabForAgent(tabId, title, color) {
   return { grouped: true, groupId, title, color: safeColor };
 }
 
-const tabProvenance = new Map(); // tabId -> { origin: string|null, links: Set<string>, leased: boolean, humanTakeover: boolean }
+const tabProvenance = new Map(); // tabId -> { origin: string|null, links: Set<string>, leased: boolean, humanTakeover: boolean, agentInFlightUntil: number }
+
+async function withAgentActionInFlight(tabId, fn) {
+  const prov = getOrInitTabProv(tabId);
+  prov.agentInFlightUntil = Date.now() + 6000;
+  try {
+    return await fn();
+  } finally {
+    // Keep a short 1.5s grace window for click-triggered navigations to arrive
+    prov.agentInFlightUntil = Date.now() + 1500;
+  }
+}
+
+async function showTakeOverBarInTab(tabId, blockedUrl) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (url) => {
+        if (document.getElementById('bridge-takeover-bar')) return;
+        const bar = document.createElement('div');
+        bar.id = 'bridge-takeover-bar';
+        bar.setAttribute(
+          'style',
+          'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#111114;color:#f4f4f5;border-bottom:1px solid #3f3f46;padding:8px 14px;display:flex;align-items:center;justify-content:space-between;font:13px/1.4 system-ui,-apple-system,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.45);'
+        );
+        const msg = document.createElement('span');
+        msg.textContent = `An agent is driving this tab. Take over to browse here.`;
+        const actions = document.createElement('span');
+        actions.setAttribute('style', 'display:flex;gap:8px;align-items:center;');
+        const btn = document.createElement('button');
+        btn.textContent = 'Take over';
+        btn.setAttribute(
+          'style',
+          'background:#fff;color:#09090b;border:0;border-radius:6px;padding:4px 12px;font-weight:600;cursor:pointer;'
+        );
+        btn.addEventListener('click', (ev) => {
+          if (!ev.isTrusted) return;
+          chrome.runtime.sendMessage({ type: 'bridge:takeover-tab', resumeUrl: url }).catch(() => {});
+          bar.remove();
+        });
+        const dismiss = document.createElement('button');
+        dismiss.textContent = '×';
+        dismiss.setAttribute(
+          'style',
+          'background:transparent;color:#a1a1aa;border:0;font-size:16px;cursor:pointer;padding:0 4px;'
+        );
+        dismiss.addEventListener('click', () => bar.remove());
+        actions.append(btn, dismiss);
+        bar.append(msg, actions);
+        (document.body || document.documentElement).appendChild(bar);
+      },
+      args: [blockedUrl],
+    });
+  } catch {
+    // Internal pages cannot run content scripts; Side Panel still receives the event
+  }
+}
 
 function extractOriginSafe(rawUrl) {
   try {
@@ -519,7 +581,7 @@ function normalizeUrlSafe(rawUrl) {
 function getOrInitTabProv(tabId) {
   let prov = tabProvenance.get(tabId);
   if (!prov) {
-    prov = { origin: null, links: new Set(), leased: false, humanTakeover: false };
+    prov = { origin: null, links: new Set(), leased: false, humanTakeover: false, agentInFlightUntil: 0 };
     tabProvenance.set(tabId, prov);
   }
   return prov;
@@ -568,6 +630,19 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
           url: reqUrl,
           reason: `R11 blocked unprovenanced navigation to ${reqUrl}`,
         });
+        // UX-1: If NO agent action is in flight, the human user likely tried to browse in this leased tab.
+        // Show the Take Over bar instead of failing silently!
+        const agentBusy = Boolean(prov && prov.agentInFlightUntil > Date.now());
+        if (!agentBusy) {
+          void showTakeOverBarInTab(tabId, reqUrl);
+          chrome.runtime
+            .sendMessage({
+              type: 'uab:human_nav_blocked',
+              tabId: String(tabId),
+              url: reqUrl,
+            })
+            .catch(() => {});
+        }
       } else {
         await chrome.debugger.sendCommand(sessionTarget, 'Fetch.continueRequest', {
           requestId: params.requestId,
@@ -906,6 +981,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg?.type === 'uab:detachAll') {
       const res = await detachAll('sidepanel');
       sendResponse({ ok: true, ...res, state: getPublicState() });
+      return;
+    }
+    if (msg?.type === 'bridge:takeover-tab' && typeof sender?.tab?.id === 'number') {
+      const tid = sender.tab.id;
+      const prov = getOrInitTabProv(tid);
+      prov.humanTakeover = true;
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (state.adminToken) headers['Authorization'] = `Bearer ${state.adminToken}`;
+        await fetch(`${state.daemonUrl}/api/browser/tabs/${encodeURIComponent(String(tid))}/takeover`, {
+          method: 'POST',
+          headers,
+          body: '{}',
+        });
+      } catch {}
+      if (typeof msg.resumeUrl === 'string' && /^https?:\/\//i.test(msg.resumeUrl)) {
+        await chrome.tabs.update(tid, { url: msg.resumeUrl }).catch(() => {});
+      }
+      sendResponse({ ok: true, tabId: String(tid), humanTakeover: true });
       return;
     }
     if (msg?.type === 'uab:snapshotActiveTab') {

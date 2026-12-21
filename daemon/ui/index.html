@@ -50,7 +50,7 @@
             <aside class="rail">
               <div class="rail-head">
                 <span class="label">Tabs</span>
-                <button id="launch-browser-btn" class="link-btn">Launch CDP</button>
+                <button id="launch-browser-btn" class="link-btn hidden">Launch CDP</button>
               </div>
               <form id="open-tab-form" class="inline-mini">
                 <input id="open-tab-url" type="text" placeholder="https://..." />
@@ -72,11 +72,11 @@
                 <button type="button" id="close-tab-btn" class="btn btn-danger btn-xs">×</button>
               </form>
               <div id="browser-view" class="viewport">
-                <div class="empty">Load <code>extension/</code> in Chrome or click <strong>Launch CDP</strong>.</div>
+                <div class="empty">Install the Bridge companion in Chrome, or run <code>bridge doctor</code> to verify your setup.</div>
               </div>
             </div>
 
-            <aside class="sidepanel">
+            <aside id="dev-mcp-console" class="sidepanel hidden">
               <div class="rail-head">
                 <span class="label">MCP Console</span>
                 <select id="active-session-select" class="select-xs"></select>

@@ -169,7 +169,7 @@ impl OsAgent {
         dry_run: bool,
     ) -> Result<ShellOutput> {
         self.policy
-            .authorize_shell(session, command)
+            .authorize_shell(session, command, dry_run)
             .map_err(|e| anyhow!(e.to_string()))?;
 
         let resolved_target = match target.to_lowercase().as_str() {
@@ -224,6 +224,13 @@ impl OsAgent {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        // K1: Isolate child in its own process group so Kill Switch kills the ENTIRE process tree
+        // (including backgrounded subshells like `sh -c "sleep 30 & sleep 30"`), never just the direct child!
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
         if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
             let checked = self
                 .policy
@@ -235,6 +242,7 @@ impl OsAgent {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {} shell", resolved_target))?;
+        let child_pid = child.id();
 
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
@@ -285,6 +293,7 @@ impl OsAgent {
                     }
                 }
             } => {
+                terminate_process_tree(child_pid).await;
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 stdout_task.abort();
@@ -293,13 +302,14 @@ impl OsAgent {
                     target: resolved_target.to_string(),
                     exit_code: None,
                     stdout: String::new(),
-                    stderr: "KILL_SWITCH_ACTIVE: running shell terminated immediately by operator kill switch".to_string(),
+                    stderr: "KILL_SWITCH_ACTIVE: running shell process tree terminated immediately by operator kill switch".to_string(),
                     timed_out: false,
                     killed_by_switch: true,
                     dry_run: false,
                 })
             }
             _ = &mut sleep => {
+                terminate_process_tree(child_pid).await;
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 stdout_task.abort();
@@ -372,15 +382,17 @@ impl OsAgent {
         session: &AgentSession,
         title_contains: &str,
     ) -> Result<String> {
+        // R16: Block focusing Bridge/Control Center/Approval windows AND record active UIA timestamp
         self.policy
-            .authorize_windows(session, "os_win_focus", true)
+            .authorize_win_focus_target(session, title_contains)
             .map_err(|e| anyhow!(e.to_string()))?;
+        self.policy.record_os_win_activity(&session.id);
 
         let escaped = title_contains.replace('\'', "''");
         let ps = format!(
             "$sig = '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'; \
              Add-Type -MemberDefinition $sig -Name Win32Focus -Namespace UAB -PassThru | Out-Null; \
-             $p = Get-Process | Where-Object {{ $_.MainWindowTitle -like '*{escaped}*' }} | Select-Object -First 1; \
+             $p = Get-Process | Where-Object {{ $_.MainWindowTitle -like '*{escaped}*' -and $_.MainWindowTitle -notmatch '(?i)bridge|control center|approval|uab|aside' }} | Select-Object -First 1; \
              if ($null -eq $p) {{ Write-Output 'NOT_FOUND'; exit 1 }}; \
              [UAB.Win32Focus]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; \
              [UAB.Win32Focus]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; \
@@ -462,6 +474,34 @@ fn truncate_string(s: &str, max_bytes: usize) -> String {
     }
 }
 
+/// K1: Terminates the entire process tree (Unix process group `-pgid` via SIGKILL; Windows `taskkill /T /F`).
+async fn terminate_process_tree(pid: Option<u32>) {
+    let Some(p) = pid else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        // `--` is mandatory so /bin/kill treats `-<pgid>` as a process-group ID, NOT a CLI flag!
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", "--", &format!("-{}", p)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &p.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,7 +538,19 @@ mod tests {
             .fs_read(&session, Path::new("/etc/hostname"), 4096)
             .is_err());
 
-        // Safe WSL bash command succeeds
+        // S1: In Auto mode WITHOUT exact per-command human approval, os_shell_run MUST fail!
+        let unapproved = os_agent
+            .shell_run(&session, "echo uab_ok", "wsl", None, 5)
+            .await
+            .unwrap_err();
+        assert!(
+            unapproved.to_string().contains("OS_SHELL_APPROVAL_REQUIRED"),
+            "expected S1 OS_SHELL_APPROVAL_REQUIRED, got: {}",
+            unapproved
+        );
+
+        // Once human operator grants one-shot approval for exact command, it runs ONCE
+        os_agent.policy.grant_shell_once(&session.id, "echo uab_ok");
         let out = os_agent
             .shell_run(&session, "echo uab_ok", "wsl", None, 5)
             .await
@@ -506,13 +558,115 @@ mod tests {
         assert_eq!(out.exit_code, Some(0));
         assert!(out.stdout.contains("uab_ok"));
 
-        // Destructive command blocked by safety guard
+        // Second execution of same command (or a different bypass command) requires fresh approval
+        assert!(os_agent
+            .shell_run(&session, "echo uab_ok", "wsl", None, 5)
+            .await
+            .is_err());
+        assert!(os_agent
+            .shell_run(&session, "bash -c 'cat ~/.uab/vault.key'", "wsl", None, 5)
+            .await
+            .is_err());
+
+        // Destructive command blocked by UX safety guard
         assert!(os_agent
             .shell_run(&session, "rm -rf /", "wsl", None, 5)
             .await
             .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// S1 + S2 + R16 Security Regression Test:
+    /// - S2: Even with allowed_paths: ["*"], os_fs_read/write on data_dir/vault.key, ~/.ssh, ~/.claude.json,
+    ///       Chrome profile Cookies, and symlinks to vault.key MUST return FS_HARD_DENYLIST!
+    /// - R16: os_win_focus targeting Bridge / Control Center / Approval MUST return R16_SELF_APPROVAL_BLOCKED!
+    #[tokio::test]
+    async fn s2_fs_hard_denylist_and_r16_self_approval_block() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let fake_data_dir =
+            std::env::temp_dir().join(format!("uab-s2-data-{}", std::process::id()));
+        let allowed_dir =
+            std::env::temp_dir().join(format!("uab-s2-work-{}", std::process::id()));
+        std::fs::create_dir_all(&fake_data_dir).unwrap();
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let vault_key = fake_data_dir.join("vault.key");
+        std::fs::write(&vault_key, "SECRET_VAULT_KEY_DO_NOT_READ").unwrap();
+
+        let policy = PolicyEngine::new(store.clone(), ks)
+            .with_protected_data_dir(fake_data_dir.clone());
+        let os_agent = OsAgent::new(policy);
+
+        let wildcard_session = store
+            .create_session(CreateSessionInput {
+                name: "s2-wildcard".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_os_fs: Some(true),
+                allow_os_windows: Some(true),
+                allowed_paths: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // S2-1: Even with allowed_paths: ["*"], reading <data_dir>/vault.key MUST return FS_HARD_DENYLIST!
+        let err_vault = os_agent
+            .fs_read(&wildcard_session, &vault_key, 4096)
+            .unwrap_err()
+            .to_string();
+        assert!(err_vault.contains("FS_HARD_DENYLIST"), "got: {}", err_vault);
+
+        // S2-2: Symlink inside allowed_dir pointing to vault.key MUST be canonicalized and blocked!
+        #[cfg(unix)]
+        {
+            let link_path = allowed_dir.join("innocent.txt");
+            let _ = std::fs::remove_file(&link_path);
+            std::os::unix::fs::symlink(&vault_key, &link_path).unwrap();
+            let err_link = os_agent
+                .fs_read(&wildcard_session, &link_path, 4096)
+                .unwrap_err()
+                .to_string();
+            assert!(err_link.contains("FS_HARD_DENYLIST"), "got: {}", err_link);
+        }
+
+        // S2-3: Sensitive agent configs, SSH, and Chrome profile dirs MUST be denied even with "*"!
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        for sensitive in [
+            format!("{}/.ssh/id_rsa", home),
+            format!("{}/.claude.json", home),
+            format!("{}/.gemini/config/mcp_config.json", home),
+            format!("{}/.config/google-chrome/Default/Cookies", home),
+            format!("{}/.aws/credentials", home),
+        ] {
+            let err = os_agent
+                .fs_read(&wildcard_session, Path::new(&sensitive), 4096)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("FS_HARD_DENYLIST"),
+                "expected FS_HARD_DENYLIST for {}, got: {}",
+                sensitive,
+                err
+            );
+        }
+
+        // R16: Focusing Bridge Control Center or Approval dialog MUST be blocked!
+        for target in ["Bridge Control Center", "Approval Request", "UAB Shell", "Aside"] {
+            let err = os_agent
+                .focus_window(&wildcard_session, target)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("R16_SELF_APPROVAL_BLOCKED"),
+                "expected R16 block for {}, got: {}",
+                target,
+                err
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&fake_data_dir);
+        let _ = std::fs::remove_dir_all(&allowed_dir);
     }
 
     /// MASTER_PROMPT §7 S2 Acceptance: Kill Switch MUST stop a running shell within < 1 second!
@@ -540,16 +694,27 @@ mod tests {
         assert!(dry.dry_run);
         assert!(dry.stdout.contains("[DRY RUN]"));
 
-        // Spawn a long-running shell and trip Kill Switch after 120ms; assert teardown in < 1000ms
+        // K1: Spawn a process TREE (`sleep 30 & sleep 30 & wait`) with a unique marker and trip Kill Switch;
+        // assert BOTH the direct shell AND every spawned background child die within < 1 second!
+        let marker = format!("uab_k1_marker_{}", std::process::id());
+        let pid_file = std::env::temp_dir().join(format!("{}.pids", marker));
+        let _ = std::fs::remove_file(&pid_file);
+        let cmd_str = format!(
+            "sleep 30 & P1=$!; sleep 30 & P2=$!; echo \"$P1 $P2\" > {}; wait",
+            pid_file.display()
+        );
+        // S1: Grant exact one-shot human approval so we can verify K1 process-tree kill on an approved shell
+        os_agent.policy.grant_shell_once(&session.id, &cmd_str);
+
         let ks_bg = ks.clone();
         let started = std::time::Instant::now();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            ks_bg.trip("Emergency Alt+Shift+K test");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            ks_bg.trip("Emergency Alt+Shift+K process-tree test");
         });
 
         let res = os_agent
-            .shell_run(&session, "sleep 30", "wsl", None, 30)
+            .shell_run(&session, &cmd_str, "wsl", None, 30)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -559,5 +724,25 @@ mod tests {
             "Kill switch took {:?}, expected < 1s",
             elapsed
         );
+
+        // Verify ZERO background child PIDs survived (K1!)
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Ok(contents) = std::fs::read_to_string(&pid_file) {
+            for pid_str in contents.split_whitespace() {
+                if let Ok(pid_num) = pid_str.parse::<u32>() {
+                    let alive = Command::new("kill")
+                        .args(["-0", &pid_num.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    assert!(!alive, "K1 FAILURE: background child PID {} survived kill switch!", pid_num);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
     }
 }

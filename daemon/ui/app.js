@@ -148,6 +148,9 @@ function renderStatus() {
 
   const pill = $('browser-pill');
   const mode = s.browser?.mode || 'disconnected';
+  const isDevMode = Boolean(s.devInsecureCdp || s.devEvalJs || mode === 'cdp_dev_insecure');
+  $('launch-browser-btn')?.classList.toggle('hidden', !isDevMode);
+  $('dev-mcp-console')?.classList.toggle('hidden', !isDevMode);
   if (mode === 'extension') {
     const attached = s.browser.extension?.attachedTabs?.length || 0;
     const label = attached > 0 ? `Ext (${attached} dbg)` : 'Extension';
@@ -543,6 +546,7 @@ function renderApprovalsAndAudit() {
         if (!ev.isTrusted || b.disabled) return;
         await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
           method: 'POST',
+          headers: { 'X-Bridge-User-Gesture': 'trusted' },
           body: JSON.stringify({ status: b.dataset.st }),
         });
         refreshAll();
@@ -847,6 +851,11 @@ function wireEvents() {
         .split(',')
         .map((x) => x.trim())
         .filter(Boolean);
+    const paths = splitCsv($('ses-paths').value);
+    if (paths.some((p) => p === '*')) {
+      toast('Wildcard "*" is not allowed for OS filesystem paths; specify a real folder (S2).');
+      return;
+    }
     try {
       await api('/api/sessions', {
         method: 'POST',
@@ -854,7 +863,7 @@ function wireEvents() {
           name: $('ses-name').value.trim(),
           permissionMode: $('ses-perm').value,
           allowedSites: splitCsv($('ses-sites').value),
-          allowedPaths: splitCsv($('ses-paths').value),
+          allowedPaths: paths,
           allowedMcps: splitCsv($('ses-mcps').value),
           allowBrowser: $('ses-browser').checked,
           allowOsFs: $('ses-fs').checked,

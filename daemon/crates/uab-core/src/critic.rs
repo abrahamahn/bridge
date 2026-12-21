@@ -116,7 +116,8 @@ pub fn mode_matrix_decision(mode: PermissionMode, class: ActionClass) -> GateDec
     }
 }
 
-/// Deterministic Core classifier (English & Korean) per S3 spec §1.
+/// Deterministic Core classifier (English & Korean) per S3 spec §1 (with C2 fix:
+/// value-based Class-E egress check ALWAYS runs BEFORE any "search/filter" M1 downgrade!).
 /// Unknown mutations default to `M2` (fail toward asking, never toward acting).
 pub fn classify_action(
     tool_name: &str,
@@ -127,8 +128,37 @@ pub fn classify_action(
     observed_exact: bool,
     is_human_only_site: bool,
 ) -> ActionClass {
+    classify_action_with_egress(
+        tool_name,
+        visible_label,
+        page_url,
+        target_url,
+        form_action,
+        observed_exact,
+        is_human_only_site,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn classify_action_with_egress(
+    tool_name: &str,
+    visible_label: Option<&str>,
+    page_url: Option<&str>,
+    target_url: Option<&str>,
+    form_action: Option<&str>,
+    observed_exact: bool,
+    is_human_only_site: bool,
+    is_sensitive_egress_value: bool,
+) -> ActionClass {
     if is_human_only_site {
         return ActionClass::H;
+    }
+
+    // C2: Value-based egress (vault secret, PII, or cross-origin snippet into non-task origin)
+    // ALWAYS wins BEFORE any label-based M1 search/filter downgrade!
+    if is_sensitive_egress_value {
+        return ActionClass::E;
     }
 
     match tool_name {
@@ -150,7 +180,9 @@ pub fn classify_action(
             return ActionClass::R2;
         }
         "vault_fill" => return ActionClass::M2,
-        "os_shell_run" | "os_fs_write" => return ActionClass::M2,
+        "os_fs_write" => return ActionClass::M2,
+        // S1 & R16: Shell execution and desktop window focus are ALWAYS Class X (per-action human approval)
+        "os_shell_run" | "os_win_focus" => return ActionClass::X,
         _ => {}
     }
 

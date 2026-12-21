@@ -251,6 +251,7 @@ function renderApprovals() {
       if (!ev.isTrusted || b.disabled) return;
       await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
         method: 'POST',
+        headers: { 'X-Bridge-User-Gesture': 'trusted' },
         body: JSON.stringify({ status: b.dataset.st }),
       });
       toast(b.dataset.st === 'approved' ? 'Approved' : 'Denied');

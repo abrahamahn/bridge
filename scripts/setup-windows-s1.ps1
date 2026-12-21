@@ -57,10 +57,10 @@ if (-not $Install) {
   Write-Host "  cargo build --manifest-path daemon\Cargo.toml --release -p uab-daemon"
   Write-Host "  cargo build --manifest-path apps\shell\src-tauri\Cargo.toml --release --features cef-runtime"
   Write-Host "`nS1 Release-Gate Checks:" -ForegroundColor Cyan
-  Write-Host "  1. Verify ZERO open CDP ports while driving tabs:"
-  Write-Host "     netstat -ano | findstr 9222   # MUST return empty"
-  Write-Host "  2. Verify Windows renderer sandbox is ON (Low/AppContainer integrity level):"
-  Write-Host "     Get-Process bridge-shell | Select-Object Id, ProcessName, Path"
+  Write-Host "  1. Verify ZERO unexpected TCP listeners on any Bridge/CEF process (only 127.0.0.1:4890 allowed):"
+  Write-Host "     Get-NetTCPConnection -State Listen | Where-Object { (Get-Process -Id `$_.OwningProcess -ErrorAction SilentlyContinue).Name -match 'bridge|cef|uab' } | Format-Table LocalAddress, LocalPort, OwningProcess"
+  Write-Host "  2. Verify Windows renderer sandbox is ON (Untrusted/Low integrity + Job Object via Win32 GetTokenInformation + IsProcessInJob):"
+  Write-Host "     cargo test --manifest-path daemon\Cargo.toml -p bridge-cef-core -- --ignored windows_renderer_sandbox_gate"
   Write-Host "  3. Record footprint (installer size, RAM idle + 10 tabs, cold start, Google OAuth header test) in docs/adr/0001-tauri-cef-window-ownership.md"
   exit 0
 }

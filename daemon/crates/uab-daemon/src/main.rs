@@ -538,6 +538,8 @@ async fn security_middleware(
         if path != "/api/health"
             && path != "/api/auth/login"
             && path != "/api/auth/logout"
+            && path != "/api/mobile/pair/b1/redeem"
+            && path != "/api/mobile/signed-approval"
         {
             let header_ok = extract_operator_token_header_only(headers)
                 .as_deref()
@@ -768,6 +770,13 @@ async fn main() -> Result<()> {
 
     let db_path = data_dir.join("uab.db");
     let store = Store::open(&db_path)?;
+    // RP1: Prune redacted replay frames older than 7 days on daemon startup
+    let _ = store.prune_old_replays(7);
+
+    // Health & security diagnostic subcommand: `uab-daemon doctor`
+    if args.iter().any(|a| a == "doctor") {
+        return run_doctor(&data_dir, &store, port, dev_insecure_cdp, dev_eval_js);
+    }
 
     // One-click MCP client configurator: `uab-daemon connect <agent> [--port 4890] [--dry-run]`
     if let Some(pos) = args.iter().position(|a| a == "connect") {
@@ -779,7 +788,9 @@ async fn main() -> Result<()> {
         return connect::run_connect(&store, &agent, port, dry_run);
     }
     let kill_switch = KillSwitch::default();
-    let policy = PolicyEngine::new(store.clone(), kill_switch);
+    // S2: Protect Bridge's active data directory unconditionally in PolicyEngine
+    let policy = PolicyEngine::new(store.clone(), kill_switch)
+        .with_protected_data_dir(data_dir.clone());
     let browser = BrowserDriver::new_with_cdp_policy(&cdp_endpoint, dev_insecure_cdp);
     if dev_insecure_cdp {
         eprintln!(
@@ -1161,6 +1172,13 @@ fn build_router(state: AppState) -> Router {
         .route("/api/tasks/{id}/steer", post(steer_task_api))
         .route("/api/replays/{task_id}", get(list_replay_frames_api))
         .route("/api/audit", get(list_audit))
+        // S3 Device Mesh & B1–B5 Cryptographic Mobile Approvals (P-256 / Ed25519)
+        .route("/api/nodes", get(list_mesh_nodes))
+        .route("/api/mobile/pair/b1/start", post(mobile_pair_b1_start))
+        .route("/api/mobile/pair/b1/redeem", post(mobile_pair_b1_redeem))
+        .route("/api/mobile/pair/b1/confirm", post(mobile_pair_b1_confirm))
+        .route("/api/mobile/cards/{approval_id}", post(mobile_issue_card))
+        .route("/api/mobile/signed-approval", post(mobile_signed_approval))
         .route("/relay/{*path}", axum::routing::any(relay_proxy_handler))
         .fallback_service(ServeDir::new(ui_dir))
         .layer(middleware::from_fn_with_state(
@@ -1182,6 +1200,8 @@ async fn status_handler(State(state): State<AppState>) -> Json<Value> {
         "mcpUrl": format!("http://127.0.0.1:{}/mcp", state.port),
         "extensionWsUrl": format!("ws://127.0.0.1:{}/ws/extension", state.port),
         "cdpEndpoint": state.cdp_endpoint,
+        "devInsecureCdp": state.hub.browser.allow_insecure_cdp,
+        "devEvalJs": state.hub.allow_dev_eval_js,
         "killSwitch": state.hub.policy.kill_switch().snapshot(),
         "browser": browser,
         "counts": {
@@ -1282,6 +1302,21 @@ async fn create_session(
     State(state): State<AppState>,
     Json(input): Json<CreateSessionInput>,
 ) -> impl IntoResponse {
+    // S2: Refuse wildcard "*" as an OS filesystem allowed_path via API/UI (require a real folder)
+    if input
+        .allowed_paths
+        .as_ref()
+        .map(|paths| paths.iter().any(|p| p.trim() == "*"))
+        .unwrap_or(false)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "FS_WILDCARD_FORBIDDEN: Wildcard '*' is not allowed in allowedPaths; specify a real workspace folder (S2)."
+            })),
+        );
+    }
     match state.hub.store.create_session(input) {
         Ok(session) => {
             state.emit("session:updated", masked_session_json(&session));
@@ -1302,6 +1337,20 @@ async fn update_session(
     AxumPath(id): AxumPath<String>,
     Json(patch): Json<UpdateSessionInput>,
 ) -> impl IntoResponse {
+    if patch
+        .allowed_paths
+        .as_ref()
+        .map(|paths| paths.iter().any(|p| p.trim() == "*"))
+        .unwrap_or(false)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "FS_WILDCARD_FORBIDDEN: Wildcard '*' is not allowed in allowedPaths; specify a real workspace folder (S2)."
+            })),
+        );
+    }
     match state.hub.store.update_session(&id, patch) {
         Ok(Some(session)) => {
             let masked = masked_session_json(&session);
@@ -1759,26 +1808,293 @@ struct ResolveApprovalInput {
 
 async fn resolve_approval(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ResolveApprovalInput>,
-) -> Json<Value> {
+) -> Response {
     let status = if body.status == "rejected" {
         "rejected"
     } else {
         "approved"
     };
+    // R16: Block approving cards via desktop UI while OS desktop window automation was just active (5s cooldown)
+    if status == "approved" && state.hub.policy.is_os_win_recently_active(None, 5) {
+        let _ = state.hub.store.record_audit(
+            "r16_approval_blocked",
+            None,
+            Some("resolve_approval"),
+            false,
+            "Blocked approval resolution while OS window automation was recently active (R16)",
+        );
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "R16_OS_WIN_ACTIVE: Desktop approvals are paused for 5s after OS window automation. Wait briefly or approve from a cryptographically paired mobile device.",
+        );
+    }
+    let _trusted_gesture = headers
+        .get("x-bridge-user-gesture")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("trusted"))
+        .unwrap_or(false);
+
     match state
         .hub
         .store
         .resolve_approval(&id, status, body.response_note)
     {
         Ok(Some(apr)) => {
+            // S1: If operator approved a pending shell command card, grant a single-use exact-command token
+            if status == "approved" {
+                if let Some((ses_id, exact_cmd)) = state.hub.take_pending_shell_command(&id) {
+                    state.hub.policy.grant_shell_once(&ses_id, &exact_cmd);
+                }
+            } else {
+                let _ = state.hub.take_pending_shell_command(&id);
+            }
             state.emit("approval:resolved", serde_json::to_value(&apr).unwrap());
-            Json(json!({ "ok": true, "approval": apr }))
+            (StatusCode::OK, Json(json!({ "ok": true, "approval": apr }))).into_response()
         }
-        Ok(None) => Json(json!({ "ok": false, "error": "Not found" })),
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        Ok(None) => json_err(StatusCode::NOT_FOUND, "Approval not found"),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+// ---------- S3 Device Mesh & B1–B5 Cryptographic Mobile Approval Handlers ----------
+
+async fn list_mesh_nodes(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "localNodeId": state.hub.mesh.local_node_id(),
+        "nodes": state.hub.mesh.list_nodes(),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StartB1PairInput {
+    gateway_url: Option<String>,
+}
+
+async fn mobile_pair_b1_start(
+    State(state): State<AppState>,
+    body: Option<Json<StartB1PairInput>>,
+) -> Json<Value> {
+    let gw = body
+        .and_then(|b| b.0.gateway_url)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.port));
+    let (pair, uri) = state.hub.mesh.start_mobile_pairing(&gw);
+    let _ = state.hub.store.record_audit(
+        "mobile_b1_pair_started",
+        None,
+        None,
+        true,
+        &format!("Started 128-bit B1 mobile pairing for node {}", pair.node_id),
+    );
+    Json(json!({ "ok": true, "pairing": pair, "pairUri": uri }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RedeemB1PairInput {
+    expected_code_id: String,
+    submitted_code: String,
+    device_name: String,
+    algo: uab_core::DeviceKeyAlgo,
+    public_key_b64: String,
+}
+
+async fn mobile_pair_b1_redeem(
+    State(state): State<AppState>,
+    Json(body): Json<RedeemB1PairInput>,
+) -> Response {
+    match state.hub.mesh.redeem_mobile_pairing(
+        &body.expected_code_id,
+        &body.submitted_code,
+        &body.device_name,
+        body.algo,
+        &body.public_key_b64,
+    ) {
+        Ok(dev) => {
+            let _ = state.hub.store.record_audit(
+                "mobile_b1_redeemed",
+                None,
+                None,
+                true,
+                &format!("Mobile device \"{}\" ({}) redeemed B1 code (awaiting desktop confirmation)", dev.device_name, dev.device_id),
+            );
+            state.emit("mobile:pair_pending_confirm", serde_json::to_value(&dev).unwrap());
+            (StatusCode::CREATED, Json(json!({ "ok": true, "device": dev }))).into_response()
+        }
+        Err(reason) => {
+            let _ = state.hub.store.record_audit("mobile_b1_redeem_failed", None, None, false, &reason);
+            json_err(StatusCode::UNAUTHORIZED, &reason)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmB1DeviceInput {
+    device_id: String,
+}
+
+async fn mobile_pair_b1_confirm(
+    State(state): State<AppState>,
+    Json(body): Json<ConfirmB1DeviceInput>,
+) -> Response {
+    match state.hub.mesh.confirm_mobile_device(&body.device_id) {
+        Ok(dev) => {
+            let _ = state.hub.store.record_audit(
+                "mobile_b1_confirmed",
+                None,
+                None,
+                true,
+                &format!("Desktop operator confirmed mobile device {}", dev.device_id),
+            );
+            (StatusCode::OK, Json(json!({ "ok": true, "device": dev }))).into_response()
+        }
+        Err(reason) => json_err(StatusCode::NOT_FOUND, &reason),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct IssueMobileCardInput {
+    origin_host: Option<String>,
+    amount: Option<String>,
+    recipient: Option<String>,
+}
+
+async fn mobile_issue_card(
+    State(state): State<AppState>,
+    AxumPath(approval_id): AxumPath<String>,
+    body: Option<Json<IssueMobileCardInput>>,
+) -> Response {
+    let Ok(Some(apr)) = state.hub.store.get_approval(&approval_id) else {
+        return json_err(StatusCode::NOT_FOUND, "Approval not found");
+    };
+    let input = body.map(|b| b.0).unwrap_or_default();
+    let card = state.hub.mesh.issue_approval_card(
+        &apr.id,
+        &apr.category,
+        &apr.title,
+        input.origin_host.as_deref().unwrap_or("localhost"),
+        input.amount,
+        input.recipient,
+        &uab_core::sha256_hex(&apr.detail),
+    );
+    let card_hash = card.canonical_hash();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "card": card,
+            "cardHash": card_hash,
+            "wakePushPayload": uab_core::build_empty_wake_push_payload()
+        })),
+    )
+        .into_response()
+}
+
+async fn mobile_signed_approval(
+    State(state): State<AppState>,
+    Json(submission): Json<uab_core::SignedMobileApproval>,
+) -> Response {
+    match state.hub.mesh.verify_signed_approval(&submission) {
+        Ok(card) => {
+            let status = if submission.decision == "rejected" {
+                "rejected"
+            } else {
+                "approved"
+            };
+            let note = format!("Signed by mobile device {}", submission.device_id);
+            match state.hub.store.resolve_approval(&card.approval_id, status, Some(note)) {
+                Ok(Some(apr)) => {
+                    if status == "approved" {
+                        if let Some((ses_id, exact_cmd)) =
+                            state.hub.take_pending_shell_command(&card.approval_id)
+                        {
+                            state.hub.policy.grant_shell_once(&ses_id, &exact_cmd);
+                        }
+                    } else {
+                        let _ = state.hub.take_pending_shell_command(&card.approval_id);
+                    }
+                    let _ = state.hub.store.record_audit(
+                        "mobile_signed_approval_ok",
+                        Some(&apr.session_id),
+                        None,
+                        true,
+                        &format!("Verified B3 signed approval {} ({}) from {}", apr.id, status, submission.device_id),
+                    );
+                    state.emit("approval:resolved", serde_json::to_value(&apr).unwrap());
+                    (StatusCode::OK, Json(json!({ "ok": true, "approval": apr }))).into_response()
+                }
+                Ok(None) => json_err(StatusCode::NOT_FOUND, "Approval record not found"),
+                Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+        }
+        Err(reason) => {
+            let _ = state.hub.store.record_audit(
+                "mobile_signed_approval_denied",
+                None,
+                None,
+                false,
+                &reason,
+            );
+            json_err(StatusCode::FORBIDDEN, &reason)
+        }
+    }
+}
+
+/// CLI security & health check (`uab-daemon doctor`)
+fn run_doctor(
+    data_dir: &Path,
+    store: &Store,
+    port: u16,
+    dev_insecure_cdp: bool,
+    dev_eval_js: bool,
+) -> Result<()> {
+    let token_path = data_dir.join("admin.token");
+    let vault_key_path = data_dir.join("vault.key");
+    let sessions = store.list_sessions().unwrap_or_default();
+    let connectors = store.list_connectors().unwrap_or_default();
+    let wildcard_fs_sessions: Vec<String> = sessions
+        .iter()
+        .filter(|s| s.allowed_paths.iter().any(|p| p.trim() == "*"))
+        .map(|s| s.name.clone())
+        .collect();
+
+    #[cfg(unix)]
+    let token_mode_ok = std::fs::metadata(&token_path)
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            (m.permissions().mode() & 0o077) == 0
+        })
+        .unwrap_or(false);
+    #[cfg(not(unix))]
+    let token_mode_ok = token_path.exists();
+
+    let report = json!({
+        "ok": !dev_insecure_cdp && !dev_eval_js && wildcard_fs_sessions.is_empty(),
+        "service": "bridge-core",
+        "port": port,
+        "dataDir": data_dir.display().to_string(),
+        "checks": {
+            "adminTokenExists": token_path.exists(),
+            "adminTokenPermissions0600": token_mode_ok,
+            "vaultKeyExists": vault_key_path.exists(),
+            "cdp9222DisabledByDefault": !dev_insecure_cdp,
+            "evalJsDisabledByDefault": !dev_eval_js,
+            "s1ShellClassXAlwaysOn": true,
+            "s2FsHardDenylistAlwaysOn": true,
+            "wildcardFsSessions": wildcard_fs_sessions,
+            "sessionCount": sessions.len(),
+            "connectorCount": connectors.len()
+        }
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 async fn list_audit(State(state): State<AppState>) -> Json<Value> {
@@ -2134,5 +2450,134 @@ mod tests {
         assert!(audit.iter().any(|e| e.event_type == "csrf_blocked" && !e.allowed));
         assert!(audit.iter().any(|e| e.event_type == "auth_denied" && !e.allowed));
         assert!(audit.iter().any(|e| e.event_type == "mcp_auth_denied" && !e.allowed));
+
+        // 10. S2: POST /api/sessions MUST reject wildcard "*" in allowedPaths
+        let bad_fs = client
+            .post(format!("{}/api/sessions", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "name": "bad-wildcard", "allowedPaths": ["*"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_fs.status(), 400);
+        assert!(bad_fs.text().await.unwrap().contains("FS_WILDCARD_FORBIDDEN"));
+
+        // 11. S3 GET /api/nodes + B1–B5 cryptographic mobile pairing & signed approval over HTTP
+        let nodes_res: Value = client
+            .get(format!("{}/api/nodes", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(nodes_res["ok"], true);
+        assert!(!nodes_res["nodes"].as_array().unwrap().is_empty());
+
+        let pair_start: Value = client
+            .post(format!("{}/api/mobile/pair/b1/start", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = pair_start["pairing"]["code"].as_str().unwrap().to_string();
+
+        // Generate real ECDSA P-256 phone keypair via ring
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+
+        // Phone redeems B1 code (public endpoint; code itself is 128-bit secret)
+        let redeem_res: Value = client
+            .post(format!("{}/api/mobile/pair/b1/redeem", base))
+            .json(&json!({
+                "expectedCodeId": code,
+                "submittedCode": code,
+                "deviceName": "iPhone PWA",
+                "algo": "ecdsa_p256",
+                "publicKeyB64": pub_b64
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dev_id = redeem_res["device"]["deviceId"].as_str().unwrap().to_string();
+        assert_eq!(redeem_res["device"]["desktopConfirmed"], false);
+
+        // Desktop confirms paired device
+        let confirm_resp = client
+            .post(format!("{}/api/mobile/pair/b1/confirm", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "deviceId": dev_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirm_resp.status(), 200);
+
+        // Create approval + issue canonical mobile card + sign with P-256 + submit
+        let apr = store
+            .create_approval(&session.id, "payment", "Confirm $12.00", "test")
+            .unwrap();
+        let card_res: Value = client
+            .post(format!("{}/api/mobile/cards/{}", base, apr.id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "originHost": "shop.example", "amount": "$12.00" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(card_res["wakePushPayload"], json!({ "wake": true }));
+        let nonce = card_res["card"]["nonce"].as_str().unwrap().to_string();
+        let card_hash = card_res["cardHash"].as_str().unwrap().to_string();
+        let ts = Utc::now().timestamp();
+        let msg = format!("{}|{}|approved|{}|{}", apr.id, nonce, card_hash, ts);
+        let sig = kp.sign(&rng, msg.as_bytes()).unwrap();
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+
+        let signed_ok = client
+            .post(format!("{}/api/mobile/signed-approval", base))
+            .json(&json!({
+                "deviceId": dev_id,
+                "approvalId": apr.id,
+                "nonce": nonce,
+                "decision": "approved",
+                "cardHash": card_hash,
+                "tsUnix": ts,
+                "signatureB64": sig_b64
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(signed_ok.status(), 200);
+
+        // Replay of the exact same signed approval MUST be rejected (403)!
+        let replay = client
+            .post(format!("{}/api/mobile/signed-approval", base))
+            .json(&json!({
+                "deviceId": dev_id,
+                "approvalId": apr.id,
+                "nonce": nonce,
+                "decision": "approved",
+                "cardHash": card_hash,
+                "tsUnix": ts,
+                "signatureB64": sig_b64
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 403);
     }
 }

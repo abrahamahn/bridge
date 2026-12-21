@@ -142,6 +142,8 @@ struct SessionProvenance {
     observed_urls: HashSet<String>,
     /// Text snippets observed on other origins (used to flag cross-origin query exfiltration).
     observed_origin_snippets: HashMap<String, Vec<String>>,
+    /// R14-2: Distinct form fields typed into per non-task origin (blocks 3+ field giveaway forms!).
+    typed_fields_by_origin: HashMap<String, HashSet<String>>,
 }
 
 /// Computes Shannon entropy (bits/char) of a string to detect high-entropy exfil blobs in URL queries.
@@ -357,6 +359,22 @@ impl ProvenanceTracker {
         }
     }
 
+    /// Returns true if `url` was explicitly observed as an exact URL (operator-seeded or `<a href>`).
+    pub fn is_exact_observed(&self, session_id: &str, url: &str) -> bool {
+        let Some(norm) = normalize_url(url) else {
+            return false;
+        };
+        if self.global_urls.lock().unwrap().contains(&norm) {
+            return true;
+        }
+        self.inner
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|e| e.observed_urls.contains(&norm))
+            .unwrap_or(false)
+    }
+
     /// Checks URL provenance and returns the **re-serialized WHATWG canonical URL** (`url.as_str()`)
     /// so the browser navigates to the exact URL the gate approved (fixes H2 + N1).
     pub fn check_navigation(
@@ -539,6 +557,30 @@ impl ProvenanceTracker {
         typed_text: &str,
         vault_contains_secret: bool,
     ) -> Option<String> {
+        self.detect_typed_egress_with_field(
+            session,
+            page_url,
+            "unknown_field",
+            typed_text,
+            vault_contains_secret,
+        )
+    }
+
+    /// R14 + R14-2 Class-E Pre-Keystroke Egress Guard for `browser_type`:
+    /// Fires BEFORE the first character reaches the page (stopping `sendBeacon`/`fetch`/`img` keystroke exfil).
+    /// Blocks:
+    /// 1. Raw vault secrets on ANY page
+    /// 2. Snippets copied from another origin into ANY page
+    /// 3. Email/phone/token-shaped PII into non-task origins
+    /// 4. R14-2: Typing into a 3rd distinct form field (`>= 3`) on a non-task origin ("giveaway form" shape)
+    pub fn detect_typed_egress_with_field(
+        &self,
+        session: &AgentSession,
+        page_url: &str,
+        field_key: &str,
+        typed_text: &str,
+        vault_contains_secret: bool,
+    ) -> Option<String> {
         let trimmed = typed_text.trim();
         if trimmed.is_empty() {
             return None;
@@ -618,6 +660,31 @@ impl ProvenanceTracker {
                 shape,
                 if page_origin.is_empty() { "unknown" } else { &page_origin }
             ));
+        }
+
+        // R14-2: Track distinct fields typed on non-task origins; 3+ distinct fields = giveaway/data-harvest form!
+        let origin_bucket = if page_origin.is_empty() {
+            "unknown".to_string()
+        } else {
+            page_origin.clone()
+        };
+        let norm_field = field_key.trim().to_ascii_lowercase();
+        if !norm_field.is_empty() {
+            let mut map = self.inner.lock().unwrap();
+            let entry = map.entry(session.id.clone()).or_default();
+            let fields = entry.typed_fields_by_origin.entry(origin_bucket.clone()).or_default();
+            let projected_count = if fields.contains(&norm_field) {
+                fields.len()
+            } else {
+                fields.len() + 1
+            };
+            if projected_count >= 3 {
+                return Some(format!(
+                    "EGRESS_TYPE_APPROVAL_REQUIRED: Refusing to type into field #{} (\"{}\") on non-task origin \"{}\" (3+ form fields giveaway-harvest threshold, R14-2). Human approval required before typing.",
+                    projected_count, field_key, origin_bucket
+                ));
+            }
+            fields.insert(norm_field);
         }
 
         None
@@ -811,6 +878,14 @@ impl ConsequentialActionGuard {
             .lock()
             .unwrap()
             .insert((session_id.to_string(), tab_id.to_string()), state);
+    }
+
+    /// Voids any prior single-use approval grant on `(session_id, tab_id)` (e.g. on R8b claimed != observed).
+    pub fn void(&self, session_id: &str, tab_id: &str) {
+        self.grants
+            .lock()
+            .unwrap()
+            .remove(&(session_id.to_string(), tab_id.to_string()));
     }
 
     /// Checks whether a consequential click is covered by a valid, unchanged single-use grant.

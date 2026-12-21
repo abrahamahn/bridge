@@ -2,6 +2,7 @@ use crate::security::parse_safe_http_url;
 use crate::store::Store;
 use crate::types::{AgentSession, KillSwitchSnapshot, PermissionMode, SessionStatus};
 use chrono::Utc;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -199,15 +200,197 @@ pub fn url_matches_allowed_sites(url: &str, allowed_sites: &[String]) -> bool {
     false
 }
 
+/// S2: Unconditional filesystem hard denylist checked AFTER `canonicalize_strict` and BEFORE `allowed_paths`.
+/// Applies even when a session has `allowed_paths: ["*"]` (protects Bridge data dir, browser profiles,
+/// SSH/GPG/cloud keys, agent MCP configs, and OS credential stores).
+pub fn check_fs_hard_denylist(
+    resolved: &Path,
+    protected_data_dir: Option<&Path>,
+) -> Option<&'static str> {
+    if let Some(data_dir) = protected_data_dir {
+        let canon_data = canonicalize_strict(data_dir);
+        if resolved.starts_with(&canon_data) {
+            return Some("Bridge data directory");
+        }
+    }
+    for env_key in ["BRIDGE_DATA_DIR", "UAB_DATA_DIR"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let canon_env = canonicalize_strict(Path::new(trimmed));
+                if resolved.starts_with(&canon_env) {
+                    return Some("Bridge data directory");
+                }
+            }
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let home_path = PathBuf::from(home);
+        let protected_home_entries: &[(&str, &str)] = &[
+            (".uab", "Bridge data directory (~/.uab)"),
+            (".bridge", "Bridge data directory (~/.bridge)"),
+            (".aside", "Aside profile directory (~/.aside)"),
+            (".ssh", "SSH key directory (~/.ssh)"),
+            (".gnupg", "GPG keyring (~/.gnupg)"),
+            (".aws", "AWS credentials (~/.aws)"),
+            (".kube", "Kubernetes config (~/.kube)"),
+            (".claude.json", "Claude Code MCP config (~/.claude.json)"),
+            (".claude", "Claude Code config directory (~/.claude)"),
+            (".codex", "Codex config directory (~/.codex)"),
+            (".cursor", "Cursor config directory (~/.cursor)"),
+            (".gemini", "Gemini/Antigravity config directory (~/.gemini)"),
+            (".netrc", "Credentials file (~/.netrc)"),
+            (".npmrc", "NPM auth config (~/.npmrc)"),
+            (".git-credentials", "Git credentials (~/.git-credentials)"),
+            (".docker/config.json", "Docker auth config (~/.docker/config.json)"),
+            (".local/share/keyrings", "OS keyring (~/.local/share/keyrings)"),
+            (".config/google-chrome", "Chrome profile directory"),
+            (".config/chromium", "Chromium profile directory"),
+            (".config/microsoft-edge", "Edge profile directory"),
+            (".config/BraveSoftware", "Brave profile directory"),
+        ];
+        for (rel, label) in protected_home_entries {
+            let target = canonicalize_strict(&home_path.join(rel));
+            if resolved.starts_with(&target) {
+                return Some(label);
+            }
+        }
+    }
+
+    // Normalize slashes + lowercase for cross-platform path segment inspection (Windows/WSL/macOS/Linux)
+    let norm = resolved
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+
+    let blocked_subpaths: &[(&str, &str)] = &[
+        ("/.uab/", "Bridge data directory"),
+        ("/.bridge/", "Bridge data directory"),
+        ("/.aside/", "Aside profile directory"),
+        ("/.ssh/", "SSH credentials"),
+        ("/.gnupg/", "GPG keyring"),
+        ("/.aws/", "AWS credentials"),
+        ("/.claude/", "Claude config directory"),
+        ("/.codex/", "Codex config directory"),
+        ("/.cursor/", "Cursor config directory"),
+        ("/.gemini/", "Gemini/Antigravity config directory"),
+        ("/google/chrome/user data", "Chrome browser profile"),
+        ("/microsoft/edge/user data", "Edge browser profile"),
+        ("/bravesoftware/brave-browser/user data", "Brave browser profile"),
+        ("/appdata/local/google/chrome", "Chrome browser profile"),
+        ("/appdata/local/microsoft/edge", "Edge browser profile"),
+        ("/appdata/local/chromium", "Chromium browser profile"),
+        ("/appdata/local/aside", "Aside browser profile"),
+        ("/library/application support/google/chrome", "Chrome browser profile"),
+        ("/library/application support/microsoft edge", "Edge browser profile"),
+        ("/library/keychains", "macOS Keychain"),
+        ("/bridge-cef", "Bridge CEF profile"),
+        ("/bridgeshell", "Bridge Shell profile"),
+        ("/cef_cache", "CEF profile cache"),
+        ("/microsoft/credentials", "Windows Credential Store"),
+        ("/microsoft/vault", "Windows Vault"),
+        ("/microsoft/protect", "Windows DPAPI Protect store"),
+        ("/windows/system32/config/sam", "Windows SAM hive"),
+        ("/windows/system32/config/security", "Windows SECURITY hive"),
+        ("/.local/share/keyrings", "Linux OS keyring"),
+    ];
+    for (pat, label) in blocked_subpaths {
+        if norm.contains(pat) || norm.ends_with(pat.trim_end_matches('/')) {
+            return Some(label);
+        }
+    }
+
+    // Exact sensitive filenames
+    if let Some(fname) = resolved.file_name().and_then(|f| f.to_str()) {
+        let lower_fname = fname.to_ascii_lowercase();
+        if matches!(
+            lower_fname.as_str(),
+            "vault.key"
+                | "vault.enc"
+                | "admin.token"
+                | "uab.db"
+                | "bridge.db"
+                | ".claude.json"
+                | "shadow"
+                | "gshadow"
+        ) {
+            if matches!(lower_fname.as_str(), "shadow" | "gshadow") {
+                if norm.starts_with("/etc/") {
+                    return Some("OS shadow password file");
+                }
+            } else {
+                return Some("Bridge/Agent protected secret or config file");
+            }
+        }
+    }
+
+    None
+}
+
 #[derive(Clone)]
 pub struct PolicyEngine {
     store: Store,
     kill_switch: KillSwitch,
+    protected_data_dir: Option<PathBuf>,
+    /// S1: Single-use exact-command approvals granted by human operator (`(session_id, command) -> expires_at_unix`).
+    approved_shell_once: Arc<Mutex<HashMap<(String, String), i64>>>,
+    /// R16: Tracks most recent `os_win_focus` timestamp (unix secs) to block synthetic self-approval clicks.
+    recent_os_win_ts: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl PolicyEngine {
     pub fn new(store: Store, kill_switch: KillSwitch) -> Self {
-        Self { store, kill_switch }
+        Self {
+            store,
+            kill_switch,
+            protected_data_dir: None,
+            approved_shell_once: Arc::new(Mutex::new(HashMap::new())),
+            recent_os_win_ts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_protected_data_dir(mut self, dir: PathBuf) -> Self {
+        self.protected_data_dir = Some(dir);
+        self
+    }
+
+    /// S1: Grants a single-use human approval for an exact shell command on a session (valid 120s).
+    pub fn grant_shell_once(&self, session_id: &str, command: &str) {
+        let now = Utc::now().timestamp();
+        let mut map = self.approved_shell_once.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.insert(
+            (session_id.to_string(), command.trim().to_string()),
+            now + 120,
+        );
+    }
+
+    fn consume_shell_once(&self, session_id: &str, command: &str) -> bool {
+        let now = Utc::now().timestamp();
+        let mut map = self.approved_shell_once.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.remove(&(session_id.to_string(), command.trim().to_string()))
+            .map(|exp| exp > now)
+            .unwrap_or(false)
+    }
+
+    /// R16: Records that a session just invoked OS desktop window automation (`os_win_focus`).
+    pub fn record_os_win_activity(&self, session_id: &str) {
+        let now = Utc::now().timestamp();
+        let mut map = self.recent_os_win_ts.lock().unwrap();
+        map.insert(session_id.to_string(), now);
+    }
+
+    /// R16: Returns true if any session (or a specific session) invoked `os_win_focus` within `window_secs`.
+    pub fn is_os_win_recently_active(&self, session_id: Option<&str>, window_secs: i64) -> bool {
+        let now = Utc::now().timestamp();
+        let mut map = self.recent_os_win_ts.lock().unwrap();
+        map.retain(|_, ts| now - *ts <= window_secs.max(1));
+        match session_id {
+            Some(sid) => map.contains_key(sid),
+            None => !map.is_empty(),
+        }
     }
 
     pub fn kill_switch(&self) -> &KillSwitch {
@@ -367,6 +550,19 @@ impl PolicyEngine {
         // §5.8: Canonicalize nearest existing ancestor so symlinks/junctions on new files cannot escape allowed_paths
         let resolved_target = canonicalize_strict(target_path);
 
+        // S2: Hard denylist ALWAYS runs after canonicalization and BEFORE allowed_paths (even for "*")!
+        if let Some(protected_label) =
+            check_fs_hard_denylist(&resolved_target, self.protected_data_dir.as_deref())
+        {
+            let reason = format!(
+                "FS_HARD_DENYLIST: Access to {} (\"{}\") is unconditionally denied by Bridge OS policy (S2).",
+                protected_label,
+                resolved_target.display()
+            );
+            self.audit_deny(Some(&session.id), Some(tool_name), &reason);
+            return Err(PolicyError::ScopeDenied(reason));
+        }
+
         let mut inside = false;
         for root_str in &session.allowed_paths {
             if root_str == "*" {
@@ -401,6 +597,7 @@ impl PolicyEngine {
         &self,
         session: &AgentSession,
         command: &str,
+        dry_run: bool,
     ) -> Result<(), PolicyError> {
         self.kill_switch.check()?;
         if !session.allow_os_shell {
@@ -415,6 +612,8 @@ impl PolicyEngine {
             ));
         }
 
+        // UX safety guard ONLY — NOT a security boundary (see S1 security ledger).
+        // The actual security boundary is the Class-X per-command human approval gate below.
         let lower = command.to_lowercase();
         let dangerous = [
             "rm -rf /",
@@ -438,12 +637,68 @@ impl PolicyEngine {
             "invoke-expression",
         ];
         if dangerous.iter().any(|pat| lower.contains(pat)) {
-            let reason = format!("Command blocked by safety guard: {}", command);
+            let reason = format!("Command blocked by UX safety guard: {}", command);
             self.audit_deny(Some(&session.id), Some("os_shell_run"), &reason);
             return Err(PolicyError::ScopeDenied(reason));
         }
 
-        self.check_mutation_mode(session, "os_shell_run", command)
+        if session.permission_mode == PermissionMode::Guard {
+            let reason = format!(
+                "Session \"{}\" is in Guard (read-only) mode; \"os_shell_run\" is blocked",
+                session.name
+            );
+            self.audit_deny(Some(&session.id), Some("os_shell_run"), &reason);
+            return Err(PolicyError::ScopeDenied(reason));
+        }
+
+        // Dry-run preview does not spawn a process; allow previewing in Ask/Auto.
+        if dry_run {
+            return Ok(());
+        }
+
+        // S1 (High): In v1, os_shell_run executes as the same OS user as Bridge Core, so it is ALWAYS
+        // Class X — requiring an exact per-command human approval card in EVERY mode, including Auto!
+        if self.consume_shell_once(&session.id, command) {
+            return Ok(());
+        }
+
+        let reason = format!(
+            "OS_SHELL_APPROVAL_REQUIRED: os_shell_run is Class X and requires per-command human approval in every mode (including {}). Exact command: {}",
+            session.permission_mode.as_str(),
+            command
+        );
+        self.audit_deny(Some(&session.id), Some("os_shell_run"), &reason);
+        Err(PolicyError::ApprovalRequired(reason))
+    }
+
+    /// R16: Blocks OS window automation from targeting Bridge's own UI or approval dialogs.
+    pub fn authorize_win_focus_target(
+        &self,
+        session: &AgentSession,
+        title_contains: &str,
+    ) -> Result<(), PolicyError> {
+        self.authorize_windows(session, "os_win_focus", true)?;
+        let lower = title_contains.trim().to_ascii_lowercase();
+        let forbidden = [
+            "bridge",
+            "control center",
+            "approval",
+            "uab",
+            "aside",
+            "127.0.0.1:4890",
+            "127.0.0.1:4789",
+            "localhost:4890",
+            "localhost:4789",
+        ];
+        if lower.is_empty() || forbidden.iter().any(|f| lower.contains(f)) {
+            let reason = format!(
+                "R16_SELF_APPROVAL_BLOCKED: Agents may not focus or automate Bridge/Approval UI windows (requested \"{}\").",
+                title_contains
+            );
+            self.audit_deny(Some(&session.id), Some("os_win_focus"), &reason);
+            return Err(PolicyError::ScopeDenied(reason));
+        }
+        Ok(())
     }
 
     pub fn authorize_windows(

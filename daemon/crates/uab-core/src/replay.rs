@@ -69,6 +69,9 @@ pub struct CreateTaskInput {
     pub node_name: Option<String>,
     pub cost_cap_usd: Option<f64>,
     pub max_steps: Option<u32>,
+    /// RP1: Replay recording is opt-in per task (never recorded on H-class sites; 7-day retention).
+    #[serde(default)]
+    pub record_replay: bool,
 }
 
 /// Append-only StepLog record (docs/specs/s3-agent-loop-and-critic.md §4).

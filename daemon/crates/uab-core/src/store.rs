@@ -1174,4 +1174,12 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    /// RP1: Prunes local replay frames older than `retention_days` (default 7 days).
+    pub fn prune_old_replays(&self, retention_days: i64) -> Result<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::days(retention_days.max(1))).to_rfc3339();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let removed = conn.execute("DELETE FROM replays WHERE ts < ?1", params![cutoff])?;
+        Ok(removed)
+    }
 }

@@ -668,10 +668,24 @@ impl CdpBrowser {
 
         let is_win = bin.starts_with("/mnt/c/");
         let profile_arg = if is_win {
-            "--user-data-dir=C:\\Users\\Public\\UABDevProfile".to_string()
+            // Never use C:\Users\Public (world-readable by other local users); use %LOCALAPPDATA%\Bridge\dev-profile
+            let local_app_data = std::env::var("LOCALAPPDATA")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::process::Command::new("cmd.exe")
+                        .args(["/C", "echo %LOCALAPPDATA%"])
+                        .output()
+                        .ok()
+                        .and_then(|o| String::from_utf8(o.stdout).ok())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && !s.contains('%'))
+                })
+                .unwrap_or_else(|| "%LOCALAPPDATA%".to_string());
+            format!("--user-data-dir={}\\Bridge\\dev-profile", local_app_data)
         } else {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            format!("--user-data-dir={}/.uab/chrome-dev-profile", home)
+            format!("--user-data-dir={}/.bridge/dev-profile", home)
         };
 
         std::process::Command::new(bin)

@@ -1,4 +1,5 @@
 pub mod critic;
+pub mod mesh;
 pub mod policy;
 pub mod replay;
 pub mod security;
@@ -11,6 +12,11 @@ pub use critic::{
     ActionClass, BlindCritic, CostBudget, CriticDecision, CriticInput, CriticProposedAction,
     CriticStepSummary, CriticVerdict, GateDecision, classify_action, infer_path_shape,
     infer_value_shape, mode_matrix_decision,
+};
+pub use mesh::{
+    DeviceKeyAlgo, DeviceMesh, MeshNode, MobileApprovalCard, MobileScope, PairedMobileKey,
+    PendingMobilePair, SignedMobileApproval, build_empty_wake_push_payload,
+    default_local_capabilities,
 };
 pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_sites};
 pub use replay::{AgentTask, CreateTaskInput, LadderRung, ReplayFrame, TaskStepRecord, redact_for_replay};

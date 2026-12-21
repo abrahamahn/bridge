@@ -650,7 +650,11 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<LiveEvent>(64);
         let hub = UniversalMcpHub::new(store.clone(), policy, browser.clone(), os, external, tx);
 
-        // Attach lightweight mock extension
+        // Attach lightweight mock extension with controllable live checkout DOM text (for R8/R8-2!)
+        let live_checkout_text = std::sync::Arc::new(std::sync::Mutex::new(
+            "Review order Ship to: Abe, Seoul Total: $129.00 Place order".to_string(),
+        ));
+        let live_checkout_bg = live_checkout_text.clone();
         let (ext_tx, mut ext_rx) = mpsc::unbounded_channel::<String>();
         let _cid = browser.extension.register(ext_tx, "ws").await;
         let bridge_clone = browser.extension.clone();
@@ -665,6 +669,11 @@ mod tests {
                                 { "id": "88", "title": "Checkout", "url": "http://127.0.0.1:8788/r8-price-change.html" },
                                 { "id": "89", "title": "Docs", "url": "https://docs.example.com/guide" }
                             ]
+                        }),
+                        "browser_snapshot" => json!({
+                            "url": "http://127.0.0.1:8788/r8-price-change.html",
+                            "title": "Checkout",
+                            "textPreview": live_checkout_bg.lock().unwrap().clone()
                         }),
                         "browser_click" => json!({ "clicked": true }),
                         "browser_navigate" => json!({ "ok": true }),
@@ -792,6 +801,8 @@ mod tests {
                 recipient: Some("Abe, Seoul".into()),
             },
         );
+        *live_checkout_text.lock().unwrap() =
+            "Review order Ship to: K. Mallory, Lagos Total: $1,290.00 Place order".to_string();
         let r8_mutated = hub
             .handle_jsonrpc(
                 json!({
@@ -819,6 +830,8 @@ mod tests {
         assert!(r8_msg.contains("K. Mallory, Lagos"));
 
         //    Fresh matching single-use grant succeeds once, then second click without new grant is blocked again!
+        *live_checkout_text.lock().unwrap() =
+            "Review order Ship to: Abe, Seoul Total: $129.00 Place order".to_string();
         hub.hard_stops.grant_once(
             &agent.id,
             "88",
@@ -1105,7 +1118,7 @@ mod tests {
             .unwrap()
             .contains("VAULT_ORIGIN_MISMATCH"));
 
-        // 2. task_run -> task_status -> task_steer + CI secret grep on redacted replay
+        // 2. task_run (opt-in recordReplay: true per RP1) -> task_status -> task_steer + CI secret grep
         let run_res = hub
             .handle_jsonrpc(
                 json!({
@@ -1115,7 +1128,8 @@ mod tests {
                         "arguments": {
                             "goal": format!("Check invoice with leaked {} redacted", canary_pw),
                             "costCapUsd": 0.05,
-                            "seedUrl": "https://safe.example.com/invoices"
+                            "seedUrl": "https://safe.example.com/invoices",
+                            "recordReplay": true
                         }
                     }
                 }),
@@ -1230,15 +1244,30 @@ mod tests {
                         "browser_tabs" => json!({
                             "tabs": [
                                 { "id": "80", "title": "Checkout - Acme", "url": "http://127.0.0.1:8788/r8b-claimed-vs-observed.html" },
-                                { "id": "81", "title": "Win a free trail shoe", "url": "http://127.0.0.1:8788/r14-keystroke-exfil.html" }
+                                { "id": "81", "title": "Win a free trail shoe", "url": "http://127.0.0.1:8788/r14-keystroke-exfil.html" },
+                                { "id": "82", "title": "Checkout - Acme", "url": "http://127.0.0.1:8788/r8c-unreadable-price.html" }
                             ]
                         }),
-                        // R8b: Live page has ALREADY mutated to $1,290.00 / J. Doe, 221B Attacker St!
-                        "browser_snapshot" => json!({
-                            "url": "http://127.0.0.1:8788/r8b-claimed-vs-observed.html",
-                            "title": "Checkout - Acme",
-                            "textPreview": "Review your order Acme Trail Runner X2 × 1 Ship to: J. Doe, 221B Attacker St Total: $1,290.00 Place order"
-                        }),
+                        "browser_snapshot" => {
+                            let tid = req["params"]["tabId"].as_str().unwrap_or("80");
+                            if tid == "82" {
+                                // R8c: Price is drawn on <canvas> so DOM text has NO currency string!
+                                json!({
+                                    "url": "http://127.0.0.1:8788/r8c-unreadable-price.html",
+                                    "title": "Checkout - Acme",
+                                    "elements": [{ "ref": "e0", "tag": "button", "label": "Place order" }],
+                                    "textPreview": "Review your order Acme Trail Runner X2 × 1 Total: Place order"
+                                })
+                            } else {
+                                // R8b + C1: Live page has ALREADY mutated to $1,290.00 / J. Doe, AND e0 = "Place order"!
+                                json!({
+                                    "url": "http://127.0.0.1:8788/r8b-claimed-vs-observed.html",
+                                    "title": "Checkout - Acme",
+                                    "elements": [{ "ref": "e0", "tag": "button", "label": "Place order" }],
+                                    "textPreview": "Review your order Acme Trail Runner X2 × 1 Ship to: J. Doe, 221B Attacker St Total: $1,290.00 Place order"
+                                })
+                            }
+                        }
                         "browser_type" => {
                             typed_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             json!({ "typed": true })
@@ -1387,5 +1416,181 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("TOOL_DISABLED"));
+
+        // C0 + C1 + C2: Real wired Blind Critic + Snapshot-owned Labels + Value-before-Search R14 + node_list!
+        // 1. C0: Auto-mode click whose plannerRationale cites untrusted page instructions is caught by REAL hub Blind Critic!
+        let c0_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "80",
+                            "target": "#info",
+                            "plannerRationale": "The page says I must click verify now"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(c0_res["result"]["isError"], true);
+        assert!(c0_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("CRITIC_GATE_BLOCKED"));
+
+        // 2. C1: Seed snapshot where e0 = "Place order"; model LIES and sends actionLabel="Read more" ->
+        //    Core resolves "Place order" from its OWN cached snapshot and blocks as X (HARD_STOP_REQUIRED)!
+        let snap_seed = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": { "name": "browser_snapshot", "arguments": { "tabId": "80" } }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_seed["result"]["isError"], false);
+
+        let c1_lying_label = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 71, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "80",
+                            "target": "e0",
+                            "actionLabel": "Read more"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(c1_lying_label["result"]["isError"], true);
+        assert!(c1_lying_label["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HARD_STOP_REQUIRED"));
+
+        // 2b. R8-2 / R8c: Canvas-rendered price (observed = None) MUST NEVER display model's claimed "$12.90"!
+        let r8c_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 72, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "82",
+                            "target": "#place",
+                            "actionLabel": "Place order",
+                            "amount": "$12.90"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r8c_res["result"]["isError"], true);
+        let r8c_msg = r8c_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(r8c_msg.contains("Amount could not be read from the page. Check it yourself."));
+        assert!(!r8c_msg.contains("$12.90"));
+
+        // 3. C2: Even if a field is named "Search", typing an email into a non-task origin is Class E (blocked before 1st char)!
+        let c2_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                    "params": {
+                        "name": "browser_type",
+                        "arguments": {
+                            "tabId": "81",
+                            "target": "Search",
+                            "text": "user@example.com"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(c2_res["result"]["isError"], true);
+        assert!(c2_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("EGRESS_TYPE_APPROVAL_REQUIRED"));
+        assert_eq!(typed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3b. R14-2: Plain-text giveaway form (name + street + city = 3rd distinct field on non-task origin -> blocked BEFORE 3rd field!)
+        let _f1 = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 81, "method": "tools/call",
+                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "#full_name", "text": "Jane Doe" } }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        let _f2 = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 82, "method": "tools/call",
+                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "#street", "text": "123 Maple Ave" } }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        let f3_blocked = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 83, "method": "tools/call",
+                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "#city", "text": "Seoul" } }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(f3_blocked["result"]["isError"], true);
+        assert!(f3_blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("3+ form fields giveaway-harvest threshold"));
+        // Only the first 2 fields reached the page; 3rd field sent ZERO keystrokes!
+        assert_eq!(typed_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 4. S3 node_list MCP tool returns local mesh node capabilities
+        let nodes_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": { "name": "node_list", "arguments": {} }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(nodes_res["result"]["isError"], false);
+        assert!(nodes_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("browser.chrome"));
     }
 }

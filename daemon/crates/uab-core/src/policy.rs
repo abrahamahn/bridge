@@ -106,11 +106,10 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// the nearest existing ancestor via `std::fs::canonicalize` (defeats symlink/junction escapes, §5.8).
 fn canonicalize_strict(path: &Path) -> PathBuf {
     let lex = normalize_lexical(path);
-    if lex.exists() {
-        if let Ok(canon) = std::fs::canonicalize(&lex) {
+    if lex.exists()
+        && let Ok(canon) = std::fs::canonicalize(&lex) {
             return canon;
         }
-    }
     let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = lex.as_path();
     while !cur.exists() {
@@ -343,6 +342,8 @@ pub fn check_fs_hard_denylist(
     None
 }
 
+type ApprovedShellOnceMap = Arc<Mutex<HashMap<(String, String), (String, i64)>>>;
+
 #[derive(Clone)]
 pub struct PolicyEngine {
     store: Store,
@@ -350,7 +351,7 @@ pub struct PolicyEngine {
     protected_data_dir: Option<PathBuf>,
     /// S1: Single-use exact byte-for-byte shell approvals granted by human operator
     /// (`(session_id, exact_command) -> (approval_id, expires_at_unix)`).
-    approved_shell_once: Arc<Mutex<HashMap<(String, String), (String, i64)>>>,
+    approved_shell_once: ApprovedShellOnceMap,
     /// R16: Tracks most recent `os_win_focus` timestamp (unix secs) to block synthetic self-approval clicks.
     recent_os_win_ts: Arc<Mutex<HashMap<String, i64>>>,
 }
@@ -521,8 +522,8 @@ impl PolicyEngine {
             }
         }
 
-        if let Some(url) = target_url.filter(|u| !u.trim().is_empty()) {
-            if !url_matches_allowed_sites(url, &session.allowed_sites) {
+        if let Some(url) = target_url.filter(|u| !u.trim().is_empty())
+            && !url_matches_allowed_sites(url, &session.allowed_sites) {
                 let reason = format!(
                     "Site \"{}\" is outside session \"{}\"'s allowed_sites",
                     url, session.name
@@ -530,7 +531,6 @@ impl PolicyEngine {
                 self.audit_deny(Some(&session.id), Some(tool_name), &reason);
                 return Err(PolicyError::ScopeDenied(reason));
             }
-        }
 
         if is_mutating {
             let desc = target_url

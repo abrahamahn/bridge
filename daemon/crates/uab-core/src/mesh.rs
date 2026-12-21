@@ -221,13 +221,12 @@ impl DeviceMesh {
         nodes.insert(node_id.clone(), local);
 
         let mut mobile_keys = HashMap::new();
-        if let Some(ref s) = store {
-            if let Ok(saved) = s.list_mobile_devices() {
+        if let Some(ref s) = store
+            && let Ok(saved) = s.list_mobile_devices() {
                 for dev in saved {
                     mobile_keys.insert(dev.device_id.clone(), dev);
                 }
             }
-        }
 
         Self {
             local_node_id: node_id,
@@ -486,11 +485,10 @@ impl DeviceMesh {
         step_log_hash: &str,
     ) -> MobileApprovalCard {
         let now = Utc::now().timestamp();
-        if let Some(existing) = self.issued_cards.lock().unwrap().get(approval_id).cloned() {
-            if existing.expires_at_unix > now + 15 {
+        if let Some(existing) = self.issued_cards.lock().unwrap().get(approval_id).cloned()
+            && existing.expires_at_unix > now + 15 {
                 return existing;
             }
-        }
         self.issue_approval_card(
             approval_id,
             kind,
@@ -504,6 +502,7 @@ impl DeviceMesh {
 
     // ---------- B2 & B3: Issue Approval Card + Verify Cryptographic Signature ----------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn issue_approval_card(
         &self,
         approval_id: &str,

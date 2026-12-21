@@ -33,12 +33,14 @@ use uab_mcp::{ExternalMcpPool, UniversalMcpHub};
 use uab_os::OsAgent;
 use uuid::Uuid;
 
+type WsTicketMap = std::sync::Arc<std::sync::Mutex<HashMap<String, (i64, Option<String>)>>>;
+
 #[derive(Clone, Default)]
 struct AuthRuntime {
     ui_sessions: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
     ui_login_codes: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
     /// Ticket -> (expires_at_unix, optional bound session cookie ID)
-    ws_tickets: std::sync::Arc<std::sync::Mutex<HashMap<String, (i64, Option<String>)>>>,
+    ws_tickets: WsTicketMap,
     login_attempts: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
 }
 
@@ -73,14 +75,13 @@ impl AuthRuntime {
     fn extract_session_cookie_id(&self, headers: &HeaderMap) -> Option<String> {
         let raw = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
         for part in raw.split(';') {
-            if let Some((k, v)) = part.split_once('=') {
-                if k.trim() == "bridge_core_session" {
+            if let Some((k, v)) = part.split_once('=')
+                && k.trim() == "bridge_core_session" {
                     let sid = v.trim();
                     if !sid.is_empty() {
                         return Some(sid.to_string());
                     }
                 }
-            }
         }
         None
     }
@@ -166,11 +167,9 @@ impl AppState {
 fn default_data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("BRIDGE_DATA_DIR")
         .or_else(|_| std::env::var("UAB_DATA_DIR"))
-    {
-        if !explicit.trim().is_empty() {
+        && !explicit.trim().is_empty() {
             return PathBuf::from(explicit);
         }
-    }
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".into());
@@ -178,8 +177,6 @@ fn default_data_dir() -> PathBuf {
     let bridge_dir = PathBuf::from(&home).join(".bridge");
     if bridge_dir.exists() {
         bridge_dir
-    } else if uab_dir.exists() {
-        uab_dir
     } else {
         uab_dir
     }
@@ -314,35 +311,29 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     let q = query?;
     for pair in q.split('&') {
         let mut parts = pair.splitn(2, '=');
-        if parts.next() == Some(key) {
-            if let Some(val) = parts.next() {
-                if !val.trim().is_empty() {
+        if parts.next() == Some(key)
+            && let Some(val) = parts.next()
+                && !val.trim().is_empty() {
                     return Some(val.trim().to_string());
                 }
-            }
-        }
     }
     None
 }
 
 // M2: HTTP operator tokens MUST come from headers ONLY (zero query-string tokens).
 fn extract_operator_token_header_only(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = auth
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(tok) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
-        {
-            if !tok.trim().is_empty() {
+            && !tok.trim().is_empty() {
                 return Some(tok.trim().to_string());
             }
-        }
-    }
     for key in ["x-bridge-token", "x-uab-admin-token"] {
-        if let Some(tok) = headers.get(key).and_then(|v| v.to_str().ok()) {
-            if !tok.trim().is_empty() {
+        if let Some(tok) = headers.get(key).and_then(|v| v.to_str().ok())
+            && !tok.trim().is_empty() {
                 return Some(tok.trim().to_string());
             }
-        }
     }
     None
 }
@@ -354,11 +345,10 @@ fn extract_mcp_token_header_only(headers: &HeaderMap) -> Option<String> {
         "x-uab-session-token",
         "x-ua-session-token",
     ] {
-        if let Some(tok) = headers.get(key).and_then(|v| v.to_str().ok()) {
-            if !tok.trim().is_empty() {
+        if let Some(tok) = headers.get(key).and_then(|v| v.to_str().ok())
+            && !tok.trim().is_empty() {
                 return Some(tok.trim().to_string());
             }
-        }
     }
     extract_operator_token_header_only(headers)
 }
@@ -449,8 +439,8 @@ async fn security_middleware(
     // Handle preflight OPTIONS only for allowed or same-origin requests
     if method == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
-        if let Some(ref origin) = origin_header {
-            if let Ok(val) = HeaderValue::from_str(origin) {
+        if let Some(ref origin) = origin_header
+            && let Ok(val) = HeaderValue::from_str(origin) {
                 resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
                 resp.headers_mut()
                     .insert(header::VARY, HeaderValue::from_static("Origin"));
@@ -465,7 +455,6 @@ async fn security_middleware(
                     ),
                 );
             }
-        }
         return resp;
     }
 
@@ -533,10 +522,9 @@ async fn security_middleware(
                 "WebSocket authentication required (Authorization header, session cookie, or single-use /api/ws-ticket).",
             );
         }
-    } else if path.starts_with("/api/")
-        || path.starts_with("/relay/")
-    {
-        if path != "/api/health"
+    } else if (path.starts_with("/api/")
+        || path.starts_with("/relay/"))
+        && path != "/api/health"
             && path != "/api/auth/login"
             && path != "/api/auth/logout"
             && path != "/api/mobile/pair/b1/redeem"
@@ -562,7 +550,6 @@ async fn security_middleware(
                 );
             }
         }
-    }
 
     let mut resp = next.run(req).await;
     // U5 & N4: Defense-in-depth anti-clickjacking & strict same-origin CSP (connect-src 'self' only)
@@ -582,15 +569,13 @@ async fn security_middleware(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if let Some(ref origin) = origin_header {
-        if origin_allowed {
-            if let Ok(val) = HeaderValue::from_str(origin) {
+    if let Some(ref origin) = origin_header
+        && origin_allowed
+            && let Ok(val) = HeaderValue::from_str(origin) {
                 resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
                 resp.headers_mut()
                     .insert(header::VARY, HeaderValue::from_static("Origin"));
             }
-        }
-    }
     resp
 }
 
@@ -652,9 +637,9 @@ async fn auth_login_handler(
     if !state.auth.allow_login_attempt() {
         return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many login attempts.");
     }
-    let ok = if let Some(ref c) = body.code.as_deref().filter(|s| !s.trim().is_empty()) {
+    let ok = if let Some(c) = body.code.as_deref().filter(|s| !s.trim().is_empty()) {
         state.auth.consume_login_code(c)
-    } else if let Some(ref t) = body.admin_token.as_deref().filter(|s| !s.trim().is_empty()) {
+    } else if let Some(t) = body.admin_token.as_deref().filter(|s| !s.trim().is_empty()) {
         constant_time_eq(t.trim(), &state.admin_token)
     } else {
         false
@@ -908,13 +893,11 @@ async fn main() -> Result<()> {
             eprintln!("\nShutting down Bridge Core Daemon...");
             let _ = shutdown_browser.detach_all("daemon shutdown").await;
             shutdown_external.shutdown_all().await;
-            if !keep_sessions {
-                if let Ok(n) = shutdown_store.disconnect_all_active_sessions() {
-                    if n > 0 {
+            if !keep_sessions
+                && let Ok(n) = shutdown_store.disconnect_all_active_sessions()
+                    && n > 0 {
                         eprintln!("Closed & rotated tokens for {} active session(s).", n);
                     }
-                }
-            }
         })
         .await?;
 
@@ -1027,11 +1010,10 @@ async fn handle_events_ws(socket: WebSocket, state: AppState) {
 
     let send_task = tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
-            if let Ok(txt) = serde_json::to_string(&ev) {
-                if sender.send(WsMsg::Text(txt.into())).await.is_err() {
+            if let Ok(txt) = serde_json::to_string(&ev)
+                && sender.send(WsMsg::Text(txt.into())).await.is_err() {
                     break;
                 }
-            }
         }
     });
 

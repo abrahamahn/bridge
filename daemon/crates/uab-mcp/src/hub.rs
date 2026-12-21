@@ -114,11 +114,10 @@ impl UniversalMcpHub {
                 if let (Some(r), Some(lbl)) = (
                     el.get("ref").and_then(|v| v.as_str()),
                     el.get("label").and_then(|v| v.as_str()),
-                ) {
-                    if !lbl.is_empty() && !lbl.starts_with('[') {
+                )
+                    && !lbl.is_empty() && !lbl.starts_with('[') {
                         labels.insert(r.to_string(), lbl.to_string());
                     }
-                }
             }
         }
         self.latest_tab_labels
@@ -311,6 +310,7 @@ impl UniversalMcpHub {
 
     /// Unified R11/R13 gate for click-triggered navigations, form submissions, popups, and opener redirects.
     /// Invoked both from companion/CEF navigation hooks and from `browser_click` pre-checks.
+    #[allow(clippy::too_many_arguments)]
     pub fn gate_triggered_navigation(
         &self,
         session: &AgentSession,
@@ -849,8 +849,8 @@ impl UniversalMcpHub {
                         anyhow::bail!(reason);
                     }
                 }
-                if let Some(pin) = self.store.get_tool_pin(&conn.name, orig_tool)? {
-                    if !pin.approved {
+                if let Some(pin) = self.store.get_tool_pin(&conn.name, orig_tool)?
+                    && !pin.approved {
                         let reason = format!(
                             "TOOL_RUGPULL_DETECTED: MCP tool \"mcp__{}__{}\" has an unapproved description/schema change (hash {}). Re-approve in Settings before running.",
                             conn.name,
@@ -866,7 +866,6 @@ impl UniversalMcpHub {
                         );
                         anyhow::bail!(reason);
                     }
-                }
 
                 let res = self.external.call_tool(&conn, orig_tool, args).await?;
                 return Ok(make_untrusted_mcp_wrapper(conn_name, orig_tool, res));
@@ -968,8 +967,8 @@ impl UniversalMcpHub {
                                 false,
                                 &safe_reason,
                             );
-                            if safe_reason.starts_with("PROVENANCE_QUERY_MISMATCH:") {
-                                if let Ok(apr) = self.store.create_approval(
+                            if safe_reason.starts_with("PROVENANCE_QUERY_MISMATCH:")
+                                && let Ok(apr) = self.store.create_approval(
                                     &session.id,
                                     "approve",
                                     "Confirm modified URL query navigation (R2)",
@@ -980,7 +979,6 @@ impl UniversalMcpHub {
                                         serde_json::to_value(&apr).unwrap(),
                                     );
                                 }
-                            }
                             anyhow::bail!(safe_reason);
                         }
                     };
@@ -1636,8 +1634,8 @@ impl UniversalMcpHub {
                         Err(err) => {
                             let err_str = err.to_string();
                             // S1: Create an explicit per-command approval card bound to the exact command
-                            if err_str.contains("OS_SHELL_APPROVAL_REQUIRED") {
-                                if let Ok(apr) = self.store.create_approval(
+                            if err_str.contains("OS_SHELL_APPROVAL_REQUIRED")
+                                && let Ok(apr) = self.store.create_approval(
                                     &session.id,
                                     "shell_command",
                                     &format!("Approve shell command ({})", target),
@@ -1650,7 +1648,6 @@ impl UniversalMcpHub {
                                     self.emit("approval:created", serde_json::to_value(&apr).unwrap());
                                     anyhow::bail!("{} [approvalId={}]", err_str, apr.id);
                                 }
-                            }
                             Err(err)
                         }
                     }

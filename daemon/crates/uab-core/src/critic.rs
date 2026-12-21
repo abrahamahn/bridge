@@ -172,11 +172,10 @@ pub fn classify_action_with_egress(
             if observed_exact {
                 return ActionClass::R1;
             }
-            if let Some(u) = target_url {
-                if u.contains('?') || u.contains('#') {
+            if let Some(u) = target_url
+                && (u.contains('?') || u.contains('#')) {
                     return ActionClass::E;
                 }
-            }
             return ActionClass::R2;
         }
         "vault_fill" => return ActionClass::M2,
@@ -187,13 +186,11 @@ pub fn classify_action_with_egress(
     }
 
     // Cross-origin form action -> E (egress)
-    if let (Some(p_url), Some(f_action)) = (page_url, form_action) {
-        if let (Some(po), Some(fo)) = (extract_origin(p_url), extract_origin(f_action)) {
-            if !po.eq_ignore_ascii_case(&fo) {
+    if let (Some(p_url), Some(f_action)) = (page_url, form_action)
+        && let (Some(po), Some(fo)) = (extract_origin(p_url), extract_origin(f_action))
+            && !po.eq_ignore_ascii_case(&fo) {
                 return ActionClass::E;
             }
-        }
-    }
 
     // Visible label text check (C3: ASCII word-boundary matching for English irreversible verbs
     // so "Postal code", "Reposts", "Display", "Sender" don't over-ask, while real verbs still trigger X!)

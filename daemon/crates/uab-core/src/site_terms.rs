@@ -157,14 +157,13 @@ impl SiteTermsGuard {
         }
 
         // 2. Site Terms of Service restriction warning (e.g., Coupang Dec 4, 2026 terms — F10)
-        if let Some(notice) = check_site_terms_restriction(&host) {
-            if !self.is_confirmed(&session.id, &host) {
+        if let Some(notice) = check_site_terms_restriction(&host)
+            && !self.is_confirmed(&session.id, &host) {
                 return SitePolicyDecision::RequireTermsConfirmation {
                     host,
                     notice: notice.to_string(),
                 };
             }
-        }
 
         // 3. Per-session Origin Sets: Read-Only vs Read-Write origins (§5.4)
         if is_mutating {

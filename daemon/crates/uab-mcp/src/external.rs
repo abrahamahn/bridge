@@ -124,13 +124,12 @@ impl StdioSession {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(rem, self.lines.next_line()).await {
                 Ok(Ok(Some(line))) => {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) {
-                        if parsed.get("method").and_then(|v| v.as_str())
+                    if let Ok(parsed) = serde_json::from_str::<Value>(line.trim())
+                        && parsed.get("method").and_then(|v| v.as_str())
                             == Some("notifications/tools/list_changed")
                         {
                             self.tools_dirty = true;
                         }
-                    }
                 }
                 _ => break,
             }

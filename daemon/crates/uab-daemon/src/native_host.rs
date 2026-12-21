@@ -82,11 +82,10 @@ pub async fn run_native_host(host: &str, port: u16, admin_token: &str) -> Result
     // Task 3: maintain WebSocket connection to local bridge-core daemon with header auth (M2)
     loop {
         let mut req = display_url.as_str().into_client_request()?;
-        if let Some(ref auth_val) = bearer_header {
-            if let Ok(hv) = HeaderValue::from_str(auth_val) {
+        if let Some(ref auth_val) = bearer_header
+            && let Ok(hv) = HeaderValue::from_str(auth_val) {
                 req.headers_mut().insert("Authorization", hv);
             }
-        }
         match tokio::time::timeout(Duration::from_secs(2), connect_async(req)).await {
             Ok(Ok((ws_stream, _))) => {
                 let _ = to_stdout_tx.send(

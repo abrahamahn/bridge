@@ -34,6 +34,7 @@ pub fn compute_tool_schema_hash(name: &str, description: &str, input_schema: &Va
 /// - Any non-http(s) scheme
 /// - Any backslash `\` before the path (scheme or authority)
 /// - Any userinfo (`@` in the authority, or non-empty username/password)
+///
 /// Always navigate with the re-serialized `url.as_str()` returned here!
 pub fn parse_safe_http_url(raw_url: &str) -> Result<Url, String> {
     if raw_url.is_empty() {
@@ -100,16 +101,14 @@ pub fn normalize_url(raw_url: &str) -> Option<String> {
 /// Returns true if the URL contains a non-empty query string or hash fragment (R2 risk indicator).
 pub fn has_query_or_fragment(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
-    if let Some(q) = trimmed.find('?') {
-        if trimmed[q + 1..].trim_start_matches('#').len() > 0 {
+    if let Some(q) = trimmed.find('?')
+        && !trimmed[q + 1..].trim_start_matches('#').is_empty() {
             return true;
         }
-    }
-    if let Some(h) = trimmed.find('#') {
-        if trimmed[h + 1..].len() > 0 {
+    if let Some(h) = trimmed.find('#')
+        && !trimmed[h + 1..].is_empty() {
             return true;
         }
-    }
     false
 }
 
@@ -324,11 +323,10 @@ impl ProvenanceTracker {
         // Seed resolved `links` array (real <a href> targets only)
         if let Some(links) = snapshot.get("links").and_then(|v| v.as_array()) {
             for link in links {
-                if let Some(raw) = link.as_str() {
-                    if let Some(norm) = normalize_url(raw) {
+                if let Some(raw) = link.as_str()
+                    && let Some(norm) = normalize_url(raw) {
                         entry.observed_urls.insert(norm);
                     }
-                }
             }
         }
 
@@ -346,14 +344,13 @@ impl ProvenanceTracker {
                 if let Some(href) = el.get("href").and_then(|v| v.as_str()) {
                     if let Some(norm) = normalize_url(href) {
                         entry.observed_urls.insert(norm);
-                    } else if href.starts_with('/') {
-                        if let Some(ref origin) = page_origin {
+                    } else if href.starts_with('/')
+                        && let Some(ref origin) = page_origin {
                             let resolved = format!("{}{}", origin, href);
                             if let Some(norm) = normalize_url(&resolved) {
                                 entry.observed_urls.insert(norm);
                             }
                         }
-                    }
                 }
             }
         }
@@ -429,8 +426,8 @@ impl ProvenanceTracker {
                     break;
                 }
             }
-            if !saw_same_path_diff_qf {
-                if let Some(entry) = self.inner.lock().unwrap().get(&session.id) {
+            if !saw_same_path_diff_qf
+                && let Some(entry) = self.inner.lock().unwrap().get(&session.id) {
                     for u in &entry.observed_urls {
                         if u.split(['?', '#']).next() == Some(target_base) && u != &target_norm {
                             saw_same_path_diff_qf = true;
@@ -438,7 +435,6 @@ impl ProvenanceTracker {
                         }
                     }
                 }
-            }
             if saw_same_path_diff_qf {
                 return Err(format!(
                     "PROVENANCE_QUERY_MISMATCH: URL \"{}\" modifies the query or fragment of an observed URL ({}). Human confirmation required to prevent query/fragment exfiltration (R2/N1).",
@@ -639,8 +635,7 @@ impl ProvenanceTracker {
                 .map(|d| d.contains('.') && !d.contains(' '))
                 .unwrap_or(false);
         let digits: usize = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
-        let looks_like_phone = digits >= 8
-            && digits <= 15
+        let looks_like_phone = (8..=15).contains(&digits)
             && trimmed
                 .chars()
                 .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '+' | '(' | ')' | '.'));
@@ -779,11 +774,10 @@ fn extract_recipient_line(text: &str) -> Option<String> {
             let after_lower = after.to_ascii_lowercase();
             let mut end = after.len().min(80);
             for cue in stop_cues {
-                if let Some(pos) = after_lower.find(cue) {
-                    if pos < end {
+                if let Some(pos) = after_lower.find(cue)
+                    && pos < end {
                         end = pos;
                     }
-                }
             }
             let val = after[..end].trim().trim_end_matches(['.', ',', ';', '·']).trim();
             if !val.is_empty() {
@@ -1030,11 +1024,10 @@ impl TabLeaseManager {
     pub fn release(&self, tab_id: &str, session_id: Option<&str>) -> bool {
         let mut map = self.inner.lock().unwrap();
         if let Some(existing) = map.get(tab_id) {
-            if let Some(sid) = session_id {
-                if existing.session_id != sid {
+            if let Some(sid) = session_id
+                && existing.session_id != sid {
                     return false;
                 }
-            }
             map.remove(tab_id);
             return true;
         }

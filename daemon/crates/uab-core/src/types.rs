@@ -3,8 +3,10 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum PermissionMode {
     /// Read-only inspection allowed; mutating actions are blocked.
+    #[default]
     Guard,
     /// Mutating actions enqueue an approval item in the Side Panel / Control Center.
     Ask,
@@ -12,11 +14,6 @@ pub enum PermissionMode {
     Auto,
 }
 
-impl Default for PermissionMode {
-    fn default() -> Self {
-        Self::Guard
-    }
-}
 
 impl PermissionMode {
     pub fn as_str(&self) -> &'static str {

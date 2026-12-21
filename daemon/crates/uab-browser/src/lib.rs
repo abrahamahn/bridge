@@ -555,17 +555,15 @@ impl CdpBrowser {
                 break;
             };
             let msg = msg_res?;
-            if let Message::Text(text) = msg {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                    if parsed.get("id").and_then(|v| v.as_u64()) == Some(id) {
+            if let Message::Text(text) = msg
+                && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+                    && parsed.get("id").and_then(|v| v.as_u64()) == Some(id) {
                         let _ = ws.close(None).await;
                         if let Some(err) = parsed.get("error") {
                             return Err(anyhow!("CDP error ({}): {}", method, err));
                         }
                         return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
                     }
-                }
-            }
         }
         Err(anyhow!("CDP command \"{}\" timed out", method))
     }

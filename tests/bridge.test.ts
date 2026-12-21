@@ -309,6 +309,23 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
     );
     expect(ig?.category).toBe('instagram_verify');
 
+    // Must NOT false-trigger on research reports mentioning 2FA, fenced code blocks, or rejection replies
+    expect(
+      detectVerificationPrompt(
+        'I researched 25 AI agent browsers. Some support 2FA and passkeys.\n```visual\n<div>Please enter verification code</div>\n```',
+      ),
+    ).toBeNull();
+    expect(
+      detectVerificationPrompt(
+        'That rejected 2FA step was labeled "bridge", and it didn\'t come from this research task. Nothing here needed a sign-in or a code.',
+      ),
+    ).toBeNull();
+    expect(
+      detectVerificationPrompt(
+        'A 2FA verification step for "fanknit" was just marked as cancelled. I never asked for a code.',
+      ),
+    ).toBeNull();
+
     // End-to-end watcher poll creates handoff automatically once and deduplicates on next poll
     const { store, aside, router } = makeTestHarness();
     aside.setBinaryPath('/fake/aside.exe');

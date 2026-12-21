@@ -20,12 +20,23 @@ const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const WAITING_SIGNALS = [
   /waiting for (you|user|verification|approval|2fa|two-factor|login|sign[- ]?in)/i,
   /please (approve|confirm|verify|enter|provide|complete|tap|check)/i,
-  /verification (required|code|prompt|needed|pending)/i,
-  /two[- ]factor|2fa|multi[- ]factor|mfa|one[- ]time (code|passcode|password)/i,
-  /approve (the )?(sign[- ]?in|login|request|prompt)/i,
-  /check your (phone|device|app|authenticator)/i,
-  /tap (yes|allow|approve|this was me)/i,
+  /(?:verification|approval)\s+(?:is\s+)?(?:required|needed|pending)/i,
+  /requires?\s+(?:your\s+)?(?:2fa|two[- ]factor|login|sign[- ]?in|security)?\s*verification/i,
+  /approve (?:the )?(?:sign[- ]?in|login|request|prompt)/i,
+  /check your (?:phone|device|app|authenticator)/i,
+  /tap ["']?(?:yes|allow|approve|this was me)["']?/i,
+  /enter (?:the )?(?:6[- ]digit |one[- ]time |security |verification )?code/i,
 ];
+
+const FALSE_POSITIVE_SIGNALS = [
+  /\brejected\s+2fa\b/i,
+  /\b2fa\b.{0,40}\b(?:rejected|cancell?ed|not needed|false alarm)\b/i,
+  /\b(?:marked as cancell?ed|never asked for a code|nothing here needed a sign[- ]?in|didn'?t come from this)\b/i,
+];
+
+function stripFencedCodeBlocks(text: string): string {
+  return text.replace(/```[\s\S]*?```/g, ' ').replace(/\s+/g, ' ').trim();
+}
 
 function extractTwoDigitChallenge(text: string): string | null {
   const patterns = [
@@ -48,51 +59,58 @@ function extractTwoDigitChallenge(text: string): string | null {
 export function detectVerificationPrompt(
   text: string,
 ): DetectedVerification | null {
-  const cleaned = text.trim();
+  const cleaned = stripFencedCodeBlocks(text);
   if (!cleaned) return null;
 
-  const isWaiting = WAITING_SIGNALS.some((re) => re.test(cleaned));
+  // Never trigger on replies explaining a cancelled, rejected, or unneeded 2FA prompt
+  if (FALSE_POSITIVE_SIGNALS.some((re) => re.test(cleaned))) {
+    return null;
+  }
+
+  // For long research/report answers, only inspect the tail where a genuine pause/ask would appear
+  const scanTarget = cleaned.length > 1600 ? cleaned.slice(-500) : cleaned;
+  const isWaiting = WAITING_SIGNALS.some((re) => re.test(scanTarget));
   if (!isWaiting) return null;
 
-  const accountHint = cleaned.match(EMAIL_RE)?.[0] ?? null;
-  const snippet = cleaned.slice(0, 320);
+  const accountHint = scanTarget.match(EMAIL_RE)?.[0] ?? null;
+  const snippet = scanTarget.slice(0, 320);
 
   let category: HandoffCategory | null = null;
   let title = '';
   let challengeCode: string | null = null;
 
-  if (/github\s*mobile|github\b.*(?:2fa|verify|verification|device|approve|digits?)/i.test(cleaned)) {
+  if (/github\s*mobile|github\b.*(?:2fa|verify|verification|device|approve|digits?)/i.test(scanTarget)) {
     category = 'github_mobile';
-    challengeCode = extractTwoDigitChallenge(cleaned);
+    challengeCode = extractTwoDigitChallenge(scanTarget);
     title = challengeCode
       ? `GitHub Mobile sign-in (match ${challengeCode})`
       : 'GitHub Mobile verification';
-  } else if (/google\s*authenticator|\bgauth\b|\btotp\b.*google/i.test(cleaned)) {
+  } else if (/google\s*authenticator|\bgauth\b|\btotp\b.*google/i.test(scanTarget)) {
     category = 'google_authenticator';
     title = 'Google Authenticator 6-digit code';
-  } else if (/google\b.*(?:prompt|yes,?\s*it'?s\s*me|tap|phone|device|verify|2-step|sign[- ]?in)/i.test(cleaned)) {
+  } else if (/google\b.*(?:prompt|yes,?\s*it'?s\s*me|tap|phone|device|verify|2-step|sign[- ]?in)/i.test(scanTarget)) {
     category = 'google_prompt';
-    challengeCode = extractTwoDigitChallenge(cleaned);
+    challengeCode = extractTwoDigitChallenge(scanTarget);
     title = challengeCode
       ? `Google Prompt (tap ${challengeCode})`
       : 'Google Prompt verification';
-  } else if (/apple\s*(?:id|account)?\b.*(?:verify|verification|trusted device|allow|code|2fa|sign[- ]?in)/i.test(cleaned)) {
+  } else if (/apple\s*(?:id|account)?\b.*(?:verify|verification|trusted device|allow|code|2fa|sign[- ]?in)/i.test(scanTarget)) {
     category = 'apple_verify';
     title = 'Apple Trusted Device verification';
-  } else if (/facebook\b.*(?:verify|verification|approve|login|2fa|code|notification|check)/i.test(cleaned)) {
+  } else if (/facebook\b.*(?:verify|verification|approve|login|2fa|code|notification|check)/i.test(scanTarget)) {
     category = 'facebook_verify';
     title = 'Facebook login verification';
-  } else if (/instagram\b.*(?:verify|verification|this was me|approve|login|2fa|code|security)/i.test(cleaned)) {
+  } else if (/instagram\b.*(?:verify|verification|this was me|approve|login|2fa|code|security)/i.test(scanTarget)) {
     category = 'instagram_verify';
     title = 'Instagram login verification';
-  } else if (/authenticator|two[- ]factor|2fa|one[- ]time (code|passcode|password)|otp/i.test(cleaned)) {
+  } else if (/authenticator|two[- ]factor|2fa|one[- ]time (code|passcode|password)|otp/i.test(scanTarget)) {
     category = '2fa_code';
     title = '2FA verification code required';
   } else {
     return null;
   }
 
-  const fingerprint = `${category}|${challengeCode ?? ''}|${cleaned.slice(0, 140)}`;
+  const fingerprint = `${category}|${challengeCode ?? ''}|${scanTarget.slice(0, 140)}`;
   return {
     category,
     title,

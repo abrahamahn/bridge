@@ -282,6 +282,66 @@ impl BrowserDriver {
         self.cdp.scroll(tab_id, delta_y).await
     }
 
+    /// Narrow typed alternative to `browser_eval_js` (H3/R15): reads ONE allowlisted non-secret attribute.
+    pub async fn get_attribute(
+        &self,
+        tab_id: &str,
+        target: &str,
+        attribute: &str,
+    ) -> Result<Value> {
+        if self.extension.is_connected().await {
+            return self
+                .extension
+                .request(
+                    "browser_get_attribute",
+                    json!({ "tabId": tab_id, "target": target, "attribute": attribute }),
+                    Duration::from_secs(10),
+                )
+                .await;
+        }
+        self.require_cdp_allowed()?;
+        let q = serde_json::to_string(target)?;
+        let attr = serde_json::to_string(attribute)?;
+        self.cdp
+            .eval_js(
+                tab_id,
+                &format!(
+                    "(() => {{ const el = document.querySelector('[data-uab-ref=\"' + {q} + '\"]') || document.querySelector({q}); if (!el) return {{ found: false }}; return {{ found: true, tag: el.tagName.toLowerCase(), attribute: {attr}, value: el.getAttribute({attr}) }}; }})()"
+                ),
+            )
+            .await
+    }
+
+    /// Narrow typed alternative to `browser_eval_js` (H3/R15): selects a dropdown option on a `<select>` element.
+    pub async fn select_option(
+        &self,
+        tab_id: &str,
+        target: &str,
+        value: &str,
+    ) -> Result<Value> {
+        if self.extension.is_connected().await {
+            return self
+                .extension
+                .request(
+                    "browser_select_option",
+                    json!({ "tabId": tab_id, "target": target, "value": value }),
+                    Duration::from_secs(12),
+                )
+                .await;
+        }
+        self.require_cdp_allowed()?;
+        let q = serde_json::to_string(target)?;
+        let val = serde_json::to_string(value)?;
+        self.cdp
+            .eval_js(
+                tab_id,
+                &format!(
+                    "(() => {{ const el = document.querySelector('[data-uab-ref=\"' + {q} + '\"]') || document.querySelector({q}); if (!el || el.tagName !== 'SELECT') return {{ selected: false, error: 'Select element not found' }}; const opt = Array.from(el.options).find(o => o.value === {val} || o.text.trim() === {val}); if (!opt) return {{ selected: false, error: 'Option not found' }}; el.value = opt.value; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ selected: true, value: opt.value, label: opt.text.trim() }}; }})()"
+                ),
+            )
+            .await
+    }
+
     pub async fn eval_js(&self, tab_id: &str, expression: &str) -> Result<Value> {
         if self.extension.is_connected().await {
             return self

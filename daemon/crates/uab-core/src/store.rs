@@ -206,6 +206,21 @@ impl Store {
             );
 
             CREATE INDEX IF NOT EXISTS idx_replays_task ON replays(task_id, step_index ASC);
+
+            CREATE TABLE IF NOT EXISTS mobile_devices (
+                device_id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                algo TEXT NOT NULL,
+                public_key_b64 TEXT NOT NULL,
+                scopes_json TEXT NOT NULL,
+                desktop_confirmed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kv_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -1197,5 +1212,88 @@ impl Store {
             )
             .optional()?;
         Ok(row)
+    }
+
+    // ---------- Persistent Mobile Devices (B1–B5) & Node Metadata ----------
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let val = conn
+            .query_row("SELECT value FROM kv_meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO kv_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_mobile_device(&self, dev: &crate::mesh::PairedMobileKey) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let algo_str = serde_json::to_string(&dev.algo)?;
+        let scopes_json = serde_json::to_string(&dev.scopes)?;
+        conn.execute(
+            "INSERT INTO mobile_devices (
+                device_id, device_name, algo, public_key_b64, scopes_json, desktop_confirmed, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(device_id) DO UPDATE SET
+                device_name = excluded.device_name,
+                desktop_confirmed = excluded.desktop_confirmed,
+                scopes_json = excluded.scopes_json",
+            params![
+                &dev.device_id,
+                &dev.device_name,
+                algo_str.trim_matches('"'),
+                &dev.public_key_b64,
+                &scopes_json,
+                i64::from(dev.desktop_confirmed),
+                &dev.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mobile_devices(&self) -> Result<Vec<crate::mesh::PairedMobileKey>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt =
+            conn.prepare("SELECT * FROM mobile_devices ORDER BY created_at DESC")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let algo_raw: String = r.get("algo")?;
+                let scopes_raw: String = r.get("scopes_json")?;
+                let algo: crate::mesh::DeviceKeyAlgo =
+                    serde_json::from_str(&format!("\"{}\"", algo_raw))
+                        .unwrap_or(crate::mesh::DeviceKeyAlgo::EcdsaP256);
+                let scopes: Vec<crate::mesh::MobileScope> =
+                    serde_json::from_str(&scopes_raw).unwrap_or_default();
+                Ok(crate::mesh::PairedMobileKey {
+                    device_id: r.get("device_id")?,
+                    device_name: r.get("device_name")?,
+                    algo,
+                    public_key_b64: r.get("public_key_b64")?,
+                    scopes,
+                    desktop_confirmed: r.get::<_, i64>("desktop_confirmed")? != 0,
+                    created_at: r.get("created_at")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_mobile_device(&self, device_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn.execute(
+            "DELETE FROM mobile_devices WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        Ok(changed > 0)
     }
 }

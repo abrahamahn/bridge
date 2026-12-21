@@ -73,6 +73,11 @@ impl UniversalMcpHub {
         events: broadcast::Sender<LiveEvent>,
         vault: BlindVault,
     ) -> Self {
+        let mesh = DeviceMesh::new_with_store(
+            store.clone(),
+            "local-node",
+            uab_core::default_local_capabilities(),
+        );
         Self {
             store,
             policy,
@@ -86,7 +91,7 @@ impl UniversalMcpHub {
             site_terms: SiteTermsGuard::default(),
             hard_stops: ConsequentialActionGuard::default(),
             critic: BlindCritic::default(),
-            mesh: DeviceMesh::default(),
+            mesh,
             latest_tab_labels: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
             allow_dev_eval_js: false,
@@ -523,6 +528,24 @@ impl UniversalMcpHub {
                     json!({
                         "tabId": { "type": "string" },
                         "deltaY": { "type": "integer" }
+                    }),
+                ),
+                tool_schema(
+                    "browser_get_attribute",
+                    "Read a single safe, non-secret HTML attribute (e.g. href, type, aria-expanded, disabled) on an element (never reads password values).",
+                    json!({
+                        "tabId": { "type": "string" },
+                        "target": { "type": "string" },
+                        "attribute": { "type": "string" }
+                    }),
+                ),
+                tool_schema(
+                    "browser_select_option",
+                    "Select a dropdown option by value or visible label on a <select> element.",
+                    json!({
+                        "tabId": { "type": "string" },
+                        "target": { "type": "string" },
+                        "value": { "type": "string" }
                     }),
                 ),
                 tool_schema(
@@ -1338,6 +1361,77 @@ impl UniversalMcpHub {
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     self.browser.scroll(tid, dy).await
+                }
+                "browser_get_attribute" => {
+                    // Narrow typed non-eval read tool (H3/R15 safe): strict allowlist of non-secret attributes!
+                    // NEVER permits `value`, `innerhtml`, `outerhtml`, `textcontent`, or `data-*` (protects R7 blind vault & R1!).
+                    const SAFE_ATTRS: &[&str] = &[
+                        "href", "src", "alt", "title", "type", "name", "placeholder", "role",
+                        "aria-expanded", "aria-checked", "aria-selected", "aria-disabled",
+                        "disabled", "checked", "readonly", "required", "min", "max", "step",
+                        "id", "class",
+                    ];
+                    let tid = req_str(&args, "tabId")?;
+                    let target = req_str(&args, "target")?;
+                    let attr = req_str(&args, "attribute")?.trim().to_ascii_lowercase();
+                    if !SAFE_ATTRS.contains(&attr.as_str()) {
+                        anyhow::bail!(
+                            "ATTRIBUTE_NOT_ALLOWED: Attribute \"{}\" is not in the safe read-only allowlist (password/value/HTML reads are blocked for R7/R1 protection).",
+                            attr
+                        );
+                    }
+                    let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    if let Some(ref u) = cur_url {
+                        self.enforce_site_policy(session, tool_name, u, Some(tid), false)?;
+                    }
+                    self.policy
+                        .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    let val = self.browser.get_attribute(tid, target, &attr).await?;
+                    let fenced = fence_untrusted_data(
+                        cur_url.as_deref().unwrap_or(tid),
+                        "WEB_ATTR",
+                        &val,
+                        None,
+                    );
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": fenced }],
+                        "isError": false
+                    }))
+                }
+                "browser_select_option" => {
+                    let tid = req_str(&args, "tabId")?;
+                    let target = req_str(&args, "target")?;
+                    let value = req_str(&args, "value")?;
+                    let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    if let Some(ref u) = cur_url {
+                        self.enforce_site_policy(session, tool_name, u, Some(tid), true)?;
+                    }
+                    self.policy
+                        .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    if let Err(reason) =
+                        self.leases
+                            .check_and_acquire(tid, &session.id, &session.name, true)
+                    {
+                        anyhow::bail!(reason);
+                    }
+                    let obs_label = self
+                        .resolve_observed_label(tid, target)
+                        .unwrap_or_else(|| target.to_string());
+                    let _ = self.enforce_action_class_and_critic(
+                        session,
+                        tool_name,
+                        Some(&obs_label),
+                        cur_url.as_deref(),
+                        None,
+                        None,
+                        false,
+                        false,
+                        str_arg(&args, "plannerRationale"),
+                        vec![infer_value_shape(value)],
+                    )?;
+                    self.browser.select_option(tid, target, value).await
                 }
                 "browser_eval_js" => {
                     // H3/R15: Block arbitrary JS execution by default (prevents blind-vault readback,

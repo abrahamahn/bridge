@@ -147,6 +147,7 @@ struct AppState {
     admin_token: String,
     allowed_extension_ids: Vec<String>,
     ui_dir: PathBuf,
+    data_dir: PathBuf,
     auth: AuthRuntime,
     relay_upstream: Option<String>,
     http_client: reqwest::Client,
@@ -878,6 +879,7 @@ async fn main() -> Result<()> {
         admin_token: admin_token.clone(),
         allowed_extension_ids,
         ui_dir: ui_dir.clone(),
+        data_dir: data_dir.clone(),
         auth: auth_runtime,
         relay_upstream,
         http_client: reqwest::Client::builder()
@@ -1192,6 +1194,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth_logout_handler))
         .route("/api/ws-ticket", post(ws_ticket_handler))
         .route("/api/status", get(status_handler))
+        .route("/api/doctor", get(doctor_api_handler))
         .route("/api/kill-switch/trip", post(trip_kill_switch))
         .route("/api/kill-switch/reset", post(reset_kill_switch))
         // Sessions & Pairing
@@ -2200,18 +2203,19 @@ async fn mobile_signed_approval(
     }
 }
 
-/// CLI security & health check (`uab-daemon doctor`)
-fn run_doctor(
+/// Builds the unified security & health doctor report shared by `uab-daemon doctor` and `GET /api/doctor`.
+fn build_doctor_report(
     data_dir: &Path,
     store: &Store,
     port: u16,
     dev_insecure_cdp: bool,
     dev_eval_js: bool,
-) -> Result<()> {
+) -> Value {
     let token_path = data_dir.join("admin.token");
     let vault_key_path = data_dir.join("vault.key");
     let sessions = store.list_sessions().unwrap_or_default();
     let connectors = store.list_connectors().unwrap_or_default();
+    let mobile_devices = store.list_mobile_devices().unwrap_or_default();
     let wildcard_fs_sessions: Vec<String> = sessions
         .iter()
         .filter(|s| s.allowed_paths.iter().any(|p| p.trim() == "*"))
@@ -2228,7 +2232,7 @@ fn run_doctor(
     #[cfg(not(unix))]
     let token_mode_ok = token_path.exists();
 
-    let report = json!({
+    json!({
         "ok": !dev_insecure_cdp && !dev_eval_js && wildcard_fs_sessions.is_empty(),
         "service": "bridge-core",
         "port": port,
@@ -2241,11 +2245,35 @@ fn run_doctor(
             "evalJsDisabledByDefault": !dev_eval_js,
             "s1ShellClassXAlwaysOn": true,
             "s2FsHardDenylistAlwaysOn": true,
+            "e4SingleCoreNavGate": true,
+            "rp1EncryptedReplays": true,
             "wildcardFsSessions": wildcard_fs_sessions,
             "sessionCount": sessions.len(),
-            "connectorCount": connectors.len()
+            "connectorCount": connectors.len(),
+            "pairedMobileDevices": mobile_devices.len()
         }
-    });
+    })
+}
+
+async fn doctor_api_handler(State(state): State<AppState>) -> Json<Value> {
+    Json(build_doctor_report(
+        &state.data_dir,
+        &state.hub.store,
+        state.port,
+        state.hub.browser.allow_insecure_cdp,
+        state.hub.allow_dev_eval_js,
+    ))
+}
+
+/// CLI security & health check (`uab-daemon doctor`)
+fn run_doctor(
+    data_dir: &Path,
+    store: &Store,
+    port: u16,
+    dev_insecure_cdp: bool,
+    dev_eval_js: bool,
+) -> Result<()> {
+    let report = build_doctor_report(data_dir, store, port, dev_insecure_cdp, dev_eval_js);
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -2416,6 +2444,7 @@ mod tests {
             admin_token: admin_token.clone(),
             allowed_extension_ids: vec!["abcdefghijklmnopabcdefghijklmnop".into()],
             ui_dir: resolve_ui_dir(),
+            data_dir: std::env::temp_dir().join("uab-daemon-unit-test"),
             auth: AuthRuntime::default(),
             relay_upstream: None,
             http_client: reqwest::Client::new(),

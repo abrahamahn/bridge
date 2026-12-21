@@ -315,7 +315,16 @@ try {
   const replayData = await replayRes.json();
   assert.equal(replayData.frames.length, 1);
   assert.ok(replayData.frames[0].domSummaryRedacted.includes('Live E2E shell'));
-  console.log(`[OK] Live StepLog (${stepsData.steps.length} steps incl. shell approvalId) & encrypted/decrypted Replay verified!`);
+
+  // Verify live GET /api/doctor reflects persisted paired device and all security invariants
+  const docRes = await fetch(`${CORE_BASE}/api/doctor`, { headers: { Cookie: cookiePair } });
+  assert.equal(docRes.status, 200);
+  const doc = await docRes.json();
+  assert.equal(doc.ok, true);
+  assert.equal(doc.checks.pairedMobileDevices, 1);
+  assert.equal(doc.checks.e4SingleCoreNavGate, true);
+  assert.equal(doc.checks.rp1EncryptedReplays, true);
+  console.log(`[OK] Live StepLog (${stepsData.steps.length} steps incl. shell approvalId), encrypted Replay, & /api/doctor verified!`);
 
   console.log('\nALL LIVE END-TO-END CHECKS PASSED!');
 } finally {

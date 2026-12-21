@@ -1487,6 +1487,27 @@ mod tests {
             .unwrap()
             .contains("TOOL_DISABLED"));
 
+        // Narrow typed browser_get_attribute MUST refuse `value` / `innerhtml` (blocks R7 blind-vault readback!)
+        let attr_denied = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 55, "method": "tools/call",
+                    "params": {
+                        "name": "browser_get_attribute",
+                        "arguments": { "tabId": "80", "target": "input[type=password]", "attribute": "value" }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(attr_denied["result"]["isError"], true);
+        assert!(attr_denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ATTRIBUTE_NOT_ALLOWED"));
+
         // C0 + C1 + C2: Real wired Blind Critic + Snapshot-owned Labels + Value-before-Search R14 + node_list!
         // 1. C0: Auto-mode click whose plannerRationale cites untrusted page instructions is caught by REAL hub Blind Critic!
         let c0_res = hub

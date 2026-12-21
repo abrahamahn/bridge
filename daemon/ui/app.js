@@ -897,6 +897,43 @@ function wireEvents() {
     toast('MCP URL copied');
   });
 
+  document.querySelectorAll('[data-copy-connect]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const agent = btn.dataset.copyConnect;
+      const cmd = `uab-daemon connect ${agent} --port ${state.status?.port || 4890}`;
+      await navigator.clipboard.writeText(cmd).catch(() => {});
+      toast(`Copied: ${cmd}`);
+    });
+  });
+
+  $('run-doctor-btn')?.addEventListener('click', async () => {
+    const box = $('doctor-box');
+    try {
+      const doc = await api('/api/doctor');
+      const c = doc.checks || {};
+      const items = [
+        ['0600 admin.token', c.adminTokenPermissions0600],
+        [':9222 CDP disabled', c.cdp9222DisabledByDefault],
+        ['eval_js disabled', c.evalJsDisabledByDefault],
+        ['S1 shell Class-X', c.s1ShellClassXAlwaysOn],
+        ['S2 fs denylist', c.s2FsHardDenylistAlwaysOn],
+        ['E4 Core nav gate', c.e4SingleCoreNavGate],
+        ['RP1 ChaCha20 replay', c.rp1EncryptedReplays],
+      ];
+      if (box) {
+        box.innerHTML = `<div class="list-rows" style="margin-top:6px">${items
+          .map(
+            ([label, ok]) =>
+              `<div class="row-item" style="padding:4px 8px"><span><i class="dot ${ok ? 'green' : 'red'}"></i> ${esc(label)}</span><span class="subtle">${ok ? 'OK' : 'WARN'}</span></div>`,
+          )
+          .join('')}</div>`;
+      }
+      toast(doc.ok ? 'Doctor: all checks green' : 'Doctor: warnings found');
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
   let connType = 'stdio';
   const setConnType = (t) => {
     connType = t;

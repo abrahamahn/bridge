@@ -427,6 +427,12 @@ async function dispatchRpc(method, params) {
       );
     case 'browser_scroll':
       return await scrollTab(parseTabId(params.tabId), Number(params.deltaY ?? 600));
+    case 'browser_get_attribute':
+      return await getAttributeInTab(parseTabId(params.tabId), params.target, params.attribute);
+    case 'browser_select_option':
+      return await withAgentActionInFlight(parseTabId(params.tabId), () =>
+        selectOptionInTab(parseTabId(params.tabId), params.target, params.value)
+      );
     case 'browser_eval_js':
       return await evalInTab(parseTabId(params.tabId), params.expression);
     case 'browser_screenshot':
@@ -992,6 +998,53 @@ async function scrollTab(tabId, deltaY) {
     `(() => {
       window.scrollBy(0, ${Math.trunc(deltaY)});
       return { scrollY: Math.round(window.scrollY), maxScrollY: document.documentElement.scrollHeight };
+    })()`
+  );
+}
+
+const SAFE_READ_ATTRS = new Set([
+  'href', 'src', 'alt', 'title', 'type', 'name', 'placeholder', 'role',
+  'aria-expanded', 'aria-checked', 'aria-selected', 'aria-disabled',
+  'disabled', 'checked', 'readonly', 'required', 'min', 'max', 'step',
+  'id', 'class',
+]);
+
+async function getAttributeInTab(tabId, target, attribute) {
+  const attrNorm = String(attribute ?? '').trim().toLowerCase();
+  if (!SAFE_READ_ATTRS.has(attrNorm)) {
+    throw new Error(`ATTRIBUTE_NOT_ALLOWED: "${attrNorm}"`);
+  }
+  const q = JSON.stringify(String(target ?? ''));
+  const a = JSON.stringify(attrNorm);
+  return await evalInTab(
+    tabId,
+    `(() => {
+      const q = ${q};
+      const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
+      if (!el) return { found: false, error: 'Element not found: ' + q };
+      return { found: true, tag: el.tagName.toLowerCase(), attribute: ${a}, value: el.getAttribute(${a}) };
+    })()`
+  );
+}
+
+async function selectOptionInTab(tabId, target, value) {
+  const prov = getOrInitTabProv(tabId);
+  prov.leased = true;
+  const q = JSON.stringify(String(target ?? ''));
+  const v = JSON.stringify(String(value ?? ''));
+  return await evalInTab(
+    tabId,
+    `(() => {
+      const q = ${q};
+      const val = ${v};
+      const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
+      if (!el || el.tagName !== 'SELECT') return { selected: false, error: 'Select element not found: ' + q };
+      const opt = Array.from(el.options).find(o => o.value === val || o.text.trim() === val);
+      if (!opt) return { selected: false, error: 'Option not found: ' + val };
+      el.value = opt.value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { selected: true, value: opt.value, label: opt.text.trim() };
     })()`
   );
 }

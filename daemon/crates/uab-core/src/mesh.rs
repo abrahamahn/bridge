@@ -1,4 +1,5 @@
 use crate::security::sha256_hex;
+use crate::store::Store;
 use base64::Engine as _;
 use chrono::Utc;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -143,6 +144,7 @@ fn random_hex(bytes_len: usize) -> String {
 #[derive(Clone)]
 pub struct DeviceMesh {
     local_node_id: String,
+    store: Option<Store>,
     nodes: Arc<Mutex<HashMap<String, MeshNode>>>,
     pair_codes: Arc<Mutex<HashMap<String, PendingMobilePair>>>,
     mobile_keys: Arc<Mutex<HashMap<String, PairedMobileKey>>>,
@@ -174,16 +176,37 @@ pub fn default_local_capabilities() -> Vec<String> {
 
 impl DeviceMesh {
     pub fn new_local(name: &str, capabilities: Vec<String>) -> Self {
-        let rng = SystemRandom::new();
-        let node_id = signature::Ed25519KeyPair::generate_pkcs8(&rng)
-            .ok()
-            .and_then(|doc| signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).ok())
-            .map(|kp| {
-                let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .encode(kp.public_key().as_ref());
-                format!("node_{}", &pub_b64[..22.min(pub_b64.len())])
-            })
-            .unwrap_or_else(|| format!("node_{}", random_hex(12)));
+        Self::build(None, name, capabilities)
+    }
+
+    /// Creates a SQLite-backed `DeviceMesh` that preserves stable `local_node_id` and paired B1–B5
+    /// mobile keys across daemon restarts!
+    pub fn new_with_store(store: Store, name: &str, capabilities: Vec<String>) -> Self {
+        Self::build(Some(store), name, capabilities)
+    }
+
+    fn build(store: Option<Store>, name: &str, capabilities: Vec<String>) -> Self {
+        let existing_node_id = store
+            .as_ref()
+            .and_then(|s| s.get_meta("local_node_id").ok().flatten())
+            .filter(|id| !id.trim().is_empty());
+
+        let node_id = existing_node_id.unwrap_or_else(|| {
+            let rng = SystemRandom::new();
+            let generated = signature::Ed25519KeyPair::generate_pkcs8(&rng)
+                .ok()
+                .and_then(|doc| signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).ok())
+                .map(|kp| {
+                    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(kp.public_key().as_ref());
+                    format!("node_{}", &pub_b64[..22.min(pub_b64.len())])
+                })
+                .unwrap_or_else(|| format!("node_{}", random_hex(12)));
+            if let Some(ref s) = store {
+                let _ = s.set_meta("local_node_id", &generated);
+            }
+            generated
+        });
 
         let local = MeshNode {
             node_id: node_id.clone(),
@@ -197,11 +220,21 @@ impl DeviceMesh {
         let mut nodes = HashMap::new();
         nodes.insert(node_id.clone(), local);
 
+        let mut mobile_keys = HashMap::new();
+        if let Some(ref s) = store {
+            if let Ok(saved) = s.list_mobile_devices() {
+                for dev in saved {
+                    mobile_keys.insert(dev.device_id.clone(), dev);
+                }
+            }
+        }
+
         Self {
             local_node_id: node_id,
+            store,
             nodes: Arc::new(Mutex::new(nodes)),
             pair_codes: Arc::new(Mutex::new(HashMap::new())),
-            mobile_keys: Arc::new(Mutex::new(HashMap::new())),
+            mobile_keys: Arc::new(Mutex::new(mobile_keys)),
             issued_cards: Arc::new(Mutex::new(HashMap::new())),
             used_nonces: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -348,6 +381,9 @@ impl DeviceMesh {
             .lock()
             .unwrap()
             .insert(dev.device_id.clone(), dev.clone());
+        if let Some(ref s) = self.store {
+            let _ = s.upsert_mobile_device(&dev);
+        }
         Ok(dev)
     }
 
@@ -357,7 +393,12 @@ impl DeviceMesh {
             return Err("DEVICE_NOT_FOUND".to_string());
         };
         dev.desktop_confirmed = true;
-        Ok(dev.clone())
+        let cloned = dev.clone();
+        drop(keys);
+        if let Some(ref s) = self.store {
+            let _ = s.upsert_mobile_device(&cloned);
+        }
+        Ok(cloned)
     }
 
     pub fn list_mobile_devices(&self) -> Vec<PairedMobileKey> {
@@ -373,7 +414,11 @@ impl DeviceMesh {
     }
 
     pub fn revoke_mobile_device(&self, device_id: &str) -> bool {
-        self.mobile_keys.lock().unwrap().remove(device_id).is_some()
+        let removed = self.mobile_keys.lock().unwrap().remove(device_id).is_some();
+        if let Some(ref s) = self.store {
+            let _ = s.delete_mobile_device(device_id);
+        }
+        removed
     }
 
     /// B4: Verifies a phone's scoped `View` request (`"view|{device_id}|{ts_unix}"` within 60s window).
@@ -739,5 +784,23 @@ mod tests {
             .route_task(&["os.linux".into()], Some("wsl-linux"))
             .unwrap();
         assert_eq!(routed.name, "wsl-linux");
+
+        // 3. Persistence across restarts via SQLite Store (stable local_node_id + paired mobile key!)
+        let store = Store::open_in_memory().unwrap();
+        let mesh1 = DeviceMesh::new_with_store(store.clone(), "win-1", default_local_capabilities());
+        let saved_node_id = mesh1.local_node_id().to_string();
+        let (p_persist, _) = mesh1.start_mobile_pairing("https://box.tail.ts.net");
+        let dev_p = mesh1
+            .redeem_mobile_pairing(&p_persist.code, &p_persist.code, "Saved Phone", DeviceKeyAlgo::EcdsaP256, &pub_b64)
+            .unwrap();
+        mesh1.confirm_mobile_device(&dev_p.device_id).unwrap();
+
+        // Simulate full daemon restart on the same SQLite Store
+        let mesh2 = DeviceMesh::new_with_store(store.clone(), "win-1", default_local_capabilities());
+        assert_eq!(mesh2.local_node_id(), saved_node_id);
+        let restored = mesh2.list_mobile_devices();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].device_id, dev_p.device_id);
+        assert!(restored[0].desktop_confirmed);
     }
 }

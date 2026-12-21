@@ -51,6 +51,27 @@ jobs:
       - name: Run tests/redteam/ci/run-redteam-dom.mjs against extension/snapshot-dom.js
         run: node tests/redteam/ci/run-redteam-dom.mjs --snapshot extension/snapshot-dom.js
 
+  live-e2e-binaries:
+    name: Live E2E (Compiled Relay + Rust Core + WebCrypto P-256 Mobile Flow)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Build TypeScript Relay & Rust Bridge Core
+        run: pnpm install --frozen-lockfile && pnpm build && cargo build --manifest-path daemon/Cargo.toml -p uab-daemon
+      - name: Execute Live End-to-End Verification Suite
+        run: node tests/e2e-live-smoke.mjs
+
   hygiene-and-secret-check:
     name: Repo Privacy & Secret Hygiene Check
     runs-on: ubuntu-latest

@@ -59,6 +59,7 @@ cargo build --manifest-path daemon/Cargo.toml --release -p uab-daemon
 ```
 
 - **Control Center UI**: `http://127.0.0.1:4890` (sign in with the one-time code printed on startup or `~/.uab/admin.token`, `0600`)
+- **Mobile Signed Approvals PWA**: `http://127.0.0.1:4890/mobile.html` (non-extractable WebCrypto ECDSA P-256 keypair in IndexedDB; 128-bit B1 pairing + desktop confirmation; scoped to `approve/takeover/view`, never `admin`)
 - **Universal MCP (Streamable HTTP)**: `http://127.0.0.1:4890/mcp` (requires `X-UAB-Session-Token` header)
 - **Health & Security Check**: `./daemon/target/release/uab-daemon doctor`
 - **One-click MCP Client Connect** (creates `.bak` backup before editing):

@@ -20,6 +20,7 @@
     "mcp:antigravity": "tsx src/mcp/stdio.ts --role antigravity",
     "mcp:aside": "tsx src/mcp/stdio.ts --role aside",
     "test": "vitest run",
+    "test:e2e": "node tests/e2e-live-smoke.mjs",
     "typecheck": "tsc --noEmit",
     "daemon:dev": "cargo run --manifest-path daemon/Cargo.toml -p uab-daemon -- --port 4890",
     "daemon:build": "cargo build --manifest-path daemon/Cargo.toml -p uab-daemon",

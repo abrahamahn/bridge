@@ -39,5 +39,5 @@ Tracking all security, red-team, and architecture audit findings from Aside & An
 | ST1 | Low | `site_terms.rs` had its own host parser | Fixed (`9a7c0a6`, unified on `parse_safe_http_url`) |
 | V1 | Low | `vault_fill` origin-check timing / iframe | Fixed (`d0e6fad`, atomic in-frame `location.origin` + `ownerDocument` check) |
 | E4 | Design | Second provenance implementation in the extension | Fixed (`extension/background.js` queries Core over `/ws/extension` `gate_check` with 150ms fail-closed timeout; single WHATWG + Provenance + SiteTerms decision point) |
+| C3 | Low | Substring verb matching over-asks (`"post"`, `"확인"`) | Fixed (`contains_ascii_word` whole-word boundaries + exact `"확인"` + benign-vs-adversarial eval test) |
 | N5 | Low | Store `vault.key` & agent tokens in OS keychain instead of `0600` files | Tracked for S2 polish |
-| C3 | Low | Substring verb matching over-asks (`"post"`, `"확인"`) | Tracked for benign eval suite |

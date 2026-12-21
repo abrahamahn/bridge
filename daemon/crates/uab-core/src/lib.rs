@@ -1,16 +1,24 @@
+pub mod critic;
 pub mod policy;
+pub mod replay;
 pub mod security;
 pub mod site_terms;
 pub mod store;
 pub mod types;
 pub mod vault;
 
+pub use critic::{
+    ActionClass, BlindCritic, CostBudget, CriticDecision, CriticInput, CriticProposedAction,
+    CriticStepSummary, CriticVerdict, GateDecision, classify_action, infer_path_shape,
+    infer_value_shape, mode_matrix_decision,
+};
 pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_sites};
+pub use replay::{AgentTask, CreateTaskInput, LadderRung, ReplayFrame, TaskStepRecord, redact_for_replay};
 pub use security::{
     CheckoutState, ConsequentialActionGuard, HardStopOutcome, ProvenanceTracker, TabLease,
     TabLeaseManager, classify_consequential_action, compute_tool_schema_hash, extract_origin,
     fence_untrusted_data, has_query_or_fragment, make_untrusted_mcp_wrapper, normalize_url,
-    parse_and_fence_ics, sha256_hex,
+    parse_and_fence_ics, parse_safe_http_url, sha256_hex,
 };
 pub use site_terms::{SitePolicyDecision, SiteTermsGuard};
 pub use store::Store;
@@ -148,5 +156,107 @@ mod tests {
             policy.resolve_active_session(Some(&reloaded.token), None),
             Err(PolicyError::SessionInactive(_, _))
         ));
+    }
+
+    /// H2 & N1 Regression Test: runs EVERY vector in `tests/redteam/url-differential-vectors.json`
+    /// against WHATWG `url_matches_allowed_sites` and `ProvenanceTracker::check_navigation`.
+    #[test]
+    fn h2_url_differential_and_n1_fragment_vectors_all_pass() {
+        let vec_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/redteam/url-differential-vectors.json");
+        let raw = std::fs::read_to_string(&vec_path)
+            .expect("url-differential-vectors.json must exist");
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+        // 1. Allowlist vectors
+        for case in doc["allowlist"].as_array().unwrap() {
+            let url = case["url"].as_str().unwrap();
+            let rules: Vec<String> = case["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            let expect_allow = case["expectGate"].as_str().unwrap().starts_with("allow");
+            let actual = url_matches_allowed_sites(url, &rules);
+            assert_eq!(
+                actual, expect_allow,
+                "H2 allowlist vector mismatch for url={:?} rules={:?}",
+                url, rules
+            );
+        }
+
+        // 2. Operator-origin vectors
+        let store = Store::open_in_memory().unwrap();
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "h2-ses".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        for case in doc["operatorOrigin"].as_array().unwrap() {
+            let prov = ProvenanceTracker::default();
+            for orig in case["operatorOrigins"].as_array().unwrap() {
+                prov.seed_operator_url(orig.as_str().unwrap());
+            }
+            let url = case["url"].as_str().unwrap();
+            let expect_allow = case["expectGate"].as_str().unwrap().starts_with("allow");
+            let actual = prov.check_navigation(&ses, url, false).is_ok();
+            assert_eq!(
+                actual, expect_allow,
+                "H2 operatorOrigin vector mismatch for url={:?}",
+                url
+            );
+        }
+
+        // 3. Fragment smuggling vectors (N1)
+        for case in doc["fragment"].as_array().unwrap() {
+            let prov = ProvenanceTracker::default();
+            for obs in case["observed"].as_array().unwrap() {
+                prov.seed_session_url(&ses.id, obs.as_str().unwrap());
+            }
+            let url = case["url"].as_str().unwrap();
+            let expect_allow = case["expectGate"].as_str().unwrap().starts_with("allow");
+            let actual = prov.check_navigation(&ses, url, false).is_ok();
+            assert_eq!(
+                actual, expect_allow,
+                "N1 fragment vector mismatch for url={:?}",
+                url
+            );
+        }
+
+        // 4. Symlink ancestor escape on non-existent write target (§5.8)
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("uab-sym-test-{}", std::process::id()));
+            let safe_dir = tmp.join("safe");
+            let outside_dir = tmp.join("outside");
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&safe_dir).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            let link_path = safe_dir.join("escape_link");
+            std::os::unix::fs::symlink(&outside_dir, &link_path).unwrap();
+
+            let policy = PolicyEngine::new(store.clone(), KillSwitch::default());
+            let fs_ses = store
+                .create_session(CreateSessionInput {
+                    name: "sym-ses".into(),
+                    permission_mode: Some(PermissionMode::Auto),
+                    allow_os_fs: Some(true),
+                    allowed_paths: Some(vec![safe_dir.display().to_string()]),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            // Writing to non-existent file THROUGH symlink pointing outside safe_dir MUST FAIL!
+            let escaped_target = link_path.join("pwned.txt");
+            assert!(policy
+                .authorize_fs(&fs_ses, "os_fs_write", &escaped_target, true)
+                .is_err());
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

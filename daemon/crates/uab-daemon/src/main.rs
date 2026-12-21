@@ -1114,6 +1114,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/tools/call", post(api_call_tool))
         .route("/api/approvals", get(list_approvals))
         .route("/api/approvals/{id}/resolve", post(resolve_approval))
+        .route("/api/tasks", get(list_tasks).post(create_task_api))
+        .route("/api/tasks/{id}/steps", get(list_task_steps_api))
+        .route("/api/tasks/{id}/steer", post(steer_task_api))
+        .route("/api/replays/{task_id}", get(list_replay_frames_api))
         .route("/api/audit", get(list_audit))
         .fallback_service(ServeDir::new(ui_dir))
         .layer(middleware::from_fn_with_state(
@@ -1725,6 +1729,66 @@ async fn resolve_approval(
 async fn list_audit(State(state): State<AppState>) -> Json<Value> {
     let events = state.hub.store.list_audit(80).unwrap_or_default();
     Json(json!({ "ok": true, "events": events }))
+}
+
+async fn list_tasks(State(state): State<AppState>) -> Json<Value> {
+    let tasks = state.hub.store.list_tasks(50).unwrap_or_default();
+    Json(json!({ "ok": true, "tasks": tasks }))
+}
+
+async fn create_task_api(
+    State(state): State<AppState>,
+    Json(input): Json<uab_core::CreateTaskInput>,
+) -> Json<Value> {
+    match state.hub.store.create_task(input) {
+        Ok(task) => {
+            state.emit("task:created", serde_json::to_value(&task).unwrap());
+            Json(json!({ "ok": true, "task": task }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn list_task_steps_api(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let steps = state.hub.store.list_task_steps(&id).unwrap_or_default();
+    Json(json!({ "ok": true, "taskId": id, "steps": steps }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SteerTaskBody {
+    status: Option<String>,
+    note: Option<String>,
+}
+
+async fn steer_task_api(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SteerTaskBody>,
+) -> Json<Value> {
+    match state
+        .hub
+        .store
+        .steer_task(&id, body.status.as_deref(), body.note.as_deref())
+    {
+        Ok(Some(task)) => {
+            state.emit("task:updated", serde_json::to_value(&task).unwrap());
+            Json(json!({ "ok": true, "task": task }))
+        }
+        Ok(None) => Json(json!({ "ok": false, "error": "Task not found" })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn list_replay_frames_api(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Json<Value> {
+    let frames = state.hub.store.list_replay_frames(&task_id).unwrap_or_default();
+    Json(json!({ "ok": true, "taskId": task_id, "frames": frames }))
 }
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {

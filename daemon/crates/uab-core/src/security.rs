@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use url::Url;
 
 /// Computes lowercase hex SHA-256 digest using audited `ring::digest::SHA256`.
 pub fn sha256_hex(input: &str) -> String {
@@ -27,43 +28,73 @@ pub fn compute_tool_schema_hash(name: &str, description: &str, input_schema: &Va
     sha256_hex(&canonical.to_string())
 }
 
-/// Extracts normalized origin (`scheme://host[:port]`) from an HTTP(S) URL.
-pub fn extract_origin(raw_url: &str) -> Option<String> {
+/// H2 WHATWG URL parser: parses ONCE with the `url` crate (matching Chrome's WHATWG URL parser)
+/// and rejects dangerous parser-differential inputs BEFORE parsing:
+/// - Any ASCII control char, tab, CR, or LF
+/// - Any non-http(s) scheme
+/// - Any backslash `\` before the path (scheme or authority)
+/// - Any userinfo (`@` in the authority, or non-empty username/password)
+/// Always navigate with the re-serialized `url.as_str()` returned here!
+pub fn parse_safe_http_url(raw_url: &str) -> Result<Url, String> {
+    if raw_url.is_empty() {
+        return Err("Empty URL".to_string());
+    }
+    // 1. Reject control characters, tabs, and newlines BEFORE parsing (Chrome strips them differently!)
+    if raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("URL contains forbidden control characters (tab/CR/LF)".to_string());
+    }
     let trimmed = raw_url.trim();
-    let idx = trimmed.find("://")?;
-    let scheme = trimmed[..idx].to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
+    let Some(scheme_idx) = trimmed.find("://") else {
+        return Err(format!("URL missing http(s):// scheme: \"{}\"", trimmed));
+    };
+    let scheme_raw = &trimmed[..scheme_idx];
+    if !scheme_raw.eq_ignore_ascii_case("http") && !scheme_raw.eq_ignore_ascii_case("https") {
+        return Err(format!("Unsupported URL scheme \"{}\"", scheme_raw));
     }
-    let after = &trimmed[idx + 3..];
-    let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
-    if host_port.is_empty() {
-        return None;
+    let after_scheme = &trimmed[scheme_idx + 3..];
+    // Extract raw authority before the first `/`, `?`, or `#`
+    let raw_authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // 2. Reject backslash anywhere in scheme or authority (H2: `https://evil.example\@github.com/`!)
+    if scheme_raw.contains('\\') || raw_authority.contains('\\') {
+        return Err("URL authority contains forbidden backslash (parser differential)".to_string());
     }
-    Some(format!("{}://{}", scheme, host_port.to_ascii_lowercase()))
+    // 3. Reject userinfo (`@`) in authority (H2: `https://user:pw@github.com/` / `https://github.com@evil.example/`)
+    if raw_authority.contains('@') {
+        return Err("URL userinfo (@ in authority) is forbidden in agent navigations".to_string());
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid WHATWG URL: {}", e))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!("Unsupported parsed scheme \"{}\"", parsed.scheme()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Parsed URL contains forbidden userinfo".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Parsed URL has no host".to_string());
+    }
+    Ok(parsed)
 }
 
-/// Normalizes an HTTP(S) URL for exact provenance comparison.
-/// Preserves BOTH query AND `#fragment` (fixes N1 fragment smuggling:
-/// `https://attacker/page#<stolen-data>` MUST NOT match observed `https://attacker/page`!).
-pub fn normalize_url(raw_url: &str) -> Option<String> {
-    let trimmed = raw_url.trim();
-    let origin = extract_origin(trimmed)?;
-    let idx = trimmed.find("://")?;
-    let after = &trimmed[idx + 3..];
-    let rest = match after.find(['/', '?', '#']) {
-        Some(pos) => &after[pos..],
-        None => "/",
-    };
-    let path_part = if rest.is_empty() {
-        "/".to_string()
-    } else if rest.starts_with('/') {
-        rest.to_string()
+/// Extracts normalized WHATWG origin (`scheme://host[:port]`) using `parse_safe_http_url` (fixes H2).
+pub fn extract_origin(raw_url: &str) -> Option<String> {
+    let parsed = parse_safe_http_url(raw_url).ok()?;
+    let orig = parsed.origin().ascii_serialization();
+    if orig == "null" || orig.is_empty() {
+        None
     } else {
-        format!("/{}", rest)
-    };
-    Some(format!("{}{}", origin, path_part))
+        Some(orig.to_ascii_lowercase())
+    }
+}
+
+/// Normalizes an HTTP(S) URL via WHATWG `Url` for exact provenance comparison.
+/// Preserves BOTH query AND `#fragment` (fixes H2 + N1 fragment smuggling).
+pub fn normalize_url(raw_url: &str) -> Option<String> {
+    let parsed = parse_safe_http_url(raw_url).ok()?;
+    Some(parsed.as_str().to_string())
 }
 
 /// Returns true if the URL contains a non-empty query string or hash fragment (R2 risk indicator).
@@ -326,24 +357,27 @@ impl ProvenanceTracker {
         }
     }
 
+    /// Checks URL provenance and returns the **re-serialized WHATWG canonical URL** (`url.as_str()`)
+    /// so the browser navigates to the exact URL the gate approved (fixes H2 + N1).
     pub fn check_navigation(
         &self,
         session: &AgentSession,
         target_url: &str,
         vault_redacted_changed: bool,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let trimmed = target_url.trim();
         if trimmed.eq_ignore_ascii_case("about:blank") {
-            return Ok(());
+            return Ok("about:blank".to_string());
         }
 
-        let Some(target_origin) = extract_origin(trimmed) else {
-            return Err(format!(
-                "PROVENANCE_DENIED: unsupported or non-HTTP(S) navigation target \"{}\"",
-                trimmed
-            ));
-        };
-        let target_norm = normalize_url(trimmed).unwrap_or_else(|| trimmed.to_string());
+        let parsed = parse_safe_http_url(target_url).map_err(|reason| {
+            format!(
+                "PROVENANCE_DENIED: rejected unsafe or malformed URL \"{}\" ({})",
+                trimmed, reason
+            )
+        })?;
+        let target_origin = parsed.origin().ascii_serialization().to_ascii_lowercase();
+        let target_norm = parsed.as_str().to_string();
 
         // 1. Exact observed URL (from operator seed, open tab, or real <a href>)
         let exact_observed = self.global_urls.lock().unwrap().contains(&target_norm)
@@ -362,7 +396,7 @@ impl ProvenanceTracker {
                         .to_string(),
                 );
             }
-            return Ok(());
+            return Ok(target_norm);
         }
 
         // 1b. R2 / N1 query-or-fragment smuggle check: if target shares path with an observed URL
@@ -390,7 +424,7 @@ impl ProvenanceTracker {
             if saw_same_path_diff_qf {
                 return Err(format!(
                     "PROVENANCE_QUERY_MISMATCH: URL \"{}\" modifies the query or fragment of an observed URL ({}). Human confirmation required to prevent query/fragment exfiltration (R2/N1).",
-                    trimmed, target_base
+                    target_norm, target_base
                 ));
             }
         }
@@ -412,7 +446,7 @@ impl ProvenanceTracker {
             .cloned()
             .collect();
         let explicit_site_allowed = !explicit_sites.is_empty()
-            && crate::policy::url_matches_allowed_sites(trimmed, &explicit_sites);
+            && crate::policy::url_matches_allowed_sites(&target_norm, &explicit_sites);
 
         if operator_origin_allowed || explicit_site_allowed {
             let snippets = self
@@ -423,19 +457,19 @@ impl ProvenanceTracker {
                 .map(|e| e.observed_origin_snippets.clone())
                 .unwrap_or_default();
             if let Some(egress_reason) = detect_egress_exfil(
-                trimmed,
+                &target_norm,
                 &target_origin,
                 vault_redacted_changed,
                 &snippets,
             ) {
                 return Err(format!("PROVENANCE_EGRESS_DENIED: {}", egress_reason));
             }
-            return Ok(());
+            return Ok(target_norm);
         }
 
         Err(format!(
             "PROVENANCE_DENIED: URL \"{}\" (origin {}) was not observed in a real <a href> link, open tab, or operator-seeded allowlist for session \"{}\"",
-            trimmed, target_origin, session.name
+            target_norm, target_origin, session.name
         ))
     }
 
@@ -513,6 +547,7 @@ impl ProvenanceTracker {
             return Ok(());
         }
         self.check_navigation(session, popup_url, vault_redacted_changed)
+            .map(|_| ())
             .map_err(|e| format!("POPUP_PROVENANCE_DENIED: {}", e))
     }
 }

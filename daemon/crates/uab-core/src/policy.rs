@@ -1,9 +1,12 @@
+use crate::security::parse_safe_http_url;
 use crate::store::Store;
 use crate::types::{AgentSession, KillSwitchSnapshot, PermissionMode, SessionStatus};
 use chrono::Utc;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+use tokio::sync::watch;
+use url::Url;
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
@@ -26,16 +29,19 @@ pub enum PolicyError {
 #[derive(Clone)]
 pub struct KillSwitch {
     inner: Arc<Mutex<KillSwitchSnapshot>>,
+    tx: Arc<watch::Sender<bool>>,
 }
 
 impl Default for KillSwitch {
     fn default() -> Self {
+        let (tx, _rx) = watch::channel(false);
         Self {
             inner: Arc::new(Mutex::new(KillSwitchSnapshot {
                 tripped: false,
                 reason: None,
                 updated_at: None,
             })),
+            tx: Arc::new(tx),
         }
     }
 }
@@ -46,6 +52,7 @@ impl KillSwitch {
         g.tripped = true;
         g.reason = Some(reason.into());
         g.updated_at = Some(Utc::now().to_rfc3339());
+        let _ = self.tx.send(true);
         g.clone()
     }
 
@@ -54,7 +61,13 @@ impl KillSwitch {
         g.tripped = false;
         g.reason = None;
         g.updated_at = Some(Utc::now().to_rfc3339());
+        let _ = self.tx.send(false);
         g.clone()
+    }
+
+    /// Subscribes to live kill-switch trips so running shells/tasks terminate in < 100ms (§5.8).
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
     }
 
     pub fn snapshot(&self) -> KillSwitchSnapshot {
@@ -88,45 +101,54 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Extract lowercase hostname from a URL string (without requiring an extra URL crate).
-fn extract_host(raw_url: &str) -> Option<String> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Canonicalizes a path strictly — even when the leaf does not exist yet — by resolving
+/// the nearest existing ancestor via `std::fs::canonicalize` (defeats symlink/junction escapes, §5.8).
+fn canonicalize_strict(path: &Path) -> PathBuf {
+    let lex = normalize_lexical(path);
+    if lex.exists() {
+        if let Ok(canon) = std::fs::canonicalize(&lex) {
+            return canon;
+        }
     }
-    let after_scheme = match trimmed.find("://") {
-        Some(idx) => &trimmed[idx + 3..],
-        None => return None,
-    };
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(stripped) = host_port.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or_default()
-    } else {
-        host_port.split(':').next().unwrap_or_default()
-    };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_lowercase())
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = lex.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return lex;
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return lex;
+        };
+        cur = parent;
     }
+    let mut resolved = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in missing_tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
 }
 
+/// H2-hardened WHATWG URL allowlist matcher:
+/// Rejects control chars, backslashes in authority, and userinfo (`@`), parses once with WHATWG `Url`,
+/// and compares structured `scheme`, `host_str()` label boundaries, `port_or_known_default()`,
+/// and segment-safe paths (ZERO string `starts_with` prefix bypasses!).
 pub fn url_matches_allowed_sites(url: &str, allowed_sites: &[String]) -> bool {
-    if allowed_sites.iter().any(|s| s == "*") {
+    if url.trim().eq_ignore_ascii_case("about:blank") {
         return true;
     }
-    if url.eq_ignore_ascii_case("about:blank") {
+    let Ok(parsed) = parse_safe_http_url(url) else {
+        return false;
+    };
+    if allowed_sites.iter().any(|s| s.trim() == "*") {
         return true;
     }
-    let lower_url = url.trim().to_lowercase();
-    let host = extract_host(url);
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
 
     for raw_rule in allowed_sites {
-        let rule = raw_rule.trim().to_lowercase();
+        let rule = raw_rule.trim();
         if rule.is_empty() {
             continue;
         }
@@ -134,16 +156,44 @@ pub fn url_matches_allowed_sites(url: &str, allowed_sites: &[String]) -> bool {
             return true;
         }
         if rule.contains("://") {
-            if lower_url.starts_with(&rule) {
-                return true;
+            let Ok(rule_url) = Url::parse(rule) else {
+                continue;
+            };
+            if parsed.scheme() != rule_url.scheme() {
+                continue;
             }
+            let Some(rule_host) = rule_url.host_str().map(|h| h.to_ascii_lowercase()) else {
+                continue;
+            };
+            if host != rule_host {
+                continue;
+            }
+            if parsed.port_or_known_default() != rule_url.port_or_known_default() {
+                continue;
+            }
+            let rule_path = rule_url.path();
+            if rule_path != "/" && !rule_path.is_empty() {
+                let target_path = parsed.path();
+                let rule_trimmed = rule_path.trim_end_matches('/');
+                if target_path != rule_trimmed
+                    && !target_path.starts_with(&format!("{}/", rule_trimmed))
+                {
+                    continue;
+                }
+            }
+            return true;
+        }
+
+        let clean_domain = rule
+            .to_ascii_lowercase()
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .to_string();
+        if clean_domain.is_empty() {
             continue;
         }
-        let clean_domain = rule.trim_start_matches("*.").trim_start_matches('.');
-        if let Some(ref h) = host {
-            if h == clean_domain || h.ends_with(&format!(".{}", clean_domain)) {
-                return true;
-            }
+        if host == clean_domain || host.ends_with(&format!(".{}", clean_domain)) {
+            return true;
         }
     }
     false
@@ -314,11 +364,8 @@ impl PolicyEngine {
             return Err(PolicyError::ScopeDenied(reason));
         }
 
-        let resolved_target = if target_path.exists() {
-            std::fs::canonicalize(target_path).unwrap_or_else(|_| normalize_lexical(target_path))
-        } else {
-            normalize_lexical(target_path)
-        };
+        // §5.8: Canonicalize nearest existing ancestor so symlinks/junctions on new files cannot escape allowed_paths
+        let resolved_target = canonicalize_strict(target_path);
 
         let mut inside = false;
         for root_str in &session.allowed_paths {
@@ -326,12 +373,7 @@ impl PolicyEngine {
                 inside = true;
                 break;
             }
-            let root = Path::new(root_str);
-            let resolved_root = if root.exists() {
-                std::fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical(root))
-            } else {
-                normalize_lexical(root)
-            };
+            let resolved_root = canonicalize_strict(Path::new(root_str));
             if resolved_target.starts_with(&resolved_root) {
                 inside = true;
                 break;
@@ -376,12 +418,24 @@ impl PolicyEngine {
         let lower = command.to_lowercase();
         let dangerous = [
             "rm -rf /",
+            "rm -rf ~",
+            "rm -rf /*",
+            "del /s /q",
+            "remove-item -recurse -force c:\\",
             "format c:",
             "mkfs.",
+            "dd if=",
             "shutdown ",
             "reboot",
             "reg delete",
             "bcdedit",
+            "diskpart",
+            "cipher /w",
+            ":(){ :|:& };:",
+            "| sh",
+            "| bash",
+            "iex (",
+            "invoke-expression",
         ];
         if dangerous.iter().any(|pat| lower.contains(pat)) {
             let reason = format!("Command blocked by safety guard: {}", command);

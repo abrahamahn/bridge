@@ -15,6 +15,10 @@ pub struct ShellOutput {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    #[serde(default)]
+    pub killed_by_switch: bool,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +155,19 @@ impl OsAgent {
         cwd: Option<&str>,
         timeout_secs: u64,
     ) -> Result<ShellOutput> {
+        self.shell_run_with_options(session, command, target, cwd, timeout_secs, false)
+            .await
+    }
+
+    pub async fn shell_run_with_options(
+        &self,
+        session: &AgentSession,
+        command: &str,
+        target: &str,
+        cwd: Option<&str>,
+        timeout_secs: u64,
+        dry_run: bool,
+    ) -> Result<ShellOutput> {
         self.policy
             .authorize_shell(session, command)
             .map_err(|e| anyhow!(e.to_string()))?;
@@ -159,6 +176,30 @@ impl OsAgent {
             "powershell" | "ps" | "windows" => "powershell",
             _ => "wsl",
         };
+
+        if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
+            let _ = self
+                .policy
+                .authorize_fs(session, "os_shell_run", Path::new(dir), false)
+                .map_err(|e| anyhow!(e.to_string()))?;
+        }
+
+        if dry_run {
+            return Ok(ShellOutput {
+                target: resolved_target.to_string(),
+                exit_code: Some(0),
+                stdout: format!(
+                    "[DRY RUN] Would execute on {} (cwd={}): {}",
+                    resolved_target,
+                    cwd.unwrap_or("(default)"),
+                    command
+                ),
+                stderr: String::new(),
+                timed_out: false,
+                killed_by_switch: false,
+                dry_run: true,
+            });
+        }
 
         let mut cmd = if resolved_target == "powershell" {
             let mut c = Command::new("powershell.exe");
@@ -177,10 +218,11 @@ impl OsAgent {
             c
         };
 
-        // Close stdin so Windows .exe interop never blocks in WSL2
+        // Close stdin so Windows .exe interop never blocks in WSL2; kill_on_drop ensures clean teardown
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
             let checked = self
@@ -190,27 +232,88 @@ impl OsAgent {
             cmd.current_dir(checked);
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {} shell", resolved_target))?;
 
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stdout_pipe.take() {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stderr_pipe.take() {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut buf).await;
+            }
+            buf
+        });
+
         let dur = Duration::from_secs(timeout_secs.clamp(1, 120));
-        match tokio::time::timeout(dur, child.wait_with_output()).await {
-            Ok(Ok(out)) => Ok(ShellOutput {
-                target: resolved_target.to_string(),
-                exit_code: out.status.code(),
-                stdout: truncate_string(&String::from_utf8_lossy(&out.stdout), 32_000),
-                stderr: truncate_string(&String::from_utf8_lossy(&out.stderr), 16_000),
-                timed_out: false,
-            }),
-            Ok(Err(e)) => Err(anyhow!("shell execution failed: {}", e)),
-            Err(_) => Ok(ShellOutput {
-                target: resolved_target.to_string(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: format!("Timed out after {}s", dur.as_secs()),
-                timed_out: true,
-            }),
+        let mut ks_rx = self.policy.kill_switch().subscribe();
+
+        // §5.8 Kill Switch (< 1s): race child completion against live KillSwitch watch & timeout!
+        let sleep = tokio::time::sleep(dur);
+        tokio::pin!(sleep);
+
+        tokio::select! {
+            status_res = child.wait() => {
+                let status = status_res.map_err(|e| anyhow!("shell execution failed: {}", e))?;
+                let out_bytes = stdout_task.await.unwrap_or_default();
+                let err_bytes = stderr_task.await.unwrap_or_default();
+                Ok(ShellOutput {
+                    target: resolved_target.to_string(),
+                    exit_code: status.code(),
+                    stdout: truncate_string(&String::from_utf8_lossy(&out_bytes), 32_000),
+                    stderr: truncate_string(&String::from_utf8_lossy(&err_bytes), 16_000),
+                    timed_out: false,
+                    killed_by_switch: false,
+                    dry_run: false,
+                })
+            }
+            _ = async {
+                loop {
+                    if *ks_rx.borrow() {
+                        break;
+                    }
+                    if ks_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                Ok(ShellOutput {
+                    target: resolved_target.to_string(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: "KILL_SWITCH_ACTIVE: running shell terminated immediately by operator kill switch".to_string(),
+                    timed_out: false,
+                    killed_by_switch: true,
+                    dry_run: false,
+                })
+            }
+            _ = &mut sleep => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                Ok(ShellOutput {
+                    target: resolved_target.to_string(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: format!("Timed out after {}s", dur.as_secs()),
+                    timed_out: true,
+                    killed_by_switch: false,
+                    dry_run: false,
+                })
+            }
         }
     }
 
@@ -410,5 +513,51 @@ mod tests {
             .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// MASTER_PROMPT §7 S2 Acceptance: Kill Switch MUST stop a running shell within < 1 second!
+    #[tokio::test]
+    async fn kill_switch_terminates_running_shell_under_one_second() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks.clone());
+        let os_agent = OsAgent::new(policy);
+
+        let session = store
+            .create_session(CreateSessionInput {
+                name: "ks-shell".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_os_shell: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Dry-run preview returns without executing
+        let dry = os_agent
+            .shell_run_with_options(&session, "sleep 30", "wsl", None, 10, true)
+            .await
+            .unwrap();
+        assert!(dry.dry_run);
+        assert!(dry.stdout.contains("[DRY RUN]"));
+
+        // Spawn a long-running shell and trip Kill Switch after 120ms; assert teardown in < 1000ms
+        let ks_bg = ks.clone();
+        let started = std::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            ks_bg.trip("Emergency Alt+Shift+K test");
+        });
+
+        let res = os_agent
+            .shell_run(&session, "sleep 30", "wsl", None, 30)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(res.killed_by_switch);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Kill switch took {:?}, expected < 1s",
+            elapsed
+        );
     }
 }

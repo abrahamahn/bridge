@@ -20,8 +20,10 @@ Three open engineering items needed answers before S1 implementation:
 
 ## Decision 1 (O3): CEF Views Window Ownership via Direct `cef` Crate (`cef-rs 158.1.1`) + Tauri 2 (`wry`)
 
-### Chosen Architecture (v1.1 amendment per `docs/cef-derisk-memo.md`)
-We adopt **CEF Views window ownership** (`CefWindow` + Chrome-style `CefBrowserView`) using the **`cef` crate (`tauri-apps/cef-rs`, pinned to `158.1.1+158.0.7`) directly** for browser windows, paired with **Tauri 2 (`wry`)** for Bridge's own native UI windows (Settings, Mission Control), packaging, and signed auto-updater:
+### Chosen Architecture (v1.1 + UI-view correction per `docs/cef-derisk-memo.md`)
+We adopt **CEF Views window ownership** (`CefWindow` + Chrome-style `CefBrowserView`) using the **`cef` crate (`tauri-apps/cef-rs`, pinned to `158.1.1+158.0.7`) directly** for BOTH browser windows AND Bridge's own trusted UI windows (tab strip, omnibox, Take Over bar, `ask_human` cards, Mission Control, Settings), keeping **Tauri 2** solely for packaging, signed auto-updater, system tray, and IPC plumbing (avoiding shipping a second WebView2/WebKitGTK engine in production; `wry` may be used temporarily during S1 prototyping only):
+
+0. **Trusted Internal CEF UI (`bridge://ui/…`):** Bridge's own UI loads via a custom CEF scheme handler (`bridge://ui/…`) in its **own isolated `CefRequestContext`**, unreachable from web content, never navigable by agents, with `ev.isTrusted` + 1-second Approve delay on all approval buttons, and strict `frame-ancestors 'none'` so web pages cannot frame or reach `bridge://ui`.
 
 1. **Why Direct `cef` Crate Instead of `tauri-runtime-cef` (Tauri 3 alpha) in v1:**
    - `tauri-runtime-cef` exists only in Tauri 3.0-alpha and currently **disables Chromium's renderer sandbox on Windows** (`tauri#16431` untested on Windows) and suffers a **~15% Windows exit crash (`0xC0000005`, `tauri#16644`)** when windows host child webviews. For an agent browser loading untrusted web content, an unsandboxed Windows renderer blocks release.

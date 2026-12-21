@@ -1021,4 +1021,184 @@ mod tests {
             .unwrap();
         assert_eq!(coupang_ok["result"]["isError"], false);
     }
+
+    #[tokio::test]
+    async fn s2_s3_task_loop_redacted_replay_spend_cap_and_atomic_vault_frame_check() {
+        use uab_core::{BlindVault, TaskStepRecord};
+
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let vault = BlindVault::in_memory();
+        let canary_pw = "R7-ATOMIC-FRAME-SECRET-99182";
+        vault
+            .put_credential("bank-demo", "https://safe.example.com", "demo", canary_pw)
+            .unwrap();
+        let hub = UniversalMcpHub::new_with_vault(
+            store.clone(),
+            policy,
+            browser.clone(),
+            os,
+            external,
+            tx,
+            vault,
+        );
+
+        // Attach mock extension simulating a TOCTOU / cross-origin iframe mismatch on browser_type
+        let (ext_tx, mut ext_rx) = mpsc::unbounded_channel::<String>();
+        let _cid = browser.extension.register(ext_tx, "ws").await;
+        let bridge_clone = browser.extension.clone();
+        tokio::spawn(async move {
+            while let Some(raw) = ext_rx.recv().await {
+                let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if let Some(id) = req.get("id").and_then(|v| v.as_str()) {
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let result = match method {
+                        "browser_tabs" => json!({
+                            "tabs": [{ "id": "55", "title": "Safe", "url": "https://safe.example.com/login" }]
+                        }),
+                        // Simulate tab navigated or iframe belonged to attacker origin during atomic fill!
+                        "browser_type" => json!({
+                            "typed": false,
+                            "blocked": true,
+                            "code": "VAULT_ORIGIN_MISMATCH"
+                        }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    bridge_clone.handle_incoming(&resp).await;
+                }
+            }
+        });
+
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "task-worker".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Atomic in-frame vault_fill check blocks TOCTOU / cross-origin iframe!
+        let vf = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "vault_fill",
+                        "arguments": { "tabId": "55", "target": "#pw", "credential": "bank-demo" }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(vf["result"]["isError"], true);
+        assert!(vf["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("VAULT_ORIGIN_MISMATCH"));
+
+        // 2. task_run -> task_status -> task_steer + CI secret grep on redacted replay
+        let run_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "task_run",
+                        "arguments": {
+                            "goal": format!("Check invoice with leaked {} redacted", canary_pw),
+                            "costCapUsd": 0.05,
+                            "seedUrl": "https://safe.example.com/invoices"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_res["result"]["isError"], false);
+        let parsed: serde_json::Value =
+            serde_json::from_str(run_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let task_id = parsed["task"]["id"].as_str().unwrap().to_string();
+
+        // Append a step exceeding $0.05 spend cap -> task MUST auto-pause!
+        store
+            .append_task_step(TaskStepRecord {
+                id: String::new(),
+                task_id: task_id.clone(),
+                step_index: 2,
+                ts: String::new(),
+                session_id: ses.id.clone(),
+                agent: ses.name.clone(),
+                action_class: "R0".into(),
+                ladder_rung: "3:dom_ax".into(),
+                tool: "browser_snapshot".into(),
+                origin: "https://safe.example.com".into(),
+                path_shape: "/invoices".into(),
+                provenance: "operator_seeded".into(),
+                critic_decision: Some("allow".into()),
+                gate_decision: "allow".into(),
+                approval_id: None,
+                digest_hash: None,
+                result_code: "ok".into(),
+                cost_tokens: 5000,
+                cost_usd: 0.06,
+                latency_ms: 42,
+                screenshot_ref: None,
+            })
+            .unwrap();
+
+        let status_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": { "name": "task_status", "arguments": { "taskId": task_id } }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        let st_json: serde_json::Value =
+            serde_json::from_str(status_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(st_json["task"]["status"], "paused");
+        assert_eq!(st_json["stepCount"], 2);
+        assert_eq!(st_json["replayFrameCount"], 1);
+
+        // Steer & resume cleanly
+        let steer_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {
+                        "name": "task_steer",
+                        "arguments": { "taskId": task_id, "status": "completed", "note": "Done" }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(steer_res["result"]["isError"], false);
+
+        // CI Secret Grep on replays + steps + audit: canary secret MUST NEVER appear!
+        let replays_json =
+            serde_json::to_string(&store.list_replay_frames(&task_id).unwrap()).unwrap();
+        let steps_json =
+            serde_json::to_string(&store.list_task_steps(&task_id).unwrap()).unwrap();
+        assert!(!replays_json.contains(canary_pw));
+        assert!(replays_json.contains("[REDACTED_VAULT_SECRET]"));
+        assert!(!steps_json.contains(canary_pw));
+    }
 }

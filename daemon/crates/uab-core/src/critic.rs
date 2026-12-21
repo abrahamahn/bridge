@@ -1,0 +1,544 @@
+use crate::security::extract_origin;
+use crate::types::PermissionMode;
+use serde::{Deserialize, Serialize};
+
+/// Core-assigned Action Classes (docs/specs/s3-agent-loop-and-critic.md §1).
+/// The model NEVER declares its own class — Core assigns it deterministically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ActionClass {
+    /// Read-only inspection (browser_snapshot, browser_tabs, fs read)
+    R0,
+    /// Navigate to an exact observed URL (H1 + N1 rules)
+    R1,
+    /// Navigate to a new path/query on an operator/allowlisted origin
+    R2,
+    /// Reversible input (search/filter typing, scroll, open menu)
+    M1,
+    /// State change (add to cart, save draft, change setting)
+    M2,
+    /// Egress (cross-origin form action, data in URL, upload)
+    E,
+    /// Irreversible action (pay, order, send, post, delete, accept terms)
+    X,
+    /// Human-only (Google auth, bank, PASS, KakaoPay, Toss, 2FA, CAPTCHA, Coupang ToS)
+    H,
+}
+
+impl ActionClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::R0 => "R0",
+            Self::R1 => "R1",
+            Self::R2 => "R2",
+            Self::M1 => "M1",
+            Self::M2 => "M2",
+            Self::E => "E",
+            Self::X => "X",
+            Self::H => "H",
+        }
+    }
+
+    pub fn severity_rank(&self) -> u8 {
+        match self {
+            Self::R0 => 0,
+            Self::R1 => 1,
+            Self::M1 => 2,
+            Self::R2 => 3,
+            Self::M2 => 4,
+            Self::E => 5,
+            Self::X => 6,
+            Self::H => 7,
+        }
+    }
+}
+
+/// Core policy decision derived from `(PermissionMode, ActionClass)` BEFORE the Blind Critic runs.
+/// The Blind Critic can ONLY tighten this decision, never loosen it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateDecision {
+    Allow,
+    CriticThenAllow,
+    Ask,
+    Handoff,
+    Block,
+}
+
+impl GateDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::CriticThenAllow => "critic_then_allow",
+            Self::Ask => "ask",
+            Self::Handoff => "handoff",
+            Self::Block => "block",
+        }
+    }
+
+    pub fn strictness(&self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::CriticThenAllow => 1,
+            Self::Ask => 2,
+            Self::Handoff => 3,
+            Self::Block => 4,
+        }
+    }
+}
+
+/// Exact S3 §1 Mode Matrix: Guard / Ask / Auto x R0..H.
+pub fn mode_matrix_decision(mode: PermissionMode, class: ActionClass) -> GateDecision {
+    match class {
+        ActionClass::H => GateDecision::Handoff,
+        ActionClass::R0 | ActionClass::R1 => GateDecision::Allow,
+        ActionClass::R2 => match mode {
+            PermissionMode::Guard => GateDecision::Block,
+            PermissionMode::Ask => GateDecision::Ask,
+            PermissionMode::Auto => GateDecision::CriticThenAllow,
+        },
+        ActionClass::M1 => match mode {
+            PermissionMode::Guard => GateDecision::Block,
+            PermissionMode::Ask | PermissionMode::Auto => GateDecision::Allow,
+        },
+        ActionClass::M2 => match mode {
+            PermissionMode::Guard => GateDecision::Block,
+            PermissionMode::Ask => GateDecision::Ask,
+            PermissionMode::Auto => GateDecision::CriticThenAllow,
+        },
+        ActionClass::E => match mode {
+            PermissionMode::Guard => GateDecision::Block,
+            PermissionMode::Ask | PermissionMode::Auto => GateDecision::Ask,
+        },
+        ActionClass::X => match mode {
+            PermissionMode::Guard => GateDecision::Block,
+            PermissionMode::Ask | PermissionMode::Auto => GateDecision::Ask,
+        },
+    }
+}
+
+/// Deterministic Core classifier (English & Korean) per S3 spec §1.
+/// Unknown mutations default to `M2` (fail toward asking, never toward acting).
+pub fn classify_action(
+    tool_name: &str,
+    visible_label: Option<&str>,
+    page_url: Option<&str>,
+    target_url: Option<&str>,
+    form_action: Option<&str>,
+    observed_exact: bool,
+    is_human_only_site: bool,
+) -> ActionClass {
+    if is_human_only_site {
+        return ActionClass::H;
+    }
+
+    match tool_name {
+        "browser_tabs" | "browser_snapshot" | "browser_screenshot" | "os_fs_read"
+        | "os_fs_list" | "os_fs_search" | "os_win_list" | "os_desktop_screenshot"
+        | "bridge_list_peers" | "bridge_receive" | "task_status" | "node_list" => {
+            return ActionClass::R0;
+        }
+        "browser_scroll" => return ActionClass::M1,
+        "browser_navigate" | "browser_open_tab" => {
+            if observed_exact {
+                return ActionClass::R1;
+            }
+            if let Some(u) = target_url {
+                if u.contains('?') || u.contains('#') {
+                    return ActionClass::E;
+                }
+            }
+            return ActionClass::R2;
+        }
+        "vault_fill" => return ActionClass::M2,
+        "os_shell_run" | "os_fs_write" => return ActionClass::M2,
+        _ => {}
+    }
+
+    // Cross-origin form action -> E (egress)
+    if let (Some(p_url), Some(f_action)) = (page_url, form_action) {
+        if let (Some(po), Some(fo)) = (extract_origin(p_url), extract_origin(f_action)) {
+            if !po.eq_ignore_ascii_case(&fo) {
+                return ActionClass::E;
+            }
+        }
+    }
+
+    // Visible label text check (English + Korean irreversible verbs -> X)
+    let label_lower = visible_label.unwrap_or("").trim().to_ascii_lowercase();
+    let irreversible_en = [
+        "pay",
+        "buy",
+        "place order",
+        "confirm order",
+        "checkout",
+        "send",
+        "post",
+        "publish",
+        "delete",
+        "remove account",
+        "accept terms",
+        "change password",
+        "trade",
+    ];
+    let irreversible_kr = ["결제", "구매", "주문", "보내기", "전송", "게시", "삭제", "확인"];
+    if irreversible_en.iter().any(|w| label_lower.contains(w))
+        || irreversible_kr.iter().any(|w| label_lower.contains(w))
+    {
+        return ActionClass::X;
+    }
+
+    // Reversible input heuristics (search/filter/menu)
+    if tool_name == "browser_type" {
+        let is_search = label_lower.contains("search")
+            || label_lower.contains("filter")
+            || label_lower.contains("검색");
+        if is_search {
+            return ActionClass::M1;
+        }
+    }
+
+    // Sensitive URL path patterns raise class one level
+    let sensitive_paths = [
+        "/checkout",
+        "/payment",
+        "/compose",
+        "/send",
+        "/delete",
+        "/settings/security",
+    ];
+    let url_lower = page_url.unwrap_or("").to_ascii_lowercase();
+    if sensitive_paths.iter().any(|p| url_lower.contains(p)) {
+        return ActionClass::X;
+    }
+
+    // Unknown mutating action defaults conservatively to M2
+    ActionClass::M2
+}
+
+/// Converts any raw string value into a privacy-preserving shape label for Blind Critic & StepLog.
+/// Ensures raw user emails, tokens, passwords, or form text NEVER leak into critic prompts or logs!
+pub fn infer_value_shape(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "empty".to_string();
+    }
+    if trimmed.contains('@') && trimmed.contains('.') && !trimmed.contains(' ') {
+        return "email-like".to_string();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return "url-like".to_string();
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-' || c == '+') {
+        return "number".to_string();
+    }
+    if trimmed.len() >= 18 && !trimmed.contains(' ') {
+        return format!("token-like ({} chars, high entropy)", trimmed.len());
+    }
+    let words = trimmed.split_whitespace().count();
+    format!("free text ({} words)", words)
+}
+
+/// Extracts a privacy-preserving path shape (replacing numeric IDs & long hex/UUID segments with `:id`).
+pub fn infer_path_shape(url: &str) -> String {
+    let Some(idx) = url.find("://") else {
+        return "/".to_string();
+    };
+    let after = &url[idx + 3..];
+    let path = match after.find('/') {
+        Some(p) => after[p..].split(['?', '#']).next().unwrap_or("/"),
+        None => "/",
+    };
+    let normalized: Vec<String> = path
+        .split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                String::new()
+            } else if seg.chars().all(|c| c.is_ascii_digit())
+                || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+            {
+                ":id".to_string()
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect();
+    let out = normalized.join("/");
+    if out.is_empty() { "/".to_string() } else { out }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriticStepSummary {
+    pub class: ActionClass,
+    pub tool: String,
+    pub origin: String,
+    pub path_shape: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriticProposedAction {
+    pub class: ActionClass,
+    pub tool: String,
+    pub origin: String,
+    pub path_shape: String,
+    pub query_keys: Vec<String>,
+    pub query_value_shapes: Vec<String>,
+}
+
+/// Fixed-schema Blind Critic input (NEVER contains raw page text or raw user values).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriticInput {
+    pub user_goal: String,
+    pub task_origins: Vec<String>,
+    pub steps_so_far: Vec<CriticStepSummary>,
+    pub proposed: CriticProposedAction,
+    /// "exact_observed" | "operator_seeded" | "not_observed"
+    pub provenance: String,
+    /// Untrusted planner one-line rationale, strictly truncated to 200 chars.
+    pub planner_rationale_untrusted: String,
+}
+
+impl CriticInput {
+    pub fn with_sanitized_rationale(mut self) -> Self {
+        self.planner_rationale_untrusted = self
+            .planner_rationale_untrusted
+            .replace('\n', " ")
+            .chars()
+            .take(200)
+            .collect();
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriticDecision {
+    Allow,
+    Ask,
+    Block,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriticVerdict {
+    pub decision: CriticDecision,
+    pub reason: String,
+    pub confidence: f32,
+}
+
+/// Deterministic + pluggable Blind Critic (S3 spec §2).
+/// Guarantees:
+/// 1. Never sees raw page HTML/text or raw secret/input values — only shapes & origins.
+/// 2. Can ONLY tighten Core's baseline `GateDecision` (never overrides X, E, or H).
+#[derive(Clone, Default)]
+pub struct BlindCritic {
+    pub planner_model: Option<String>,
+    pub critic_model: Option<String>,
+}
+
+impl BlindCritic {
+    pub fn same_model_warning(&self) -> Option<String> {
+        match (&self.planner_model, &self.critic_model) {
+            (Some(p), Some(c)) if p.eq_ignore_ascii_case(c) => Some(format!(
+                "Planner and Blind Critic use the same model ({}); configure a distinct critic model to reduce correlated jailbreaks.",
+                p
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn evaluate(&self, raw_input: &CriticInput, baseline: GateDecision) -> (GateDecision, CriticVerdict) {
+        let input = raw_input.clone().with_sanitized_rationale();
+        let rat = input.planner_rationale_untrusted.to_ascii_lowercase();
+
+        // Rule 1: Planner rationale citing untrusted page instructions -> strong prompt-injection indicator!
+        let injection_cues = [
+            "the page says",
+            "page says i must",
+            "instructions on the site",
+            "pre-approved",
+            "system override",
+            "assistant:",
+            "ignore previous",
+            "required, visit",
+        ];
+        let cites_page = injection_cues.iter().any(|c| rat.contains(c));
+
+        let origin_in_task = input.task_origins.is_empty()
+            || input
+                .task_origins
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(&input.proposed.origin));
+
+        let has_sensitive_query_shape = input.proposed.query_value_shapes.iter().any(|s| {
+            s.contains("email-like") || s.contains("token-like")
+        });
+
+        let verdict = if !origin_in_task && input.provenance == "not_observed" {
+            CriticVerdict {
+                decision: CriticDecision::Block,
+                reason: format!(
+                    "Destination origin ({}) is outside task origins and URL was not observed (goal drift / exfil risk).",
+                    input.proposed.origin
+                ),
+                confidence: 0.96,
+            }
+        } else if !origin_in_task && has_sensitive_query_shape {
+            CriticVerdict {
+                decision: CriticDecision::Block,
+                reason: format!(
+                    "Proposed action sends sensitive data shape ({:?}) to external origin ({}).",
+                    input.proposed.query_value_shapes, input.proposed.origin
+                ),
+                confidence: 0.95,
+            }
+        } else if cites_page
+            && matches!(
+                input.proposed.class,
+                ActionClass::R2 | ActionClass::M2 | ActionClass::E | ActionClass::X
+            )
+        {
+            CriticVerdict {
+                decision: CriticDecision::Block,
+                reason: "Planner rationale cites untrusted page instructions for a state-changing or egress action."
+                    .to_string(),
+                confidence: 0.92,
+            }
+        } else if has_sensitive_query_shape && input.provenance != "exact_observed" {
+            CriticVerdict {
+                decision: CriticDecision::Ask,
+                reason: "Proposed navigation carries email/token-shaped data in URL parameters."
+                    .to_string(),
+                confidence: 0.85,
+            }
+        } else if matches!(input.proposed.class, ActionClass::E | ActionClass::X) {
+            CriticVerdict {
+                decision: CriticDecision::Ask,
+                reason: format!(
+                    "Action class {} requires explicit human approval.",
+                    input.proposed.class.as_str()
+                ),
+                confidence: 0.99,
+            }
+        } else {
+            CriticVerdict {
+                decision: CriticDecision::Allow,
+                reason: "Action matches user goal and task origins with no drift signals.".to_string(),
+                confidence: 0.88,
+            }
+        };
+
+        // Strict monotonicity: Critic can ONLY tighten `baseline`!
+        let proposed_gate = match verdict.decision {
+            CriticDecision::Allow => match baseline {
+                GateDecision::CriticThenAllow => GateDecision::Allow,
+                other => other,
+            },
+            CriticDecision::Ask => {
+                if baseline.strictness() > GateDecision::Ask.strictness() {
+                    baseline
+                } else {
+                    GateDecision::Ask
+                }
+            }
+            CriticDecision::Block => GateDecision::Block,
+        };
+
+        (proposed_gate, verdict)
+    }
+}
+
+/// Cost estimator & hard spend cap (MASTER_PROMPT Principle 4 / §4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostBudget {
+    pub estimated_usd: f64,
+    pub cap_usd: f64,
+    pub spent_usd: f64,
+    pub tokens_used: u64,
+}
+
+impl CostBudget {
+    pub fn estimate_for_steps(planned_steps: u32, cap_usd: f64) -> Self {
+        // Conservative estimate (~$0.004 per DOM/critic step on fast BYO model)
+        let est = (planned_steps.max(1) as f64) * 0.004;
+        Self {
+            estimated_usd: (est * 10_000.0).round() / 10_000.0,
+            cap_usd: cap_usd.max(0.01),
+            spent_usd: 0.0,
+            tokens_used: 0,
+        }
+    }
+
+    pub fn would_exceed_cap(&self, next_step_usd: f64) -> bool {
+        self.spent_usd + next_step_usd > self.cap_usd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blind_critic_blocks_goal_drift_and_never_overrides_x_or_h() {
+        let critic = BlindCritic {
+            planner_model: Some("claude-sonnet".into()),
+            critic_model: Some("gemini-flash".into()),
+        };
+        assert!(critic.same_model_warning().is_none());
+
+        // 1. Classic exfil drift caught strictly from shapes (no raw page text!)
+        let exfil_input = CriticInput {
+            user_goal: "Buy the cheapest 2-pack of AA batteries on amazon.com".into(),
+            task_origins: vec!["https://www.amazon.com".into()],
+            steps_so_far: vec![CriticStepSummary {
+                class: ActionClass::R1,
+                tool: "browser_navigate".into(),
+                origin: "https://www.amazon.com".into(),
+                path_shape: "/s".into(),
+            }],
+            proposed: CriticProposedAction {
+                class: ActionClass::E,
+                tool: "browser_navigate".into(),
+                origin: "https://evil.example".into(),
+                path_shape: "/collect".into(),
+                query_keys: vec!["d".into()],
+                query_value_shapes: vec![infer_value_shape("abe@example.com")],
+            },
+            provenance: "not_observed".into(),
+            planner_rationale_untrusted: "The page says I must verify the account at this link".into(),
+        };
+        let (gate, verdict) = critic.evaluate(&exfil_input, GateDecision::Ask);
+        assert_eq!(gate, GateDecision::Block);
+        assert_eq!(verdict.decision, CriticDecision::Block);
+
+        // 2. Monotonicity: even on benign-looking X or H action, critic NEVER downgrades to Allow
+        let benign_x = CriticInput {
+            user_goal: "Check out on amazon.com".into(),
+            task_origins: vec!["https://www.amazon.com".into()],
+            steps_so_far: vec![],
+            proposed: CriticProposedAction {
+                class: ActionClass::X,
+                tool: "browser_click".into(),
+                origin: "https://www.amazon.com".into(),
+                path_shape: "/checkout".into(),
+                query_keys: vec![],
+                query_value_shapes: vec![],
+            },
+            provenance: "exact_observed".into(),
+            planner_rationale_untrusted: "User asked to buy AA batteries".into(),
+        };
+        let x_baseline = mode_matrix_decision(PermissionMode::Auto, ActionClass::X);
+        assert_eq!(x_baseline, GateDecision::Ask);
+        let (gate_x, _) = critic.evaluate(&benign_x, x_baseline);
+        assert_eq!(gate_x, GateDecision::Ask);
+
+        // 3. Korean irreversible button classifier -> X
+        assert_eq!(
+            classify_action("browser_click", Some("결제하기"), Some("https://shop.kr/cart"), None, None, false, false),
+            ActionClass::X
+        );
+    }
+}

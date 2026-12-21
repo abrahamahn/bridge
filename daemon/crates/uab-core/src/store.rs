@@ -147,6 +147,65 @@ impl Store {
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (connector_name, tool_name)
             );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'planned',
+                autonomy_mode TEXT NOT NULL DEFAULT 'ask',
+                node_name TEXT NOT NULL DEFAULT 'local',
+                cost_estimate_usd REAL NOT NULL DEFAULT 0.02,
+                cost_cap_usd REAL NOT NULL DEFAULT 1.0,
+                spent_usd REAL NOT NULL DEFAULT 0.0,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                step_count INTEGER NOT NULL DEFAULT 0,
+                max_steps INTEGER NOT NULL DEFAULT 25,
+                steer_note TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_steps (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                ts TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                action_class TEXT NOT NULL,
+                ladder_rung TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                path_shape TEXT NOT NULL,
+                provenance TEXT NOT NULL,
+                critic_decision TEXT,
+                gate_decision TEXT NOT NULL,
+                approval_id TEXT,
+                digest_hash TEXT,
+                result_code TEXT NOT NULL,
+                cost_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                screenshot_ref TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, step_index ASC);
+
+            CREATE TABLE IF NOT EXISTS replays (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                ts TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                path_shape TEXT NOT NULL,
+                ladder_rung TEXT NOT NULL,
+                action_summary TEXT NOT NULL,
+                dom_summary_redacted TEXT NOT NULL,
+                keyframe_hash TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_replays_task ON replays(task_id, step_index ASC);
             ",
         )?;
 
@@ -873,5 +932,246 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         }
+    }
+
+    // ---------- Crash-Resumable Tasks, Shapes-Only StepLog & Redacted Replays ----------
+
+    fn map_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::replay::AgentTask> {
+        Ok(crate::replay::AgentTask {
+            id: r.get("id")?,
+            session_id: r.get("session_id")?,
+            goal: r.get("goal")?,
+            status: r.get("status")?,
+            autonomy_mode: r.get("autonomy_mode")?,
+            node_name: r.get("node_name")?,
+            cost_estimate_usd: r.get("cost_estimate_usd")?,
+            cost_cap_usd: r.get("cost_cap_usd")?,
+            spent_usd: r.get("spent_usd")?,
+            tokens_used: r.get::<_, i64>("tokens_used")? as u64,
+            step_count: r.get::<_, i64>("step_count")? as u32,
+            max_steps: r.get::<_, i64>("max_steps")? as u32,
+            steer_note: r.get("steer_note")?,
+            created_at: r.get("created_at")?,
+            updated_at: r.get("updated_at")?,
+        })
+    }
+
+    pub fn create_task(
+        &self,
+        input: crate::replay::CreateTaskInput,
+    ) -> Result<crate::replay::AgentTask> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let id = new_id("tsk");
+        let now = now_iso();
+        let max_steps = input.max_steps.unwrap_or(20).clamp(1, 200);
+        let cap = input.cost_cap_usd.unwrap_or(1.0).max(0.01);
+        let budget = crate::critic::CostBudget::estimate_for_steps(max_steps, cap);
+        let mode = input.autonomy_mode.unwrap_or_else(|| "ask".to_string());
+        let node = input.node_name.unwrap_or_else(|| "local".to_string());
+
+        conn.execute(
+            "INSERT INTO tasks (
+                id, session_id, goal, status, autonomy_mode, node_name,
+                cost_estimate_usd, cost_cap_usd, spent_usd, tokens_used,
+                step_count, max_steps, steer_note, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, 0.0, 0, 0, ?8, NULL, ?9, ?10)",
+            params![
+                &id,
+                &input.session_id,
+                &input.goal,
+                &mode,
+                &node,
+                budget.estimated_usd,
+                budget.cap_usd,
+                max_steps as i64,
+                &now,
+                &now
+            ],
+        )?;
+        drop(conn);
+        self.get_task(&id)?.context("created task disappeared")
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<crate::replay::AgentTask>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row("SELECT * FROM tasks WHERE id = ?1", params![id], Self::map_task)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_tasks(&self, limit: usize) -> Result<Vec<crate::replay::AgentTask>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare("SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?1")?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], Self::map_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn steer_task(
+        &self,
+        id: &str,
+        status: Option<&str>,
+        steer_note: Option<&str>,
+    ) -> Result<Option<crate::replay::AgentTask>> {
+        let Some(cur) = self.get_task(id)? else {
+            return Ok(None);
+        };
+        let next_status = status.unwrap_or(&cur.status);
+        let next_note = steer_note.map(str::to_string).or(cur.steer_note);
+        let now = now_iso();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE tasks SET status = ?1, steer_note = ?2, updated_at = ?3 WHERE id = ?4",
+            params![next_status, next_note, &now, id],
+        )?;
+        drop(conn);
+        self.get_task(id)
+    }
+
+    /// Appends a shapes-only StepLog entry and atomically updates task spend/step counters.
+    /// Automatically pauses the task if `spent_usd >= cost_cap_usd` (hard spend cap).
+    pub fn append_task_step(
+        &self,
+        mut rec: crate::replay::TaskStepRecord,
+    ) -> Result<crate::replay::TaskStepRecord> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        if rec.id.is_empty() {
+            rec.id = new_id("stp");
+        }
+        if rec.ts.is_empty() {
+            rec.ts = now_iso();
+        }
+        conn.execute(
+            "INSERT INTO task_steps (
+                id, task_id, step_index, ts, session_id, agent, action_class, ladder_rung,
+                tool, origin, path_shape, provenance, critic_decision, gate_decision,
+                approval_id, digest_hash, result_code, cost_tokens, cost_usd, latency_ms, screenshot_ref
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            params![
+                &rec.id,
+                &rec.task_id,
+                rec.step_index as i64,
+                &rec.ts,
+                &rec.session_id,
+                &rec.agent,
+                &rec.action_class,
+                &rec.ladder_rung,
+                &rec.tool,
+                &rec.origin,
+                &rec.path_shape,
+                &rec.provenance,
+                &rec.critic_decision,
+                &rec.gate_decision,
+                &rec.approval_id,
+                &rec.digest_hash,
+                &rec.result_code,
+                rec.cost_tokens as i64,
+                rec.cost_usd,
+                rec.latency_ms as i64,
+                &rec.screenshot_ref,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE tasks
+             SET step_count = step_count + 1,
+                 tokens_used = tokens_used + ?1,
+                 spent_usd = spent_usd + ?2,
+                 status = CASE WHEN spent_usd + ?2 >= cost_cap_usd THEN 'paused' ELSE status END,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![rec.cost_tokens as i64, rec.cost_usd, &rec.ts, &rec.task_id],
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_task_steps(&self, task_id: &str) -> Result<Vec<crate::replay::TaskStepRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt =
+            conn.prepare("SELECT * FROM task_steps WHERE task_id = ?1 ORDER BY step_index ASC")?;
+        let rows = stmt
+            .query_map(params![task_id], |r| {
+                Ok(crate::replay::TaskStepRecord {
+                    id: r.get("id")?,
+                    task_id: r.get("task_id")?,
+                    step_index: r.get::<_, i64>("step_index")? as u32,
+                    ts: r.get("ts")?,
+                    session_id: r.get("session_id")?,
+                    agent: r.get("agent")?,
+                    action_class: r.get("action_class")?,
+                    ladder_rung: r.get("ladder_rung")?,
+                    tool: r.get("tool")?,
+                    origin: r.get("origin")?,
+                    path_shape: r.get("path_shape")?,
+                    provenance: r.get("provenance")?,
+                    critic_decision: r.get("critic_decision")?,
+                    gate_decision: r.get("gate_decision")?,
+                    approval_id: r.get("approval_id")?,
+                    digest_hash: r.get("digest_hash")?,
+                    result_code: r.get("result_code")?,
+                    cost_tokens: r.get::<_, i64>("cost_tokens")? as u64,
+                    cost_usd: r.get("cost_usd")?,
+                    latency_ms: r.get::<_, i64>("latency_ms")? as u64,
+                    screenshot_ref: r.get("screenshot_ref")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn append_replay_frame(
+        &self,
+        mut frame: crate::replay::ReplayFrame,
+    ) -> Result<crate::replay::ReplayFrame> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        if frame.id.is_empty() {
+            frame.id = new_id("rpl");
+        }
+        if frame.ts.is_empty() {
+            frame.ts = now_iso();
+        }
+        conn.execute(
+            "INSERT INTO replays (
+                id, task_id, step_index, ts, origin, path_shape, ladder_rung,
+                action_summary, dom_summary_redacted, keyframe_hash
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                &frame.id,
+                &frame.task_id,
+                frame.step_index as i64,
+                &frame.ts,
+                &frame.origin,
+                &frame.path_shape,
+                &frame.ladder_rung,
+                &frame.action_summary,
+                &frame.dom_summary_redacted,
+                &frame.keyframe_hash,
+            ],
+        )?;
+        Ok(frame)
+    }
+
+    pub fn list_replay_frames(&self, task_id: &str) -> Result<Vec<crate::replay::ReplayFrame>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt =
+            conn.prepare("SELECT * FROM replays WHERE task_id = ?1 ORDER BY step_index ASC")?;
+        let rows = stmt
+            .query_map(params![task_id], |r| {
+                Ok(crate::replay::ReplayFrame {
+                    id: r.get("id")?,
+                    task_id: r.get("task_id")?,
+                    step_index: r.get::<_, i64>("step_index")? as u32,
+                    ts: r.get("ts")?,
+                    origin: r.get("origin")?,
+                    path_shape: r.get("path_shape")?,
+                    ladder_rung: r.get("ladder_rung")?,
+                    action_summary: r.get("action_summary")?,
+                    dom_summary_redacted: r.get("dom_summary_redacted")?,
+                    keyframe_hash: r.get("keyframe_hash")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 }

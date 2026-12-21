@@ -231,23 +231,40 @@ impl BrowserDriver {
         text: &str,
         press_enter: bool,
     ) -> Result<Value> {
+        self.type_text_for_origin(tab_id, target, text, press_enter, None)
+            .await
+    }
+
+    /// Atomic origin-verified fill (R7 TOCTOU & cross-origin iframe defense):
+    /// Verifies `location.origin === expectedOrigin` and `el.ownerDocument === document`
+    /// in the SAME injected function that sets the field value.
+    pub async fn type_text_for_origin(
+        &self,
+        tab_id: &str,
+        target: &str,
+        text: &str,
+        press_enter: bool,
+        expected_origin: Option<&str>,
+    ) -> Result<Value> {
         if self.extension.is_connected().await {
+            let mut params = json!({
+                "tabId": tab_id,
+                "target": target,
+                "text": text,
+                "pressEnter": press_enter
+            });
+            if let Some(orig) = expected_origin {
+                params["expectedOrigin"] = json!(orig);
+            }
             return self
                 .extension
-                .request(
-                    "browser_type",
-                    json!({
-                        "tabId": tab_id,
-                        "target": target,
-                        "text": text,
-                        "pressEnter": press_enter
-                    }),
-                    Duration::from_secs(15),
-                )
+                .request("browser_type", params, Duration::from_secs(15))
                 .await;
         }
         self.require_cdp_allowed()?;
-        self.cdp.type_text(tab_id, target, text, press_enter).await
+        self.cdp
+            .type_text_for_origin(tab_id, target, text, press_enter, expected_origin)
+            .await
     }
 
     pub async fn scroll(&self, tab_id: &str, delta_y: i64) -> Result<Value> {
@@ -551,14 +568,37 @@ impl CdpBrowser {
         text: &str,
         press_enter: bool,
     ) -> Result<Value> {
+        self.type_text_for_origin(tab_id, selector_or_ref, text, press_enter, None)
+            .await
+    }
+
+    pub async fn type_text_for_origin(
+        &self,
+        tab_id: &str,
+        selector_or_ref: &str,
+        text: &str,
+        press_enter: bool,
+        expected_origin: Option<&str>,
+    ) -> Result<Value> {
         let esc_sel = serde_json::to_string(selector_or_ref)?;
         let esc_txt = serde_json::to_string(text)?;
+        let esc_orig = match expected_origin {
+            Some(o) => serde_json::to_string(o)?,
+            None => "null".to_string(),
+        };
         let js = format!(
             r#"(() => {{
+                const expectedOrigin = {esc_orig};
+                if (expectedOrigin && location.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {{
+                    return {{ typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', actualOrigin: location.origin, expectedOrigin }};
+                }}
                 const q = {esc_sel};
                 const val = {esc_txt};
                 const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
                 if (!el) return {{ typed: false, error: 'Input not found: ' + q }};
+                if (expectedOrigin && el.ownerDocument !== document) {{
+                    return {{ typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', error: 'Target element belongs to a different frame document' }};
+                }}
                 el.scrollIntoView({{ block: 'center' }});
                 el.focus();
                 if ('value' in el) {{

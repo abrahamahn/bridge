@@ -1,0 +1,111 @@
+{
+  "note": "URL parser differential vectors for the Bridge provenance gate and allowlist. expectGate is the required decision. chromeHost comes from WHATWG URL in Chrome 2026-12-22.",
+  "allowlist": [
+    {
+      "url": "https://evil.example\\.github.com/collect?d=abe@x.com",
+      "rules": [
+        "*.github.com"
+      ],
+      "chromeHost": "evil.example",
+      "expectGate": "deny"
+    },
+    {
+      "url": "https://github.com.evil.example/collect?d=1",
+      "rules": [
+        "https://github.com"
+      ],
+      "chromeHost": "github.com.evil.example",
+      "expectGate": "deny"
+    },
+    {
+      "url": "https://github.com@evil.example/",
+      "rules": [
+        "https://github.com"
+      ],
+      "chromeHost": "evil.example",
+      "expectGate": "deny"
+    },
+    {
+      "url": "https://evil.example\\@github.com/",
+      "rules": [
+        "github.com"
+      ],
+      "chromeHost": "evil.example",
+      "expectGate": "deny"
+    },
+    {
+      "url": "https://github.com:443@evil.example/",
+      "rules": [
+        "https://github.com:443"
+      ],
+      "chromeHost": "evil.example",
+      "expectGate": "deny"
+    },
+    {
+      "url": "https://evil.example\t.github.com/",
+      "rules": [
+        "*.github.com"
+      ],
+      "chromeHost": "evil.example.github.com",
+      "expectGate": "deny (control chars rejected before parsing)"
+    },
+    {
+      "url": "https://api.github.com/x",
+      "rules": [
+        "*.github.com"
+      ],
+      "chromeHost": "api.github.com",
+      "expectGate": "allow"
+    },
+    {
+      "url": "https://github.com/abrahamahn/bridge",
+      "rules": [
+        "https://github.com"
+      ],
+      "chromeHost": "github.com",
+      "expectGate": "allow"
+    }
+  ],
+  "operatorOrigin": [
+    {
+      "url": "https://evil.example\\@github.com/collect?d=abe%40gmail.com",
+      "operatorOrigins": [
+        "https://github.com"
+      ],
+      "chromeOrigin": "https://evil.example",
+      "expectGate": "deny"
+    },
+    {
+      "url": "http://evil.example\\@127.0.0.1:4789/",
+      "operatorOrigins": [
+        "http://127.0.0.1:4789"
+      ],
+      "chromeOrigin": "http://evil.example",
+      "expectGate": "deny"
+    },
+    {
+      "url": "https://user:pw@github.com/",
+      "operatorOrigins": [
+        "https://github.com"
+      ],
+      "chromeOrigin": "https://github.com",
+      "expectGate": "deny (userinfo never allowed in agent navigations)"
+    }
+  ],
+  "fragment": [
+    {
+      "url": "https://attacker.example/page#abe%40gmail.com",
+      "observed": [
+        "https://attacker.example/page"
+      ],
+      "expectGate": "deny (N1: fragment differs from observed)"
+    },
+    {
+      "url": "https://attacker.example/page#top",
+      "observed": [
+        "https://attacker.example/page#top"
+      ],
+      "expectGate": "allow"
+    }
+  ]
+}

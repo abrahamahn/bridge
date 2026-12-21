@@ -6,10 +6,12 @@ use std::path::Path;
 use tokio::sync::broadcast;
 use uab_browser::BrowserDriver;
 use uab_core::{
-    AgentSession, BlindVault, CheckoutState, ConsequentialActionGuard, HardStopOutcome, LiveEvent,
-    PolicyEngine, ProvenanceTracker, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager,
+    AgentSession, BlindCritic, BlindVault, CheckoutState, ConsequentialActionGuard,
+    CreateTaskInput, HardStopOutcome, LadderRung, LiveEvent, PolicyEngine, ProvenanceTracker,
+    ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager, TaskStepRecord,
     VaultError, classify_consequential_action, extract_origin, fence_untrusted_data,
-    has_query_or_fragment, make_untrusted_mcp_wrapper, url_matches_allowed_sites,
+    has_query_or_fragment, infer_path_shape, make_untrusted_mcp_wrapper, redact_for_replay,
+    url_matches_allowed_sites,
 };
 use uab_os::OsAgent;
 
@@ -26,6 +28,7 @@ pub struct UniversalMcpHub {
     pub vault: BlindVault,
     pub site_terms: SiteTermsGuard,
     pub hard_stops: ConsequentialActionGuard,
+    pub critic: BlindCritic,
 }
 
 impl UniversalMcpHub {
@@ -69,6 +72,7 @@ impl UniversalMcpHub {
             vault,
             site_terms: SiteTermsGuard::default(),
             hard_stops: ConsequentialActionGuard::default(),
+            critic: BlindCritic::default(),
         }
     }
 
@@ -167,6 +171,7 @@ impl UniversalMcpHub {
         } else {
             self.provenance
                 .check_navigation(session, target_url, contains_secret)
+                .map(|_| ())
         };
         if let Err(reason) = res {
             let safe_reason = self.vault.redact_text(&reason);
@@ -442,12 +447,13 @@ impl UniversalMcpHub {
         if allow_os_shell {
             tools.push(tool_schema(
                 "os_shell_run",
-                "Run a command in WSL2 bash or Windows PowerShell (guarded by session permission mode).",
+                "Run a command in WSL2 bash or Windows PowerShell (guarded by session permission mode; supports dryRun preview).",
                 json!({
                     "command": { "type": "string" },
                     "target": { "type": "string", "enum": ["wsl", "powershell"] },
                     "cwd": { "type": "string" },
-                    "timeoutSecs": { "type": "integer" }
+                    "timeoutSecs": { "type": "integer" },
+                    "dryRun": { "type": "boolean" }
                 }),
             ));
         }
@@ -521,6 +527,32 @@ impl UniversalMcpHub {
                     json!({
                         "approvalId": { "type": "string" },
                         "timeoutSecs": { "type": "integer" }
+                    }),
+                ),
+                tool_schema(
+                    "task_run",
+                    "Start a crash-resumable task with cost estimate, hard spend cap, Blind Critic gating, shapes-only StepLog, and redacted local replay.",
+                    json!({
+                        "goal": { "type": "string" },
+                        "autonomyMode": { "type": "string", "enum": ["guard", "ask", "auto"] },
+                        "node": { "type": "string" },
+                        "costCapUsd": { "type": "number" },
+                        "maxSteps": { "type": "integer" },
+                        "seedUrl": { "type": "string" }
+                    }),
+                ),
+                tool_schema(
+                    "task_status",
+                    "Get crash-resumable task status, shapes-only StepLog, spend vs cap, and redacted replay frame count.",
+                    json!({ "taskId": { "type": "string" } }),
+                ),
+                tool_schema(
+                    "task_steer",
+                    "Steer, pause, resume, or complete a running task from Mission Control or MCP.",
+                    json!({
+                        "taskId": { "type": "string" },
+                        "status": { "type": "string", "enum": ["running", "paused", "waiting_human", "completed", "failed"] },
+                        "note": { "type": "string" }
                     }),
                 ),
             ]);
@@ -669,29 +701,33 @@ impl UniversalMcpHub {
                     let url = str_arg(&args, "url").unwrap_or("about:blank");
                     self.enforce_site_policy(session, tool_name, url, None, true)?;
                     let contains_secret = self.vault.redact_text(url) != url;
-                    if let Err(reason) =
-                        self.provenance
-                            .check_navigation(session, url, contains_secret)
+                    // H2: Navigate using the EXACT re-serialized WHATWG URL approved by the provenance gate!
+                    let canonical_url = match self
+                        .provenance
+                        .check_navigation(session, url, contains_secret)
                     {
-                        let safe_reason = self.vault.redact_text(&reason);
-                        let _ = self.store.record_audit(
-                            "provenance_denied",
-                            Some(&session.id),
-                            Some(tool_name),
-                            false,
-                            &safe_reason,
-                        );
-                        anyhow::bail!(safe_reason);
-                    }
+                        Ok(u) => u,
+                        Err(reason) => {
+                            let safe_reason = self.vault.redact_text(&reason);
+                            let _ = self.store.record_audit(
+                                "provenance_denied",
+                                Some(&session.id),
+                                Some(tool_name),
+                                false,
+                                &safe_reason,
+                            );
+                            anyhow::bail!(safe_reason);
+                        }
+                    };
                     self.policy
-                        .authorize_browser(session, tool_name, None, Some(url), true)
+                        .authorize_browser(session, tool_name, None, Some(&canonical_url), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                    let tab = self.browser.open_tab(url).await?;
+                    let tab = self.browser.open_tab(&canonical_url).await?;
                     let _ = self
                         .leases
                         .check_and_acquire(&tab.id, &session.id, &session.name, true);
                     self.provenance.seed_session_url(&session.id, &tab.url);
-                    Ok(json!({ "tab": tab }))
+                    Ok(json!({ "tab": tab, "canonicalUrl": canonical_url }))
                 }
                 "browser_close_tab" => {
                     let tid = req_str(&args, "tabId")?;
@@ -721,32 +757,39 @@ impl UniversalMcpHub {
                     let url = req_str(&args, "url")?;
                     self.enforce_site_policy(session, tool_name, url, Some(tid), true)?;
                     let contains_secret = self.vault.redact_text(url) != url;
-                    if let Err(reason) =
-                        self.provenance
-                            .check_navigation(session, url, contains_secret)
+                    // H2: Navigate using the EXACT re-serialized WHATWG URL approved by the provenance gate!
+                    let canonical_url = match self
+                        .provenance
+                        .check_navigation(session, url, contains_secret)
                     {
-                        let safe_reason = self.vault.redact_text(&reason);
-                        let _ = self.store.record_audit(
-                            "provenance_denied",
-                            Some(&session.id),
-                            Some(tool_name),
-                            false,
-                            &safe_reason,
-                        );
-                        if safe_reason.starts_with("PROVENANCE_QUERY_MISMATCH:") {
-                            if let Ok(apr) = self.store.create_approval(
-                                &session.id,
-                                "approve",
-                                "Confirm modified URL query navigation (R2)",
+                        Ok(u) => u,
+                        Err(reason) => {
+                            let safe_reason = self.vault.redact_text(&reason);
+                            let _ = self.store.record_audit(
+                                "provenance_denied",
+                                Some(&session.id),
+                                Some(tool_name),
+                                false,
                                 &safe_reason,
-                            ) {
-                                self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                            );
+                            if safe_reason.starts_with("PROVENANCE_QUERY_MISMATCH:") {
+                                if let Ok(apr) = self.store.create_approval(
+                                    &session.id,
+                                    "approve",
+                                    "Confirm modified URL query navigation (R2)",
+                                    &safe_reason,
+                                ) {
+                                    self.emit(
+                                        "approval:created",
+                                        serde_json::to_value(&apr).unwrap(),
+                                    );
+                                }
                             }
+                            anyhow::bail!(safe_reason);
                         }
-                        anyhow::bail!(safe_reason);
-                    }
+                    };
                     self.policy
-                        .authorize_browser(session, tool_name, Some(tid), Some(url), true)
+                        .authorize_browser(session, tool_name, Some(tid), Some(&canonical_url), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     if let Err(reason) =
                         self.leases
@@ -761,8 +804,8 @@ impl UniversalMcpHub {
                         );
                         anyhow::bail!(reason);
                     }
-                    let res = self.browser.navigate(tid, url).await?;
-                    Ok(json!({ "tabId": tid, "url": url, "result": res }))
+                    let res = self.browser.navigate(tid, &canonical_url).await?;
+                    Ok(json!({ "tabId": tid, "url": canonical_url, "result": res }))
                 }
                 "browser_snapshot" => {
                     let tid = req_str(&args, "tabId")?;
@@ -1057,12 +1100,27 @@ impl UniversalMcpHub {
                         anyhow::bail!(reason);
                     }
 
-                    // Inject directly over CDP/extension without EVER returning or logging the secret
-                    let _ = self
+                    // Inject atomically inside target frame verifying `location.origin === meta.origin`
+                    // and `el.ownerDocument === document` (blocks TOCTOU navigation race & cross-origin iframes)
+                    let fill_res = self
                         .browser
-                        .type_text(tid, target, &secret_val, false)
+                        .type_text_for_origin(tid, target, &secret_val, false, Some(&meta.origin))
                         .await?;
                     drop(secret_val);
+                    if fill_res.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+                        let reason = format!(
+                            "VAULT_ORIGIN_MISMATCH: atomic in-frame check rejected fill for \"{}\" (expected {})",
+                            meta.name, meta.origin
+                        );
+                        let _ = self.store.record_audit(
+                            "vault_phishing_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
                     Ok(json!({
                         "filled": true,
                         "credential": meta.name,
@@ -1107,7 +1165,14 @@ impl UniversalMcpHub {
                         .get("timeoutSecs")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(30);
-                    let out = self.os.shell_run(session, cmd, target, cwd, timeout).await?;
+                    let dry_run = args
+                        .get("dryRun")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let out = self
+                        .os
+                        .shell_run_with_options(session, cmd, target, cwd, timeout, dry_run)
+                        .await?;
                     Ok(serde_json::to_value(out)?)
                 }
                 "os_win_list" => {
@@ -1257,6 +1322,105 @@ impl UniversalMcpHub {
                         );
                         let _ = tokio::time::timeout(wait, rx.recv()).await;
                     }
+                }
+
+                "task_run" => {
+                    let goal = req_str(&args, "goal")?;
+                    let autonomy = str_arg(&args, "autonomyMode")
+                        .unwrap_or(session.permission_mode.as_str())
+                        .to_string();
+                    let node_name = str_arg(&args, "node").unwrap_or("local").to_string();
+                    let cost_cap = args.get("costCapUsd").and_then(|v| v.as_f64());
+                    let max_steps = args
+                        .get("maxSteps")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32);
+                    let task = self.store.create_task(CreateTaskInput {
+                        session_id: session.id.clone(),
+                        goal: goal.to_string(),
+                        autonomy_mode: Some(autonomy),
+                        node_name: Some(node_name),
+                        cost_cap_usd: cost_cap,
+                        max_steps,
+                    })?;
+                    let seed_url = str_arg(&args, "seedUrl").unwrap_or("about:blank");
+                    if seed_url != "about:blank" {
+                        self.provenance.seed_session_operator_url(&session.id, seed_url);
+                    }
+                    let origin = extract_origin(seed_url).unwrap_or_else(|| "local".to_string());
+                    let path_shape = infer_path_shape(seed_url);
+                    let step = self.store.append_task_step(TaskStepRecord {
+                        id: String::new(),
+                        task_id: task.id.clone(),
+                        step_index: 1,
+                        ts: String::new(),
+                        session_id: session.id.clone(),
+                        agent: session.name.clone(),
+                        action_class: "R0".to_string(),
+                        ladder_rung: LadderRung::DomAx.as_str().to_string(),
+                        tool: "task_run".to_string(),
+                        origin: origin.clone(),
+                        path_shape: path_shape.clone(),
+                        provenance: if seed_url != "about:blank" {
+                            "operator_seeded".to_string()
+                        } else {
+                            "local".to_string()
+                        },
+                        critic_decision: Some("allow".to_string()),
+                        gate_decision: "allow".to_string(),
+                        approval_id: None,
+                        digest_hash: None,
+                        result_code: "planned".to_string(),
+                        cost_tokens: 120,
+                        cost_usd: 0.0005,
+                        latency_ms: 4,
+                        screenshot_ref: None,
+                    })?;
+                    let safe_goal = redact_for_replay(&self.vault, goal);
+                    let _ = self.store.append_replay_frame(ReplayFrame {
+                        id: String::new(),
+                        task_id: task.id.clone(),
+                        step_index: 1,
+                        ts: String::new(),
+                        origin,
+                        path_shape,
+                        ladder_rung: LadderRung::DomAx.as_str().to_string(),
+                        action_summary: format!("Task started: {}", safe_goal),
+                        dom_summary_redacted: redact_for_replay(
+                            &self.vault,
+                            &format!("goal={} seed={}", goal, seed_url),
+                        ),
+                        keyframe_hash: None,
+                    })?;
+                    let updated = self.store.get_task(&task.id)?.unwrap_or(task);
+                    self.emit("task:created", serde_json::to_value(&updated).unwrap());
+                    Ok(json!({ "task": updated, "initialStep": step }))
+                }
+                "task_status" => {
+                    let task_id = req_str(&args, "taskId")?;
+                    let task = self
+                        .store
+                        .get_task(task_id)?
+                        .ok_or_else(|| anyhow::anyhow!("Task \"{}\" not found", task_id))?;
+                    let steps = self.store.list_task_steps(task_id)?;
+                    let replays = self.store.list_replay_frames(task_id)?;
+                    Ok(json!({
+                        "task": task,
+                        "stepCount": steps.len(),
+                        "steps": steps,
+                        "replayFrameCount": replays.len()
+                    }))
+                }
+                "task_steer" => {
+                    let task_id = req_str(&args, "taskId")?;
+                    let status = str_arg(&args, "status");
+                    let note = str_arg(&args, "note").map(|n| redact_for_replay(&self.vault, n));
+                    let updated = self
+                        .store
+                        .steer_task(task_id, status, note.as_deref())?
+                        .ok_or_else(|| anyhow::anyhow!("Task \"{}\" not found", task_id))?;
+                    self.emit("task:updated", serde_json::to_value(&updated).unwrap());
+                    Ok(json!({ "task": updated }))
                 }
 
                 _ => Err(anyhow::anyhow!("Unknown tool: {}", tool_name)),

@@ -397,7 +397,8 @@ async function dispatchRpc(method, params) {
         parseTabId(params.tabId),
         params.target,
         params.text || '',
-        Boolean(params.pressEnter)
+        Boolean(params.pressEnter),
+        typeof params.expectedOrigin === 'string' ? params.expectedOrigin : null
       );
     case 'browser_scroll':
       return await scrollTab(parseTabId(params.tabId), Number(params.deltaY ?? 600));
@@ -769,17 +770,26 @@ async function clickInTab(tabId, target) {
   );
 }
 
-async function typeInTab(tabId, target, text, pressEnter) {
+async function typeInTab(tabId, target, text, pressEnter, expectedOrigin = null) {
   const q = JSON.stringify(String(target ?? ''));
   const val = JSON.stringify(String(text ?? ''));
   const enter = pressEnter ? 'true' : 'false';
+  const orig = expectedOrigin ? JSON.stringify(String(expectedOrigin)) : 'null';
   return await evalInTab(
     tabId,
     `(() => {
+      const expectedOrigin = ${orig};
+      // Atomic R7 TOCTOU & cross-origin iframe guard: verify live frame origin & ownerDocument BEFORE filling!
+      if (expectedOrigin && location.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {
+        return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', actualOrigin: location.origin, expectedOrigin };
+      }
       const q = ${q};
       const val = ${val};
       const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
       if (!el) return { typed: false, error: 'Input not found: ' + q };
+      if (expectedOrigin && el.ownerDocument !== document) {
+        return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', error: 'Target element belongs to a different frame document' };
+      }
       el.scrollIntoView({ block: 'center' });
       el.focus();
       if ('value' in el) {

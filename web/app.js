@@ -4,13 +4,19 @@ const TOKEN_KEY = 'agaside_auth_token';
 const VIEW_MODE_PREFIX = 'bridge_view_mode_';
 
 function getChannelViewMode(bindingId) {
-  const key = `${VIEW_MODE_PREFIX}${bindingId || 'all'}`;
-  return localStorage.getItem(key) === 'full' ? 'full' : 'summary';
+  const scope = bindingId || 'all';
+  const key = `${VIEW_MODE_PREFIX}${scope}`;
+  const saved = localStorage.getItem(key);
+  if (saved === 'summary' || saved === 'brief' || saved === 'full') return saved;
+  // UX-3: Default per-channel view to Brief; global "all" feed defaults to Summary.
+  return scope === 'all' ? 'summary' : 'brief';
 }
 
 function setChannelViewMode(bindingId, mode) {
-  const key = `${VIEW_MODE_PREFIX}${bindingId || 'all'}`;
-  localStorage.setItem(key, mode === 'full' ? 'full' : 'summary');
+  const scope = bindingId || 'all';
+  const key = `${VIEW_MODE_PREFIX}${scope}`;
+  const valid = mode === 'full' || mode === 'brief' || mode === 'summary' ? mode : 'brief';
+  localStorage.setItem(key, valid);
 }
 
 // M1: Operator desktop auth uses HttpOnly SameSite=Strict cookie; mobile uses paired device bearer token.
@@ -633,12 +639,17 @@ function renderStream() {
             : info.messageType;
         const cleanBodyText = stripSummaryPrefixAndMd(m.body);
         const isExpanded = viewMode === 'full' || state.expandedMsgIds.has(m.id);
-        // U2: Only show "Show full" when body has extra lines, markdown blocks, or exceeds the headline
+        const briefText = info.brief || info.headline;
+        const briefHidden = Number(info.briefHidden ?? 0);
+        // U2 / UX-3: Show "Show full" in Summary when body exceeds headline, or in Brief when anything was trimmed
         const isLongBody =
-          cleanBodyText.length > info.headline.length + 12 ||
-          String(m.body || '').includes('\n') ||
-          /```|\|.+\|/.test(String(m.body || ''));
+          viewMode === 'brief'
+            ? briefHidden > 0 || cleanBodyText.length > briefText.length + 24 || /```|\|.+\|/.test(String(m.body || ''))
+            : cleanBodyText.length > info.headline.length + 12 ||
+              String(m.body || '').includes('\n') ||
+              /```|\|.+\|/.test(String(m.body || ''));
         const showSummaryHeader = viewMode === 'summary';
+        const showBriefBlock = viewMode === 'brief' && !isExpanded;
 
         const chipsHtml = (info.chips || [])
           .map((c) => {
@@ -653,13 +664,15 @@ function renderStream() {
           .join('');
 
         const toggleBtn =
-          showSummaryHeader && isLongBody
+          (showSummaryHeader || viewMode === 'brief') && isLongBody
             ? `<button type="button" class="btn btn-xs" data-toggle-msg="${escapeHtml(m.id)}">${isExpanded ? 'Collapse' : 'Show full'}</button>`
             : '';
 
         const renderedBody = isExpanded
           ? `<div class="md-body ${showSummaryHeader ? '' : 'md-direct'}">${renderSafeMarkdown(m.body)}</div>`
-          : '';
+          : showBriefBlock
+            ? `<pre class="msg-brief">${escapeHtml(briefText)}</pre>`
+            : '';
 
         return `
         <article class="msg msg-${escapeHtml(m.sender)}" data-msg-id="${escapeHtml(m.id)}">

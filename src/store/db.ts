@@ -328,7 +328,9 @@ export class BridgeStore {
           ? input.expiresInMinutes && input.expiresInMinutes > 0
             ? new Date(Date.now() + input.expiresInMinutes * 60_000).toISOString()
             : null
-          : existing.expiresAt;
+          : existing.expiresAt && new Date(existing.expiresAt).getTime() <= Date.now()
+            ? null
+            : existing.expiresAt;
 
       let nextName = existing.name;
       if (input.name?.trim()) {

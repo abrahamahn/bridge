@@ -104,6 +104,36 @@
           <div class="page">
             <div class="surface">
               <div class="surface-head">
+                <span>Start Task (Plan → Start)</span>
+                <span id="task-cost-est" class="subtle">Est. $0.00–$0.05/step (BYO key or $0.00 Ollama) · Hard cap enforced</span>
+              </div>
+              <form id="launch-task-form" class="form-grid">
+                <input id="task-goal" type="text" placeholder="Goal (e.g. Compare prices on github.com or check docs)" required />
+                <input id="task-seed-url" type="url" placeholder="Seed URL (optional, e.g. https://github.com/...)" />
+                <div class="row-2">
+                  <select id="task-mode">
+                    <option value="guard">Guard (Read-only)</option>
+                    <option value="ask" selected>Ask (Confirm writes)</option>
+                    <option value="auto">Auto (Experimental · Blind Critic)</option>
+                  </select>
+                  <select id="task-node">
+                    <option value="local">local</option>
+                  </select>
+                </div>
+                <div class="row-2" style="align-items:center">
+                  <input id="task-cap" type="number" step="0.25" min="0.25" max="50" value="2.00" placeholder="Hard spend cap (USD)" />
+                  <label class="subtle" style="display:flex;align-items:center;gap:6px;font-size:12px">
+                    <input id="task-replay" type="checkbox" /> Record encrypted replay (opt-in)
+                  </label>
+                </div>
+                <div class="row-end">
+                  <button type="submit" class="btn btn-primary btn-xs">Plan &amp; Start</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head">
                 <span>Mission Control — Crash-Resumable Tasks</span>
                 <span class="subtle">Shapes-only StepLog · Hard spend cap</span>
               </div>
@@ -154,7 +184,7 @@
                 <button class="chip" data-copy-connect="cursor">Cursor</button>
                 <button class="chip" data-copy-connect="aside">Aside</button>
               </div>
-              <div id="doctor-box" class="subtle">Click an agent to copy its <code>uab-daemon connect</code> command, or click <strong>Run Doctor</strong> to inspect live security invariants.</div>
+              <div id="doctor-box" class="subtle">Click an agent to copy its <code>bridge connect</code> command, or click <strong>Run Doctor</strong> to inspect live security invariants.</div>
             </div>
 
             <div class="surface">

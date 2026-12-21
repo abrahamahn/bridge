@@ -42,7 +42,7 @@ Bridge — Session-scoped Antigravity <-> Aside <-> Mobile Relay
 
 Usage:
   bridge setup [--port 4789] [--https] [--no-sidecar] [--dry-run]
-  bridge serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>] [--keep-bindings]
+  bridge serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>] [--disconnect-on-exit]
   bridge doctor
   bridge sessions
   bridge bind --agy <conv-id> --aside <session-id> [--name <slug>]
@@ -180,19 +180,27 @@ async function main() {
     }
 
     if (cmd === 'serve') {
-      const keepBindings = hasFlag(rest, 'keep-bindings');
-      if (!keepBindings) {
-        const stale = router.disconnectAllActiveBindings('startup_clean_slate');
-        if (stale.length > 0) {
-          console.log(
-            `Closed ${stale.length} leftover binding(s) from a previous run (pass --keep-bindings to retain across restarts).`,
-          );
-        }
-      }
+      // Permanent bindings by default: never wipe bindings on startup or duplicate process launch,
+      // and retain active bindings across restarts unless --disconnect-on-exit is explicitly passed.
+      const disconnectOnExit =
+        hasFlag(rest, 'disconnect-on-exit') && !hasFlag(rest, 'keep-bindings');
 
       const httpServer = createBridgeHttpServer(config, router);
       const watcher = new VerificationAutoWatcher(router, 5000);
-      const bound = await httpServer.start();
+      let bound: { host: string; port: number; scheme: 'http' | 'https' };
+      try {
+        bound = await httpServer.start();
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EADDRINUSE') {
+          console.error(
+            `Bridge Relay is already running on ${config.host}:${config.port} — exiting without modifying active bindings.`,
+          );
+          store.close();
+          process.exit(1);
+        }
+        throw err;
+      }
       watcher.start();
       const urls = listReachableNetworkAddresses(bound.port, bound.scheme);
       const tailscale = detectTailscaleHttps(bound.port);
@@ -206,7 +214,7 @@ async function main() {
       console.log(`  SQLite DB         : ${config.dbPath}`);
       console.log(`  Aside CLI         : ${config.asideBin ?? 'not detected (MCP inbox mode still works)'}`);
       console.log(`  Auto-Sync Watcher : syncing Aside replies + auth prompts every 5s (zero Aside MCP needed)`);
-      console.log(`  Exit Policy       : ${keepBindings ? 'retain bindings on quit (--keep-bindings)' : 'close & disconnect all active bindings on quit'}`);
+      console.log(`  Binding Lifecycle : ${disconnectOnExit ? 'disconnect & revoke active bindings on quit (--disconnect-on-exit)' : 'permanent (retained across restarts; pass --disconnect-on-exit to revoke on quit)'}`);
       if (httpServer.tlsCertPath) {
         console.log(`  TLS Certificate   : ${httpServer.tlsCertPath}`);
       }
@@ -225,7 +233,7 @@ async function main() {
         shuttingDown = true;
         console.log(`\nShutting down Bridge (${signal})...`);
         watcher.stop();
-        if (!keepBindings) {
+        if (disconnectOnExit) {
           const closed = router.disconnectAllActiveBindings(`app_quit:${signal}`);
           if (closed.length > 0) {
             console.log(

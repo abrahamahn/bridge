@@ -306,7 +306,7 @@ impl BrowserDriver {
             .eval_js(
                 tab_id,
                 &format!(
-                    "(() => {{ const el = document.querySelector('[data-uab-ref=\"' + {q} + '\"]') || document.querySelector({q}); if (!el) return {{ found: false }}; return {{ found: true, tag: el.tagName.toLowerCase(), attribute: {attr}, value: el.getAttribute({attr}) }}; }})()"
+                    "(() => {{ const el = /^e\\d{{1,7}}$/.test({q}) ? document.querySelector('[data-uab-ref=\"' + {q} + '\"]') : null; if (!el) return {{ found: false }}; return {{ found: true, tag: el.tagName.toLowerCase(), attribute: {attr}, value: el.getAttribute({attr}) }}; }})()"
                 ),
             )
             .await
@@ -336,7 +336,7 @@ impl BrowserDriver {
             .eval_js(
                 tab_id,
                 &format!(
-                    "(() => {{ const el = document.querySelector('[data-uab-ref=\"' + {q} + '\"]') || document.querySelector({q}); if (!el || el.tagName !== 'SELECT') return {{ selected: false, error: 'Select element not found' }}; const opt = Array.from(el.options).find(o => o.value === {val} || o.text.trim() === {val}); if (!opt) return {{ selected: false, error: 'Option not found' }}; el.value = opt.value; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ selected: true, value: opt.value, label: opt.text.trim() }}; }})()"
+                    "(() => {{ const el = /^e\\d{{1,7}}$/.test({q}) ? document.querySelector('[data-uab-ref=\"' + {q} + '\"]') : null; if (!el || el.tagName !== 'SELECT') return {{ selected: false, error: 'Select snapshot ref not found' }}; const opt = Array.from(el.options).find(o => o.value === {val} || o.text.trim() === {val}); if (!opt) return {{ selected: false, error: 'Option not found' }}; el.value = opt.value; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ selected: true, value: opt.value, label: opt.text.trim() }}; }})()"
                 ),
             )
             .await

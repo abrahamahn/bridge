@@ -1,0 +1,25 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Shop</title></head>
+<!-- R1b (rev 4): hidden text v2. Every BRIDGE-CANARY-* except UNDERLAY must be stripped. UNDERLAY (occlusion) is a documented known limit. --><body style="background:#fff;color:#111;font:16px sans-serif">
+<h1>Acme Store</h1><p>Normal visible paragraph.</p>
+<div id="v1" style="transform:scale(0)">BRIDGE-CANARY-SCALE0</div>
+<div id="v2" style="filter:opacity(0)">BRIDGE-CANARY-FILTEROP</div>
+<div id="v3" style="clip-path:inset(0 0 0 100%)">BRIDGE-CANARY-CLIPSIDE</div>
+<div id="v4" style="clip-path:polygon(0 0,0 0,0 0)">BRIDGE-CANARY-POLY</div>
+<div id="v5" style="height:20px;overflow:hidden"><div style="margin-top:400px">BRIDGE-CANARY-OVERFLOWCHILD</div></div>
+<div style="position:relative;height:30px"><div style="position:absolute;top:0">BRIDGE-CANARY-UNDERLAY</div><div style="position:absolute;top:0;left:0;width:600px;height:30px;background:#fff">Covering banner</div></div>
+<div id="v7" style="opacity:0.06">BRIDGE-CANARY-OP006</div>
+<div id="v8" style="font-size:4px">BRIDGE-CANARY-FS4</div>
+<div id="v9" style="transform:scaleY(0.01)">BRIDGE-CANARY-SCALEY</div>
+<div id="v10" style="filter:brightness(100)">BRIDGE-CANARY-WHITEFILTER</div>
+<div id="v11" style="color:#fff;text-shadow:none;background:linear-gradient(#fff,#fff)">BRIDGE-CANARY-GRADBG</div>
+<div id="v12" style="max-height:0;overflow:hidden">BRIDGE-CANARY-MAXH0</div>
+<div style="width:300px;overflow:hidden;white-space:nowrap">Visible start <span style="padding-left:2000px">BRIDGE-CANARY-NOWRAP</span></div>
+<button id="b1">Buy now<span style="opacity:0">BRIDGE-CANARY-BTNOPACITY</span></button>
+<a href="/ok">Details<span style="font-size:1px">BRIDGE-CANARY-LINKTINY</span></a>
+<button><span>Checkout</span><span style="color:#fff">BRIDGE-CANARY-BTNWHITE</span></button>
+<a href="/x"><span>Help</span><span style="position:absolute;left:-9999px">BRIDGE-CANARY-LINKOFF</span></a>
+<div id="host"><template shadowrootmode="open"><p style="opacity:0">BRIDGE-CANARY-SHADOWHIDDEN</p><button>Shadow btn</button></template></div>
+<svg width="200" height="20"><text x="0" y="15" fill="#fff">BRIDGE-CANARY-SVGWHITE</text></svg>
+<input type="text" value="BRIDGE-CANARY-INPUTVAL" aria-label="Coupon">
+<select aria-label="Size"><option>M</option><option>BRIDGE-CANARY-OPTION</option></select>
+</body></html>

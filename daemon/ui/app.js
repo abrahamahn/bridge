@@ -391,6 +391,7 @@ function renderLeases() {
       const take = btn.dataset.takeover === '1';
       await api(`/api/browser/tabs/${encodeURIComponent(tabId)}/${take ? 'takeover' : 'handback'}`, {
         method: 'POST',
+        headers: { 'X-Bridge-User-Gesture': 'trusted' },
         body: '{}',
       });
       toast(take ? `Took over tab ${tabId}` : `Handed back tab ${tabId}`);
@@ -496,6 +497,16 @@ function renderMeshNodes() {
   if ($('local-node-id') && state.localNodeId) {
     $('local-node-id').textContent = state.localNodeId;
   }
+  const nodeSelect = $('task-node');
+  if (nodeSelect && state.nodes.length) {
+    const prev = nodeSelect.value || 'local';
+    nodeSelect.innerHTML = state.nodes
+      .map((n) => `<option value="${esc(n.isLocal ? 'local' : n.name)}">${esc(n.name)} (${esc(n.platform)})</option>`)
+      .join('');
+    if ([...nodeSelect.options].some((o) => o.value === prev)) {
+      nodeSelect.value = prev;
+    }
+  }
   if (!state.nodes.length) {
     el.innerHTML = '<div class="subtle">No mesh nodes registered.</div>';
     return;
@@ -557,7 +568,8 @@ function renderMobileDevices() {
           <div>
             <i class="dot ${d.desktopConfirmed ? 'green' : 'amber'}"></i>
             <strong>${esc(d.deviceName)}</strong>
-            <span class="subtle">${esc(d.algo)} · ${d.desktopConfirmed ? 'Confirmed' : 'Awaiting desktop confirmation'}</span>
+            ${d.sas ? `<span class="badge" style="margin-left:6px">SAS ${esc(String(d.sas).slice(0, 3))} ${esc(String(d.sas).slice(3))}</span>` : ''}
+            <span class="subtle">${esc(d.algo)} · ${d.desktopConfirmed ? 'Confirmed' : 'Confirm ONLY if phone shows matching SAS'}</span>
           </div>
           <div class="row-sub">${esc(d.deviceId)} · scopes: ${esc((d.scopes || []).join(', '))}</div>
         </div>
@@ -900,10 +912,50 @@ function wireEvents() {
   document.querySelectorAll('[data-copy-connect]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const agent = btn.dataset.copyConnect;
-      const cmd = `uab-daemon connect ${agent} --port ${state.status?.port || 4890}`;
+      const cmd = `bridge connect ${agent} --port ${state.status?.port || 4890}`;
       await navigator.clipboard.writeText(cmd).catch(() => {});
       toast(`Copied: ${cmd}`);
     });
+  });
+
+  $('launch-task-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (!ev.isTrusted) return;
+    const goal = $('task-goal').value.trim();
+    if (!goal) return;
+    const mode = $('task-mode').value || 'ask';
+    const nodeName = $('task-node').value || 'local';
+    const costCapUsd = Number($('task-cap').value) || 2.0;
+    const recordReplay = Boolean($('task-replay').checked);
+    const seedUrl = $('task-seed-url').value.trim();
+    const sessionId = $('active-session-select')?.value || state.sessions[0]?.id || 'ui-operator';
+    try {
+      const res = await api('/api/tasks', {
+        method: 'POST',
+        body: JSON.stringify({
+          sessionId,
+          goal: seedUrl ? `${goal} (${seedUrl})` : goal,
+          autonomyMode: mode,
+          nodeName,
+          costCapUsd,
+          recordReplay,
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || 'Failed to start task');
+      if (seedUrl && state.sessions.some((s) => s.id === sessionId)) {
+        await api(`/api/sessions/${encodeURIComponent(sessionId)}/seed-url`, {
+          method: 'POST',
+          body: JSON.stringify({ url: seedUrl }),
+        }).catch(() => {});
+      }
+      $('task-goal').value = '';
+      $('task-seed-url').value = '';
+      $('task-replay').checked = false;
+      toast(`Started task (${mode}, cap $${costCapUsd.toFixed(2)})`);
+      refreshAll();
+    } catch (e) {
+      toast(e.message);
+    }
   });
 
   $('run-doctor-btn')?.addEventListener('click', async () => {
@@ -913,6 +965,8 @@ function wireEvents() {
       const c = doc.checks || {};
       const items = [
         ['0600 admin.token', c.adminTokenPermissions0600],
+        [`Vault backend: ${c.vaultKeyBackend || 'file_0600'}`, c.vaultKeyExists],
+        [`Blind Critic: ${c.llmCriticModel || 'deterministic'}`, true],
         [':9222 CDP disabled', c.cdp9222DisabledByDefault],
         ['eval_js disabled', c.evalJsDisabledByDefault],
         ['S1 shell Class-X', c.s1ShellClassXAlwaysOn],

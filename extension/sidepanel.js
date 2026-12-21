@@ -79,6 +79,33 @@ function renderExtState() {
   if ($('cfg-token')) $('cfg-token').value = ui.ext.adminToken || '';
   $('cfg-transport').value = ui.ext.transportMode;
   $('conn-mode-label').textContent = ui.ext.activeTransport || ui.ext.transportMode;
+  renderPendingTakeovers();
+}
+
+function renderPendingTakeovers() {
+  const el = $('takeover-list');
+  if (!el) return;
+  const items = ui.ext.pendingTakeovers || [];
+  if (!items.length) {
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = items
+    .map(
+      (p) => `
+      <div class="item">
+        <div class="item-top"><span class="item-title">Blocked navigation in an agent tab</span></div>
+        <div class="item-sub">The page tried to open ${esc(p.host || 'another site')}. Bridge blocked it.</div>
+        <button class="btn btn-xs" data-takeover="${esc(p.tabId)}">Take over this tab</button>
+      </div>`,
+    )
+    .join('');
+  el.querySelectorAll('[data-takeover]').forEach((b) => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      await chrome.runtime.sendMessage({ type: 'bridge:takeover-tab', tabId: b.dataset.takeover });
+    });
+  });
 }
 
 function renderDaemonState() {

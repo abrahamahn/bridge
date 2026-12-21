@@ -9,6 +9,60 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+/// MB-1: Core-owned approval digest. Mobile cards are built ONLY from this, never from request bodies.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalDigest {
+    /// Host the user will act on, as observed by Core (never model-supplied).
+    pub origin_host: String,
+    /// Amount as read from the live page; None means "could not be read" (R8-2 wording on card).
+    pub amount: Option<String>,
+    pub recipient: Option<String>,
+}
+
+/// MB-3: Categories a paired phone may resolve. Shell commands, MCP rug-pull re-approvals,
+/// site-terms notices, takeovers, vault and OAuth/authority grants are strictly desktop-only.
+pub fn mobile_eligible_category(category: &str) -> bool {
+    matches!(
+        category,
+        "payment" | "send" | "delete" | "calendar_save" | "price_change" | "approve" | "ask_mode"
+    )
+}
+
+/// MB-1: Categories whose card is meaningless without an observed origin/amount digest.
+pub fn category_requires_digest(category: &str) -> bool {
+    matches!(category, "payment" | "send" | "delete" | "price_change")
+}
+
+/// MB-4: 6-digit short authentication string (SAS) shown on BOTH phone and desktop confirm dialog.
+/// `SAS = (big-endian u32 of SHA-256(raw public key bytes)[0..4]) mod 1_000_000`, zero-padded.
+pub fn pairing_sas(public_key_b64: &str) -> Result<String, String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(public_key_b64.trim())
+        .map_err(|_| "PAIR_KEY_INVALID".to_string())?;
+    let d = ring::digest::digest(&ring::digest::SHA256, &raw);
+    let b = d.as_ref();
+    let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) % 1_000_000;
+    Ok(format!("{:06}", n))
+}
+
+/// MB-6: Canonical view signing message bound to exact HTTP method and path.
+pub fn view_signing_message(device_id: &str, ts_unix: i64, method: &str, path: &str) -> String {
+    format!(
+        "view|{}|{}|{}|{}",
+        device_id,
+        ts_unix,
+        method.to_ascii_uppercase(),
+        path
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Approved,
+    Rejected,
+}
+
 /// Capability scopes allowed for paired mobile devices (B4 spec: `admin` is NEVER granted to phones!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,22 +134,28 @@ pub struct MobileApprovalCard {
 }
 
 impl MobileApprovalCard {
-    /// Deterministic SHA-256 hash of canonical card content (B3 spec).
-    /// Any change to origin, amount, recipient, summary, or approval_id changes this hash,
-    /// automatically invalidating approvals signed for a different card or pre-R8 state!
+    /// Deterministic SHA-256 hash of canonical card content (B3 / MB-2 spec).
+    /// Explicitly writes keys in fixed sorted order (immune to `serde_json/preserve_order` feature drift!)
+    /// matching `mobile.js::canonicalCardHash` byte-for-byte.
     pub fn canonical_hash(&self) -> String {
-        let canonical = json!({
-            "approvalId": self.approval_id,
-            "nonce": self.nonce,
-            "kind": self.kind,
-            "summary": self.summary,
-            "originHost": self.origin_host,
-            "amount": self.amount,
-            "recipient": self.recipient,
-            "expiresAtUnix": self.expires_at_unix,
-            "stepLogHash": self.step_log_hash,
-        });
-        sha256_hex(&canonical.to_string())
+        let j = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into());
+        let jopt = |o: &Option<String>| match o {
+            Some(s) => j(s),
+            None => "null".to_string(),
+        };
+        let canon = format!(
+            "{{\"amount\":{},\"approvalId\":{},\"expiresAtUnix\":{},\"kind\":{},\"nonce\":{},\"originHost\":{},\"recipient\":{},\"stepLogHash\":{},\"summary\":{}}}",
+            jopt(&self.amount),
+            j(&self.approval_id),
+            self.expires_at_unix,
+            j(&self.kind),
+            j(&self.nonce),
+            j(&self.origin_host),
+            jopt(&self.recipient),
+            j(&self.step_log_hash),
+            j(&self.summary),
+        );
+        sha256_hex(&canon)
     }
 }
 
@@ -150,6 +210,10 @@ pub struct DeviceMesh {
     mobile_keys: Arc<Mutex<HashMap<String, PairedMobileKey>>>,
     issued_cards: Arc<Mutex<HashMap<String, MobileApprovalCard>>>,
     used_nonces: Arc<Mutex<HashSet<String>>>,
+    /// MB-1: Core-observed digests keyed by approval_id (never populated from caller HTTP bodies).
+    approval_digests: Arc<Mutex<HashMap<String, ApprovalDigest>>>,
+    /// MB-6: Short replay cache for mobile View signatures (`device|ts|sig -> ts`).
+    seen_view_sigs: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl Default for DeviceMesh {
@@ -236,7 +300,44 @@ impl DeviceMesh {
             mobile_keys: Arc::new(Mutex::new(mobile_keys)),
             issued_cards: Arc::new(Mutex::new(HashMap::new())),
             used_nonces: Arc::new(Mutex::new(HashSet::new())),
+            approval_digests: Arc::new(Mutex::new(HashMap::new())),
+            seen_view_sigs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// MB-1: Records Core-observed origin/amount/recipient for an approval card.
+    pub fn record_approval_digest(&self, approval_id: &str, digest: ApprovalDigest) {
+        self.approval_digests
+            .lock()
+            .unwrap()
+            .insert(approval_id.to_string(), digest);
+    }
+
+    /// MB-1: Returns Core's recorded digest for `approval_id`, if any.
+    pub fn approval_digest(&self, approval_id: &str) -> Option<ApprovalDigest> {
+        self.approval_digests
+            .lock()
+            .unwrap()
+            .get(approval_id)
+            .cloned()
+    }
+
+    /// MB-6: Enforces single-use mobile view signatures within the 60s window.
+    pub fn consume_view_signature(
+        &self,
+        device_id: &str,
+        ts_unix: i64,
+        sig_b64: &str,
+        now: i64,
+    ) -> Result<(), String> {
+        let mut seen = self.seen_view_sigs.lock().unwrap();
+        seen.retain(|_, ts| (now - *ts).abs() <= 60);
+        let key = format!("{}|{}|{}", device_id, ts_unix, sig_b64.trim());
+        if seen.contains_key(&key) {
+            return Err("MOBILE_VIEW_REPLAYED: view signature already used".to_string());
+        }
+        seen.insert(key, ts_unix);
+        Ok(())
     }
 
     pub fn local_node_id(&self) -> &str {
@@ -420,8 +521,9 @@ impl DeviceMesh {
         removed
     }
 
-    /// B4: Verifies a phone's scoped `View` request (`"view|{device_id}|{ts_unix}"` within 60s window).
-    /// Grants read access ONLY to pending approval cards — NEVER grants `admin` capability!
+    /// B4 / MB-6: Verifies a phone's scoped `View` request bound to exact method & path
+    /// (`"view|{device_id}|{ts_unix}|GET|/api/mobile/pending-cards"` within 60s, single-use replay cache).
+    /// Grants read access ONLY to mobile-eligible pending cards — NEVER grants `admin` capability!
     pub fn verify_mobile_view_request(
         &self,
         device_id: &str,
@@ -451,7 +553,7 @@ impl DeviceMesh {
         let sig_bytes = base64::engine::general_purpose::STANDARD
             .decode(sig_b64.trim())
             .map_err(|_| "SIGNATURE_INVALID_BASE64".to_string())?;
-        let msg = format!("view|{}|{}", device_id, ts_unix);
+        let msg = view_signing_message(device_id, ts_unix, "GET", "/api/mobile/pending-cards");
         let ok = match device.algo {
             DeviceKeyAlgo::EcdsaP256 => {
                 let fixed_key =
@@ -469,6 +571,7 @@ impl DeviceMesh {
         if !ok {
             return Err("SIGNATURE_INVALID: mobile view auth failed".to_string());
         }
+        self.consume_view_signature(device_id, ts_unix, sig_b64, now)?;
         Ok(device)
     }
 
@@ -536,18 +639,28 @@ impl DeviceMesh {
         self.issued_cards.lock().unwrap().remove(approval_id);
     }
 
-    /// Verifies a signed mobile approval against ALL 5 B3/B5 security invariants:
-    /// 1. Device exists, is desktop-confirmed, and holds `MobileScope::Approve`
-    /// 2. Card exists (not voided by R8) and `card_hash` matches canonical card hash
-    /// 3. Timestamp within 120s window and card not expired
-    /// 4. Nonce matches card and has NEVER been used before (anti-replay)
+    /// Verifies a signed mobile approval against ALL B3/B5 + MB-5/MB-6 security invariants:
+    /// 1. Decision is strictly allowlisted (`"approved"` | `"rejected"`)
+    /// 2. Device exists, is desktop-confirmed, and holds `MobileScope::Approve`
+    /// 3. Check + cryptographic verification + nonce/card consumption happen under ONE `issued_cards` lock
+    ///    (eliminates MB-5 concurrent double-resolve race; garbage signatures never burn pending cards!)
+    /// 4. Timestamp within 120s window, card not expired/voided, `card_hash` matches canonical hash
     /// 5. Cryptographic signature verifies with `ring` (ECDSA P-256 fixed/ASN1 OR Ed25519)
     pub fn verify_signed_approval(
         &self,
         submission: &SignedMobileApproval,
-    ) -> Result<MobileApprovalCard, String> {
-        let now = Utc::now().timestamp();
+    ) -> Result<(MobileApprovalCard, Decision), String> {
+        let decision = match submission.decision.as_str() {
+            "approved" => Decision::Approved,
+            "rejected" => Decision::Rejected,
+            _ => {
+                return Err(
+                    "DECISION_INVALID: decision must be \"approved\" or \"rejected\"".to_string(),
+                );
+            }
+        };
 
+        let now = Utc::now().timestamp();
         let device = self
             .mobile_keys
             .lock()
@@ -565,16 +678,19 @@ impl DeviceMesh {
             return Err("DEVICE_SCOPE_DENIED: device lacks approve scope".to_string());
         }
 
-        let card = self
-            .issued_cards
-            .lock()
-            .unwrap()
-            .get(&submission.approval_id)
-            .cloned()
-            .ok_or_else(|| {
-                "CARD_NOT_FOUND_OR_VOIDED: approval card missing or voided after page state change"
-                    .to_string()
-            })?;
+        let pub_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&device.public_key_b64)
+            .map_err(|_| "DEVICE_KEY_CORRUPT".to_string())?;
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(submission.signature_b64.trim())
+            .map_err(|_| "SIGNATURE_INVALID_BASE64".to_string())?;
+        let msg = submission.canonical_signing_message();
+
+        // MB-5: Hold the `issued_cards` lock across check, verify, and atomic consume!
+        let mut cards = self.issued_cards.lock().unwrap();
+        let card = cards.get(&submission.approval_id).cloned().ok_or_else(|| {
+            "CARD_NOT_FOUND_OR_VOIDED: approval card missing, voided, or already used".to_string()
+        })?;
 
         if card.expires_at_unix < now || (now - submission.ts_unix).abs() > 120 {
             return Err("APPROVAL_EXPIRED: signed approval timestamp outside 120s window".to_string());
@@ -590,26 +706,8 @@ impl DeviceMesh {
             ));
         }
 
-        // Anti-replay check BEFORE cryptographic accept
-        {
-            let used = self.used_nonces.lock().unwrap();
-            if used.contains(&submission.nonce) {
-                return Err("NONCE_REPLAYED: single-use approval nonce already consumed".to_string());
-            }
-        }
-
-        // Cryptographic signature verification via `ring`
-        let pub_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&device.public_key_b64)
-            .map_err(|_| "DEVICE_KEY_CORRUPT".to_string())?;
-        let sig_bytes = base64::engine::general_purpose::STANDARD
-            .decode(submission.signature_b64.trim())
-            .map_err(|_| "SIGNATURE_INVALID_BASE64".to_string())?;
-        let msg = submission.canonical_signing_message();
-
         let sig_ok = match device.algo {
             DeviceKeyAlgo::EcdsaP256 => {
-                // Support both WebCrypto IEEE P1363 fixed 64-byte (r||s) AND ASN.1 DER signatures
                 let fixed_key =
                     signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &pub_bytes);
                 let asn1_key =
@@ -627,13 +725,12 @@ impl DeviceMesh {
             return Err("SIGNATURE_INVALID: cryptographic verification failed".to_string());
         }
 
-        // Consume single-use nonce and remove card so approval covers strictly ONE action
-        self.used_nonces
-            .lock()
-            .unwrap()
-            .insert(submission.nonce.clone());
-        self.issued_cards.lock().unwrap().remove(&card.approval_id);
-        Ok(card)
+        // Atomic single-use consume while still holding `cards` lock
+        if !self.used_nonces.lock().unwrap().insert(card.nonce.clone()) {
+            return Err("NONCE_REPLAYED: single-use approval nonce already consumed".to_string());
+        }
+        cards.remove(&card.approval_id);
+        Ok((card, decision))
     }
 }
 
@@ -647,7 +744,7 @@ mod tests {
         let mesh = DeviceMesh::new_local("win-desktop", default_local_capabilities());
         let rng = SystemRandom::new();
 
-        // 1. B1 Pairing: brute-force 5 wrong codes -> code permanently burns!
+        // 1. B1 Pairing: 5-attempt burn per issued code (128-bit entropy prevents guessing unknown codes — MB-7)
         let (pair, uri) = mesh.start_mobile_pairing("https://box.tail.ts.net");
         assert!(uri.starts_with("bridge://pair?node="));
         for attempt in 1..=5 {
@@ -801,5 +898,101 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].device_id, dev_p.device_id);
         assert!(restored[0].desktop_confirmed);
+    }
+
+    #[test]
+    fn mb1_to_mb6_hardening_concurrency_allowlist_sas_and_canonical_hash_vectors() {
+        // MB-2 shared cross-language canonical card hash vector (includes Hangul & em-dash)
+        let vec_card = MobileApprovalCard {
+            approval_id: "apr_test_0001".into(),
+            nonce: "n_5f2c9a".into(),
+            kind: "payment".into(),
+            summary: "Place order: Acme Trail Runner X2 — 결제".into(),
+            origin_host: "shop.example".into(),
+            amount: Some("USD 129.00".into()),
+            recipient: None,
+            expires_at_unix: 1_798_000_000,
+            step_log_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        };
+        assert_eq!(
+            vec_card.canonical_hash(),
+            "b32c3c7191e7f3a19584e844a68766e695e85d4e50b840f4f2a268fd7ca11995"
+        );
+
+        // MB-4 shared cross-language SAS vector (0x04 || 0x01*64 -> "418590")
+        let mut raw_pk = vec![4u8];
+        raw_pk.extend(std::iter::repeat_n(1u8, 64));
+        let pk_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_pk);
+        assert_eq!(pairing_sas(&pk_b64).unwrap(), "418590");
+
+        // MB-3 desktop-only categories
+        for c in ["shell_command", "mcp_rugpull", "site_policy", "takeover", "vault", "authority"] {
+            assert!(!mobile_eligible_category(c), "{}", c);
+        }
+        for c in ["payment", "send", "price_change", "ask_mode"] {
+            assert!(mobile_eligible_category(c), "{}", c);
+        }
+
+        // MB-6 view signature single-use & method/path binding
+        let mesh = DeviceMesh::new_local("desktop", default_local_capabilities());
+        assert_eq!(
+            view_signing_message("mdev_1", 100, "get", "/api/mobile/pending-cards"),
+            "view|mdev_1|100|GET|/api/mobile/pending-cards"
+        );
+        assert!(mesh.consume_view_signature("mdev_1", 100, "sig", 100).is_ok());
+        assert!(mesh.consume_view_signature("mdev_1", 100, "sig", 110).is_err());
+
+        // Pair a P-256 key to test MB-5 concurrency, garbage-sig non-burn, and MB-6 decision allowlist
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let dev_pub = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+        let (p, _) = mesh.start_mobile_pairing("https://local");
+        let dev = mesh
+            .redeem_mobile_pairing(&p.code, &p.code, "Phone", DeviceKeyAlgo::EcdsaP256, &dev_pub)
+            .unwrap();
+        mesh.confirm_mobile_device(&dev.device_id).unwrap();
+
+        let sign = |card: &MobileApprovalCard, decision: &str, ts: i64| {
+            let msg = format!("{}|{}|{}|{}|{}", card.approval_id, card.nonce, decision, card.canonical_hash(), ts);
+            let sig = kp.sign(&rng, msg.as_bytes()).unwrap();
+            SignedMobileApproval {
+                device_id: dev.device_id.clone(),
+                approval_id: card.approval_id.clone(),
+                nonce: card.nonce.clone(),
+                decision: decision.into(),
+                card_hash: card.canonical_hash(),
+                ts_unix: ts,
+                signature_b64: base64::engine::general_purpose::STANDARD.encode(sig.as_ref()),
+            }
+        };
+
+        let now = Utc::now().timestamp();
+        let card1 = mesh.issue_approval_card("apr_allow", "payment", "Buy", "shop.example", Some("$10".into()), None, "h1");
+        // Decision must be strict allowlist
+        assert!(mesh.verify_signed_approval(&sign(&card1, "APPROVE", now)).unwrap_err().starts_with("DECISION_INVALID"));
+        // Garbage signature must NOT burn the pending card
+        let mut forged = sign(&card1, "approved", now);
+        forged.signature_b64 = base64::engine::general_purpose::STANDARD.encode([7u8; 64]);
+        assert!(mesh.verify_signed_approval(&forged).unwrap_err().starts_with("SIGNATURE_INVALID"));
+        // Real submission still succeeds after garbage attempt
+        assert_eq!(mesh.verify_signed_approval(&sign(&card1, "rejected", now)).unwrap().1, Decision::Rejected);
+
+        // MB-5: 16 concurrent identical signed approvals -> EXACTLY 1 succeeds!
+        let card2 = mesh.issue_approval_card("apr_race", "payment", "Buy", "shop.example", Some("$99".into()), None, "h2");
+        let sub = sign(&card2, "approved", now);
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let m = mesh.clone();
+                let s = sub.clone();
+                std::thread::spawn(move || m.verify_signed_approval(&s).is_ok())
+            })
+            .collect();
+        let ok_count = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(ok_count, 1);
     }
 }

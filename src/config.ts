@@ -141,6 +141,7 @@ export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig 
     overrides.dataDir ??
     process.env.BRIDGE_DATA_DIR?.trim() ??
     process.env.DARII_DATA_DIR?.trim() ??
+    process.env.AGASIDE_BRIDGE_DATA_DIR?.trim() ??
     resolvedDefaultDir;
 
   ensureDir(dataDir);

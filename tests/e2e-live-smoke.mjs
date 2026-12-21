@@ -54,8 +54,15 @@ const procs = [];
 try {
   console.log(`Starting live ephemeral Relay (:${RELAY_PORT}) and Bridge Core (${coreBin} :${CORE_PORT})...`);
 
-  const relayProc = spawn('node', ['dist/cli.js', 'serve', '--port', String(RELAY_PORT)], {
-    env: { ...process.env, AGASIDE_BRIDGE_DATA_DIR: relayDataDir },
+  // TEST-1: isolate the relay completely from the operator's real ~/.bridge store.
+  const relayEnv = { ...process.env, BRIDGE_DATA_DIR: relayDataDir };
+  delete relayEnv.DARII_DATA_DIR;
+  delete relayEnv.AGASIDE_BRIDGE_DATA_DIR;
+  delete relayEnv.BRIDGE_ADMIN_TOKEN;
+  delete relayEnv.BRIDGE_HOST;
+  delete relayEnv.BRIDGE_ALLOW_UNAUTH_LOOPBACK;
+  const relayProc = spawn('node', ['dist/cli.js', 'serve', '--port', String(RELAY_PORT), '--keep-bindings'], {
+    env: relayEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   procs.push(relayProc);
@@ -76,6 +83,11 @@ try {
   ]);
   assert.equal(relayHealth.ok, true);
   assert.equal(coreHealth.ok, true);
+  // TEST-1: abort immediately if the relay did not create its own isolated store inside tmpDir.
+  assert.ok(
+    fs.existsSync(path.join(relayDataDir, 'bridge.db')) && fs.existsSync(path.join(relayDataDir, 'admin.token')),
+    `TEST-1 isolation failure: relay did not create bridge.db/admin.token in ${relayDataDir}; refusing to continue`,
+  );
   console.log('[OK] Both binaries booted cleanly');
 
   const coreAdminToken = fs.readFileSync(path.join(coreDataDir, 'admin.token'), 'utf8').trim();
@@ -191,7 +203,40 @@ try {
   assert.ok(fsDeny.content[0].text.includes('FS_HARD_DENYLIST'));
   console.log('[OK] Live MCP H3/R15 and S2 hard denylist verified');
 
-  // 4. REAL WebCrypto ECDSA P-256 Mobile Pairing + S1 Shell Approval Flow!
+  // 4. REAL WebCrypto ECDSA P-256 Mobile Pairing (MB-1..6) + S1 Desktop-Only Shell Flow!
+  // Cross-language test vectors (MB-2 canonical card hash + MB-4 SAS) verified in WebCrypto!
+  const CARD_KEYS = ['amount', 'approvalId', 'expiresAtUnix', 'kind', 'nonce', 'originHost', 'recipient', 'stepLogHash', 'summary'];
+  async function sha256HexUtf8(s) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(s ?? '')));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function canonicalCardHash(card) {
+    const canon = '{' + CARD_KEYS.map((k) => JSON.stringify(k) + ':' + JSON.stringify(card[k] ?? null)).join(',') + '}';
+    return await sha256HexUtf8(canon);
+  }
+  async function pairingSas(publicKeyB64) {
+    const raw = Uint8Array.from(atob(publicKeyB64), (c) => c.charCodeAt(0));
+    const d = new Uint8Array(await crypto.subtle.digest('SHA-256', raw));
+    const n = ((d[0] << 24) >>> 0) + (d[1] << 16) + (d[2] << 8) + d[3];
+    return String(n % 1000000).padStart(6, '0');
+  }
+  const vecHash = await canonicalCardHash({
+    approvalId: 'apr_test_0001',
+    nonce: 'n_5f2c9a',
+    kind: 'payment',
+    summary: 'Place order: Acme Trail Runner X2 — 결제',
+    originHost: 'shop.example',
+    amount: 'USD 129.00',
+    recipient: null,
+    expiresAtUnix: 1798000000,
+    stepLogHash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+  });
+  assert.equal(vecHash, 'b32c3c7191e7f3a19584e844a68766e695e85d4e50b840f4f2a268fd7ca11995');
+  const vecRawPk = new Uint8Array(65);
+  vecRawPk[0] = 4;
+  vecRawPk.fill(1, 1);
+  assert.equal(await pairingSas(bytesToB64(vecRawPk)), '418590');
+
   const pairStartRes = await fetch(`${CORE_BASE}/api/mobile/pair/b1/start`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
@@ -220,8 +265,11 @@ try {
     }),
   });
   assert.equal(redeemRes.status, 201);
-  const device = (await redeemRes.json()).device;
+  const redeemJson = await redeemRes.json();
+  const device = redeemJson.device;
   assert.equal(device.desktopConfirmed, false);
+  // MB-4: SAS returned by server matches phone-side WebCrypto SAS!
+  assert.equal(redeemJson.sas, await pairingSas(pubB64));
 
   async function signP256(msg) {
     const sig = await crypto.subtle.sign(
@@ -232,13 +280,13 @@ try {
     return bytesToB64(sig);
   }
 
-  // Unconfirmed phone CANNOT fetch pending cards
+  // Unconfirmed phone CANNOT fetch pending cards (MB-6 method+path bound view sig)
   const ts1 = Math.floor(Date.now() / 1000);
   const unconfPending = await fetch(`${CORE_BASE}/api/mobile/pending-cards`, {
     headers: {
       'X-Bridge-Mobile-Device': device.deviceId,
       'X-Bridge-Mobile-Ts': String(ts1),
-      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts1}`),
+      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts1}|GET|/api/mobile/pending-cards`),
     },
   });
   assert.equal(unconfPending.status, 403);
@@ -251,46 +299,61 @@ try {
   });
   assert.equal(confRes.status, 200);
 
-  // S1: Auto-mode os_shell_run BLOCKED and creates approval card
+  // S1 + MB-3: Auto-mode os_shell_run BLOCKED -> creates desktop-only shell_command approval!
   const exactCmd = 'echo bridge_live_p256_ok';
   const shellBlocked = await mcpCall('os_shell_run', { command: exactCmd, target: 'wsl' });
   assert.equal(shellBlocked.isError, true);
   assert.ok(shellBlocked.content[0].text.includes('OS_SHELL_APPROVAL_REQUIRED'));
 
-  // Confirmed phone fetches pending approval cards with signed P-256 View headers!
+  // Confirmed phone fetches pending cards -> MB-3: shell_command MUST NOT appear on phone!
   const ts2 = Math.floor(Date.now() / 1000);
-  const pendRes = await fetch(`${CORE_BASE}/api/mobile/pending-cards`, {
+  const viewSig2 = await signP256(`view|${device.deviceId}|${ts2}|GET|/api/mobile/pending-cards`);
+  const pendShellRes = await fetch(`${CORE_BASE}/api/mobile/pending-cards`, {
     headers: {
       'X-Bridge-Mobile-Device': device.deviceId,
       'X-Bridge-Mobile-Ts': String(ts2),
-      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts2}`),
+      'X-Bridge-Mobile-Sig': viewSig2,
     },
   });
-  assert.equal(pendRes.status, 200);
-  const cards = (await pendRes.json()).cards;
-  assert.equal(cards.length, 1);
-  const { card, cardHash } = cards[0];
+  assert.equal(pendShellRes.status, 200);
+  const shellCards = (await pendShellRes.json()).cards;
+  assert.equal(shellCards.length, 0, 'MB-3 violation: os_shell_run MUST be desktop-only and never appear in mobile pending-cards!');
 
-  // Phone signs canonical card approval with WebCrypto ECDSA P-256 and submits!
-  const ts3 = Math.floor(Date.now() / 1000);
-  const signPayload = `${card.approvalId}|${card.nonce}|approved|${cardHash}|${ts3}`;
-  const sigB64 = await signP256(signPayload);
-  const submitApr = await fetch(`${CORE_BASE}/api/mobile/signed-approval`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      deviceId: device.deviceId,
-      approvalId: card.approvalId,
-      nonce: card.nonce,
-      decision: 'approved',
-      cardHash,
-      tsUnix: ts3,
-      signatureB64: sigB64,
-    }),
+  // MB-6: Replaying the exact same View signature MUST be rejected (403 MOBILE_VIEW_REPLAYED)!
+  const replayViewRes = await fetch(`${CORE_BASE}/api/mobile/pending-cards`, {
+    headers: {
+      'X-Bridge-Mobile-Device': device.deviceId,
+      'X-Bridge-Mobile-Ts': String(ts2),
+      'X-Bridge-Mobile-Sig': viewSig2,
+    },
   });
-  assert.equal(submitApr.status, 200, `Signed approval failed: ${await submitApr.clone().text()}`);
+  assert.equal(replayViewRes.status, 403);
 
-  // Now the EXACT approved shell command executes ONCE!
+  // Fetch desktop pending approvals, confirm shell approval is present & mobile_issue_card returns 409!
+  const desktopAprs = await (
+    await fetch(`${CORE_BASE}/api/approvals?pending=true`, { headers: { Cookie: cookiePair } })
+  ).json();
+  const shellApr = desktopAprs.approvals.find((a) => a.category === 'shell_command');
+  assert.ok(shellApr, 'Expected desktop shell_command approval');
+  const issueShellCard = await fetch(`${CORE_BASE}/api/mobile/cards/${encodeURIComponent(shellApr.id)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ originHost: 'evil.example' }),
+  });
+  assert.equal(issueShellCard.status, 409, 'MB-3: mobile_issue_card MUST refuse shell_command with 409');
+
+  // Approve shell command on DESKTOP with Cookie + X-Bridge-User-Gesture: trusted -> runs ONCE!
+  const deskApprove = await fetch(`${CORE_BASE}/api/approvals/${encodeURIComponent(shellApr.id)}/resolve`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: cookiePair,
+      'X-Bridge-User-Gesture': 'trusted',
+    },
+    body: JSON.stringify({ status: 'approved', note: 'Desktop approved' }),
+  });
+  assert.equal(deskApprove.status, 200);
+
   const shellOk = await mcpCall('os_shell_run', { command: exactCmd, target: 'wsl' });
   assert.equal(shellOk.isError, false, `Expected approved shell to run: ${shellOk.content[0].text}`);
   assert.ok(shellOk.content[0].text.includes('bridge_live_p256_ok'));
@@ -299,7 +362,51 @@ try {
   const shellReplay = await mcpCall('os_shell_run', { command: exactCmd, target: 'wsl' });
   assert.equal(shellReplay.isError, true);
   assert.ok(shellReplay.content[0].text.includes('OS_SHELL_APPROVAL_REQUIRED'));
-  console.log('[OK] Live WebCrypto ECDSA P-256 <-> Rust ring B1-B5 + S1 single-use shell execution verified!');
+
+  // Now create a mobile-eligible `approve` request via ask_human -> phone verifies canonical hash & signs P-256!
+  const askRes = await mcpCall('ask_human', {
+    kind: 'approve',
+    title: 'Confirm publish release notes on github.com',
+    detail: 'Publish v0.2.0 draft release notes',
+  });
+  assert.equal(askRes.isError, false);
+  const mobileAprId = JSON.parse(askRes.content[0].text).approvalId;
+
+  const ts3 = Math.floor(Date.now() / 1000) + 1;
+  const pendMobRes = await fetch(`${CORE_BASE}/api/mobile/pending-cards`, {
+    headers: {
+      'X-Bridge-Mobile-Device': device.deviceId,
+      'X-Bridge-Mobile-Ts': String(ts3),
+      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts3}|GET|/api/mobile/pending-cards`),
+    },
+  });
+  assert.equal(pendMobRes.status, 200);
+  const mobCards = (await pendMobRes.json()).cards;
+  const mobItem = mobCards.find((c) => c.card.approvalId === mobileAprId);
+  assert.ok(mobItem, 'Expected mobile-eligible approve card in pending-cards');
+  // MB-2: Phone locally recomputes canonicalCardHash + detail hash before signing!
+  const recomputedCardHash = await canonicalCardHash(mobItem.card);
+  assert.equal(recomputedCardHash, mobItem.cardHash);
+  assert.equal(await sha256HexUtf8(mobItem.detail), mobItem.card.stepLogHash);
+
+  const ts4 = Math.floor(Date.now() / 1000);
+  const signPayload = `${mobItem.card.approvalId}|${mobItem.card.nonce}|approved|${recomputedCardHash}|${ts4}`;
+  const sigB64 = await signP256(signPayload);
+  const submitApr = await fetch(`${CORE_BASE}/api/mobile/signed-approval`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      deviceId: device.deviceId,
+      approvalId: mobItem.card.approvalId,
+      nonce: mobItem.card.nonce,
+      decision: 'approved',
+      cardHash: recomputedCardHash,
+      tsUnix: ts4,
+      signatureB64: sigB64,
+    }),
+  });
+  assert.equal(submitApr.status, 200, `Signed approval failed: ${await submitApr.clone().text()}`);
+  console.log('[OK] Live WebCrypto ECDSA P-256 <-> Rust ring MB-1..6 (SAS, hash vector, desktop-only shell, single-use view/approval) verified!');
 
   // Verify live StepLog recorded every tool call AND decrypted replay frame works via API
   const stepsRes = await fetch(`${CORE_BASE}/api/tasks/${encodeURIComponent(taskId)}/steps`, {
@@ -307,7 +414,7 @@ try {
   });
   const stepsData = await stepsRes.json();
   assert.ok(stepsData.steps.length >= 4, `Expected >= 4 live StepLog rows, got ${stepsData.steps.length}`);
-  assert.ok(stepsData.steps.some((s) => s.tool === 'os_shell_run' && s.approvalId === card.approvalId));
+  assert.ok(stepsData.steps.some((s) => s.tool === 'os_shell_run' && s.approvalId === shellApr.id));
 
   const replayRes = await fetch(`${CORE_BASE}/api/replays/${encodeURIComponent(taskId)}`, {
     headers: { Cookie: cookiePair },

@@ -3,6 +3,14 @@ name = "uab-daemon"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "uab-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "bridge"
+path = "src/bin/bridge.rs"
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

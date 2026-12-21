@@ -362,6 +362,7 @@ export function createBridgeHttpServer(
     return { code, expiresAt: new Date(expiresMs).toISOString() };
   };
 
+  const UI_SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
   const createUiSessionCookie = (
     actor: string,
     isAdmin: boolean,
@@ -370,12 +371,12 @@ export function createBridgeHttpServer(
     uiSessions.set(sessionId, {
       actor,
       isAdmin,
-      expiresAt: Date.now() + 24 * 60 * 60_000,
+      expiresAt: Date.now() + UI_SESSION_TTL_MS,
     });
     const securePart = config.https ? '; Secure' : '';
     return {
       sessionId,
-      cookieHeader: `bridge_session=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${securePart}`,
+      cookieHeader: `bridge_session=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(UI_SESSION_TTL_MS / 1000)}${securePart}`,
     };
   };
 
@@ -409,6 +410,8 @@ export function createBridgeHttpServer(
     if (sid) {
       const sess = uiSessions.get(sid);
       if (sess && sess.expiresAt > Date.now()) {
+        // Sliding renewal on active use so Control Center stays authenticated
+        sess.expiresAt = Date.now() + UI_SESSION_TTL_MS;
         return {
           authorized: true,
           actor: sess.actor,
@@ -1260,6 +1263,25 @@ export function createBridgeHttpServer(
           ok: true,
           count: rotated.length,
           bindings: rotated.map((b) => ({
+            ...b,
+            channelToken: maskChannelToken(b.channelToken),
+          })),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/bindings/disconnect-all') {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const closed = router.disconnectAllActiveBindings(
+          `operator_disconnect_all:${auth.actor}`,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          count: closed.length,
+          bindings: closed.map((b) => ({
             ...b,
             channelToken: maskChannelToken(b.channelToken),
           })),

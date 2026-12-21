@@ -84,6 +84,43 @@ async function getOrCreateP256KeyPair() {
   return { pair, pubB64: bytesToB64(new Uint8Array(rawPub)) };
 }
 
+// MB-2: Canonical card hash matching Rust MobileApprovalCard::canonical_hash byte-for-byte
+const CARD_KEYS = [
+  'amount',
+  'approvalId',
+  'expiresAtUnix',
+  'kind',
+  'nonce',
+  'originHost',
+  'recipient',
+  'stepLogHash',
+  'summary',
+];
+
+async function sha256HexUtf8(str) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(str ?? '')));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function canonicalCardHash(card) {
+  const canon =
+    '{' + CARD_KEYS.map((k) => JSON.stringify(k) + ':' + JSON.stringify(card[k] ?? null)).join(',') + '}';
+  return await sha256HexUtf8(canon);
+}
+
+// MB-4: 6-digit short authentication string (SAS) matching Rust pairing_sas() byte-for-byte
+async function pairingSas(publicKeyB64) {
+  const raw = Uint8Array.from(atob(String(publicKeyB64 || '').trim()), (c) => c.charCodeAt(0));
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', raw));
+  const n = ((d[0] << 24) >>> 0) + (d[1] << 16) + (d[2] << 8) + d[3];
+  return String(n % 1000000).padStart(6, '0');
+}
+
+function formatSas(sas) {
+  const s = String(sas || '').padStart(6, '0');
+  return `${s.slice(0, 3)} ${s.slice(3)}`;
+}
+
 async function signUtf8(privateKey, message) {
   const data = new TextEncoder().encode(message);
   const sigBuf = await crypto.subtle.sign(
@@ -101,7 +138,8 @@ async function loadState() {
     $('m-pair-panel').classList.add('hidden');
     $('m-cards-panel').classList.remove('hidden');
     $('m-status').textContent = dev.deviceName || 'Paired';
-    $('m-device-meta').textContent = `Device ${dev.deviceId} · ECDSA P-256 · scopes: approve, takeover, view`;
+    const sasLabel = dev.sas ? ` · SAS ${formatSas(dev.sas)}` : '';
+    $('m-device-meta').textContent = `Device ${dev.deviceId}${sasLabel} · ECDSA P-256 · scopes: approve, takeover, view`;
     await refreshCards(dev);
   } else {
     $('m-pair-panel').classList.remove('hidden');
@@ -142,8 +180,9 @@ async function pairDevice(ev) {
     if (!res.ok || !data.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
-    await idbPut('device', data.device);
-    setMsg('Paired! Now click Confirm on Desktop Approvals & Audit.');
+    const sas = await pairingSas(pubB64);
+    await idbPut('device', { ...data.device, sas });
+    setMsg(`Paired! Check that Desktop shows SAS ${formatSas(sas)} before clicking Confirm.`);
     await loadState();
   } catch (err) {
     setMsg(`Pairing failed: ${err.message}`);
@@ -155,7 +194,8 @@ async function refreshCards(dev) {
   try {
     const { pair } = await getOrCreateP256KeyPair();
     const ts = Math.floor(Date.now() / 1000);
-    const sig = await signUtf8(pair.privateKey, `view|${dev.deviceId}|${ts}`);
+    // MB-6: Bind View signature to exact method & path (single-use)
+    const sig = await signUtf8(pair.privateKey, `view|${dev.deviceId}|${ts}|GET|/api/mobile/pending-cards`);
     const res = await fetch('/api/mobile/pending-cards', {
       headers: {
         'X-Bridge-Mobile-Device': dev.deviceId,
@@ -173,25 +213,37 @@ async function refreshCards(dev) {
       listEl.innerHTML = '<div class="m-meta">No pending approvals right now.</div>';
       return;
     }
-    listEl.innerHTML = cards
-      .map(
-        (item) => `
+    // MB-2: Verify every card's detail hash & canonical cardHash locally BEFORE rendering/signing!
+    const verifiedItems = new Map();
+    const rendered = [];
+    for (const item of cards) {
+      const card = item.card;
+      const localCardHash = await canonicalCardHash(card);
+      const localDetailHash = await sha256HexUtf8(item.detail ?? '');
+      if (localCardHash !== item.cardHash || localDetailHash !== card.stepLogHash) {
+        rendered.push(
+          `<div class="m-card" style="background:#0c0c0e"><div class="m-meta">Rejected tampered approval card (${esc(card?.approvalId || 'unknown')}). Refresh and inspect on Desktop.</div></div>`,
+        );
+        continue;
+      }
+      verifiedItems.set(card.approvalId, { card, localCardHash, detail: item.detail });
+      rendered.push(`
         <div class="m-card" style="background:#0c0c0e">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>${esc(item.card.summary)}</strong>
-            <span class="m-pill">${esc(item.card.kind)}</span>
+            <strong>${esc(card.summary)}</strong>
+            <span class="m-pill">${esc(card.kind)}</span>
           </div>
-          <div class="m-meta">Origin: <strong>${esc(item.card.originHost)}</strong></div>
-          ${item.card.amount ? `<div class="m-meta">Amount: <strong>${esc(item.card.amount)}</strong></div>` : ''}
-          ${item.card.recipient ? `<div class="m-meta">Recipient: <strong>${esc(item.card.recipient)}</strong></div>` : ''}
+          <div class="m-meta">Origin: <strong>${esc(card.originHost)}</strong></div>
+          ${card.amount ? `<div class="m-meta">Amount: <strong>${esc(card.amount)}</strong></div>` : ''}
+          ${card.recipient ? `<div class="m-meta">Recipient: <strong>${esc(card.recipient)}</strong></div>` : ''}
           <div class="m-meta">${esc(item.detail)}</div>
           <div class="m-actions">
-            <button class="m-btn m-btn-danger" data-sign-apr="${esc(item.card.approvalId)}" data-nonce="${esc(item.card.nonce)}" data-hash="${esc(item.cardHash)}" data-dec="rejected">Deny</button>
-            <button class="m-btn m-btn-primary" data-sign-apr="${esc(item.card.approvalId)}" data-nonce="${esc(item.card.nonce)}" data-hash="${esc(item.cardHash)}" data-dec="approved" data-arm="1" disabled>Approve (1s)</button>
+            <button class="m-btn m-btn-danger" data-sign-apr="${esc(card.approvalId)}" data-dec="rejected">Deny</button>
+            <button class="m-btn m-btn-primary" data-sign-apr="${esc(card.approvalId)}" data-dec="approved" data-arm="1" disabled>Approve (1s)</button>
           </div>
-        </div>`,
-      )
-      .join('');
+        </div>`);
+    }
+    listEl.innerHTML = rendered.join('');
 
     // 7 Card Rules: 1-second arming delay on Approve + ev.isTrusted check
     listEl.querySelectorAll('[data-arm="1"]').forEach((btn) => {
@@ -206,11 +258,20 @@ async function refreshCards(dev) {
       btn.addEventListener('click', async (ev) => {
         if (!ev.isTrusted || btn.disabled) return;
         const approvalId = btn.dataset.signApr;
-        const nonce = btn.dataset.nonce;
-        const cardHash = btn.dataset.hash;
         const decision = btn.dataset.dec;
+        const entry = verifiedItems.get(approvalId);
+        if (!entry) {
+          setMsg('Card not found or modified. Refresh and check again.');
+          return;
+        }
+        // MB-2: Recompute canonical hash right before signing to guarantee what you saw == what you sign!
+        const recomputed = await canonicalCardHash(entry.card);
+        if (recomputed !== entry.localCardHash) {
+          setMsg('This approval changed after it was shown. Not signed. Refresh and check again.');
+          return;
+        }
         const tsNow = Math.floor(Date.now() / 1000);
-        const msg = `${approvalId}|${nonce}|${decision}|${cardHash}|${tsNow}`;
+        const msg = `${approvalId}|${entry.card.nonce}|${decision}|${recomputed}|${tsNow}`;
         try {
           const signatureB64 = await signUtf8(pair.privateKey, msg);
           const submitRes = await fetch('/api/mobile/signed-approval', {
@@ -219,9 +280,9 @@ async function refreshCards(dev) {
             body: JSON.stringify({
               deviceId: dev.deviceId,
               approvalId,
-              nonce,
+              nonce: entry.card.nonce,
               decision,
-              cardHash,
+              cardHash: recomputed,
               tsUnix: tsNow,
               signatureB64,
             }),

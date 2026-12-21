@@ -1,4 +1,11 @@
-name: Bridge CI (TS, Rust 6-Crate Workspace, Red-Team R1-R15 & Hygiene)
+name: Bridge CI (TS, Rust 6-Crate Workspace, Red-Team R1-R17 & Hygiene)
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 on:
   push:
@@ -10,6 +17,7 @@ jobs:
   typescript-and-relay:
     name: TypeScript Relay & Red-Team DOM (Vitest)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -21,12 +29,15 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Typecheck, build & test (S0/R5, S0.5/R10 XSS, M1/M2/L1-L3/N2/N4, R1/R3/R6/R12)
+      - name: Production dependency audit (CI-1)
+        run: pnpm audit --prod --audit-level=high
+      - name: Typecheck, build & test (S0/R5, S0.5/R10 XSS, UX-3, HK-1..3, TEST-1, R1/R3/R6/R12)
         run: pnpm typecheck && pnpm build && pnpm test
 
   rust-core-and-cef-gates:
-    name: Rust Core, MCP Gates (A2/R1-R15), CEF Router & OS Kill Switch
+    name: Rust Core, MCP Gates (A2/S3/R1-R17), CEF Router & OS Kill Switch
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -39,16 +50,17 @@ jobs:
           cargo test --manifest-path daemon/Cargo.toml --workspace -- --nocapture
 
   redteam-dom-chromium:
-    name: Headless Chromium Red-Team DOM Runner (A1)
+    name: Headless Chromium Red-Team DOM Runner (A1 + R1-v2)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install Playwright & Chromium for A1 red-team DOM suite
+      - name: Install pinned Playwright & Chromium for A1/R1-v2 red-team DOM suite
         run: |
-          mkdir -p /tmp/pw && npm --prefix /tmp/pw init -y && npm --prefix /tmp/pw install playwright && /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
+          mkdir -p /tmp/pw && npm --prefix /tmp/pw init -y && npm --prefix /tmp/pw install --save-exact playwright@1.58.2 && /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
           mkdir -p node_modules && ln -sfn /tmp/pw/node_modules/playwright node_modules/playwright
       - name: Run tests/redteam/ci/run-redteam-dom.mjs against extension/snapshot-dom.js
         run: node tests/redteam/ci/run-redteam-dom.mjs --snapshot extension/snapshot-dom.js
@@ -56,6 +68,7 @@ jobs:
   live-e2e-binaries:
     name: Live E2E (Compiled Relay + Rust Core + WebCrypto P-256 Mobile Flow)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -77,15 +90,20 @@ jobs:
   hygiene-and-secret-check:
     name: Repo Privacy & Secret Hygiene Check
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Verify zero personal workstation paths or live token files in repo
+      - name: Verify zero personal workstation paths, live tokens, or secret files in repo
         run: |
           if git grep -E '/home/abe|Users/abe|Users\\abe' -- ':!.github/workflows/ci.yml'; then
             echo "ERROR: Personal workstation path found in tracked files!"
             exit 1
           fi
-          if git ls-files | grep -E '(\.token$|\.env$|vault\.enc$|vault\.key$)'; then
+          if git grep -E 'ch_[0-9a-f]{40}|agb_admin_[0-9a-f]{32}|adm_[0-9a-f]{32}|uab_[0-9a-f]{32}' -- ':!.github/workflows/ci.yml' ':!tests/'; then
+            echo "ERROR: Live Bridge token literal found in tracked files!"
+            exit 1
+          fi
+          if git ls-files | grep -E '(\.token$|\.env$|vault\.enc$|vault\.key$|vault\.dpapi$)'; then
             echo "ERROR: Secret/key file tracked in git!"
             exit 1
           fi

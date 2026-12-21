@@ -215,14 +215,16 @@ pub fn classify_action_with_egress(
             .any(|w| contains_ascii_word(&label_lower, w))
         || irreversible_kr.iter().any(|w| label_lower.contains(w))
         || label_lower == "확인"
+        || crate::lexicon::consequential_kind(visible_label.unwrap_or(""), page_url.unwrap_or(""))
+            .is_some()
     {
         return ActionClass::X;
     }
 
-    // Reversible input heuristics (search/filter/menu)
+    // Reversible input heuristics (search/filter/menu; C3-2: word-boundary match so "Research notes" != search)
     if tool_name == "browser_type" {
-        let is_search = label_lower.contains("search")
-            || label_lower.contains("filter")
+        let is_search = contains_ascii_word(&label_lower, "search")
+            || contains_ascii_word(&label_lower, "filter")
             || label_lower.contains("검색");
         if is_search {
             return ActionClass::M1;

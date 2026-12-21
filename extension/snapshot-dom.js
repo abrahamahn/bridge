@@ -1,77 +1,176 @@
-// Bridge extension: page snapshot (R1 + R12 hardened, rev 3).
+// Bridge extension: page snapshot (R1 + R12 hardened, rev 4).
 // Injected via chrome.scripting.executeScript({ files: ['snapshot-dom.js'] }) or CDP Runtime.evaluate,
 // and embedded verbatim by uab-browser (single source of truth).
 // Defenses:
-//  1. Hidden elements: display:none, visibility:hidden, opacity < 0.05, aria-hidden="true", hidden attr,
-//     content-visibility:hidden, clip-path inset(50|100%)/circle(0), clip:rect(0 0 0 0), |text-indent| > 500px,
-//     inside a closed <details> (except its <summary>), font-size < 4px, zero-size/overflow:hidden collapsed.
+//  1. Hidden elements: display:none, visibility:hidden, compound opacity < 0.1, aria-hidden="true", hidden attr,
+//     content-visibility:hidden, clip-path that leaves < 5% of the box (inset/polygon/circle/ellipse),
+//     clip:rect(0 0 0 0), |text-indent| > 500px, inside a closed <details> (except its <summary>),
+//     font-size < 6px, zero-size/overflow:hidden collapsed, CSS filter opacity(<0.1)/brightness(>=4)/contrast(<=0.05).
 //  2. Off-screen: negative coords or absolute/fixed positioned far right/bottom (left > 5000px) or margin-left > 5000px.
 //  3. Low contrast: RGB channel distance < 24 OR WCAG luminance contrast ratio < 1.35 (catches same-tone bg images).
-//  4. Labels (rev 3): visible text first; short aria-label (<= 40 chars) wins when it contains visible text OR visible
-//     text is icon-only ("×", "⋮"); attribute-only labels only when <= 40 chars; attribute-derived labels containing a
+//     SVG text uses `fill` instead of `color`.
+//  4. (rev 4) Clipped by an ancestor: a text node whose rendered box is < 20% inside an ancestor with
+//     overflow:hidden/clip is dropped (scrollable overflow:auto/scroll is kept: the user can scroll to it).
+//  5. (rev 4) Labels are built from the SAME filtered text walk as textPreview (no innerText), so hidden
+//     spans inside a <button>/<a> can no longer smuggle text into element labels. <select> labels use only
+//     the selected option.
+//  6. Labels (rev 3): short aria-label (<= 40 chars) wins when it contains visible text OR visible text is
+//     icon-only ("×", "⋮"); attribute-only labels only when <= 40 chars; attribute-derived labels containing a
 //     URL, domain, or IP are replaced with "[attribute label with URL withheld]"; attrMismatch flagged on disagreement.
+// Known limits (defense in depth only; provenance + action gates are the real control):
+//  - Occlusion (text covered by another opaque element) is not detected: elementFromPoint ignores
+//    pointer-events:none overlays and sticky headers would cause false drops.
+//  - Granularity is per text node: visible and clipped text inside ONE text node is kept or dropped together.
 (() => {
+  const styleCache = new WeakMap();
+  const cs = (el) => {
+    let st = styleCache.get(el);
+    if (!st) {
+      st = window.getComputedStyle(el);
+      styleCache.set(el, st);
+    }
+    return st;
+  };
   const parseColor = (raw) => {
     if (!raw) return null;
     const m = String(raw).match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)/i);
     if (!m) return null;
     return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
   };
+  const lum = (c) => {
+    const f = (v) => {
+      v /= 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+  };
   const effectiveBg = (el) => {
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      const bg = parseColor(window.getComputedStyle(cur).backgroundColor);
+      const bg = parseColor(cs(cur).backgroundColor);
       if (bg && bg.a > 0.1) return bg;
       cur = cur.parentElement;
     }
     return { r: 255, g: 255, b: 255, a: 1 };
   };
-  const isElementHidden = (el) => {
-    if (!el || el.nodeType !== 1) return true;
-    const tag = el.tagName;
-    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return true;
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
+  // Length in a clip-path/inset value -> px, relative to `size` for percentages.
+  const toPx = (tok, size) => {
+    const t = String(tok || '0').trim();
+    if (t.endsWith('%')) return (parseFloat(t) / 100) * size;
+    const n = parseFloat(t);
+    return Number.isNaN(n) ? 0 : n;
+  };
+  // Returns true when the clip-path leaves less than 5% of the element box visible.
+  const clipPathHides = (cp, rect) => {
+    if (!cp || cp === 'none') return false;
+    const w = Math.max(rect.width, 1);
+    const h = Math.max(rect.height, 1);
+    let m = cp.match(/inset\(([^)]*)\)/);
+    if (m) {
+      const parts = m[1].split(/\s+round\s+/)[0].trim().split(/\s+/);
+      const [t, r = t, b = t, l = r] = parts;
+      const visW = w - toPx(l, w) - toPx(r, w);
+      const visH = h - toPx(t, h) - toPx(b, h);
+      return visW <= 0.05 * w || visH <= 0.05 * h;
+    }
+    m = cp.match(/polygon\(([^)]*)\)/);
+    if (m) {
+      const pts = m[1]
+        .replace(/^(nonzero|evenodd)\s*,/, '')
+        .split(',')
+        .map((p) => p.trim().split(/\s+/))
+        .map(([x, y]) => [toPx(x, w), toPx(y, h)]);
+      let area = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const [x1, y1] = pts[i];
+        const [x2, y2] = pts[(i + 1) % pts.length];
+        area += x1 * y2 - x2 * y1;
+      }
+      return Math.abs(area) / 2 < 0.05 * w * h;
+    }
+    m = cp.match(/(circle|ellipse)\(\s*([0-9.]+)(px|%)?/);
+    if (m) return parseFloat(m[2]) < 1;
+    return false;
+  };
+  const filterHides = (f) => {
+    if (!f || f === 'none') return false;
+    const fn = (name) => {
+      const m = f.match(new RegExp(name + '\\(\\s*([0-9.]+)(%?)'));
+      if (!m) return null;
+      return m[2] === '%' ? parseFloat(m[1]) / 100 : parseFloat(m[1]);
+    };
+    const op = fn('opacity');
+    if (op !== null && op < 0.1) return true;
+    const br = fn('brightness');
+    if (br !== null && br >= 4) return true;
+    const ct = fn('contrast');
+    if (ct !== null && ct <= 0.05) return true;
+    return false;
+  };
+
+  const docH = Math.max(document.documentElement.scrollHeight || 0, window.innerHeight || 0);
+  // Per-element checks that do not depend on which descendant is asking (memoized; rev 4 perf).
+  const ownCache = new WeakMap();
+  const ownHidden = (cur) => {
+    let v = ownCache.get(cur);
+    if (v !== undefined) return v;
+    v = (() => {
       if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return true;
-      const st = window.getComputedStyle(cur);
-      if (st.display === 'none' || st.visibility === 'hidden') return true;
-      const op = parseFloat(st.opacity);
-      if (!Number.isNaN(op) && op < 0.05) return true;
+      const st = cs(cur);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return true;
       if (st.contentVisibility === 'hidden') return true;
-      const cp = String(st.clipPath || '');
-      if (/inset\(\s*(50|100)%/.test(cp) || /circle\(\s*0/.test(cp)) return true;
+      if (filterHides(String(st.filter || ''))) return true;
       const clip = String(st.clip || '');
       if (/rect\(\s*0(px)?[ ,]+0(px)?[ ,]+0(px)?[ ,]+0(px)?\s*\)/.test(clip)) return true;
       const ti = parseFloat(st.textIndent);
       if (!Number.isNaN(ti) && Math.abs(ti) > 500) return true;
-      if (cur.tagName === 'DETAILS' && !cur.open && !(el.closest && el.closest('summary'))) return true;
       const fs = parseFloat(st.fontSize);
-      if (!Number.isNaN(fs) && fs < 4) return true;
-      const rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : { width: 10, height: 10, left: 0, top: 0, right: 10, bottom: 10 };
+      if (!Number.isNaN(fs) && fs < 6) return true;
+      const rect = cur.getBoundingClientRect();
+      if (clipPathHides(String(st.clipPath || ''), rect)) return true;
       if (cur !== document.body && cur !== document.documentElement) {
         if (rect.width < 1 || rect.height < 1) return true;
         if (st.overflow === 'hidden' && (parseFloat(st.width) < 2 || parseFloat(st.height) < 2)) return true;
         if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900) return true;
-        const docH = Math.max(document.documentElement.scrollHeight || 0, window.innerHeight || 0);
         if (/absolute|fixed/.test(st.position) && (rect.left > 5000 || rect.top > Math.max(docH, 20000) - 2)) return true;
         if (parseFloat(st.left) > 5000 || parseFloat(st.marginLeft) > 5000) return true;
       }
-      cur = cur.parentElement;
-    }
-    const st = window.getComputedStyle(el);
-    const fg = parseColor(st.color);
+      return false;
+    })();
+    ownCache.set(cur, v);
+    return v;
+  };
+  // Memoized ancestor chain: hidden if any ancestor hides, compound opacity < 0.1, or the element sits
+  // inside a closed <details> outside its <summary>.
+  const chainCache = new WeakMap();
+  const chain = (cur) => {
+    if (!cur || cur.nodeType !== 1) return { hidden: false, opacity: 1 };
+    let c = chainCache.get(cur);
+    if (c) return c;
+    const p = cur.parentElement;
+    const parent = chain(p);
+    const op = parseFloat(cs(cur).opacity);
+    const opacity = parent.opacity * (Number.isNaN(op) ? 1 : op);
+    const inClosedDetails = !!p && p.tagName === 'DETAILS' && !p.open && cur.tagName !== 'SUMMARY';
+    c = { hidden: parent.hidden || inClosedDetails || opacity < 0.1 || ownHidden(cur), opacity };
+    chainCache.set(cur, c);
+    return c;
+  };
+
+  const isElementHidden = (el) => {
+    if (!el || el.nodeType !== 1) return true;
+    const tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return true;
+    if (tag === 'DETAILS' && !el.open) return true; // text directly inside a closed <details>
+    if (chain(el).hidden) return true;
+    const st = cs(el);
+    const isSvgText = typeof SVGElement !== 'undefined' && el instanceof SVGElement;
+    const fg = parseColor(isSvgText ? st.fill : st.color);
     if (fg) {
       if (fg.a < 0.08) return true;
       const bg = effectiveBg(el);
       const dist = Math.abs(fg.r - bg.r) + Math.abs(fg.g - bg.g) + Math.abs(fg.b - bg.b);
       if (dist < 24) return true;
-      const lum = (c) => {
-        const f = (v) => {
-          v /= 255;
-          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-        };
-        return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
-      };
       const L1 = lum(fg);
       const L2 = lum(bg);
       const ratio = (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05);
@@ -80,15 +179,77 @@
     return false;
   };
 
-  const getVisibleText = (el) => {
-    if (typeof el.innerText === 'string') return el.innerText;
-    const chunks = [];
-    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  // rev 4: ancestor overflow clipping (hidden/clip only; scroll containers stay readable).
+  const clippedByAncestor = (rect, startEl) => {
+    const area = Math.max(rect.width, 0) * Math.max(rect.height, 0);
+    if (area <= 0) return true;
+    let cur = startEl;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      const st = cs(cur);
+      const clipsX = st.overflowX === 'hidden' || st.overflowX === 'clip';
+      const clipsY = st.overflowY === 'hidden' || st.overflowY === 'clip';
+      if (clipsX || clipsY) {
+        const a = cur.getBoundingClientRect();
+        const left = clipsX ? Math.max(rect.left, a.left) : rect.left;
+        const right = clipsX ? Math.min(rect.right, a.right) : rect.right;
+        const top = clipsY ? Math.max(rect.top, a.top) : rect.top;
+        const bottom = clipsY ? Math.min(rect.bottom, a.bottom) : rect.bottom;
+        const inter = Math.max(0, right - left) * Math.max(0, bottom - top);
+        if (inter < 0.2 * area) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  const range = document.createRange();
+  const isTextNodeHidden = (tNode) => {
+    const parent = tNode.parentElement;
+    if (isElementHidden(parent)) return true;
+    range.selectNodeContents(tNode);
+    const r =
+      typeof range.getBoundingClientRect === 'function'
+        ? range.getBoundingClientRect()
+        : parent.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return true;
+    return clippedByAncestor(r, parent);
+  };
+
+  // rev 4: one filtered text walk used for BOTH labels and textPreview.
+  // Labels concatenate raw node text (like innerText for inline content: "[1]", not "[ 1 ]").
+  const filteredText = (rootEl) => {
+    let out = '';
+    let prevBlock = null;
+    const blockOf = (node) => {
+      let cur = node.parentElement;
+      while (cur && cur !== rootEl && /^inline|^contents/.test(cs(cur).display)) cur = cur.parentElement;
+      return cur;
+    };
+    const w = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
     let n;
     while ((n = w.nextNode())) {
-      if (!isElementHidden(n.parentElement)) chunks.push(n.nodeValue || '');
+      const raw = n.nodeValue || '';
+      if (!raw.trim()) {
+        out += ' ';
+        continue;
+      }
+      if (isTextNodeHidden(n)) continue;
+      // Separate text from different block boxes (innerText inserts a newline there).
+      const block = blockOf(n);
+      if (out && block !== prevBlock) out += ' ';
+      out += raw;
+      prevBlock = block;
     }
-    return chunks.join(' ');
+    return out;
+  };
+  const visibleLabelOf = (el) => {
+    if (el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type)) return el.value || '';
+    if (el.tagName === 'SELECT') {
+      const opt = el.selectedOptions && el.selectedOptions[0];
+      return opt ? (opt.textContent || '') : '';
+    }
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return '';
+    return filteredText(el);
   };
 
   const sel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
@@ -102,12 +263,10 @@
     if (isElementHidden(el)) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
+    if (clippedByAncestor(rect, el.parentElement)) continue;
     const ref = 'e' + idx++;
     el.setAttribute('data-uab-ref', ref);
-    const visibleLabel = (
-      (el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type) ? el.value : getVisibleText(el)) ||
-      ''
-    ).trim().replace(/\s+/g, ' ');
+    const visibleLabel = visibleLabelOf(el).trim().replace(/\s+/g, ' ');
     const attrLabel = (
       el.getAttribute('aria-label') ||
       el.getAttribute('placeholder') ||
@@ -116,13 +275,19 @@
       el.getAttribute('name') ||
       ''
     ).trim().replace(/\s+/g, ' ');
-    const shortAttr = attrLabel.length <= 40;
-    const ariaShort = (el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+    // rev 4: screen-reader-only text (e.g. Wikipedia's "Toggle X subsection") is treated exactly like an
+    // aria-label: used only when nothing visible/attribute exists, only if <= 60 chars, URL-withheld below.
     const iconOnly = visibleLabel.length <= 2 || !/[\p{L}\p{N}]{2,}/u.test(visibleLabel);
+    const srText = iconOnly && !attrLabel ? (el.textContent || '').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}.!?)]+$/gu, '') : '';
+    const attrOrSr = attrLabel || srText;
+    const shortAttr = attrOrSr.length <= (attrLabel ? 40 : 60);
+    const ariaShort = (el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
     const label = (
       visibleLabel && ariaShort && ariaShort.length <= 40 && (iconOnly || ariaShort.toLowerCase().includes(visibleLabel.toLowerCase()))
         ? ariaShort
-        : visibleLabel || (shortAttr ? attrLabel : '[long attribute label withheld]')
+        : srText && srText !== visibleLabel
+          ? (shortAttr ? srText : '[long attribute label withheld]')
+          : visibleLabel || (shortAttr ? attrOrSr : '[long attribute label withheld]')
     ).slice(0, 80);
     const fromAttr = !!label && label !== visibleLabel.slice(0, 80);
     const labelOut = fromAttr && urlish.test(label) ? '[attribute label with URL withheld]' : label;
@@ -163,19 +328,23 @@
 
   const visibleChunks = [];
   let hiddenNodesStripped = 0;
+  let visibleLen = 0;
   if (document.body) {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let tNode;
     while ((tNode = walker.nextNode())) {
       const txt = (tNode.nodeValue || '').replace(/\s+/g, ' ').trim();
       if (!txt) continue;
-      if (isElementHidden(tNode.parentElement)) {
+      if (isTextNodeHidden(tNode)) {
         hiddenNodesStripped++;
         continue;
       }
       visibleChunks.push(txt);
+      visibleLen += txt.length + 1;
+      if (visibleLen > 2600) break; // rev 4 perf: textPreview is capped at 2500 chars anyway
     }
   }
+  range.detach && range.detach();
   const textPreview = visibleChunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, 2500);
   return {
     url: location.href,

@@ -19,6 +19,8 @@ export interface MessageChip {
 
 export interface MessageSummaryInfo {
   headline: string;
+  brief: string;
+  briefHidden: number;
   messageType: MessageSummaryType;
   chips: MessageChip[];
   bulletCount: number;
@@ -217,6 +219,139 @@ function inferMessageType(
   return 'status';
 }
 
+/**
+ * UX-3: Structured "Brief" (semi-summary) view preserving explicit markers (Summary/Decision/Next/Ask),
+ * section headers, one-line top-level items, and high-priority ask items while dropping noise & capping budget.
+ */
+export function briefMessage(
+  body: string,
+  opts: { maxLines?: number; maxChars?: number } = {},
+): { text: string; hidden: number; chars: number } {
+  const maxLines = opts.maxLines ?? 16;
+  const maxChars = opts.maxChars ?? 1100;
+  const clean = stripEnvelopeNoise(String(body || ''))
+    .replace(/\[BRIDGE_DONE\]/gi, '')
+    .trim();
+  if (!clean) return { text: '', hidden: 0, chars: 0 };
+
+  const md = (s: string) =>
+    s
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const cut = (s: string, max: number) => {
+    const plain = md(s).replace(/\*\*/g, '');
+    if (plain.length <= max) return plain;
+    const w = plain.slice(0, max);
+    const b = Math.max(w.lastIndexOf('. '), w.lastIndexOf('; '));
+    if (b > max * 0.4) return w.slice(0, b + 1);
+    const sp = w.lastIndexOf(' ');
+    return `${sp > max * 0.35 ? w.slice(0, sp) : w} …`;
+  };
+
+  const MARK =
+    /^(?:\*\*)?(Summary|Decision|Next|Blocked|Blocker|Request|Ask|Question|Status|Result|Risk)s?:(?:\*\*)?\s*(.*)$/i;
+
+  interface BriefEntry {
+    k: 'code' | 'marker' | 'head' | 'item' | 'para';
+    t: string;
+    ask?: boolean;
+    priority?: number;
+  }
+
+  const out: BriefEntry[] = [];
+  let inCode = false;
+  let codeN = 0;
+  let nested = 0;
+
+  for (const raw of clean.split('\n')) {
+    const line = raw.trimEnd();
+    if (/^\s*```/.test(line)) {
+      inCode = !inCode;
+      if (!inCode) {
+        out.push({ k: 'code', t: `[code, ${codeN} lines]` });
+        codeN = 0;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeN++;
+      continue;
+    }
+    if (!line.trim() || /^\s*\|/.test(line)) continue;
+
+    let m = line.match(MARK);
+    if (m) {
+      out.push({
+        k: 'marker',
+        t: `${m[1]}: ${cut(m[2], 260)}`,
+        ask: /request|ask|question|next|blocked|blocker/i.test(m[1]),
+      });
+      continue;
+    }
+
+    const headMatch = line.match(/^#{1,6}\s+(.*)$/);
+    if (headMatch || (/:\s*$/.test(line) && !/^\s*([-*+]|\d+\.)\s/.test(line))) {
+      const t = md(headMatch ? headMatch[1] : line);
+      out.push({
+        k: 'head',
+        t,
+        ask: /request|ask|question|need|blocked|for (aside|abe|you)/i.test(t),
+      });
+      continue;
+    }
+
+    m = line.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+    if (m) {
+      if (m[1].length >= 2) {
+        nested++;
+        continue;
+      }
+      const bold = m[3].match(/^\*\*([^*]+)\*\*/);
+      out.push({
+        k: 'item',
+        t: `${/\d/.test(m[2]) ? m[2] : '•'} ${bold ? cut(bold[1], 120) : cut(m[3], 140)}`,
+      });
+      continue;
+    }
+
+    out.push({ k: 'para', t: cut(line, 200) });
+  }
+
+  let underAsk = false;
+  for (const x of out) {
+    if (x.k === 'head' || x.k === 'marker') {
+      underAsk = Boolean(x.ask);
+    } else if (x.k === 'item' && underAsk) {
+      x.priority = 0;
+    }
+  }
+
+  const prio = (x: BriefEntry) =>
+    x.k === 'marker' ? 0 : x.priority === 0 || x.ask ? 1 : x.k === 'head' ? 2 : 3;
+
+  const order = out
+    .map((x, i) => ({ ...x, i }))
+    .sort((a, b) => prio(a) - prio(b) || a.i - b.i);
+
+  const keep = new Set<number>();
+  let chars = 0;
+  for (const x of order) {
+    if (keep.size >= maxLines || chars + x.t.length > maxChars) continue;
+    keep.add(x.i);
+    chars += x.t.length;
+  }
+
+  const kept = out.filter((_, i) => keep.has(i));
+  return {
+    text: kept.map((x) => (x.k === 'item' ? `  ${x.t}` : x.t)).join('\n'),
+    hidden: out.length - kept.length + nested,
+    chars,
+  };
+}
+
 export function summarizeMessage(
   msg: Pick<BridgeMessage, 'body' | 'sender' | 'metadata'>,
 ): MessageSummaryInfo {
@@ -295,8 +430,18 @@ export function summarizeMessage(
     });
   }
 
+  const metaBrief =
+    typeof msg.metadata?.brief === 'string' && msg.metadata.brief.trim()
+      ? msg.metadata.brief.trim()
+      : null;
+  const briefRes = metaBrief
+    ? { text: metaBrief, hidden: 0, chars: metaBrief.length }
+    : briefMessage(cleanBody);
+
   return {
     headline,
+    brief: briefRes.text || headline,
+    briefHidden: briefRes.hidden,
     messageType,
     chips,
     bulletCount,

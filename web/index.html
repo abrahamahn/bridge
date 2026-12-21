@@ -140,7 +140,8 @@
                   <button type="button" class="pill-btn" data-msg-filter="abe">From Abe</button>
                 </div>
                 <div class="mode-toggle" role="group" aria-label="View mode">
-                  <button type="button" class="pill-btn active" data-view-mode="summary">Summary</button>
+                  <button type="button" class="pill-btn" data-view-mode="summary">Summary</button>
+                  <button type="button" class="pill-btn active" data-view-mode="brief">Brief</button>
                   <button type="button" class="pill-btn" data-view-mode="full">Full</button>
                 </div>
               </div>
@@ -284,7 +285,7 @@
                   <option value="push_steer">Aside: Steer</option>
                   <option value="inbox">Aside: Inbox</option>
                 </select>
-                <input id="bind-ttl" type="number" min="1" placeholder="TTL (m)" class="input-sm" />
+                <input id="bind-ttl" type="number" min="1" placeholder="Permanent (opt. min)" class="input-sm" />
                 <button type="submit" class="btn btn-primary btn-sm">Bind</button>
               </form>
             </div>

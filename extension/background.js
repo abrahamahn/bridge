@@ -71,6 +71,8 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  pendingTakeovers.delete(tabId);
+  tabProvenance.delete(tabId);
   if (state.attachedTabs.delete(tabId)) {
     publishExtensionStatus();
   }
@@ -349,6 +351,11 @@ function getPublicState() {
     connected: state.connected,
     lastError: state.lastError,
     attachedTabs: Array.from(state.attachedTabs).map(String),
+    pendingTakeovers: Array.from(pendingTakeovers, ([tabId, v]) => ({
+      tabId: String(tabId),
+      host: v.host,
+      at: v.at,
+    })),
   };
 }
 
@@ -521,6 +528,8 @@ async function groupTabForAgent(tabId, title, color) {
 }
 
 const tabProvenance = new Map(); // tabId -> { origin: string|null, links: Set<string>, leased: boolean, humanTakeover: boolean, agentInFlightUntil: number }
+// TK-1: blocked navigations waiting for an explicit, trusted takeover decision in the side panel (never in-page!).
+const pendingTakeovers = new Map(); // tabId -> { host: string, at: number }
 
 async function withAgentActionInFlight(tabId, fn) {
   const prov = getOrInitTabProv(tabId);
@@ -533,48 +542,40 @@ async function withAgentActionInFlight(tabId, fn) {
   }
 }
 
-async function showTakeOverBarInTab(tabId, blockedUrl) {
+// TK-1: information-only notice in a closed shadow root (aria-hidden so R1 drops it).
+// Nothing in the page can trigger a takeover — page scripts or CDP clicks (which have isTrusted===true) cannot arm it.
+async function noteBlockedNavigation(tabId, blockedUrl) {
+  let host = '';
+  try {
+    host = new URL(blockedUrl).host;
+  } catch {}
+  pendingTakeovers.set(tabId, { host, at: Date.now() });
+  chrome.action?.setBadgeText?.({ tabId, text: '!' }).catch?.(() => {});
+  chrome.action?.setBadgeBackgroundColor?.({ tabId, color: '#f59e0b' }).catch?.(() => {});
+  notifySidePanel();
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      func: (url) => {
-        if (document.getElementById('bridge-takeover-bar')) return;
+      func: () => {
+        if (document.getElementById('bridge-blocked-note')) return;
+        const hostEl = document.createElement('div');
+        hostEl.id = 'bridge-blocked-note';
+        hostEl.setAttribute('aria-hidden', 'true');
+        const root = hostEl.attachShadow({ mode: 'closed' });
         const bar = document.createElement('div');
-        bar.id = 'bridge-takeover-bar';
         bar.setAttribute(
           'style',
-          'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#111114;color:#f4f4f5;border-bottom:1px solid #3f3f46;padding:8px 14px;display:flex;align-items:center;justify-content:space-between;font:13px/1.4 system-ui,-apple-system,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.45);'
+          'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#111114;color:#f4f4f5;border-bottom:1px solid #3f3f46;padding:8px 14px;font:13px/1.4 system-ui,-apple-system,sans-serif;pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,0.45);'
         );
-        const msg = document.createElement('span');
-        msg.textContent = `An agent is driving this tab. Take over to browse here.`;
-        const actions = document.createElement('span');
-        actions.setAttribute('style', 'display:flex;gap:8px;align-items:center;');
-        const btn = document.createElement('button');
-        btn.textContent = 'Take over';
-        btn.setAttribute(
-          'style',
-          'background:#fff;color:#09090b;border:0;border-radius:6px;padding:4px 12px;font-weight:600;cursor:pointer;'
-        );
-        btn.addEventListener('click', (ev) => {
-          if (!ev.isTrusted) return;
-          chrome.runtime.sendMessage({ type: 'bridge:takeover-tab', resumeUrl: url }).catch(() => {});
-          bar.remove();
-        });
-        const dismiss = document.createElement('button');
-        dismiss.textContent = '×';
-        dismiss.setAttribute(
-          'style',
-          'background:transparent;color:#a1a1aa;border:0;font-size:16px;cursor:pointer;padding:0 4px;'
-        );
-        dismiss.addEventListener('click', () => bar.remove());
-        actions.append(btn, dismiss);
-        bar.append(msg, actions);
-        (document.body || document.documentElement).appendChild(bar);
+        bar.textContent =
+          'Bridge blocked a navigation in this agent tab. To browse here yourself, click the Bridge toolbar icon and choose "Take over".';
+        root.append(bar);
+        (document.body || document.documentElement).appendChild(hostEl);
+        setTimeout(() => hostEl.remove(), 8000);
       },
-      args: [blockedUrl],
     });
   } catch {
-    // Internal pages cannot run content scripts; Side Panel still receives the event
+    // Internal pages cannot run content scripts; the badge and side panel still show it.
   }
 }
 
@@ -689,16 +690,14 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
           url: reqUrl,
           reason: decision.reason || `R11 blocked unprovenanced navigation to ${reqUrl}`,
         });
-        // UX-1: If NO agent action is in flight, the human user likely tried to browse in this leased tab.
-        // Show the Take Over bar instead of failing silently!
+        // TK-1: Record blocked navigation for the Side Panel (never inject an in-page takeover button or resumeUrl!)
         const agentBusy = Boolean(prov && prov.agentInFlightUntil > Date.now());
         if (!agentBusy) {
-          void showTakeOverBarInTab(tabId, reqUrl);
+          void noteBlockedNavigation(tabId, reqUrl);
           chrome.runtime
             .sendMessage({
               type: 'uab:human_nav_blocked',
               tabId: String(tabId),
-              url: reqUrl,
             })
             .catch(() => {});
         }
@@ -1020,8 +1019,9 @@ async function getAttributeInTab(tabId, target, attribute) {
     tabId,
     `(() => {
       const q = ${q};
-      const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
-      if (!el) return { found: false, error: 'Element not found: ' + q };
+      // GA-1: Only accept snapshot refs (never arbitrary CSS selectors that reach R1/R12 hidden DOM)
+      const el = /^e\\d{1,7}$/.test(q) ? document.querySelector('[data-uab-ref="' + q + '"]') : null;
+      if (!el) return { found: false, error: 'Snapshot ref not found: ' + q };
       return { found: true, tag: el.tagName.toLowerCase(), attribute: ${a}, value: el.getAttribute(${a}) };
     })()`
   );
@@ -1037,8 +1037,9 @@ async function selectOptionInTab(tabId, target, value) {
     `(() => {
       const q = ${q};
       const val = ${v};
-      const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
-      if (!el || el.tagName !== 'SELECT') return { selected: false, error: 'Select element not found: ' + q };
+      // GA-1: Only accept snapshot refs (never arbitrary CSS selectors)
+      const el = /^e\\d{1,7}$/.test(q) ? document.querySelector('[data-uab-ref="' + q + '"]') : null;
+      if (!el || el.tagName !== 'SELECT') return { selected: false, error: 'Select snapshot ref not found: ' + q };
       const opt = Array.from(el.options).find(o => o.value === val || o.text.trim() === val);
       if (!opt) return { selected: false, error: 'Option not found: ' + val };
       el.value = opt.value;
@@ -1099,12 +1100,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true, ...res, state: getPublicState() });
       return;
     }
-    if (msg?.type === 'bridge:takeover-tab' && typeof sender?.tab?.id === 'number') {
-      const tid = sender.tab.id;
+    if (msg?.type === 'bridge:takeover-tab') {
+      // TK-1: ONLY our own extension pages (side panel or options) may request a takeover.
+      // Content scripts have sender.tab set and are unconditionally rejected!
+      const fromExtensionPage =
+        !sender.tab &&
+        typeof sender.url === 'string' &&
+        sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`);
+      const tid = Number(msg.tabId);
+      if (!fromExtensionPage || !Number.isInteger(tid)) {
+        sendResponse({ ok: false, error: 'FORBIDDEN_TAKEOVER_SOURCE' });
+        return;
+      }
       const prov = getOrInitTabProv(tid);
       prov.humanTakeover = true;
+      pendingTakeovers.delete(tid);
+      chrome.action?.setBadgeText?.({ tabId: tid, text: '' }).catch?.(() => {});
       try {
-        const headers = { 'Content-Type': 'application/json' };
+        const headers = {
+          'Content-Type': 'application/json',
+          'X-Bridge-User-Gesture': 'trusted',
+        };
         if (state.adminToken) headers['Authorization'] = `Bearer ${state.adminToken}`;
         await fetch(`${state.daemonUrl}/api/browser/tabs/${encodeURIComponent(String(tid))}/takeover`, {
           method: 'POST',
@@ -1112,9 +1128,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           body: '{}',
         });
       } catch {}
-      if (typeof msg.resumeUrl === 'string' && /^https?:\/\//i.test(msg.resumeUrl)) {
-        await chrome.tabs.update(tid, { url: msg.resumeUrl }).catch(() => {});
-      }
+      // TK-1: NEVER navigate to the blocked URL (no resumeUrl). The user types or picks where to go.
+      await chrome.tabs.update(tid, { active: true }).catch(() => {});
+      notifySidePanel();
       sendResponse({ ok: true, tabId: String(tid), humanTakeover: true });
       return;
     }

@@ -1,4 +1,6 @@
 pub mod critic;
+pub mod lexicon;
+pub mod llm;
 pub mod mesh;
 pub mod policy;
 pub mod replay;
@@ -13,10 +15,12 @@ pub use critic::{
     CriticStepSummary, CriticVerdict, GateDecision, classify_action, infer_path_shape,
     infer_value_shape, mode_matrix_decision,
 };
+pub use lexicon::{Kind as ConsequentialKind, consequential_kind};
 pub use mesh::{
-    DeviceKeyAlgo, DeviceMesh, MeshNode, MobileApprovalCard, MobileScope, PairedMobileKey,
-    PendingMobilePair, SignedMobileApproval, build_empty_wake_push_payload,
-    default_local_capabilities,
+    ApprovalDigest, Decision, DeviceKeyAlgo, DeviceMesh, MeshNode, MobileApprovalCard, MobileScope,
+    PairedMobileKey, PendingMobilePair, SignedMobileApproval, build_empty_wake_push_payload,
+    category_requires_digest, default_local_capabilities, mobile_eligible_category, pairing_sas,
+    view_signing_message,
 };
 pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_sites};
 pub use replay::{AgentTask, CreateTaskInput, LadderRung, ReplayFrame, TaskStepRecord, redact_for_replay};
@@ -24,13 +28,17 @@ pub use security::{
     CheckoutState, ConsequentialActionGuard, HardStopOutcome, ProvenanceTracker, TabLease,
     TabLeaseManager, classify_consequential_action, compute_tool_schema_hash,
     extract_observed_checkout_from_snapshot, extract_origin, fence_untrusted_data,
-    has_query_or_fragment, make_untrusted_mcp_wrapper, normalize_url, parse_and_fence_ics,
-    parse_safe_http_url, sha256_hex,
+    guard_attribute_value, has_query_or_fragment, is_snapshot_ref, make_untrusted_mcp_wrapper,
+    normalize_url, parse_and_fence_ics, parse_safe_http_url, sha256_hex,
 };
 pub use site_terms::{SitePolicyDecision, SiteTermsGuard};
 pub use store::Store;
 pub use types::*;
-pub use vault::{BlindVault, VaultCredentialMeta, VaultError, redact_token_prefixes};
+pub use llm::{
+    ByoLlmClient, LlmConfig, LlmProviderKind, LlmUsage, estimate_cost_usd,
+    evaluate_critic_monotonic, parse_critic_verdict_json,
+};
+pub use vault::{BlindVault, VaultCredentialMeta, VaultError, VaultKeyBackend, redact_token_prefixes};
 
 #[cfg(test)]
 mod tests {

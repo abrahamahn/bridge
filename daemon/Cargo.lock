@@ -1655,6 +1655,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "reqwest",
  "ring",
  "rusqlite",
  "serde",

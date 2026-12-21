@@ -3,6 +3,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use chrono::Utc;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::hkdf;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -42,16 +43,41 @@ struct StoredCredential {
     secret: String,
 }
 
-/// Blind Credential Vault (S2 §5.5 / R7 BioShocking defense):
+/// N5: Reports which backend protects the Blind Vault's 32-byte ChaCha20 master key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultKeyBackend {
+    WindowsDpapi,
+    MacosKeychain,
+    LinuxSecretService,
+    File0600,
+    InMemory,
+}
+
+impl VaultKeyBackend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WindowsDpapi => "windows_dpapi",
+            Self::MacosKeychain => "macos_keychain",
+            Self::LinuxSecretService => "linux_secret_service",
+            Self::File0600 => "file_0600",
+            Self::InMemory => "in_memory",
+        }
+    }
+}
+
+/// Blind Credential Vault (S2 §5.5 / R7 BioShocking / N5 OS Keychain defense):
 /// - Stores credentials bound to exact origins (`https://host[:port]`).
-/// - Secrets stay encrypted at rest (ChaCha20-Poly1305 + 0600 key, or OS keychain)
-///   and are NEVER exposed via MCP tool outputs, API list responses, audit logs, or replays.
+/// - Master key is protected via OS keychain / Windows DPAPI when available (falling back to 0600 keyfile in headless CI).
+/// - Secrets are encrypted with ChaCha20-Poly1305 and NEVER exposed via MCP outputs, API lists, audit logs, or replays.
 /// - Strictly verifies origin equality before filling to block phishing / "game" framing attacks.
 #[derive(Clone)]
 pub struct BlindVault {
     entries: Arc<Mutex<HashMap<String, StoredCredential>>>,
     vault_path: Option<PathBuf>,
     key_path: Option<PathBuf>,
+    key_backend: Arc<Mutex<VaultKeyBackend>>,
+    cached_key: Arc<Mutex<Option<[u8; 32]>>>,
     ephemeral_key: [u8; 32],
 }
 
@@ -65,8 +91,35 @@ impl BlindVault {
     fn random_key() -> [u8; 32] {
         let rng = SystemRandom::new();
         let mut key = [0u8; 32];
-        let _ = rng.fill(&mut key);
+        rng.fill(&mut key)
+            .expect("system CSPRNG failed generating vault key");
         key
+    }
+
+    /// RP1-2: Derives a domain-separated 32-byte replay subkey via HKDF-SHA256 (`info = "bridge-replay-v1"`),
+    /// keeping credential encryption keys cryptographically isolated from replay frame keys.
+    fn derive_replay_subkey(master_key: &[u8; 32]) -> Result<[u8; 32]> {
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"bridge-vault-hkdf-v1");
+        let prk = salt.extract(master_key);
+        let okm = prk
+            .expand(&[b"bridge-replay-v1"], hkdf::HKDF_SHA256)
+            .map_err(|_| anyhow!("HKDF expand failed"))?;
+        let mut out = [0u8; 32];
+        okm.fill(&mut out)
+            .map_err(|_| anyhow!("HKDF fill failed"))?;
+        Ok(out)
+    }
+
+    fn resolve_master_key(&self) -> Result<[u8; 32]> {
+        if self.key_path.is_none() {
+            return Ok(self.ephemeral_key);
+        }
+        if let Some(k) = *self.cached_key.lock().unwrap() {
+            return Ok(k);
+        }
+        let loaded = self.load_or_create_key()?;
+        *self.cached_key.lock().unwrap() = Some(loaded);
+        Ok(loaded)
     }
 
     pub fn in_memory() -> Self {
@@ -74,6 +127,8 @@ impl BlindVault {
             entries: Arc::new(Mutex::new(HashMap::new())),
             vault_path: None,
             key_path: None,
+            key_backend: Arc::new(Mutex::new(VaultKeyBackend::InMemory)),
+            cached_key: Arc::new(Mutex::new(None)),
             ephemeral_key: Self::random_key(),
         }
     }
@@ -86,18 +141,182 @@ impl BlindVault {
             entries: Arc::new(Mutex::new(HashMap::new())),
             vault_path: Some(vault_path),
             key_path: Some(key_path),
+            key_backend: Arc::new(Mutex::new(VaultKeyBackend::File0600)),
+            cached_key: Arc::new(Mutex::new(None)),
             ephemeral_key: Self::random_key(),
         };
         vault.load_from_disk()?;
         Ok(vault)
     }
 
-    /// RP1: Encrypts a redacted replay payload at rest using ChaCha20-Poly1305 with the vault key.
-    /// Returns `"enc:v1:<base64(nonce12 || ciphertext+tag)>"` so raw page text is never plaintext on disk.
-    pub fn encrypt_text(&self, plaintext: &str) -> String {
-        let key_bytes = self
-            .load_or_create_key()
-            .unwrap_or(self.ephemeral_key);
+    pub fn key_backend_name(&self) -> &'static str {
+        self.key_backend.lock().unwrap().as_str()
+    }
+
+    /// N5: Attempts to read the 32-byte master key from native OS Keychain / DPAPI (when not disabled by CI/tests).
+    fn try_load_os_keychain(&self, data_dir: &Path) -> Option<([u8; 32], VaultKeyBackend)> {
+        if std::env::var("BRIDGE_VAULT_FORCE_FILE").ok().as_deref() == Some("1") {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let dpapi_path = data_dir.join("vault.dpapi");
+            if dpapi_path.exists() {
+                if let Ok(b64_blob) = std::fs::read_to_string(&dpapi_path) {
+                    let ps = format!(
+                        "Add-Type -AssemblyName System.Security; \
+                         $enc = [Convert]::FromBase64String('{}'); \
+                         $dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
+                         [Convert]::ToBase64String($dec)",
+                        b64_blob.trim()
+                    );
+                    if let Ok(out) = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                        .output()
+                        && out.status.success()
+                        && let Ok(decoded) = base64::engine::general_purpose::STANDARD
+                            .decode(String::from_utf8_lossy(&out.stdout).trim())
+                        && decoded.len() == 32
+                    {
+                        let mut k = [0u8; 32];
+                        k.copy_from_slice(&decoded);
+                        return Some((k, VaultKeyBackend::WindowsDpapi));
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = data_dir;
+            if let Ok(out) = std::process::Command::new("security")
+                .args(["find-generic-password", "-s", "bridge-core-vault", "-a", "master-key", "-w"])
+                .output()
+                && out.status.success()
+                && let Ok(decoded) = base64::engine::general_purpose::STANDARD
+                    .decode(String::from_utf8_lossy(&out.stdout).trim())
+                && decoded.len() == 32
+            {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&decoded);
+                return Some((k, VaultKeyBackend::MacosKeychain));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = data_dir;
+            // Only probe libsecret when a desktop D-Bus session bus is active (fast & clean in headless CI/WSL)
+            if std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .is_some()
+                && let Ok(out) = std::process::Command::new("secret-tool")
+                    .args(["lookup", "service", "bridge-core-vault", "account", "master-key"])
+                    .output()
+                && out.status.success()
+                && let Ok(decoded) = base64::engine::general_purpose::STANDARD
+                    .decode(String::from_utf8_lossy(&out.stdout).trim())
+                && decoded.len() == 32
+            {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&decoded);
+                return Some((k, VaultKeyBackend::LinuxSecretService));
+            }
+        }
+        None
+    }
+
+    /// N5: Attempts to persist a newly generated 32-byte master key into native OS Keychain / DPAPI.
+    fn try_store_os_keychain(&self, data_dir: &Path, key: &[u8; 32]) -> Option<VaultKeyBackend> {
+        if std::env::var("BRIDGE_VAULT_FORCE_FILE").ok().as_deref() == Some("1") {
+            return None;
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        #[cfg(target_os = "windows")]
+        {
+            let dpapi_path = data_dir.join("vault.dpapi");
+            let ps = format!(
+                "Add-Type -AssemblyName System.Security; \
+                 $raw = [Convert]::FromBase64String('{}'); \
+                 $enc = [System.Security.Cryptography.ProtectedData]::Protect($raw, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
+                 [Convert]::ToBase64String($enc)",
+                encoded
+            );
+            if let Ok(out) = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .output()
+                && out.status.success()
+            {
+                let blob = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !blob.is_empty() && std::fs::write(&dpapi_path, format!("{}\n", blob)).is_ok() {
+                    return Some(VaultKeyBackend::WindowsDpapi);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = data_dir;
+            if let Ok(st) = std::process::Command::new("security")
+                .args([
+                    "add-generic-password",
+                    "-U",
+                    "-s",
+                    "bridge-core-vault",
+                    "-a",
+                    "master-key",
+                    "-w",
+                    &encoded,
+                ])
+                .status()
+                && st.success()
+            {
+                return Some(VaultKeyBackend::MacosKeychain);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = data_dir;
+            if std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .is_some()
+            {
+                use std::io::Write;
+                if let Ok(mut child) = std::process::Command::new("secret-tool")
+                    .args([
+                        "store",
+                        "--label=Bridge Vault Master Key",
+                        "service",
+                        "bridge-core-vault",
+                        "account",
+                        "master-key",
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(encoded.as_bytes());
+                    }
+                    if child.wait().map(|s| s.success()).unwrap_or(false) {
+                        return Some(VaultKeyBackend::LinuxSecretService);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// RP1 + RP1-2: Encrypts a redacted replay payload using an HKDF-SHA256 replay subkey and
+    /// task/step-bound AAD (`"replay|{task_id}|{step_index}"`). Fails closed (`[ENCRYPT_UNAVAILABLE]`)
+    /// instead of silently falling back to an unreadable ephemeral key!
+    pub fn encrypt_replay(&self, task_id: &str, step_index: i64, plaintext: &str) -> String {
+        let Ok(master) = self.resolve_master_key() else {
+            return "[ENCRYPT_UNAVAILABLE]".to_string();
+        };
+        let Ok(subkey) = Self::derive_replay_subkey(&master) else {
+            return "[ENCRYPT_UNAVAILABLE]".to_string();
+        };
         let rng = SystemRandom::new();
         let mut nonce_bytes = [0u8; 12];
         if rng.fill(&mut nonce_bytes).is_err() {
@@ -106,13 +325,14 @@ impl BlindVault {
         let Ok(nonce) = Nonce::try_assume_unique_for_key(&nonce_bytes) else {
             return "[ENCRYPT_FAILED]".to_string();
         };
-        let Ok(unbound) = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes) else {
+        let Ok(unbound) = UnboundKey::new(&CHACHA20_POLY1305, &subkey) else {
             return "[ENCRYPT_FAILED]".to_string();
         };
         let key = LessSafeKey::new(unbound);
+        let aad_str = format!("replay|{}|{}", task_id, step_index);
         let mut in_out = plaintext.as_bytes().to_vec();
         if key
-            .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+            .seal_in_place_append_tag(nonce, Aad::from(aad_str.as_bytes()), &mut in_out)
             .is_err()
         {
             return "[ENCRYPT_FAILED]".to_string();
@@ -121,13 +341,54 @@ impl BlindVault {
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&in_out);
         format!(
-            "enc:v1:{}",
+            "enc:v2:{}",
             base64::engine::general_purpose::STANDARD.encode(out)
         )
     }
 
-    /// RP1: Decrypts an `"enc:v1:..."` replay frame payload for authenticated operator display.
+    /// RP1 + RP1-2: Decrypts an `"enc:v2:..."` (HKDF + AAD-bound) or legacy `"enc:v1:..."` replay frame.
+    pub fn decrypt_replay(&self, task_id: &str, step_index: i64, stored: &str) -> String {
+        if let Some(b64) = stored.strip_prefix("enc:v2:") {
+            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                return "[DECRYPT_ERROR]".to_string();
+            };
+            if raw.len() < 12 + 16 {
+                return "[DECRYPT_ERROR]".to_string();
+            }
+            let Ok(master) = self.resolve_master_key() else {
+                return "[DECRYPT_ERROR]".to_string();
+            };
+            let Ok(subkey) = Self::derive_replay_subkey(&master) else {
+                return "[DECRYPT_ERROR]".to_string();
+            };
+            let (nonce_bytes, ct) = raw.split_at(12);
+            let Ok(nonce) = Nonce::try_assume_unique_for_key(nonce_bytes) else {
+                return "[DECRYPT_ERROR]".to_string();
+            };
+            let Ok(unbound) = UnboundKey::new(&CHACHA20_POLY1305, &subkey) else {
+                return "[DECRYPT_ERROR]".to_string();
+            };
+            let key = LessSafeKey::new(unbound);
+            let aad_str = format!("replay|{}|{}", task_id, step_index);
+            let mut buf = ct.to_vec();
+            return match key.open_in_place(nonce, Aad::from(aad_str.as_bytes()), &mut buf) {
+                Ok(pt) => String::from_utf8_lossy(pt).into_owned(),
+                Err(_) => "[DECRYPT_ERROR]".to_string(),
+            };
+        }
+        self.decrypt_text(stored)
+    }
+
+    /// RP1: Legacy uncontextualized encrypt helper (kept for unit compatibility; delegates to `encrypt_replay`).
+    pub fn encrypt_text(&self, plaintext: &str) -> String {
+        self.encrypt_replay("default", 0, plaintext)
+    }
+
+    /// RP1: Decrypts either `"enc:v2:..."` (default AAD) or legacy `"enc:v1:..."` payloads.
     pub fn decrypt_text(&self, stored: &str) -> String {
+        if stored.starts_with("enc:v2:") {
+            return self.decrypt_replay("default", 0, stored);
+        }
         let Some(b64) = stored.strip_prefix("enc:v1:") else {
             return stored.to_string();
         };
@@ -137,9 +398,9 @@ impl BlindVault {
         if raw.len() < 12 + 16 {
             return "[DECRYPT_ERROR]".to_string();
         }
-        let key_bytes = self
-            .load_or_create_key()
-            .unwrap_or(self.ephemeral_key);
+        let Ok(key_bytes) = self.resolve_master_key() else {
+            return "[DECRYPT_ERROR]".to_string();
+        };
         let (nonce_bytes, ct) = raw.split_at(12);
         let Ok(nonce) = Nonce::try_assume_unique_for_key(nonce_bytes) else {
             return "[DECRYPT_ERROR]".to_string();
@@ -159,6 +420,11 @@ impl BlindVault {
         let Some(ref kp) = self.key_path else {
             return Err(anyhow!("in-memory vault has no key path"));
         };
+        let data_dir = kp.parent().unwrap_or_else(|| Path::new("."));
+        if let Some((k, backend)) = self.try_load_os_keychain(data_dir) {
+            *self.key_backend.lock().unwrap() = backend;
+            return Ok(k);
+        }
         if kp.exists() {
             let b64 = std::fs::read_to_string(kp)?.trim().to_string();
             let bytes = base64::engine::general_purpose::STANDARD
@@ -167,6 +433,7 @@ impl BlindVault {
             if bytes.len() == 32 {
                 let mut key = [0u8; 32];
                 key.copy_from_slice(&bytes);
+                *self.key_backend.lock().unwrap() = VaultKeyBackend::File0600;
                 return Ok(key);
             }
         }
@@ -174,6 +441,10 @@ impl BlindVault {
         let mut key = [0u8; 32];
         rng.fill(&mut key)
             .map_err(|_| anyhow!("CSPRNG failed generating vault key"))?;
+        if let Some(backend) = self.try_store_os_keychain(data_dir, &key) {
+            *self.key_backend.lock().unwrap() = backend;
+            return Ok(key);
+        }
         let encoded = base64::engine::general_purpose::STANDARD.encode(key);
         std::fs::write(kp, format!("{}\n", encoded))?;
         #[cfg(unix)]
@@ -181,6 +452,7 @@ impl BlindVault {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(kp, std::fs::Permissions::from_mode(0o600));
         }
+        *self.key_backend.lock().unwrap() = VaultKeyBackend::File0600;
         Ok(key)
     }
 

@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use uab_browser::BrowserDriver;
 use uab_core::{
-    ActionClass, AgentSession, BlindCritic, BlindVault, CheckoutState, ConsequentialActionGuard,
-    CreateTaskInput, CriticInput, CriticProposedAction, DeviceMesh, GateDecision, HardStopOutcome,
-    LadderRung, LiveEvent, PolicyEngine, ProvenanceTracker, ReplayFrame, SitePolicyDecision,
-    SiteTermsGuard, Store, TabLeaseManager, TaskStepRecord, VaultError,
-    classify_consequential_action, extract_observed_checkout_from_snapshot, extract_origin,
-    fence_untrusted_data, has_query_or_fragment, infer_path_shape, infer_value_shape,
-    make_untrusted_mcp_wrapper, mode_matrix_decision, redact_for_replay,
-    url_matches_allowed_sites,
+    ActionClass, AgentSession, ApprovalDigest, BlindCritic, BlindVault, ByoLlmClient,
+    CheckoutState, ConsequentialActionGuard, CreateTaskInput, CriticInput, CriticProposedAction,
+    DeviceMesh, GateDecision, HardStopOutcome, LadderRung, LiveEvent, PolicyEngine,
+    ProvenanceTracker, ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager,
+    TaskStepRecord, VaultError, classify_consequential_action, evaluate_critic_monotonic,
+    extract_observed_checkout_from_snapshot, extract_origin, fence_untrusted_data,
+    guard_attribute_value, has_query_or_fragment, infer_path_shape, infer_value_shape,
+    is_snapshot_ref, make_untrusted_mcp_wrapper, mode_matrix_decision, parse_safe_http_url,
+    redact_for_replay, url_matches_allowed_sites,
 };
 use uab_core::critic::classify_action_with_egress;
 use uab_os::OsAgent;
@@ -34,6 +35,8 @@ pub struct UniversalMcpHub {
     pub site_terms: SiteTermsGuard,
     pub hard_stops: ConsequentialActionGuard,
     pub critic: BlindCritic,
+    /// Optional BYO LLM Blind Critic (strictly monotonic on top of deterministic `critic`).
+    pub llm_critic: Option<ByoLlmClient>,
     pub mesh: DeviceMesh,
     /// C1: Core's own latest snapshot label map (`tabId -> (ref/selector -> visible_label)`),
     /// so classification NEVER trusts model-supplied labels!
@@ -91,6 +94,7 @@ impl UniversalMcpHub {
             site_terms: SiteTermsGuard::default(),
             hard_stops: ConsequentialActionGuard::default(),
             critic: BlindCritic::default(),
+            llm_critic: None,
             mesh,
             latest_tab_labels: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
@@ -136,7 +140,7 @@ impl UniversalMcpHub {
 
     /// C0 + C1 + C2: Real wired Action-Class & Blind Critic gate called on every browser action!
     #[allow(clippy::too_many_arguments)]
-    fn enforce_action_class_and_critic(
+    async fn enforce_action_class_and_critic(
         &self,
         session: &AgentSession,
         tool_name: &str,
@@ -206,7 +210,31 @@ impl UniversalMcpHub {
                 },
                 planner_rationale_untrusted: rationale_str.to_string(),
             };
-            let (final_gate, verdict) = self.critic.evaluate(&input, baseline);
+            let (final_gate, verdict, llm_usage) =
+                evaluate_critic_monotonic(&self.critic, self.llm_critic.as_ref(), &input, baseline)
+                    .await;
+            if let Some(usage) = llm_usage {
+                let model_tag = self
+                    .llm_critic
+                    .as_ref()
+                    .map(|c| format!("{}:{}", c.config.provider.as_str(), c.config.model))
+                    .unwrap_or_else(|| "byo".into());
+                let _ = self.store.record_audit(
+                    "critic_llm_evaluated",
+                    Some(&session.id),
+                    Some(tool_name),
+                    final_gate == GateDecision::Allow,
+                    &format!(
+                        "model={} decision={} in={} out={} est_usd=${:.6} latency={}ms",
+                        model_tag,
+                        final_gate.as_str(),
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.estimated_usd,
+                        usage.latency_ms
+                    ),
+                );
+            }
             if matches!(final_gate, GateDecision::Block | GateDecision::Ask) {
                 let reason = format!(
                     "CRITIC_GATE_BLOCKED [class={} decision={}]: {}",
@@ -227,6 +255,18 @@ impl UniversalMcpHub {
                     &format!("Blind Critic flagged {} on {}", tool_name, origin),
                     &reason,
                 ) {
+                    let host_only = parse_safe_http_url(&origin)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| origin.clone());
+                    self.mesh.record_approval_digest(
+                        &apr.id,
+                        ApprovalDigest {
+                            origin_host: host_only,
+                            amount: None,
+                            recipient: None,
+                        },
+                    );
                     self.emit("approval:created", serde_json::to_value(&apr).unwrap());
                 }
                 anyhow::bail!(reason);
@@ -238,6 +278,17 @@ impl UniversalMcpHub {
     pub fn with_dev_eval_js(mut self, enabled: bool) -> Self {
         self.allow_dev_eval_js = enabled;
         self
+    }
+
+    pub fn with_llm_critic(mut self, client: Option<ByoLlmClient>) -> Self {
+        self.llm_critic = client;
+        self
+    }
+
+    pub fn llm_critic_label(&self) -> Option<String> {
+        self.llm_critic
+            .as_ref()
+            .map(|c| format!("{}:{}", c.config.provider.as_str(), c.config.model))
     }
 
     /// Evaluates site-level security rules: never-drive (`accounts.google.com` / banks),
@@ -974,6 +1025,18 @@ impl UniversalMcpHub {
                                     "Confirm modified URL query navigation (R2)",
                                     &safe_reason,
                                 ) {
+                                    let host_only = parse_safe_http_url(url)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string))
+                                        .unwrap_or_else(|| "unknown site".to_string());
+                                    self.mesh.record_approval_digest(
+                                        &apr.id,
+                                        ApprovalDigest {
+                                            origin_host: host_only,
+                                            amount: None,
+                                            recipient: None,
+                                        },
+                                    );
                                     self.emit(
                                         "approval:created",
                                         serde_json::to_value(&apr).unwrap(),
@@ -1010,29 +1073,35 @@ impl UniversalMcpHub {
                         anyhow::bail!(reason);
                     }
                     // C0: Wire Blind Critic + Action Class check on browser_navigate
-                    let _ = self.enforce_action_class_and_critic(
-                        session,
-                        tool_name,
-                        None,
-                        None,
-                        Some(&canonical_url),
-                        None,
-                        is_exact_obs,
-                        false,
-                        str_arg(&args, "plannerRationale"),
-                        if canonical_url.contains('?') {
-                            vec![infer_value_shape(
-                                canonical_url.split('?').nth(1).unwrap_or(""),
-                            )]
-                        } else {
-                            vec![]
-                        },
-                    )?;
+                    let _ = self
+                        .enforce_action_class_and_critic(
+                            session,
+                            tool_name,
+                            None,
+                            None,
+                            Some(&canonical_url),
+                            None,
+                            is_exact_obs,
+                            false,
+                            str_arg(&args, "plannerRationale"),
+                            if canonical_url.contains('?') {
+                                vec![infer_value_shape(
+                                    canonical_url.split('?').nth(1).unwrap_or(""),
+                                )]
+                            } else {
+                                vec![]
+                            },
+                        )
+                        .await?;
                     let res = self.browser.navigate(tid, &canonical_url).await?;
                     Ok(json!({ "tabId": tid, "url": canonical_url, "result": res }))
                 }
                 "browser_snapshot" => {
                     let tid = req_str(&args, "tabId")?;
+                    // TK-1: Block reads while human has manual control of this tab!
+                    self.leases
+                        .ensure_not_taken_over(tid)
+                        .map_err(|e| anyhow::anyhow!(e))?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
                     if let Some(ref u) = cur_url {
                         self.enforce_site_policy(session, tool_name, u, Some(tid), false)?;
@@ -1106,18 +1175,20 @@ impl UniversalMcpHub {
                     let action_label = action_label_owned.as_str();
 
                     // C0: Run Action-Class & Blind Critic gate BEFORE clicking!
-                    let _ = self.enforce_action_class_and_critic(
-                        session,
-                        tool_name,
-                        Some(action_label),
-                        Some(page_url),
-                        None,
-                        str_arg(&args, "formAction"),
-                        false,
-                        false,
-                        str_arg(&args, "plannerRationale"),
-                        vec![],
-                    )?;
+                    let _ = self
+                        .enforce_action_class_and_critic(
+                            session,
+                            tool_name,
+                            Some(action_label),
+                            Some(page_url),
+                            None,
+                            str_arg(&args, "formAction"),
+                            false,
+                            false,
+                            str_arg(&args, "plannerRationale"),
+                            vec![],
+                        )
+                        .await?;
                     if let Some(action_kind) = classify_consequential_action(action_label, page_url)
                     {
                         let claimed_amount = str_arg(&args, "amount").map(str::to_string);
@@ -1185,6 +1256,18 @@ impl UniversalMcpHub {
                                 &format!("Page values changed vs claimed on {}", origin_str),
                                 &detail,
                             ) {
+                                let host_only = parse_safe_http_url(&origin_str)
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(str::to_string))
+                                    .unwrap_or_else(|| origin_str.clone());
+                                self.mesh.record_approval_digest(
+                                    &apr.id,
+                                    ApprovalDigest {
+                                        origin_host: host_only,
+                                        amount: obs_amount.clone(),
+                                        recipient: obs_recipient.clone(),
+                                    },
+                                );
                                 self.emit("approval:created", serde_json::to_value(&apr).unwrap());
                             }
                             anyhow::bail!(detail);
@@ -1221,6 +1304,18 @@ impl UniversalMcpHub {
                                     &format!("Changed after approval on {}", current.origin),
                                     &detail,
                                 ) {
+                                    let host_only = parse_safe_http_url(&current.origin)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string))
+                                        .unwrap_or_else(|| current.origin.clone());
+                                    self.mesh.record_approval_digest(
+                                        &apr.id,
+                                        ApprovalDigest {
+                                            origin_host: host_only,
+                                            amount: current.amount.clone(),
+                                            recipient: current.recipient.clone(),
+                                        },
+                                    );
                                     self.emit(
                                         "approval:created",
                                         serde_json::to_value(&apr).unwrap(),
@@ -1253,6 +1348,18 @@ impl UniversalMcpHub {
                                     ),
                                     &detail,
                                 ) {
+                                    let host_only = parse_safe_http_url(&current.origin)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string))
+                                        .unwrap_or_else(|| current.origin.clone());
+                                    self.mesh.record_approval_digest(
+                                        &apr.id,
+                                        ApprovalDigest {
+                                            origin_host: host_only,
+                                            amount: current.amount.clone(),
+                                            recipient: current.recipient.clone(),
+                                        },
+                                    );
                                     self.emit(
                                         "approval:created",
                                         serde_json::to_value(&apr).unwrap(),
@@ -1311,18 +1418,20 @@ impl UniversalMcpHub {
                     let typed_field_label = self
                         .resolve_observed_label(tid, target)
                         .unwrap_or_else(|| target.to_string());
-                    let typed_class = self.enforce_action_class_and_critic(
-                        session,
-                        tool_name,
-                        Some(&typed_field_label),
-                        cur_url.as_deref(),
-                        None,
-                        None,
-                        false,
-                        false,
-                        str_arg(&args, "plannerRationale"),
-                        vec![infer_value_shape(text)],
-                    )?;
+                    let typed_class = self
+                        .enforce_action_class_and_critic(
+                            session,
+                            tool_name,
+                            Some(&typed_field_label),
+                            cur_url.as_deref(),
+                            None,
+                            None,
+                            false,
+                            false,
+                            str_arg(&args, "plannerRationale"),
+                            vec![infer_value_shape(text)],
+                        )
+                        .await?;
                     // S3 §1 Mode Matrix: In Ask mode, reversible M1 (non-sensitive search/filter typing
                     // after R14/C2 egress passed) is allowed without over-asking; Guard still blocks it!
                     let type_needs_mutation_prompt = !(typed_class == ActionClass::M1
@@ -1353,6 +1462,10 @@ impl UniversalMcpHub {
                 }
                 "browser_scroll" => {
                     let tid = req_str(&args, "tabId")?;
+                    // TK-1: Block reads/scroll while human has manual control of this tab!
+                    self.leases
+                        .ensure_not_taken_over(tid)
+                        .map_err(|e| anyhow::anyhow!(e))?;
                     let dy = args.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(600);
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
                     self.policy
@@ -1370,7 +1483,17 @@ impl UniversalMcpHub {
                         "id", "class",
                     ];
                     let tid = req_str(&args, "tabId")?;
+                    // TK-1: Block reads while human has manual control of this tab!
+                    self.leases
+                        .ensure_not_taken_over(tid)
+                        .map_err(|e| anyhow::anyhow!(e))?;
                     let target = req_str(&args, "target")?;
+                    // GA-1: Only snapshot refs ("e0", "e12", ...) allowed — never raw CSS selectors!
+                    if !is_snapshot_ref(target) {
+                        anyhow::bail!(
+                            "TARGET_NOT_A_REF: browser_get_attribute requires a snapshot ref (e.g. \"e12\"), not a raw CSS selector (GA-1)."
+                        );
+                    }
                     let attr = req_str(&args, "attribute")?.trim().to_ascii_lowercase();
                     if !SAFE_ATTRS.contains(&attr.as_str()) {
                         anyhow::bail!(
@@ -1385,7 +1508,16 @@ impl UniversalMcpHub {
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                    let val = self.browser.get_attribute(tid, target, &attr).await?;
+                    let mut val = self.browser.get_attribute(tid, target.trim(), &attr).await?;
+                    // GA-1: Apply R12 length & URL/domain filtering to returned attribute value
+                    if let Some(obj) = val.as_object_mut() {
+                        let raw_v = obj.get("value").and_then(|v| v.as_str()).map(str::to_string);
+                        let guarded = guard_attribute_value(&attr, raw_v.as_deref());
+                        obj.insert(
+                            "value".to_string(),
+                            guarded.map(Value::String).unwrap_or(Value::Null),
+                        );
+                    }
                     let fenced = fence_untrusted_data(
                         cur_url.as_deref().unwrap_or(tid),
                         "WEB_ATTR",
@@ -1400,6 +1532,12 @@ impl UniversalMcpHub {
                 "browser_select_option" => {
                     let tid = req_str(&args, "tabId")?;
                     let target = req_str(&args, "target")?;
+                    // GA-1: Only snapshot refs allowed — never raw CSS selectors!
+                    if !is_snapshot_ref(target) {
+                        anyhow::bail!(
+                            "TARGET_NOT_A_REF: browser_select_option requires a snapshot ref (e.g. \"e12\"), not a raw CSS selector (GA-1)."
+                        );
+                    }
                     let value = req_str(&args, "value")?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
                     if let Some(ref u) = cur_url {
@@ -1417,18 +1555,20 @@ impl UniversalMcpHub {
                     let obs_label = self
                         .resolve_observed_label(tid, target)
                         .unwrap_or_else(|| target.to_string());
-                    let _ = self.enforce_action_class_and_critic(
-                        session,
-                        tool_name,
-                        Some(&obs_label),
-                        cur_url.as_deref(),
-                        None,
-                        None,
-                        false,
-                        false,
-                        str_arg(&args, "plannerRationale"),
-                        vec![infer_value_shape(value)],
-                    )?;
+                    let _ = self
+                        .enforce_action_class_and_critic(
+                            session,
+                            tool_name,
+                            Some(&obs_label),
+                            cur_url.as_deref(),
+                            None,
+                            None,
+                            false,
+                            false,
+                            str_arg(&args, "plannerRationale"),
+                            vec![infer_value_shape(value)],
+                        )
+                        .await?;
                     self.browser.select_option(tid, target, value).await
                 }
                 "browser_eval_js" => {
@@ -1481,6 +1621,10 @@ impl UniversalMcpHub {
                 }
                 "browser_screenshot" => {
                     let tid = req_str(&args, "tabId")?;
+                    // TK-1: Block screenshots while human has manual control of this tab!
+                    self.leases
+                        .ensure_not_taken_over(tid)
+                        .map_err(|e| anyhow::anyhow!(e))?;
                     let full = args
                         .get("fullPage")
                         .and_then(|v| v.as_bool())
@@ -1874,8 +2018,8 @@ impl UniversalMcpHub {
                             &self.vault,
                             &format!("goal={} seed={}", goal, seed_url),
                         );
-                        // RP1: Encrypt replay DOM summary at rest with vault ChaCha20-Poly1305 key!
-                        let encrypted_dom = self.vault.encrypt_text(&redacted_dom);
+                        // RP1 + RP1-2: Encrypt replay DOM summary with HKDF replay subkey & task/step AAD!
+                        let encrypted_dom = self.vault.encrypt_replay(&task.id, 1, &redacted_dom);
                         let _ = self.store.append_replay_frame(ReplayFrame {
                             id: String::new(),
                             task_id: task.id.clone(),

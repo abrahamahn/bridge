@@ -1,3 +1,4 @@
+mod cli;
 mod connect;
 mod native_host;
 
@@ -703,9 +704,12 @@ fn resolve_ui_dir() -> PathBuf {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let mcp_stdio = args.iter().any(|a| a == "--mcp-stdio");
-    let native_host_mode = args.iter().any(|a| a == "--native-host");
-    let keep_sessions = args.iter().any(|a| a == "--keep-sessions");
+    let subcmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    let mcp_stdio = args.iter().any(|a| a == "--mcp-stdio") || subcmd == "mcp";
+    let native_host_mode = args.iter().any(|a| a == "--native-host") || subcmd == "native-host";
+    // Retain active sessions across restarts by default unless --disconnect-on-exit is passed.
+    let keep_sessions =
+        !args.iter().any(|a| a == "--disconnect-on-exit") || args.iter().any(|a| a == "--keep-sessions");
     let dev_insecure_cdp = args.iter().any(|a| a == "--dev-insecure-cdp");
     let dev_eval_js = args.iter().any(|a| a == "--dev-eval-js");
     let relay_upstream = parse_flag(&args, "--relay-upstream")
@@ -749,6 +753,10 @@ async fn main() -> Result<()> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
         );
+    }
+
+    if cli::maybe_run_client_subcommand(&args, &host, port, &admin_token, &data_dir).await? {
+        return Ok(());
     }
 
     if native_host_mode {
@@ -795,6 +803,7 @@ async fn main() -> Result<()> {
     let os = OsAgent::new(policy.clone());
     let external = ExternalMcpPool::new();
     let vault = uab_core::BlindVault::open(&data_dir)?;
+    let llm_critic = uab_core::ByoLlmClient::from_critic_env();
     let (tx, _rx) = broadcast::channel::<LiveEvent>(256);
     let hub = UniversalMcpHub::new_with_vault(
         store.clone(),
@@ -805,7 +814,8 @@ async fn main() -> Result<()> {
         tx.clone(),
         vault,
     )
-    .with_dev_eval_js(dev_eval_js);
+    .with_dev_eval_js(dev_eval_js)
+    .with_llm_critic(llm_critic);
     if dev_eval_js {
         eprintln!("WARNING: --dev-eval-js is enabled (DEV ONLY; breaks blind-vault isolation).");
         let _ = store.record_audit(
@@ -1252,6 +1262,8 @@ async fn status_handler(State(state): State<AppState>) -> Json<Value> {
         "cdpEndpoint": state.cdp_endpoint,
         "devInsecureCdp": state.hub.browser.allow_insecure_cdp,
         "devEvalJs": state.hub.allow_dev_eval_js,
+        "vaultKeyBackend": state.hub.vault.key_backend_name(),
+        "llmCriticModel": state.hub.llm_critic_label(),
         "killSwitch": state.hub.policy.kill_switch().snapshot(),
         "browser": browser,
         "counts": {
@@ -1733,8 +1745,21 @@ async fn browser_navigate(
 
 async fn browser_takeover(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Json<Value> {
+) -> Response {
+    // TK-1: Require explicit Bridge UI / extension side-panel user gesture header
+    let gesture_ok = headers
+        .get("x-bridge-user-gesture")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("trusted"))
+        .unwrap_or(false);
+    if !gesture_ok {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "MISSING_USER_GESTURE: human takeover requires an explicit Bridge UI or side-panel click (X-Bridge-User-Gesture: trusted)",
+        );
+    }
     let lease = state.hub.leases.set_human_takeover(&id, true);
     let _ = state
         .hub
@@ -1743,13 +1768,25 @@ async fn browser_takeover(
         .notify("set_takeover", json!({ "tabId": id, "active": true }))
         .await;
     state.emit("tab:takeover", serde_json::to_value(&lease).unwrap());
-    Json(json!({ "ok": true, "lease": lease }))
+    (StatusCode::OK, Json(json!({ "ok": true, "lease": lease }))).into_response()
 }
 
 async fn browser_handback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Json<Value> {
+) -> Response {
+    let gesture_ok = headers
+        .get("x-bridge-user-gesture")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("trusted"))
+        .unwrap_or(false);
+    if !gesture_ok {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "MISSING_USER_GESTURE: handing control back requires an explicit Bridge UI or side-panel click (X-Bridge-User-Gesture: trusted)",
+        );
+    }
     let lease = state.hub.leases.set_human_takeover(&id, false);
     let _ = state
         .hub
@@ -1758,7 +1795,7 @@ async fn browser_handback(
         .notify("set_takeover", json!({ "tabId": id, "active": false }))
         .await;
     state.emit("tab:handback", serde_json::to_value(&lease).unwrap());
-    Json(json!({ "ok": true, "lease": lease }))
+    (StatusCode::OK, Json(json!({ "ok": true, "lease": lease }))).into_response()
 }
 
 async fn list_leases(State(state): State<AppState>) -> Json<Value> {
@@ -1923,9 +1960,23 @@ async fn list_mesh_nodes(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn mobile_list_devices(State(state): State<AppState>) -> Json<Value> {
+    let devices: Vec<Value> = state
+        .hub
+        .mesh
+        .list_mobile_devices()
+        .into_iter()
+        .map(|d| {
+            let sas = uab_core::pairing_sas(&d.public_key_b64).unwrap_or_default();
+            let mut v = serde_json::to_value(&d).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("sas".into(), json!(sas));
+            }
+            v
+        })
+        .collect();
     Json(json!({
         "ok": true,
-        "devices": state.hub.mesh.list_mobile_devices(),
+        "devices": devices,
     }))
 }
 
@@ -1979,25 +2030,42 @@ async fn mobile_pending_cards(
         .store
         .list_approvals(true, 30)
         .unwrap_or_default();
+    // MB-1 + MB-3: Only mobile-eligible categories (NEVER shell_command, vault, authority, takeover, etc.),
+    // and build every card strictly from Core's recorded ApprovalDigest (never caller input or "bridge-core"!).
     let cards: Vec<Value> = pending
         .into_iter()
-        .map(|apr| {
+        .filter(|apr| uab_core::mobile_eligible_category(&apr.category))
+        .filter_map(|apr| {
+            let digest = state.hub.mesh.approval_digest(&apr.id);
+            if digest.is_none() && uab_core::category_requires_digest(&apr.category) {
+                return None;
+            }
+            let d = digest.unwrap_or_default();
+            let origin_host = if d.origin_host.is_empty() {
+                "unknown site"
+            } else {
+                d.origin_host.as_str()
+            };
+            let amount = d.amount.clone().or_else(|| {
+                uab_core::category_requires_digest(&apr.category)
+                    .then(|| "Amount could not be read from the page. Check it yourself.".to_string())
+            });
             let card = state.hub.mesh.get_or_issue_approval_card(
                 &apr.id,
                 &apr.category,
                 &apr.title,
-                "bridge-core",
-                None,
-                None,
+                origin_host,
+                amount,
+                d.recipient.clone(),
                 &uab_core::sha256_hex(&apr.detail),
             );
             let card_hash = card.canonical_hash();
-            json!({
+            Some(json!({
                 "card": card,
                 "cardHash": card_hash,
                 "detail": apr.detail,
                 "createdAt": apr.created_at,
-            })
+            }))
         })
         .collect();
 
@@ -2051,15 +2119,20 @@ async fn mobile_pair_b1_redeem(
         &body.public_key_b64,
     ) {
         Ok(dev) => {
+            let sas = uab_core::pairing_sas(&dev.public_key_b64).unwrap_or_default();
             let _ = state.hub.store.record_audit(
                 "mobile_b1_redeemed",
                 None,
                 None,
                 true,
-                &format!("Mobile device \"{}\" ({}) redeemed B1 code (awaiting desktop confirmation)", dev.device_name, dev.device_id),
+                &format!("Mobile device \"{}\" ({}) redeemed B1 code (SAS {}, awaiting desktop confirmation)", dev.device_name, dev.device_id, sas),
             );
             state.emit("mobile:pair_pending_confirm", serde_json::to_value(&dev).unwrap());
-            (StatusCode::CREATED, Json(json!({ "ok": true, "device": dev }))).into_response()
+            (
+                StatusCode::CREATED,
+                Json(json!({ "ok": true, "device": dev, "sas": sas })),
+            )
+                .into_response()
         }
         Err(reason) => {
             let _ = state.hub.store.record_audit("mobile_b1_redeem_failed", None, None, false, &reason);
@@ -2093,30 +2166,48 @@ async fn mobile_pair_b1_confirm(
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct IssueMobileCardInput {
-    origin_host: Option<String>,
-    amount: Option<String>,
-    recipient: Option<String>,
-}
-
 async fn mobile_issue_card(
     State(state): State<AppState>,
     AxumPath(approval_id): AxumPath<String>,
-    body: Option<Json<IssueMobileCardInput>>,
 ) -> Response {
     let Ok(Some(apr)) = state.hub.store.get_approval(&approval_id) else {
         return json_err(StatusCode::NOT_FOUND, "Approval not found");
     };
-    let input = body.map(|b| b.0).unwrap_or_default();
+    // MB-3: Desktop-only categories (shell_command, vault, mcp_rugpull, authority, takeover) NEVER issue mobile cards!
+    if !uab_core::mobile_eligible_category(&apr.category) {
+        return json_err(
+            StatusCode::CONFLICT,
+            &format!(
+                "MOBILE_NOT_ELIGIBLE: approval category \"{}\" must be approved at the desktop",
+                apr.category
+            ),
+        );
+    }
+    // MB-1: Build strictly from Core's observed ApprovalDigest — NEVER from HTTP request body!
+    let digest = state.hub.mesh.approval_digest(&apr.id);
+    if digest.is_none() && uab_core::category_requires_digest(&apr.category) {
+        return json_err(
+            StatusCode::CONFLICT,
+            "MOBILE_DIGEST_MISSING: Core has no observed site/amount digest for this approval (desktop-only)",
+        );
+    }
+    let d = digest.unwrap_or_default();
+    let origin_host = if d.origin_host.is_empty() {
+        "unknown site"
+    } else {
+        d.origin_host.as_str()
+    };
+    let amount = d.amount.clone().or_else(|| {
+        uab_core::category_requires_digest(&apr.category)
+            .then(|| "Amount could not be read from the page. Check it yourself.".to_string())
+    });
     let card = state.hub.mesh.issue_approval_card(
         &apr.id,
         &apr.category,
         &apr.title,
-        input.origin_host.as_deref().unwrap_or("localhost"),
-        input.amount,
-        input.recipient,
+        origin_host,
+        amount,
+        d.recipient.clone(),
         &uab_core::sha256_hex(&apr.detail),
     );
     let card_hash = card.canonical_hash();
@@ -2136,28 +2227,26 @@ async fn mobile_signed_approval(
     State(state): State<AppState>,
     Json(submission): Json<uab_core::SignedMobileApproval>,
 ) -> Response {
+    // Defense-in-depth (MB-3): verify the underlying approval category is mobile-eligible BEFORE resolving!
+    if let Ok(Some(existing)) = state.hub.store.get_approval(&submission.approval_id)
+        && !uab_core::mobile_eligible_category(&existing.category)
+    {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "MOBILE_NOT_ELIGIBLE: this approval category is desktop-only",
+        );
+    }
     match state.hub.mesh.verify_signed_approval(&submission) {
-        Ok(card) => {
-            let status = if submission.decision == "rejected" {
-                "rejected"
-            } else {
-                "approved"
+        Ok((card, decision)) => {
+            let status = match decision {
+                uab_core::Decision::Approved => "approved",
+                uab_core::Decision::Rejected => "rejected",
             };
             let note = format!("Signed by mobile device {}", submission.device_id);
             match state.hub.store.resolve_approval(&card.approval_id, status, Some(note)) {
                 Ok(Some(apr)) => {
-                    if status == "approved" {
-                        if let Some((ses_id, exact_cmd)) =
-                            state.hub.take_pending_shell_command(&card.approval_id)
-                        {
-                            state
-                                .hub
-                                .policy
-                                .grant_shell_once_with_approval(&ses_id, &exact_cmd, &apr.id);
-                        }
-                    } else {
-                        let _ = state.hub.take_pending_shell_command(&card.approval_id);
-                    }
+                    // MB-3: Never grant os_shell_run from mobile; clean up any stale shell entry defensively.
+                    let _ = state.hub.take_pending_shell_command(&card.approval_id);
                     let _ = state.hub.store.record_audit(
                         "mobile_signed_approval_ok",
                         Some(&apr.session_id),
@@ -2192,6 +2281,8 @@ fn build_doctor_report(
     port: u16,
     dev_insecure_cdp: bool,
     dev_eval_js: bool,
+    vault_key_backend: &str,
+    llm_critic_model: Option<String>,
 ) -> Value {
     let token_path = data_dir.join("admin.token");
     let vault_key_path = data_dir.join("vault.key");
@@ -2222,7 +2313,10 @@ fn build_doctor_report(
         "checks": {
             "adminTokenExists": token_path.exists(),
             "adminTokenPermissions0600": token_mode_ok,
-            "vaultKeyExists": vault_key_path.exists(),
+            "vaultKeyExists": vault_key_path.exists() || vault_key_backend != "file_0600",
+            "vaultKeyBackend": vault_key_backend,
+            "llmCriticConfigured": llm_critic_model.is_some(),
+            "llmCriticModel": llm_critic_model,
             "cdp9222DisabledByDefault": !dev_insecure_cdp,
             "evalJsDisabledByDefault": !dev_eval_js,
             "s1ShellClassXAlwaysOn": true,
@@ -2244,6 +2338,8 @@ async fn doctor_api_handler(State(state): State<AppState>) -> Json<Value> {
         state.port,
         state.hub.browser.allow_insecure_cdp,
         state.hub.allow_dev_eval_js,
+        state.hub.vault.key_backend_name(),
+        state.hub.llm_critic_label(),
     ))
 }
 
@@ -2255,7 +2351,20 @@ fn run_doctor(
     dev_insecure_cdp: bool,
     dev_eval_js: bool,
 ) -> Result<()> {
-    let report = build_doctor_report(data_dir, store, port, dev_insecure_cdp, dev_eval_js);
+    let vault_backend = uab_core::BlindVault::open(data_dir)
+        .map(|v| v.key_backend_name())
+        .unwrap_or("unknown");
+    let critic_label = uab_core::ByoLlmClient::from_critic_env()
+        .map(|c| format!("{}:{}", c.config.provider.as_str(), c.config.model));
+    let report = build_doctor_report(
+        data_dir,
+        store,
+        port,
+        dev_insecure_cdp,
+        dev_eval_js,
+        vault_backend,
+        critic_label,
+    );
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -2324,7 +2433,11 @@ async fn list_replay_frames_api(
     let mut frames = state.hub.store.list_replay_frames(&task_id).unwrap_or_default();
     // RP1: Decrypt ChaCha20-Poly1305 encrypted replay summaries ONLY for authenticated operator UI
     for f in &mut frames {
-        f.dom_summary_redacted = state.hub.vault.decrypt_text(&f.dom_summary_redacted);
+        f.dom_summary_redacted =
+            state
+                .hub
+                .vault
+                .decrypt_replay(&f.task_id, f.step_index.into(), &f.dom_summary_redacted);
     }
     Json(json!({ "ok": true, "taskId": task_id, "frames": frames }))
 }
@@ -2397,7 +2510,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn spawn_test_server() -> (String, u16, String, Store, AgentSession) {
+    async fn spawn_test_server() -> (String, u16, String, Store, AgentSession, uab_core::DeviceMesh) {
         let store = Store::open_in_memory().unwrap();
         let session = store
             .create_session(CreateSessionInput {
@@ -2418,6 +2531,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let mesh = hub.mesh.clone();
         let state = AppState {
             hub,
             events: tx,
@@ -2435,12 +2549,19 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (format!("http://127.0.0.1:{}", port), port, admin_token, store, session)
+        (
+            format!("http://127.0.0.1:{}", port),
+            port,
+            admin_token,
+            store,
+            session,
+            mesh,
+        )
     }
 
     #[tokio::test]
     async fn s1_r5_r4_lockdown_blocks_unauth_cors_csrf_rebinding_and_masks_tokens() {
-        let (base, port, admin_token, store, session) = spawn_test_server().await;
+        let (base, port, admin_token, store, session, mesh) = spawn_test_server().await;
         let client = reqwest::Client::new();
 
         // 1. Unauthenticated /api/*, /mcp, /ws, /ws/extension MUST return 401
@@ -2693,12 +2814,24 @@ mod tests {
             .unwrap();
         assert_eq!(confirm_resp.status(), 200);
 
-        // Create approval + test B4 signed GET /api/mobile/pending-cards (never grants admin!)
+        // Create Core-observed payment approval + desktop-only shell approval to test MB-1, MB-3, MB-4, MB-6!
         let apr = store
             .create_approval(&session.id, "payment", "Confirm $12.00", "test")
             .unwrap();
+        mesh.record_approval_digest(
+            &apr.id,
+            uab_core::ApprovalDigest {
+                origin_host: "shop.example".into(),
+                amount: Some("$12.00".into()),
+                recipient: Some("Acme".into()),
+            },
+        );
+        let shell_apr = store
+            .create_approval(&session.id, "shell_command", "Approve shell", "echo hi")
+            .unwrap();
         let view_ts = Utc::now().timestamp();
-        let view_msg = format!("view|{}|{}", dev_id, view_ts);
+        let view_msg =
+            uab_core::view_signing_message(&dev_id, view_ts, "GET", "/api/mobile/pending-cards");
         let view_sig = kp.sign(&rng, view_msg.as_bytes()).unwrap();
         let view_sig_b64 = base64::engine::general_purpose::STANDARD.encode(view_sig.as_ref());
         let pending_res: Value = client
@@ -2713,7 +2846,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending_res["ok"], true);
+        // MB-3: ONLY the payment approval appears; shell_command is excluded (desktop-only)!
         assert_eq!(pending_res["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(pending_res["cards"][0]["card"]["originHost"], "shop.example");
+        assert_eq!(pending_res["cards"][0]["card"]["amount"], "$12.00");
+        // MB-6: Replaying the exact same view signature MUST fail (403)
+        assert_eq!(
+            client
+                .get(format!("{}/api/mobile/pending-cards", base))
+                .header("X-Bridge-Mobile-Device", &dev_id)
+                .header("X-Bridge-Mobile-Ts", view_ts.to_string())
+                .header("X-Bridge-Mobile-Sig", &view_sig_b64)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
         // Forged/unsigned pending-cards request MUST return 403
         assert_eq!(
             client
@@ -2727,17 +2876,31 @@ mod tests {
                 .status(),
             403
         );
-        // Issue canonical mobile card + sign with P-256 + submit
+        // MB-3: mobile_issue_card refuses desktop-only shell_command with 409
+        assert_eq!(
+            client
+                .post(format!("{}/api/mobile/cards/{}", base, shell_apr.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        // MB-1: Issue canonical mobile card — caller body fields (`evil.example`) MUST be ignored in favor of Core's digest!
         let card_res: Value = client
             .post(format!("{}/api/mobile/cards/{}", base, apr.id))
             .header("Authorization", format!("Bearer {}", admin_token))
-            .json(&json!({ "originHost": "shop.example", "amount": "$12.00" }))
+            .json(&json!({ "originHost": "evil.example", "amount": "$0.01" }))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
+        assert_eq!(card_res["card"]["originHost"], "shop.example");
+        assert_eq!(card_res["card"]["amount"], "$12.00");
         assert_eq!(card_res["wakePushPayload"], json!({ "wake": true }));
         let nonce = card_res["card"]["nonce"].as_str().unwrap().to_string();
         let card_hash = card_res["cardHash"].as_str().unwrap().to_string();
@@ -2841,14 +3004,26 @@ mod tests {
         assert_eq!(reply1["id"], "e4_1");
         assert_eq!(reply1["allowed"], false);
 
-        // Human takeover on tab 55 allows navigation immediately
-        let _ = client
+        // TK-1: Human takeover without X-Bridge-User-Gesture: trusted MUST be rejected (403)
+        let bad_takeover = client
             .post(format!("{}/api/browser/tabs/55/takeover", base))
             .header("Authorization", format!("Bearer {}", admin_token))
             .json(&json!({}))
             .send()
             .await
             .unwrap();
+        assert_eq!(bad_takeover.status(), 403);
+
+        // Human takeover on tab 55 with trusted gesture header allows navigation immediately
+        let ok_takeover = client
+            .post(format!("{}/api/browser/tabs/55/takeover", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .header("X-Bridge-User-Gesture", "trusted")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_takeover.status(), 200);
         // Consume the `set_takeover` notification sent by Core, then send gate_check
         let _takeover_ev = ws_stream.next().await.unwrap().unwrap();
         ws_stream

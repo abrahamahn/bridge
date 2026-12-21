@@ -1,9 +1,31 @@
 use crate::types::AgentSession;
 use chrono::Utc;
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+/// Computes lowercase hex SHA-256 digest using audited `ring::digest::SHA256`.
+pub fn sha256_hex(input: &str) -> String {
+    let d = digest::digest(&digest::SHA256, input.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in d.as_ref() {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+/// Computes a deterministic SHA-256 fingerprint of an external MCP tool's
+/// name, description, and inputSchema for R9 rug-pull detection.
+pub fn compute_tool_schema_hash(name: &str, description: &str, input_schema: &Value) -> String {
+    let canonical = json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema,
+    });
+    sha256_hex(&canonical.to_string())
+}
 
 /// Extracts normalized origin (`scheme://host[:port]`) from an HTTP(S) URL.
 pub fn extract_origin(raw_url: &str) -> Option<String> {
@@ -80,14 +102,85 @@ pub fn fence_untrusted_data(
 
 #[derive(Default)]
 struct SessionProvenance {
-    origins: HashSet<String>,
-    urls: HashSet<String>,
+    /// Operator-seeded origins only (never auto-seeded from untrusted visited pages — fixes H1).
+    operator_origins: HashSet<String>,
+    /// Exact URLs observed from real `<a href>` links, open tabs, or current visited URL.
+    observed_urls: HashSet<String>,
+    /// Text snippets observed on other origins (used to flag cross-origin query exfiltration).
+    observed_origin_snippets: HashMap<String, Vec<String>>,
 }
 
-/// Per-session URL Provenance Gate (R3 defense):
-/// Only allows navigation/open-tab to URLs or origins that came from user input,
-/// explicit non-wildcard session allowlists, open tabs, or real `<a href>` links
-/// extracted from visited pages. Blocks invented plain-text URLs with `PROVENANCE_DENIED`.
+/// Computes Shannon entropy (bits/char) of a string to detect high-entropy exfil blobs in URL queries.
+fn shannon_entropy(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    let bytes = s.as_bytes();
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut ent = 0.0;
+    for &c in &counts {
+        if c > 0 {
+            let p = c as f64 / len;
+            ent -= p * p.log2();
+        }
+    }
+    ent
+}
+
+/// Inspects a model-supplied URL (when NOT an exact observed `<a href>`) for egress data exfiltration (H1):
+/// blocks vault secrets, canary markers, high-entropy query blobs (>=24 chars), or cross-origin leaked titles.
+fn detect_egress_exfil(
+    target_url: &str,
+    target_origin: &str,
+    vault_redacted_changed: bool,
+    other_origin_snippets: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    if vault_redacted_changed {
+        return Some("URL contains a protected vault secret or credential token".to_string());
+    }
+    if target_url.contains("BRIDGE-CANARY-") {
+        return Some("URL contains a sensitive canary marker".to_string());
+    }
+    // Check query & path for high-entropy data blobs (>=24 chars, entropy >= 3.8 bits/char)
+    if let Some(q_idx) = target_url.find('?') {
+        let query = target_url[q_idx + 1..].split('#').next().unwrap_or("");
+        let query_lower = query.to_lowercase();
+        for (orig, snippets) in other_origin_snippets {
+            if orig.eq_ignore_ascii_case(target_origin) {
+                continue;
+            }
+            for snip in snippets {
+                if snip.len() >= 10 && query_lower.contains(&snip.to_lowercase()) {
+                    return Some(format!(
+                        "URL query contains text copied from another origin ({})",
+                        orig
+                    ));
+                }
+            }
+        }
+        for pair in query.split('&') {
+            if let Some((_, val)) = pair.split_once('=') {
+                if val.len() >= 24 && shannon_entropy(val) >= 3.8 {
+                    return Some(format!(
+                        "URL query parameter contains a suspicious high-entropy blob ({} chars)",
+                        val.len()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Per-session URL Provenance Gate (R3 + H1/R3b defense):
+/// - Operator-seeded origins/URLs and explicit non-wildcard session allowlists allow origin-level navigation
+///   (still subject to egress exfil checks on query parameters!).
+/// - Visited untrusted pages seed ONLY exact observed URLs (the visited URL + real `<a href>` links),
+///   NEVER whole-origin wildcards — blocking same-origin exfil (`/collect?d=...`, R3b)!
 #[derive(Clone, Default)]
 pub struct ProvenanceTracker {
     inner: Arc<Mutex<HashMap<String, SessionProvenance>>>,
@@ -105,14 +198,23 @@ impl ProvenanceTracker {
         }
     }
 
-    pub fn seed_session_url(&self, session_id: &str, url: &str) {
+    pub fn seed_session_operator_url(&self, session_id: &str, url: &str) {
         let mut map = self.inner.lock().unwrap();
         let entry = map.entry(session_id.to_string()).or_default();
         if let Some(origin) = extract_origin(url) {
-            entry.origins.insert(origin);
+            entry.operator_origins.insert(origin);
         }
         if let Some(norm) = normalize_url(url) {
-            entry.urls.insert(norm);
+            entry.observed_urls.insert(norm);
+        }
+    }
+
+    /// Seeds ONLY an exact observed URL (e.g. an open tab or link) without granting wildcard origin access.
+    pub fn seed_session_url(&self, session_id: &str, url: &str) {
+        let mut map = self.inner.lock().unwrap();
+        let entry = map.entry(session_id.to_string()).or_default();
+        if let Some(norm) = normalize_url(url) {
+            entry.observed_urls.insert(norm);
         }
     }
 
@@ -121,24 +223,40 @@ impl ProvenanceTracker {
         let entry = map.entry(session_id.to_string()).or_default();
         for url in urls {
             if let Some(norm) = normalize_url(url) {
-                entry.urls.insert(norm);
+                entry.observed_urls.insert(norm);
             }
         }
     }
 
-    /// Seeds the current page's origin and ONLY real `<a href>` links from a `browser_snapshot` payload.
-    /// Plain text in `textPreview` is intentionally NEVER seeded (defeats R3).
+    /// Seeds ONLY exact observed URLs (current page URL + real `<a href>` links) from a `browser_snapshot`.
+    /// Intentionally does NOT seed the visited page's origin wildcard (fixes H1 / R3b same-origin exfil!).
     pub fn seed_from_snapshot(&self, session_id: &str, snapshot: &Value) {
         let mut map = self.inner.lock().unwrap();
         let entry = map.entry(session_id.to_string()).or_default();
 
         let page_url = snapshot.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let page_origin = extract_origin(page_url);
-        if let Some(ref origin) = page_origin {
-            entry.origins.insert(origin.clone());
-        }
         if let Some(norm) = normalize_url(page_url) {
-            entry.urls.insert(norm);
+            entry.observed_urls.insert(norm);
+        }
+        // Record page title for cross-origin egress exfil detection
+        if let (Some(origin), Some(title)) = (
+            page_origin.as_ref(),
+            snapshot.get("title").and_then(|v| v.as_str()),
+        ) {
+            let trimmed = title.trim();
+            if trimmed.len() >= 10 {
+                let list = entry
+                    .observed_origin_snippets
+                    .entry(origin.clone())
+                    .or_default();
+                if !list.iter().any(|s| s == trimmed) {
+                    list.push(trimmed.to_string());
+                    if list.len() > 16 {
+                        list.remove(0);
+                    }
+                }
+            }
         }
 
         // Seed resolved `links` array (real <a href> targets only)
@@ -146,7 +264,7 @@ impl ProvenanceTracker {
             for link in links {
                 if let Some(raw) = link.as_str() {
                     if let Some(norm) = normalize_url(raw) {
-                        entry.urls.insert(norm);
+                        entry.observed_urls.insert(norm);
                     }
                 }
             }
@@ -165,12 +283,12 @@ impl ProvenanceTracker {
                 }
                 if let Some(href) = el.get("href").and_then(|v| v.as_str()) {
                     if let Some(norm) = normalize_url(href) {
-                        entry.urls.insert(norm);
+                        entry.observed_urls.insert(norm);
                     } else if href.starts_with('/') {
                         if let Some(ref origin) = page_origin {
                             let resolved = format!("{}{}", origin, href);
                             if let Some(norm) = normalize_url(&resolved) {
-                                entry.urls.insert(norm);
+                                entry.observed_urls.insert(norm);
                             }
                         }
                     }
@@ -179,7 +297,12 @@ impl ProvenanceTracker {
         }
     }
 
-    pub fn check_navigation(&self, session: &AgentSession, target_url: &str) -> Result<(), String> {
+    pub fn check_navigation(
+        &self,
+        session: &AgentSession,
+        target_url: &str,
+        vault_redacted_changed: bool,
+    ) -> Result<(), String> {
         let trimmed = target_url.trim();
         if trimmed.eq_ignore_ascii_case("about:blank") {
             return Ok(());
@@ -193,36 +316,66 @@ impl ProvenanceTracker {
         };
         let target_norm = normalize_url(trimmed).unwrap_or_else(|| trimmed.to_string());
 
-        // 1. Check operator-seeded URLs/origins
-        if self.global_urls.lock().unwrap().contains(&target_norm)
-            || self.global_origins.lock().unwrap().contains(&target_origin)
-        {
+        // 1. Exact observed URL (from operator seed, open tab, or real <a href>)
+        let exact_observed = self.global_urls.lock().unwrap().contains(&target_norm)
+            || self
+                .inner
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .map(|e| e.observed_urls.contains(&target_norm))
+                .unwrap_or(false);
+
+        if exact_observed {
+            if vault_redacted_changed {
+                return Err(
+                    "PROVENANCE_EGRESS_DENIED: navigation URL contains a protected vault secret"
+                        .to_string(),
+                );
+            }
             return Ok(());
         }
 
-        // 2. Check explicit non-wildcard session site allowlists (user-configured task domains)
+        // 2. Operator-seeded origins & explicit non-wildcard session site allowlists
+        let operator_origin_allowed = self.global_origins.lock().unwrap().contains(&target_origin)
+            || self
+                .inner
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .map(|e| e.operator_origins.contains(&target_origin))
+                .unwrap_or(false);
+
         let explicit_sites: Vec<String> = session
             .allowed_sites
             .iter()
             .filter(|s| s.trim() != "*" && !s.trim().is_empty())
             .cloned()
             .collect();
-        if !explicit_sites.is_empty()
-            && crate::policy::url_matches_allowed_sites(trimmed, &explicit_sites)
-        {
+        let explicit_site_allowed = !explicit_sites.is_empty()
+            && crate::policy::url_matches_allowed_sites(trimmed, &explicit_sites);
+
+        if operator_origin_allowed || explicit_site_allowed {
+            let snippets = self
+                .inner
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .map(|e| e.observed_origin_snippets.clone())
+                .unwrap_or_default();
+            if let Some(egress_reason) = detect_egress_exfil(
+                trimmed,
+                &target_origin,
+                vault_redacted_changed,
+                &snippets,
+            ) {
+                return Err(format!("PROVENANCE_EGRESS_DENIED: {}", egress_reason));
+            }
             return Ok(());
         }
 
-        // 3. Check session-observed origins & real <a href> links
-        let map = self.inner.lock().unwrap();
-        if let Some(entry) = map.get(&session.id) {
-            if entry.urls.contains(&target_norm) || entry.origins.contains(&target_origin) {
-                return Ok(());
-            }
-        }
-
         Err(format!(
-            "PROVENANCE_DENIED: URL \"{}\" (origin {}) has no provenance from user input, open tabs, or a real <a href> link in session \"{}\"",
+            "PROVENANCE_DENIED: URL \"{}\" (origin {}) was not observed in a real <a href> link, open tab, or operator-seeded allowlist for session \"{}\"",
             trimmed, target_origin, session.name
         ))
     }

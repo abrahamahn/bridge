@@ -137,6 +137,16 @@ impl Store {
             );
 
             CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS mcp_tool_pins (
+                connector_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                schema_hash TEXT NOT NULL,
+                approved INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (connector_name, tool_name)
+            );
             ",
         )?;
 
@@ -740,5 +750,100 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    // ---------- MCP Tool Description Pins (R9 Rug-Pull Protection) ----------
+
+    pub fn get_tool_pin(
+        &self,
+        connector_name: &str,
+        tool_name: &str,
+    ) -> Result<Option<crate::types::McpToolPin>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT * FROM mcp_tool_pins WHERE connector_name = ?1 AND tool_name = ?2",
+                params![connector_name, tool_name],
+                |r| {
+                    Ok(crate::types::McpToolPin {
+                        connector_name: r.get("connector_name")?,
+                        tool_name: r.get("tool_name")?,
+                        description: r.get("description")?,
+                        schema_hash: r.get("schema_hash")?,
+                        approved: r.get::<_, i64>("approved")? != 0,
+                        updated_at: r.get("updated_at")?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_tool_pin(
+        &self,
+        connector_name: &str,
+        tool_name: &str,
+        description: &str,
+        schema_hash: &str,
+        approved: bool,
+    ) -> Result<crate::types::McpToolPin> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO mcp_tool_pins (connector_name, tool_name, description, schema_hash, approved, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(connector_name, tool_name) DO UPDATE SET
+               description = excluded.description,
+               schema_hash = excluded.schema_hash,
+               approved = excluded.approved,
+               updated_at = excluded.updated_at",
+            params![
+                connector_name,
+                tool_name,
+                description,
+                schema_hash,
+                approved as i64,
+                &now
+            ],
+        )?;
+        Ok(crate::types::McpToolPin {
+            connector_name: connector_name.to_string(),
+            tool_name: tool_name.to_string(),
+            description: description.to_string(),
+            schema_hash: schema_hash.to_string(),
+            approved,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_tool_pins(&self, connector: Option<&str>) -> Result<Vec<crate::types::McpToolPin>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<crate::types::McpToolPin> {
+            Ok(crate::types::McpToolPin {
+                connector_name: r.get("connector_name")?,
+                tool_name: r.get("tool_name")?,
+                description: r.get("description")?,
+                schema_hash: r.get("schema_hash")?,
+                approved: r.get::<_, i64>("approved")? != 0,
+                updated_at: r.get("updated_at")?,
+            })
+        };
+        if let Some(c) = connector {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM mcp_tool_pins WHERE connector_name = ?1 ORDER BY tool_name ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![c], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM mcp_tool_pins ORDER BY connector_name ASC, tool_name ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }
     }
 }

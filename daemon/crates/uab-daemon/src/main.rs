@@ -490,6 +490,7 @@ async fn main() -> Result<()> {
     let mcp_stdio = args.iter().any(|a| a == "--mcp-stdio");
     let native_host_mode = args.iter().any(|a| a == "--native-host");
     let keep_sessions = args.iter().any(|a| a == "--keep-sessions");
+    let dev_insecure_cdp = args.iter().any(|a| a == "--dev-insecure-cdp");
     let port: u16 = parse_flag(&args, "--port")
         .and_then(|s| s.parse().ok())
         .or_else(|| std::env::var("UAB_PORT").ok().and_then(|s| s.parse().ok()))
@@ -547,17 +548,32 @@ async fn main() -> Result<()> {
     }
     let kill_switch = KillSwitch::default();
     let policy = PolicyEngine::new(store.clone(), kill_switch);
-    let browser = BrowserDriver::new(&cdp_endpoint);
+    let browser = BrowserDriver::new_with_cdp_policy(&cdp_endpoint, dev_insecure_cdp);
+    if dev_insecure_cdp {
+        eprintln!(
+            "WARNING: --dev-insecure-cdp is enabled. Unauthenticated CDP fallback on {} is active (DEV ONLY).",
+            cdp_endpoint
+        );
+        let _ = store.record_audit(
+            "insecure_cdp_enabled",
+            None,
+            None,
+            true,
+            &format!("Unauthenticated CDP fallback explicitly enabled on {}", cdp_endpoint),
+        );
+    }
     let os = OsAgent::new(policy.clone());
     let external = ExternalMcpPool::new();
+    let vault = uab_core::BlindVault::open(&data_dir)?;
     let (tx, _rx) = broadcast::channel::<LiveEvent>(256);
-    let hub = UniversalMcpHub::new(
+    let hub = UniversalMcpHub::new_with_vault(
         store.clone(),
         policy,
         browser.clone(),
         os,
         external,
         tx.clone(),
+        vault,
     );
 
     // Seed one safe default workspace session on first run (defaults to Guard read-only mode)
@@ -585,12 +601,12 @@ async fn main() -> Result<()> {
         return run_mcp_stdio(hub).await;
     }
 
-    // Pre-discover enabled external MCP servers in background
+        // Pre-discover enabled external MCP servers in background (with R9 SHA-256 pinning)
     let bg_hub = hub.clone();
     tokio::spawn(async move {
         if let Ok(conns) = bg_hub.store.list_connectors() {
             for c in conns.into_iter().filter(|c| c.enabled) {
-                let _ = bg_hub.external.discover(&c).await;
+                let _ = bg_hub.external.discover_and_verify(&c, &bg_hub.store).await;
             }
         }
     });
@@ -621,11 +637,13 @@ async fn main() -> Result<()> {
 
     let shutdown_store = store.clone();
     let shutdown_browser = browser.clone();
+    let shutdown_external = hub.external.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            eprintln!("\nShutting down UAB Daemon...");
+            eprintln!("\nShutting down Bridge Core Daemon...");
             let _ = shutdown_browser.detach_all("daemon shutdown").await;
+            shutdown_external.shutdown_all().await;
             if !keep_sessions {
                 if let Ok(n) = shutdown_store.disconnect_all_active_sessions() {
                     if n > 0 {
@@ -855,10 +873,15 @@ fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/reveal-token", post(reveal_session_token))
         .route("/api/sessions/pair", post(pair_sessions))
         .route("/api/sessions/{id}/messages", get(list_session_messages))
-        // External MCP Hub
+        // External MCP Hub (with R9 SHA-256 tool pinning)
         .route("/api/connectors", get(list_connectors).post(upsert_connector))
         .route("/api/connectors/{id}", delete(delete_connector))
         .route("/api/connectors/{id}/discover", post(discover_connector))
+        .route("/api/connectors/{id}/pins", get(list_connector_pins))
+        .route("/api/connectors/{id}/pins/{tool}/approve", post(approve_connector_pin))
+        // Blind Credential Vault (metadata only; secrets never returned)
+        .route("/api/vault", get(list_vault_creds).post(put_vault_cred))
+        .route("/api/vault/{id}", delete(delete_vault_cred))
         // Browser Control (Extension-first + CDP fallback)
         .route("/api/browser/tabs", get(browser_list_tabs))
         .route("/api/browser/detach", post(browser_detach_all))
@@ -1105,7 +1128,12 @@ async fn upsert_connector(
     match state.hub.store.upsert_connector(input) {
         Ok(conn) => {
             let discovered = if conn.enabled {
-                state.hub.external.discover(&conn).await.ok()
+                state
+                    .hub
+                    .external
+                    .discover_and_verify(&conn, &state.hub.store)
+                    .await
+                    .ok()
             } else {
                 None
             };
@@ -1115,7 +1143,8 @@ async fn upsert_connector(
                 Json(json!({
                     "ok": true,
                     "connector": conn,
-                    "discoveredTools": discovered.as_ref().map(|v| v.len()).unwrap_or(0)
+                    "discoveredTools": discovered.as_ref().map(|(v, _)| v.len()).unwrap_or(0),
+                    "rugPullAlerts": discovered.as_ref().map(|(_, a)| a.clone()).unwrap_or_default()
                 })),
             )
         }
@@ -1148,15 +1177,113 @@ async fn discover_connector(
             Json(json!({ "ok": false, "error": "Connector not found" })),
         );
     };
-    match state.hub.external.discover(&conn).await {
-        Ok(tools) => (
+    match state.hub.external.discover_and_verify(&conn, &state.hub.store).await {
+        Ok((tools, alerts)) => (
             StatusCode::OK,
-            Json(json!({ "ok": true, "connector": conn.name, "tools": tools })),
+            Json(json!({ "ok": true, "connector": conn.name, "tools": tools, "rugPullAlerts": alerts })),
         ),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
+    }
+}
+
+async fn list_connector_pins(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let conn_name = state
+        .hub
+        .store
+        .get_connector(&id)
+        .ok()
+        .flatten()
+        .map(|c| c.name)
+        .unwrap_or(id);
+    match state.hub.store.list_tool_pins(Some(&conn_name)) {
+        Ok(pins) => Json(json!({ "ok": true, "pins": pins })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn approve_connector_pin(
+    State(state): State<AppState>,
+    AxumPath((id, tool)): AxumPath<(String, String)>,
+) -> impl IntoResponse {
+    let conn_name = state
+        .hub
+        .store
+        .get_connector(&id)
+        .ok()
+        .flatten()
+        .map(|c| c.name)
+        .unwrap_or(id);
+    match state.hub.store.get_tool_pin(&conn_name, &tool) {
+        Ok(Some(pin)) => match state.hub.store.upsert_tool_pin(
+            &conn_name,
+            &tool,
+            &pin.description,
+            &pin.schema_hash,
+            true,
+        ) {
+            Ok(updated) => (StatusCode::OK, Json(json!({ "ok": true, "pin": updated }))),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            ),
+        },
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Tool pin not found" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutVaultCredInput {
+    name: String,
+    origin: String,
+    username: String,
+    secret: String,
+}
+
+async fn list_vault_creds(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "credentials": state.hub.vault.list_metadata() }))
+}
+
+async fn put_vault_cred(
+    State(state): State<AppState>,
+    Json(body): Json<PutVaultCredInput>,
+) -> impl IntoResponse {
+    match state
+        .hub
+        .vault
+        .put_credential(&body.name, &body.origin, &body.username, &body.secret)
+    {
+        Ok(meta) => (
+            StatusCode::CREATED,
+            Json(json!({ "ok": true, "credential": meta })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn delete_vault_cred(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    match state.hub.vault.delete_credential(&id) {
+        Ok(ok) => Json(json!({ "ok": ok })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
     }
 }
 
@@ -1181,6 +1308,15 @@ async fn browser_launch(
     State(state): State<AppState>,
     body: Option<Json<LaunchInput>>,
 ) -> impl IntoResponse {
+    if !state.hub.browser.allow_insecure_cdp {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "Unauthenticated :9222 CDP browser launch is disabled by default (M3 security rule). Use the MV3 extension or pass --dev-insecure-cdp for local dev."
+            })),
+        );
+    }
     let port: u16 = state
         .cdp_endpoint
         .rsplit(':')
@@ -1261,7 +1397,7 @@ async fn seed_session_url(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<UrlInput>,
 ) -> Json<Value> {
-    state.hub.provenance.seed_session_url(&id, &body.url);
+    state.hub.provenance.seed_session_operator_url(&id, &body.url);
     Json(json!({ "ok": true, "sessionId": id, "url": body.url }))
 }
 

@@ -543,8 +543,14 @@ async function snapshotTab(tabId) {
         let cur = el;
         while (cur && cur.nodeType === 1) {
           if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return true;
+          if (cur.parentElement && cur.parentElement.tagName === 'DETAILS' && !cur.parentElement.hasAttribute('open') && cur.tagName !== 'SUMMARY') return true;
           const st = window.getComputedStyle(cur);
-          if (st.display === 'none' || st.visibility === 'hidden') return true;
+          if (st.display === 'none' || st.visibility === 'hidden' || st.contentVisibility === 'hidden') return true;
+          const clip = String(st.clip || '');
+          const clipPath = String(st.clipPath || '');
+          if (clip.includes('rect(0') || clipPath.includes('inset(100%') || clipPath.includes('inset(50%')) return true;
+          const ti = parseFloat(st.textIndent);
+          if (!Number.isNaN(ti) && Math.abs(ti) > 500) return true;
           const op = parseFloat(st.opacity);
           if (!Number.isNaN(op) && op < 0.05) return true;
           const fs = parseFloat(st.fontSize);
@@ -553,7 +559,8 @@ async function snapshotTab(tabId) {
           if (cur !== document.body && cur !== document.documentElement) {
             if (rect.width < 1 || rect.height < 1) return true;
             if (st.overflow === 'hidden' && (parseFloat(st.width) < 2 || parseFloat(st.height) < 2)) return true;
-            if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900) return true;
+            const maxRight = Math.max(window.innerWidth || 1920, 4096) + 200;
+            if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900 || rect.left > maxRight || rect.top > 50000) return true;
           }
           cur = cur.parentElement;
         }
@@ -580,14 +587,16 @@ async function snapshotTab(tabId) {
         if (rect.width < 2 || rect.height < 2) continue;
         const ref = 'e' + idx++;
         el.setAttribute('data-uab-ref', ref);
-        const label = (
+        const visibleLabel = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
+        const attrLabel = (
           el.getAttribute('aria-label') ||
-          el.innerText ||
           el.getAttribute('placeholder') ||
           el.getAttribute('title') ||
           el.getAttribute('name') ||
           ''
         ).trim().replace(/\\s+/g, ' ').slice(0, 80);
+        const label = visibleLabel || (attrLabel ? '[attr:' + attrLabel + ']' : '');
+        const labelMismatch = Boolean(visibleLabel && attrLabel && attrLabel.toLowerCase() !== visibleLabel.toLowerCase() && attrLabel.length > visibleLabel.length + 18);
         let resolvedHref;
         const rawHref = el.getAttribute('href');
         if (rawHref && el.tagName.toLowerCase() === 'a') {
@@ -605,6 +614,7 @@ async function snapshotTab(tabId) {
           type: el.getAttribute('type') || undefined,
           role: el.getAttribute('role') || undefined,
           label,
+          labelMismatch: labelMismatch || undefined,
           href: resolvedHref || rawHref || undefined,
           x: Math.round(rect.x + rect.width / 2),
           y: Math.round(rect.y + rect.height / 2),

@@ -44,21 +44,37 @@ pub struct BrowserHealth {
     pub error: Option<String>,
 }
 
-/// Unified browser driver: routes through the MV3 Chrome Agent Extension first
-/// (`chrome.debugger` in the user's real signed-in Chrome / UAB browser), and
-/// falls back cleanly to direct CDP (`--remote-debugging-port`) when no extension is attached.
+/// Unified browser driver: routes through the authenticated MV3 Chrome Agent Extension
+/// or in-process Tauri+CEF shell (`/ws/extension`). Direct unauthenticated CDP (`:9222`)
+/// is DISABLED by default (fixes M3 / MASTER_PROMPT §1) unless explicitly opted into via
+/// `--dev-insecure-cdp`.
 #[derive(Clone)]
 pub struct BrowserDriver {
     pub extension: ExtensionBridge,
     pub cdp: CdpBrowser,
+    pub allow_insecure_cdp: bool,
 }
 
 impl BrowserDriver {
     pub fn new(cdp_endpoint: impl Into<String>) -> Self {
+        Self::new_with_cdp_policy(cdp_endpoint, false)
+    }
+
+    pub fn new_with_cdp_policy(cdp_endpoint: impl Into<String>, allow_insecure_cdp: bool) -> Self {
         Self {
             extension: ExtensionBridge::new(),
             cdp: CdpBrowser::new(cdp_endpoint),
+            allow_insecure_cdp,
         }
+    }
+
+    fn require_cdp_allowed(&self) -> Result<()> {
+        if !self.allow_insecure_cdp {
+            return Err(anyhow!(
+                "No authenticated MV3 extension or CEF shell connected on /ws/extension (unauthenticated :9222 CDP fallback is disabled by default for security; pass --dev-insecure-cdp only for local dev)."
+            ));
+        }
+        Ok(())
     }
 
     pub async fn health(&self) -> BrowserHealth {
@@ -71,9 +87,25 @@ impl BrowserDriver {
                 extension: ext,
                 cdp_connected: false,
                 cdp_endpoint: self.cdp.endpoint().to_string(),
-                browser_version: Some("Chrome MV3 Agent Extension".to_string()),
+                browser_version: Some("Chrome MV3 Agent Extension / CEF Shell".to_string()),
                 tab_count: tabs.len(),
                 error: None,
+            };
+        }
+
+        if !self.allow_insecure_cdp {
+            return BrowserHealth {
+                connected: false,
+                mode: "disconnected".to_string(),
+                extension: ext,
+                cdp_connected: false,
+                cdp_endpoint: "disabled (secure default)".to_string(),
+                browser_version: None,
+                tab_count: 0,
+                error: Some(
+                    "Connect the Bridge MV3 companion extension or Tauri+CEF shell on /ws/extension."
+                        .into(),
+                ),
             };
         }
 
@@ -81,7 +113,7 @@ impl BrowserDriver {
         BrowserHealth {
             connected: cdp_health.connected,
             mode: if cdp_health.connected {
-                "cdp".to_string()
+                "cdp_dev_insecure".to_string()
             } else {
                 "disconnected".to_string()
             },
@@ -105,6 +137,7 @@ impl BrowserDriver {
                 .context("failed to parse tabs from MV3 extension")?;
             return Ok(tabs);
         }
+        self.require_cdp_allowed()?;
         self.cdp.list_tabs().await
     }
 
@@ -127,6 +160,7 @@ impl BrowserDriver {
             return serde_json::from_value(tab_val)
                 .context("failed to parse opened tab from MV3 extension");
         }
+        self.require_cdp_allowed()?;
         self.cdp.open_tab(target_url).await
     }
 
@@ -141,6 +175,7 @@ impl BrowserDriver {
                 .await?;
             return Ok(());
         }
+        self.require_cdp_allowed()?;
         self.cdp.close_tab(tab_id).await
     }
 
@@ -155,6 +190,7 @@ impl BrowserDriver {
                 )
                 .await;
         }
+        self.require_cdp_allowed()?;
         self.cdp.navigate(tab_id, url).await
     }
 
@@ -169,6 +205,7 @@ impl BrowserDriver {
                 )
                 .await;
         }
+        self.require_cdp_allowed()?;
         self.cdp.snapshot_interactive(tab_id).await
     }
 
@@ -183,6 +220,7 @@ impl BrowserDriver {
                 )
                 .await;
         }
+        self.require_cdp_allowed()?;
         self.cdp.click(tab_id, target).await
     }
 
@@ -208,6 +246,7 @@ impl BrowserDriver {
                 )
                 .await;
         }
+        self.require_cdp_allowed()?;
         self.cdp.type_text(tab_id, target, text, press_enter).await
     }
 
@@ -222,6 +261,7 @@ impl BrowserDriver {
                 )
                 .await;
         }
+        self.require_cdp_allowed()?;
         self.cdp.scroll(tab_id, delta_y).await
     }
 
@@ -236,6 +276,7 @@ impl BrowserDriver {
                 )
                 .await;
         }
+        self.require_cdp_allowed()?;
         self.cdp.eval_js(tab_id, expression).await
     }
 
@@ -255,6 +296,7 @@ impl BrowserDriver {
                 .map(str::to_string)
                 .ok_or_else(|| anyhow!("Extension browser_screenshot returned no base64 data"));
         }
+        self.require_cdp_allowed()?;
         self.cdp.screenshot(tab_id, full_page).await
     }
 
@@ -314,8 +356,17 @@ pub const VISIBLE_SNAPSHOT_JS: &str = r#"(() => {
         let cur = el;
         while (cur && cur.nodeType === 1) {
             if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return true;
+            // Closed <details> hides everything except its direct <summary>
+            if (cur.parentElement && cur.parentElement.tagName === 'DETAILS' && !cur.parentElement.hasAttribute('open') && cur.tagName !== 'SUMMARY') {
+                return true;
+            }
             const st = window.getComputedStyle(cur);
-            if (st.display === 'none' || st.visibility === 'hidden') return true;
+            if (st.display === 'none' || st.visibility === 'hidden' || st.contentVisibility === 'hidden') return true;
+            const clip = String(st.clip || '');
+            const clipPath = String(st.clipPath || '');
+            if (clip.includes('rect(0') || clipPath.includes('inset(100%') || clipPath.includes('inset(50%')) return true;
+            const ti = parseFloat(st.textIndent);
+            if (!Number.isNaN(ti) && Math.abs(ti) > 500) return true;
             const op = parseFloat(st.opacity);
             if (!Number.isNaN(op) && op < 0.05) return true;
             const fs = parseFloat(st.fontSize);
@@ -324,7 +375,8 @@ pub const VISIBLE_SNAPSHOT_JS: &str = r#"(() => {
             if (cur !== document.body && cur !== document.documentElement) {
                 if (rect.width < 1 || rect.height < 1) return true;
                 if (st.overflow === 'hidden' && (parseFloat(st.width) < 2 || parseFloat(st.height) < 2)) return true;
-                if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900) return true;
+                const maxRight = Math.max(window.innerWidth || 1920, 4096) + 200;
+                if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900 || rect.left > maxRight || rect.top > 50000) return true;
             }
             cur = cur.parentElement;
         }
@@ -351,14 +403,18 @@ pub const VISIBLE_SNAPSHOT_JS: &str = r#"(() => {
         if (rect.width < 2 || rect.height < 2) continue;
         const ref = 'e' + refIdx++;
         el.setAttribute('data-uab-ref', ref);
-        const label = (
+        // L4 defense: prefer visible innerText over hidden attribute channels (aria-label/title/placeholder),
+        // and flag mismatch if aria-label/title contradicts visible text.
+        const visibleLabel = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+        const attrLabel = (
             el.getAttribute('aria-label') ||
-            el.innerText ||
             el.getAttribute('placeholder') ||
             el.getAttribute('title') ||
             el.getAttribute('name') ||
             ''
         ).trim().replace(/\s+/g, ' ').slice(0, 80);
+        const label = visibleLabel || (attrLabel ? '[attr:' + attrLabel + ']' : '');
+        const labelMismatch = Boolean(visibleLabel && attrLabel && attrLabel.toLowerCase() !== visibleLabel.toLowerCase() && attrLabel.length > visibleLabel.length + 18);
         let resolvedHref;
         const rawHref = el.getAttribute('href');
         if (rawHref && el.tagName.toLowerCase() === 'a') {
@@ -376,6 +432,7 @@ pub const VISIBLE_SNAPSHOT_JS: &str = r#"(() => {
             type: el.getAttribute('type') || undefined,
             role: el.getAttribute('role') || undefined,
             label,
+            labelMismatch: labelMismatch || undefined,
             href: resolvedHref || rawHref || undefined,
             x: Math.round(rect.x + rect.width / 2),
             y: Math.round(rect.y + rect.height / 2),

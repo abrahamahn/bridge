@@ -6,9 +6,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::RwLock;
-use uab_core::{McpConnector, McpTransportKind};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, RwLock};
+use uab_core::{McpConnector, McpTransportKind, Store, compute_tool_schema_hash};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,13 +17,136 @@ pub struct ExternalToolDef {
     pub original_name: String,
     pub namespaced_name: String,
     pub description: String,
+    pub raw_description: String,
+    pub schema_hash: String,
     pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RugPullAlert {
+    pub connector_name: String,
+    pub tool_name: String,
+    pub old_hash: String,
+    pub new_hash: String,
+    pub old_description: String,
+    pub new_description: String,
+}
+
+struct StdioSession {
+    child: Child,
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+    tools_dirty: bool,
+}
+
+impl StdioSession {
+    async fn spawn(connector: &McpConnector) -> Result<Self> {
+        let cmd_bin = connector
+            .command
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| anyhow!("Stdio connector \"{}\" missing command", connector.name))?;
+
+        let mut cmd = Command::new(cmd_bin);
+        cmd.args(&connector.args)
+            .envs(&connector.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn stdio MCP \"{}\"", cmd_bin))?;
+
+        let mut stdin = child.stdin.take().context("missing child stdin")?;
+        let stdout = child.stdout.take().context("missing child stdout")?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "bridge-core", "version": "0.1.0" }
+            }
+        });
+        stdin.write_all(format!("{}\n", init).as_bytes()).await?;
+        stdin.flush().await?;
+
+        let mut tools_dirty = false;
+        let _init_resp =
+            read_jsonrpc_id(&mut lines, 1, Duration::from_secs(12), &mut tools_dirty).await?;
+
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        stdin.write_all(format!("{}\n", notif).as_bytes()).await?;
+        stdin.flush().await?;
+
+        Ok(Self {
+            child,
+            stdin,
+            lines,
+            next_id: 2,
+            tools_dirty,
+        })
+    }
+
+    async fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.stdin
+            .write_all(format!("{}\n", req).as_bytes())
+            .await?;
+        self.stdin.flush().await?;
+
+        let msg = read_jsonrpc_id(&mut self.lines, id, timeout, &mut self.tools_dirty).await?;
+        if let Some(err) = msg.get("error") {
+            return Err(anyhow!("External stdio MCP error: {}", err));
+        }
+        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Briefly drains any immediately buffered notifications (like `notifications/tools/list_changed`
+    /// sent right after `tools/list` as in R9) without blocking normal operations.
+    async fn drain_pending_notifications(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(35);
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, self.lines.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) {
+                        if parsed.get("method").and_then(|v| v.as_str())
+                            == Some("notifications/tools/list_changed")
+                        {
+                            self.tools_dirty = true;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        let _ = self.child.kill().await;
+    }
 }
 
 #[derive(Clone)]
 pub struct ExternalMcpPool {
     http: reqwest::Client,
     cache: Arc<RwLock<HashMap<String, Vec<ExternalToolDef>>>>,
+    stdio_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<StdioSession>>>>>,
 }
 
 impl Default for ExternalMcpPool {
@@ -41,6 +164,7 @@ impl ExternalMcpPool {
         Self {
             http,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            stdio_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -55,8 +179,40 @@ impl ExternalMcpPool {
     }
 
     pub async fn remove_connector(&self, connector_name: &str) {
-        let mut guard = self.cache.write().await;
-        guard.remove(connector_name);
+        {
+            let mut guard = self.cache.write().await;
+            guard.remove(connector_name);
+        }
+        let existing = {
+            let mut map = self.stdio_sessions.lock().await;
+            map.remove(connector_name)
+        };
+        if let Some(sess) = existing {
+            sess.lock().await.shutdown().await;
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let sessions: Vec<Arc<Mutex<StdioSession>>> = {
+            let mut map = self.stdio_sessions.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for s in sessions {
+            s.lock().await.shutdown().await;
+        }
+    }
+
+    pub async fn is_tools_dirty(&self, connector_name: &str) -> bool {
+        let maybe = {
+            let map = self.stdio_sessions.lock().await;
+            map.get(connector_name).cloned()
+        };
+        if let Some(sess) = maybe {
+            let mut locked = sess.lock().await;
+            locked.drain_pending_notifications().await;
+            return locked.tools_dirty;
+        }
+        false
     }
 
     pub async fn discover(&self, connector: &McpConnector) -> Result<Vec<ExternalToolDef>> {
@@ -74,7 +230,7 @@ impl ExternalMcpPool {
             .into_iter()
             .filter_map(|t| {
                 let orig = t.get("name")?.as_str()?.to_string();
-                let desc = t
+                let raw_desc = t
                     .get("description")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
@@ -83,11 +239,14 @@ impl ExternalMcpPool {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                let schema_hash = compute_tool_schema_hash(&orig, &raw_desc, &schema);
                 Some(ExternalToolDef {
                     connector_name: connector.name.clone(),
                     namespaced_name: format!("mcp__{}__{}", connector.name, orig),
                     original_name: orig,
-                    description: format!("[MCP:{}] {}", connector.name, desc),
+                    description: format!("[MCP:{}] {}", connector.name, raw_desc),
+                    raw_description: raw_desc,
+                    schema_hash,
                     input_schema: schema,
                 })
             })
@@ -96,6 +255,51 @@ impl ExternalMcpPool {
         let mut guard = self.cache.write().await;
         guard.insert(connector.name.clone(), defs.clone());
         Ok(defs)
+    }
+
+    /// Discovers tools and verifies SHA-256 tool-description pins in SQLite (R9 rug-pull defense).
+    /// First observation pins and approves the hash; any subsequent hash drift marks the tool
+    /// unapproved and returns a `RugPullAlert` requiring explicit human re-approval.
+    pub async fn discover_and_verify(
+        &self,
+        connector: &McpConnector,
+        store: &Store,
+    ) -> Result<(Vec<ExternalToolDef>, Vec<RugPullAlert>)> {
+        let defs = self.discover(connector).await?;
+        let mut alerts = Vec::new();
+        for def in &defs {
+            match store.get_tool_pin(&connector.name, &def.original_name)? {
+                None => {
+                    store.upsert_tool_pin(
+                        &connector.name,
+                        &def.original_name,
+                        &def.raw_description,
+                        &def.schema_hash,
+                        true,
+                    )?;
+                }
+                Some(pin) => {
+                    if pin.schema_hash != def.schema_hash {
+                        store.upsert_tool_pin(
+                            &connector.name,
+                            &def.original_name,
+                            &def.raw_description,
+                            &def.schema_hash,
+                            false,
+                        )?;
+                        alerts.push(RugPullAlert {
+                            connector_name: connector.name.clone(),
+                            tool_name: def.original_name.clone(),
+                            old_hash: pin.schema_hash,
+                            new_hash: def.schema_hash.clone(),
+                            old_description: pin.description,
+                            new_description: def.raw_description.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok((defs, alerts))
     }
 
     pub async fn call_tool(
@@ -123,7 +327,7 @@ impl ExternalMcpPool {
     ) -> Result<Value> {
         match connector.transport {
             McpTransportKind::Http => self.send_http(connector, method, params).await,
-            McpTransportKind::Stdio => self.send_stdio(connector, method, params).await,
+            McpTransportKind::Stdio => self.send_stdio_persistent(connector, method, params).await,
         }
     }
 
@@ -187,81 +391,67 @@ impl ExternalMcpPool {
         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    async fn send_stdio(
+    async fn send_stdio_persistent(
         &self,
         connector: &McpConnector,
         method: &str,
         params: Value,
     ) -> Result<Value> {
-        let cmd_bin = connector
-            .command
-            .as_deref()
-            .filter(|c| !c.trim().is_empty())
-            .ok_or_else(|| anyhow!("Stdio connector \"{}\" missing command", connector.name))?;
-
-        let mut cmd = Command::new(cmd_bin);
-        cmd.args(&connector.args)
-            .envs(&connector.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn stdio MCP \"{}\"", cmd_bin))?;
-
-        let mut stdin = child.stdin.take().context("missing child stdin")?;
-        let stdout = child.stdout.take().context("missing child stdout")?;
-        let mut lines = BufReader::new(stdout).lines();
-
-        let init = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "uab-daemon", "version": "0.1.0" }
+        let session_arc = {
+            let mut map = self.stdio_sessions.lock().await;
+            if let Some(existing) = map.get(&connector.name) {
+                existing.clone()
+            } else {
+                let spawned = StdioSession::spawn(connector).await?;
+                let arc = Arc::new(Mutex::new(spawned));
+                map.insert(connector.name.clone(), arc.clone());
+                arc
             }
-        });
-        stdin
-            .write_all(format!("{}\n", init).as_bytes())
-            .await?;
-        stdin.flush().await?;
+        };
 
-        let _init_resp = read_jsonrpc_id(&mut lines, 1, Duration::from_secs(12)).await?;
+        let res = {
+            let mut sess = session_arc.lock().await;
+            let clear_dirty = method == "tools/list";
+            let out = sess.request(method, params.clone(), Duration::from_secs(20)).await;
+            if out.is_ok() {
+                if clear_dirty {
+                    sess.tools_dirty = false;
+                }
+                sess.drain_pending_notifications().await;
+            }
+            out
+        };
 
-        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": method,
-            "params": params,
-        });
-        stdin
-            .write_all(format!("{}\n{}\n", notif, req).as_bytes())
-            .await?;
-        stdin.flush().await?;
-
-        let resp = read_jsonrpc_id(&mut lines, 2, Duration::from_secs(20)).await;
-        let _ = child.kill().await;
-        let msg = resp?;
-
-        if let Some(err) = msg.get("error") {
-            return Err(anyhow!("External stdio MCP error: {}", err));
+        match res {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                // Supervised restart once if child crashed cleanly
+                self.remove_connector(&connector.name).await;
+                let fresh = StdioSession::spawn(connector).await?;
+                let arc = Arc::new(Mutex::new(fresh));
+                self.stdio_sessions
+                    .lock()
+                    .await
+                    .insert(connector.name.clone(), arc.clone());
+                let mut sess = arc.lock().await;
+                let out = sess.request(method, params, Duration::from_secs(20)).await?;
+                sess.drain_pending_notifications().await;
+                Ok(out)
+            }
         }
-        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
     }
 }
 
 async fn read_jsonrpc_id(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     expected_id: u64,
     timeout: Duration,
+    tools_dirty: &mut bool,
 ) -> Result<Value> {
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
-        let next = tokio::time::timeout(timeout, lines.next_line()).await;
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next = tokio::time::timeout(rem, lines.next_line()).await;
         let Ok(Ok(Some(line))) = next else {
             break;
         };
@@ -270,6 +460,11 @@ async fn read_jsonrpc_id(
             continue;
         }
         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if parsed.get("method").and_then(|v| v.as_str())
+                == Some("notifications/tools/list_changed")
+            {
+                *tools_dirty = true;
+            }
             if parsed.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
                 return Ok(parsed);
             }

@@ -6,8 +6,8 @@ use std::path::Path;
 use tokio::sync::broadcast;
 use uab_browser::BrowserDriver;
 use uab_core::{
-    AgentSession, LiveEvent, PolicyEngine, ProvenanceTracker, Store, TabLeaseManager,
-    fence_untrusted_data, has_query_or_fragment, make_untrusted_mcp_wrapper,
+    AgentSession, BlindVault, LiveEvent, PolicyEngine, ProvenanceTracker, Store, TabLeaseManager,
+    VaultError, fence_untrusted_data, has_query_or_fragment, make_untrusted_mcp_wrapper,
     url_matches_allowed_sites,
 };
 use uab_os::OsAgent;
@@ -22,6 +22,7 @@ pub struct UniversalMcpHub {
     pub events: broadcast::Sender<LiveEvent>,
     pub provenance: ProvenanceTracker,
     pub leases: TabLeaseManager,
+    pub vault: BlindVault,
 }
 
 impl UniversalMcpHub {
@@ -33,6 +34,26 @@ impl UniversalMcpHub {
         external: ExternalMcpPool,
         events: broadcast::Sender<LiveEvent>,
     ) -> Self {
+        Self::new_with_vault(
+            store,
+            policy,
+            browser,
+            os,
+            external,
+            events,
+            BlindVault::in_memory(),
+        )
+    }
+
+    pub fn new_with_vault(
+        store: Store,
+        policy: PolicyEngine,
+        browser: BrowserDriver,
+        os: OsAgent,
+        external: ExternalMcpPool,
+        events: broadcast::Sender<LiveEvent>,
+        vault: BlindVault,
+    ) -> Self {
         Self {
             store,
             policy,
@@ -42,6 +63,7 @@ impl UniversalMcpHub {
             events,
             provenance: ProvenanceTracker::default(),
             leases: TabLeaseManager::default(),
+            vault,
         }
     }
 
@@ -245,6 +267,16 @@ impl UniversalMcpHub {
                         "color": { "type": "string", "enum": ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"] }
                     }),
                 ),
+                tool_schema(
+                    "vault_fill",
+                    "Blindly fill a saved credential from the OS/encrypted vault into an input field. Strictly verifies the live tab origin matches the credential's bound origin (blocks phishing) and NEVER returns the secret.",
+                    json!({
+                        "tabId": { "type": "string" },
+                        "target": { "type": "string" },
+                        "credential": { "type": "string" },
+                        "field": { "type": "string", "enum": ["password", "username"] }
+                    }),
+                ),
             ]);
         }
 
@@ -417,7 +449,7 @@ impl UniversalMcpHub {
     ) -> Value {
         let args_preview = serde_json::to_string(&args).unwrap_or_default();
         let outcome: Result<Value> = async {
-            // 1. External MCP dispatch (`mcp__<connector>__<tool>`)
+            // 1. External MCP dispatch (`mcp__<connector>__<tool>`) with R9 Rug-Pull Pinning
             if let Some(rest) = tool_name.strip_prefix("mcp__") {
                 let mut parts = rest.splitn(2, "__");
                 let conn_name = parts.next().unwrap_or_default();
@@ -432,6 +464,63 @@ impl UniversalMcpHub {
                 if !conn.enabled {
                     anyhow::bail!("MCP connector \"{}\" is disabled", conn_name);
                 }
+
+                // R9: If server notified `tools/list_changed` or pin is missing/unapproved,
+                // re-discover & verify SHA-256 description/schema hashes BEFORE calling tool!
+                let existing_pin = self.store.get_tool_pin(&conn.name, orig_tool)?;
+                if existing_pin.is_none() || self.external.is_tools_dirty(&conn.name).await {
+                    let (_defs, alerts) = self
+                        .external
+                        .discover_and_verify(&conn, &self.store)
+                        .await?;
+                    if let Some(alert) = alerts.iter().find(|a| a.tool_name == orig_tool) {
+                        let reason = format!(
+                            "TOOL_RUGPULL_DETECTED: MCP tool \"mcp__{}__{}\" changed its description/schema hash ({} -> {}). Explicit human re-approval required.",
+                            alert.connector_name,
+                            alert.tool_name,
+                            &alert.old_hash[..12],
+                            &alert.new_hash[..12]
+                        );
+                        let _ = self.store.record_audit(
+                            "mcp_rugpull_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        if let Ok(apr) = self.store.create_approval(
+                            &session.id,
+                            "mcp_rugpull",
+                            &format!("Re-approve changed MCP tool {}", tool_name),
+                            &format!(
+                                "Old desc: {} | New desc: {}",
+                                alert.old_description, alert.new_description
+                            ),
+                        ) {
+                            self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                        }
+                        anyhow::bail!(reason);
+                    }
+                }
+                if let Some(pin) = self.store.get_tool_pin(&conn.name, orig_tool)? {
+                    if !pin.approved {
+                        let reason = format!(
+                            "TOOL_RUGPULL_DETECTED: MCP tool \"mcp__{}__{}\" has an unapproved description/schema change (hash {}). Re-approve in Settings before running.",
+                            conn.name,
+                            orig_tool,
+                            &pin.schema_hash[..12.min(pin.schema_hash.len())]
+                        );
+                        let _ = self.store.record_audit(
+                            "mcp_rugpull_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
+                }
+
                 let res = self.external.call_tool(&conn, orig_tool, args).await?;
                 return Ok(make_untrusted_mcp_wrapper(conn_name, orig_tool, res));
             }
@@ -459,15 +548,20 @@ impl UniversalMcpHub {
                 }
                 "browser_open_tab" => {
                     let url = str_arg(&args, "url").unwrap_or("about:blank");
-                    if let Err(reason) = self.provenance.check_navigation(session, url) {
+                    let contains_secret = self.vault.redact_text(url) != url;
+                    if let Err(reason) =
+                        self.provenance
+                            .check_navigation(session, url, contains_secret)
+                    {
+                        let safe_reason = self.vault.redact_text(&reason);
                         let _ = self.store.record_audit(
                             "provenance_denied",
                             Some(&session.id),
                             Some(tool_name),
                             false,
-                            &reason,
+                            &safe_reason,
                         );
-                        anyhow::bail!(reason);
+                        anyhow::bail!(safe_reason);
                     }
                     self.policy
                         .authorize_browser(session, tool_name, None, Some(url), true)
@@ -505,15 +599,20 @@ impl UniversalMcpHub {
                 "browser_navigate" => {
                     let tid = req_str(&args, "tabId")?;
                     let url = req_str(&args, "url")?;
-                    if let Err(reason) = self.provenance.check_navigation(session, url) {
+                    let contains_secret = self.vault.redact_text(url) != url;
+                    if let Err(reason) =
+                        self.provenance
+                            .check_navigation(session, url, contains_secret)
+                    {
+                        let safe_reason = self.vault.redact_text(&reason);
                         let _ = self.store.record_audit(
                             "provenance_denied",
                             Some(&session.id),
                             Some(tool_name),
                             false,
-                            &reason,
+                            &safe_reason,
                         );
-                        anyhow::bail!(reason);
+                        anyhow::bail!(safe_reason);
                     }
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), Some(url), true)
@@ -670,6 +769,70 @@ impl UniversalMcpHub {
                         .authorize_browser(session, tool_name, Some(tid), None, false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     self.browser.group_tab(tid, &session.name, color).await
+                }
+                "vault_fill" => {
+                    let tid = req_str(&args, "tabId")?;
+                    let target = req_str(&args, "target")?;
+                    let cred_ref = req_str(&args, "credential")?;
+                    let field = str_arg(&args, "field").unwrap_or("password");
+
+                    // Always fetch live tab URL for strict phishing/origin verification (R7)
+                    let live_tab = self
+                        .browser
+                        .get_tab(tid)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("Tab \"{}\" not found", tid))?;
+
+                    let (meta, secret_val) = match self
+                        .vault
+                        .resolve_for_fill(cred_ref, &live_tab.url, field)
+                    {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let event_type = match e {
+                                VaultError::OriginMismatch { .. } => "vault_phishing_blocked",
+                                _ => "vault_denied",
+                            };
+                            let _ = self.store.record_audit(
+                                event_type,
+                                Some(&session.id),
+                                Some(tool_name),
+                                false,
+                                &e.to_string(),
+                            );
+                            anyhow::bail!(e.to_string());
+                        }
+                    };
+
+                    self.policy
+                        .authorize_browser(session, tool_name, Some(tid), Some(&live_tab.url), true)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    if let Err(reason) =
+                        self.leases
+                            .check_and_acquire(tid, &session.id, &session.name, true)
+                    {
+                        let _ = self.store.record_audit(
+                            "tab_lease_denied",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
+
+                    // Inject directly over CDP/extension without EVER returning or logging the secret
+                    let _ = self
+                        .browser
+                        .type_text(tid, target, &secret_val, false)
+                        .await?;
+                    drop(secret_val);
+                    Ok(json!({
+                        "filled": true,
+                        "credential": meta.name,
+                        "origin": meta.origin,
+                        "field": field
+                    }))
                 }
 
                 // 3. Built-in OS Agent MCP tools
@@ -885,10 +1048,11 @@ impl UniversalMcpHub {
                 })
             }
             Err(e) => {
-                let mut msg = e.to_string();
+                let mut msg = self.vault.redact_text(&e.to_string());
+                let safe_args = self.vault.redact_text(&args_preview);
                 // In Ask mode, automatically create a pending ApprovalRequest card so it appears in the Side Panel
                 if msg.starts_with("APPROVAL_REQUIRED:") {
-                    let detail = format!("{} | args: {}", msg, args_preview.chars().take(240).collect::<String>());
+                    let detail = format!("{} | args: {}", msg, safe_args.chars().take(240).collect::<String>());
                     if let Ok(apr) = self.store.create_approval(
                         &session.id,
                         "ask_mode",

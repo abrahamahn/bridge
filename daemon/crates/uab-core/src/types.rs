@@ -232,3 +232,14 @@ pub struct LiveEvent {
     pub payload: serde_json::Value,
     pub timestamp: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolPin {
+    pub connector_name: String,
+    pub tool_name: String,
+    pub description: String,
+    pub schema_hash: String,
+    pub approved: bool,
+    pub updated_at: String,
+}

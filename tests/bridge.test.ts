@@ -779,4 +779,65 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(reset.ok).toBe(true);
     expect(reset.data.hops.used).toBe(0);
   });
+
+  it('persists Antigravity titles, prunes untitled subagent rows, and avoids persisting "untitled" placeholders', async () => {
+    // Binding created with placeholder title should NOT persist literal "untitled"
+    const binding = router.createBinding({
+      name: 'bridge-test',
+      antigravityConversationId: 'conv-bridge-1',
+      antigravityTitle: 'untitled',
+      asideSessionId: 'aside-sess-1',
+      asideTitle: 'bridge',
+    });
+    expect(binding.antigravityTitle).toBe('');
+
+    // Simulate anonymous subagent rows registered via hooks with blank titles + stale running state
+    const staleTime = new Date(Date.now() - 10 * 60_000).toISOString();
+    store.upsertObservedAntigravitySession({
+      conversationId: 'conv-subagent-999',
+      title: '',
+      summary: '',
+      runState: 'RUN_STATE_RUNNING',
+      updateTime: staleTime,
+    });
+    store.upsertObservedAntigravitySession({
+      conversationId: 'conv-bridge-1',
+      title: '',
+      summary: '',
+      runState: 'RUN_STATE_RUNNING',
+      updateTime: staleTime,
+    });
+
+    // Stale >3min hook-observed RUNNING rows decay to IDLE
+    const beforeSync = store.listObservedAntigravitySessions(20);
+    expect(beforeSync.find((s) => s.id === 'conv-subagent-999')?.runState).toBe('RUN_STATE_IDLE');
+
+    // Authoritative sync from ConversationService persists real titles, backfills bindings, and prunes untitled subagents
+    store.syncAntigravityConversations([
+      {
+        id: 'conv-bridge-1',
+        title: 'bridge',
+        summary: 'Build universal agent browser',
+        runState: 'RUN_STATE_RUNNING',
+        projectId: null,
+        updateTime: new Date().toISOString(),
+        source: 'conversation_service',
+      },
+      {
+        id: 'conv-phd-2',
+        title: 'phd',
+        summary: 'PhD tracker updates',
+        runState: 'RUN_STATE_IDLE',
+        projectId: null,
+        updateTime: new Date().toISOString(),
+        source: 'conversation_service',
+      },
+    ]);
+
+    expect(store.getBindingById(binding.id)?.antigravityTitle).toBe('bridge');
+    const afterSync = store.listObservedAntigravitySessions(20);
+    expect(afterSync.map((s) => s.id).sort()).toEqual(['conv-bridge-1', 'conv-phd-2']);
+    expect(afterSync.find((s) => s.id === 'conv-bridge-1')?.title).toBe('bridge');
+    expect(afterSync.find((s) => s.id === 'conv-phd-2')?.title).toBe('phd');
+  });
 });

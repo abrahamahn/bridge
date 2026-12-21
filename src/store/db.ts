@@ -47,6 +47,21 @@ function slugifyName(input: string): string {
   return cleaned || `pair-${crypto.randomBytes(3).toString('hex')}`;
 }
 
+export function sanitizeSessionTitle(input: string | null | undefined): string {
+  const trimmed = String(input ?? '').trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'untitled' ||
+    lower === '(untitled)' ||
+    lower === 'unknown' ||
+    /^conversation\s+[0-9a-f]{6,12}$/i.test(trimmed)
+  ) {
+    return '';
+  }
+  return trimmed;
+}
+
 export class BridgeStore {
   private readonly db: DatabaseSync;
 
@@ -335,8 +350,10 @@ export class BridgeStore {
         )
         .run(
           nextName,
-          input.antigravityTitle?.trim() || existing.antigravityTitle,
-          input.asideTitle?.trim() || existing.asideTitle,
+          sanitizeSessionTitle(input.antigravityTitle) ||
+            sanitizeSessionTitle(existing.antigravityTitle),
+          sanitizeSessionTitle(input.asideTitle) ||
+            sanitizeSessionTitle(existing.asideTitle),
           input.direction ?? existing.direction,
           input.agyDeliveryMode ?? existing.agyDeliveryMode,
           input.asideDeliveryMode ?? existing.asideDeliveryMode,
@@ -350,9 +367,11 @@ export class BridgeStore {
     }
 
     const id = `bnd_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const cleanAgyTitle = sanitizeSessionTitle(input.antigravityTitle);
+    const cleanAsideTitle = sanitizeSessionTitle(input.asideTitle);
     const baseName = slugifyName(
       input.name?.trim() ||
-        `${input.antigravityTitle || agyId.slice(0, 6)}-${input.asideTitle || asideId.slice(0, 6)}`,
+        `${cleanAgyTitle || agyId.slice(0, 6)}-${cleanAsideTitle || asideId.slice(0, 6)}`,
     );
     let name = baseName;
     let suffix = 2;
@@ -379,9 +398,9 @@ export class BridgeStore {
         id,
         name,
         agyId,
-        input.antigravityTitle?.trim() ?? '',
+        cleanAgyTitle,
         asideId,
-        input.asideTitle?.trim() ?? '',
+        cleanAsideTitle,
         input.direction ?? 'bidirectional',
         input.agyDeliveryMode ?? 'hybrid',
         input.asideDeliveryMode ?? 'push_resume',
@@ -469,8 +488,12 @@ export class BridgeStore {
       )
       .run(
         patch.name !== undefined ? slugifyName(patch.name) : current.name,
-        patch.antigravityTitle ?? current.antigravityTitle,
-        patch.asideTitle ?? current.asideTitle,
+        patch.antigravityTitle !== undefined
+          ? sanitizeSessionTitle(patch.antigravityTitle)
+          : current.antigravityTitle,
+        patch.asideTitle !== undefined
+          ? sanitizeSessionTitle(patch.asideTitle)
+          : current.asideTitle,
         patch.direction ?? current.direction,
         patch.agyDeliveryMode ?? current.agyDeliveryMode,
         patch.asideDeliveryMode ?? current.asideDeliveryMode,
@@ -977,7 +1000,7 @@ export class BridgeStore {
     return Number(result.changes) > 0;
   }
 
-  // ---------- Observed Antigravity Sessions (Hook Registry Fallback) ----------
+  // ---------- Observed Antigravity Sessions (Hook Registry & Title Cache) ----------
 
   upsertObservedAntigravitySession(session: {
     conversationId: string;
@@ -985,8 +1008,11 @@ export class BridgeStore {
     summary?: string;
     runState?: string;
     projectId?: string | null;
+    updateTime?: string | null;
   }): void {
-    const now = nowIso();
+    const cleanTitle = sanitizeSessionTitle(session.title);
+    const cleanSummary = String(session.summary ?? '').trim();
+    const ts = session.updateTime?.trim() || nowIso();
     this.db
       .prepare(
         `INSERT INTO observed_agy_sessions (conversation_id, title, summary, run_state, project_id, update_time)
@@ -1000,12 +1026,61 @@ export class BridgeStore {
       )
       .run(
         session.conversationId,
-        session.title ?? '',
-        session.summary ?? '',
-        session.runState ?? 'RUN_STATE_RUNNING',
+        cleanTitle,
+        cleanSummary,
+        session.runState ?? 'RUN_STATE_IDLE',
         session.projectId ?? null,
-        now,
+        ts,
       );
+
+    // Backfill real titles onto any bindings whose antigravity_title is empty or a placeholder
+    if (cleanTitle) {
+      this.db
+        .prepare(
+          `UPDATE bindings
+           SET antigravity_title = ?, updated_at = ?
+           WHERE antigravity_conversation_id = ?
+             AND (antigravity_title = '' OR LOWER(antigravity_title) = 'untitled')`,
+        )
+        .run(cleanTitle, nowIso(), session.conversationId);
+    }
+  }
+
+  /**
+   * Persists authoritative top-level conversations from ConversationService into SQLite
+   * and prunes anonymous untitled subagent rows that aren't bound.
+   */
+  syncAntigravityConversations(conversations: LiveAntigravityConversation[]): void {
+    const liveIds = new Set<string>();
+    for (const c of conversations) {
+      liveIds.add(c.id);
+      this.upsertObservedAntigravitySession({
+        conversationId: c.id,
+        title: c.title,
+        summary: c.summary,
+        runState: c.runState,
+        projectId: c.projectId,
+        updateTime: c.updateTime,
+      });
+    }
+
+    // Prune stale untitled rows (typically ephemeral subagent child conversations)
+    // that are not in the authoritative top-level list and have no binding.
+    const rows = this.db
+      .prepare('SELECT conversation_id, title, summary FROM observed_agy_sessions')
+      .all() as Array<{ conversation_id: string; title: string; summary: string }>;
+    const boundIds = new Set(
+      this.listBindings().map((b) => b.antigravityConversationId),
+    );
+    const delStmt = this.db.prepare(
+      'DELETE FROM observed_agy_sessions WHERE conversation_id = ?',
+    );
+    for (const row of rows) {
+      const hasTitle = Boolean(sanitizeSessionTitle(row.title) || row.summary.trim());
+      if (!liveIds.has(row.conversation_id) && !boundIds.has(row.conversation_id) && !hasTitle) {
+        delStmt.run(row.conversation_id);
+      }
+    }
   }
 
   listObservedAntigravitySessions(limit = 40): LiveAntigravityConversation[] {
@@ -1014,14 +1089,44 @@ export class BridgeStore {
         'SELECT * FROM observed_agy_sessions ORDER BY update_time DESC LIMIT ?',
       )
       .all(limit) as Record<string, unknown>[];
-    return rows.map((row) => ({
-      id: String(row.conversation_id),
-      title: String(row.title || ''),
-      summary: String(row.summary || ''),
-      runState: String(row.run_state || 'RUN_STATE_IDLE'),
-      projectId: row.project_id ? String(row.project_id) : null,
-      updateTime: String(row.update_time),
-      source: 'hook_registry',
-    }));
+
+    // Map known non-placeholder titles from existing bindings as fallback
+    const bindingTitles = new Map<string, string>();
+    for (const b of this.listBindings()) {
+      const clean = sanitizeSessionTitle(b.antigravityTitle);
+      if (clean && !bindingTitles.has(b.antigravityConversationId)) {
+        bindingTitles.set(b.antigravityConversationId, clean);
+      }
+    }
+
+    const nowMs = Date.now();
+    const STALE_RUNNING_MS = 3 * 60_000;
+
+    return rows.map((row) => {
+      const id = String(row.conversation_id);
+      const updateTime = String(row.update_time);
+      const updatedMs = Date.parse(updateTime);
+      let runState = String(row.run_state || 'RUN_STATE_IDLE');
+      if (
+        runState === 'RUN_STATE_RUNNING' &&
+        (!Number.isFinite(updatedMs) || nowMs - updatedMs > STALE_RUNNING_MS)
+      ) {
+        runState = 'RUN_STATE_IDLE';
+      }
+
+      const title =
+        sanitizeSessionTitle(String(row.title || '')) ||
+        bindingTitles.get(id) ||
+        '';
+      return {
+        id,
+        title,
+        summary: String(row.summary || ''),
+        runState,
+        projectId: row.project_id ? String(row.project_id) : null,
+        updateTime,
+        source: 'hook_registry',
+      };
+    });
   }
 }

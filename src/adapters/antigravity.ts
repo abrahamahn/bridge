@@ -127,6 +127,63 @@ export class AntigravityAdapter {
     };
   }
 
+  /**
+   * Reads the first USER_EXPLICIT request from Antigravity's local brain transcript
+   * (`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`)
+   * as an offline fallback when ConversationService is unreachable and SQLite has no cached title.
+   * Also detects ephemeral subagent conversations (which have no USER_EXPLICIT user request).
+   */
+  private inspectLocalTranscript(conversationId: string): {
+    isSubagent: boolean;
+    summary: string;
+  } | null {
+    const brainRoot =
+      process.env.ANTIGRAVITY_BRAIN_DIR?.trim() ||
+      path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+    const transcriptPath = path.join(
+      brainRoot,
+      conversationId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    if (!fs.existsSync(transcriptPath)) return null;
+
+    try {
+      const fd = fs.openSync(transcriptPath, 'r');
+      try {
+        const buf = Buffer.alloc(6144);
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        if (bytesRead <= 0) return null;
+        const firstLine = buf.toString('utf8', 0, bytesRead).split('\n')[0]?.trim();
+        if (!firstLine) return null;
+        const parsed = JSON.parse(firstLine) as {
+          source?: string;
+          type?: string;
+          content?: string;
+        };
+        const content = String(parsed.content ?? '');
+        const isExplicitUser =
+          parsed.source === 'USER_EXPLICIT' && parsed.type === 'USER_INPUT';
+        const match = content.match(/<USER_REQUEST>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/i);
+        const cleaned = (match ? match[1] : content)
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 72);
+
+        if (!isExplicitUser) {
+          return { isSubagent: true, summary: cleaned };
+        }
+        return { isSubagent: false, summary: cleaned };
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return null;
+    }
+  }
+
   async listConversations(pageSize = 30): Promise<{
     conversations: LiveAntigravityConversation[];
     error?: string;
@@ -134,7 +191,7 @@ export class AntigravityAdapter {
     const live = await this.callConversationService<{
       conversations?: Array<{
         id: string;
-        metadata?: { projectId?: string };
+        metadata?: { projectId?: string; parentConversationId?: string };
         annotations?: { title?: string };
         state?: { summary?: string; runState?: string; updateTime?: string };
       }>;
@@ -144,6 +201,8 @@ export class AntigravityAdapter {
 
     if (live.ok && Array.isArray(live.data?.conversations)) {
       for (const c of live.data.conversations) {
+        // Omit child/subagent conversations from the user-facing picker
+        if (c.metadata?.parentConversationId) continue;
         byId.set(c.id, {
           id: c.id,
           title: c.annotations?.title?.trim() || '',
@@ -154,18 +213,54 @@ export class AntigravityAdapter {
           source: 'conversation_service',
         });
       }
+
+      const liveList = Array.from(byId.values());
+      this.store.syncAntigravityConversations(liveList);
+
+      // Keep any actively bound conversations visible even if archived/outside pageSize
+      const boundIds = new Set(
+        this.store.listBindings({ status: 'active' }).map((b) => b.antigravityConversationId),
+      );
+      for (const obs of this.store.listObservedAntigravitySessions(40)) {
+        if (boundIds.has(obs.id) && !byId.has(obs.id)) {
+          byId.set(obs.id, obs);
+        }
+      }
+
+      return {
+        conversations: Array.from(byId.values()),
+        error: undefined,
+      };
     }
 
-    // Merge hook-observed sessions that might not be in ConversationService response
+    // Offline fallback: use cached SQLite titles + local brain transcripts, filtering out subagents
+    const boundIds = new Set(
+      this.store.listBindings().map((b) => b.antigravityConversationId),
+    );
     for (const obs of this.store.listObservedAntigravitySessions(40)) {
-      if (!byId.has(obs.id)) {
-        byId.set(obs.id, obs);
+      let enriched = obs;
+      if (!obs.title && !obs.summary) {
+        const local = this.inspectLocalTranscript(obs.id);
+        if (local?.isSubagent && !boundIds.has(obs.id)) {
+          continue;
+        }
+        if (local?.summary) {
+          enriched = { ...obs, summary: local.summary };
+          this.store.upsertObservedAntigravitySession({
+            conversationId: obs.id,
+            summary: local.summary,
+            runState: obs.runState,
+            projectId: obs.projectId,
+            updateTime: obs.updateTime,
+          });
+        }
       }
+      byId.set(enriched.id, enriched);
     }
 
     return {
       conversations: Array.from(byId.values()),
-      error: live.ok ? undefined : live.error,
+      error: live.error,
     };
   }
 
@@ -180,7 +275,7 @@ export class AntigravityAdapter {
     }>('GetConversation', { conversationId });
 
     if (res.ok && res.data?.id) {
-      return {
+      const conv: LiveAntigravityConversation = {
         id: res.data.id,
         title: res.data.annotations?.title?.trim() || '',
         summary: res.data.state?.summary?.trim() || '',
@@ -189,6 +284,15 @@ export class AntigravityAdapter {
         updateTime: res.data.state?.updateTime ?? null,
         source: 'conversation_service',
       };
+      this.store.upsertObservedAntigravitySession({
+        conversationId: conv.id,
+        title: conv.title,
+        summary: conv.summary,
+        runState: conv.runState,
+        projectId: conv.projectId,
+        updateTime: conv.updateTime,
+      });
+      return conv;
     }
 
     const fallback = this.store

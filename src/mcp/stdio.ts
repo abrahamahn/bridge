@@ -2,7 +2,10 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { AntigravityAdapter } from '../adapters/antigravity.js';
 import { AsideAdapter } from '../adapters/aside.js';
-import { loadConfig } from '../config.js';
+import {
+  loadConfig,
+  writeRuntimeAntigravityCredentials,
+} from '../config.js';
 import { BridgeRouter } from '../core/router.js';
 import { BridgeStore } from '../store/db.js';
 import { createBridgeMcpServer, type McpRole } from './server.js';
@@ -142,6 +145,15 @@ async function main() {
   const role = parseRole();
   const config = loadConfig();
   const baseUrl = getDaemonBaseUrl(config.port);
+
+  // If Antigravity launched this stdio MCP process with live LS creds, persist them immediately
+  if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
+    writeRuntimeAntigravityCredentials(config.runtimeStatePath, {
+      lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS.trim(),
+      csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN.trim(),
+      projectId: process.env.ANTIGRAVITY_PROJECT_ID?.trim(),
+    });
+  }
 
   if (
     process.env.AGASIDE_STDIO_DIRECT !== '1' &&

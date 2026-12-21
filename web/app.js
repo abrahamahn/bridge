@@ -439,10 +439,14 @@ function renderLiveSessions() {
       : state.liveAgy
           .map((c) => {
             const running = c.runState === 'RUN_STATE_RUNNING';
-            const title = c.title || c.summary.slice(0, 36) || 'untitled';
+            const realTitle = (c.title || '').trim();
+            const fallbackSummary = (c.summary || '').trim().slice(0, 40);
+            const displayTitle =
+              realTitle || fallbackSummary || `Conversation ${c.id.slice(0, 8)}`;
+            const persistTitle = realTitle || fallbackSummary || '';
             return `
-              <button type="button" class="pick-btn ${state.selectedAgyId === c.id ? 'selected' : ''}" data-agy-id="${escapeHtml(c.id)}" data-agy-title="${escapeHtml(title)}">
-                <span class="pick-title"><i class="dot ${running ? 'green' : ''}"></i>${escapeHtml(title)}</span>
+              <button type="button" class="pick-btn ${state.selectedAgyId === c.id ? 'selected' : ''}" data-agy-id="${escapeHtml(c.id)}" data-agy-title="${escapeHtml(persistTitle)}" title="${escapeHtml(c.summary || c.id)}">
+                <span class="pick-title"><i class="dot ${running ? 'green' : ''}"></i>${escapeHtml(displayTitle)}</span>
                 <span class="pick-id">${escapeHtml(c.id.slice(0, 8))}</span>
               </button>`;
           })
@@ -800,7 +804,10 @@ async function loadLiveSessions() {
     const data = await api('/api/sessions/live');
     state.liveAgy = data.antigravity?.conversations || [];
     state.liveAside = data.aside?.sessions || [];
-    $('agy-live-status').textContent = String(state.liveAgy.length);
+    const agyCount = String(state.liveAgy.length);
+    $('agy-live-status').textContent = data.antigravity?.error
+      ? `${agyCount} · cached`
+      : agyCount;
     $('aside-live-status').textContent = String(state.liveAside.length);
     renderLiveSessions();
   } catch (err) {

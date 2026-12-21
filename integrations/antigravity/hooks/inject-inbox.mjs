@@ -8,11 +8,47 @@
  *    into the conversation context automatically.
  */
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const BRIDGE_URL = (process.env.AGASIDE_BRIDGE_URL || 'http://127.0.0.1:4789').replace(
   /\/+$/,
   '',
 );
+
+function persistRuntimeCredentialsLocally() {
+  const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+  const projectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim();
+  if (!lsAddress || !csrfToken) return;
+
+  const dariiDir = path.join(os.homedir(), '.darii');
+  const legacyDir = path.join(os.homedir(), '.agaside-bridge');
+  const dataDir =
+    process.env.DARII_DATA_DIR?.trim() ||
+    process.env.BRIDGE_DATA_DIR?.trim() ||
+    (!fs.existsSync(dariiDir) && fs.existsSync(legacyDir) ? legacyDir : dariiDir);
+  const runtimePath = path.join(dataDir, 'runtime.json');
+  try {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      runtimePath,
+      JSON.stringify(
+        {
+          lsAddress,
+          csrfToken,
+          ...(projectId ? { projectId } : {}),
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+  } catch {
+    // Non-fatal
+  }
+}
 
 function readStdin() {
   try {
@@ -49,26 +85,42 @@ async function main() {
     return;
   }
 
+  // Always keep runtime.json fresh on disk when LS credentials are in hook env
+  persistRuntimeCredentialsLocally();
+
   // Debounce PreInvocation so we only check once at the start of a turn
   if (eventName === 'PreInvocation' && invocationNum > 0) {
     process.stdout.write('{}\n');
     return;
   }
 
+  // Skip registering child/subagent conversations so they never pollute the Bindings picker
+  const rootConvId =
+    process.env.ANTIGRAVITY_ROOT_CONVERSATION_ID?.trim() ||
+    (typeof payload.rootConversationId === 'string'
+      ? payload.rootConversationId.trim()
+      : '');
+  const isChildSubagent =
+    Boolean(payload.parentConversationId) ||
+    Boolean(rootConvId && rootConvId !== convId);
+
   try {
-    // 1. Lightweight heartbeat so the bridge knows active conversation + LS creds
-    await fetch(`${BRIDGE_URL}/api/sessions/antigravity/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        conversationId: convId,
-        lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS || undefined,
-        csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN || undefined,
-        projectId: process.env.ANTIGRAVITY_PROJECT_ID || undefined,
-        runState: 'RUN_STATE_RUNNING',
-      }),
-      signal: AbortSignal.timeout(700),
-    }).catch(() => undefined);
+    // 1. Lightweight heartbeat so the bridge knows active top-level conversation + LS creds
+    if (!isChildSubagent) {
+      await fetch(`${BRIDGE_URL}/api/sessions/antigravity/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: convId,
+          title: typeof payload.title === 'string' ? payload.title : undefined,
+          lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS || undefined,
+          csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN || undefined,
+          projectId: process.env.ANTIGRAVITY_PROJECT_ID || undefined,
+          runState: 'RUN_STATE_RUNNING',
+        }),
+        signal: AbortSignal.timeout(700),
+      }).catch(() => undefined);
+    }
 
     // 2. Pull unread messages exclusively for THIS conversationId
     const res = await fetch(

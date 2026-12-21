@@ -632,6 +632,26 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn get_approval(&self, id: &str) -> Result<Option<ApprovalRequest>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row("SELECT * FROM approvals WHERE id = ?1", params![id], |r| {
+                Ok(ApprovalRequest {
+                    id: r.get("id")?,
+                    session_id: r.get("session_id")?,
+                    category: r.get("category")?,
+                    title: r.get("title")?,
+                    detail: r.get("detail")?,
+                    status: r.get("status")?,
+                    response_note: r.get("response_note")?,
+                    created_at: r.get("created_at")?,
+                    resolved_at: r.get("resolved_at")?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn resolve_approval(
         &self,
         id: &str,

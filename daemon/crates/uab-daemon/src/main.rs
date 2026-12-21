@@ -1,3 +1,4 @@
+mod connect;
 mod native_host;
 
 use anyhow::Result;
@@ -534,6 +535,16 @@ async fn main() -> Result<()> {
 
     let db_path = data_dir.join("uab.db");
     let store = Store::open(&db_path)?;
+
+    // One-click MCP client configurator: `uab-daemon connect <agent> [--port 4890] [--dry-run]`
+    if let Some(pos) = args.iter().position(|a| a == "connect") {
+        let agent = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "claude-code".to_string());
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        return connect::run_connect(&store, &agent, port, dry_run);
+    }
     let kill_switch = KillSwitch::default();
     let policy = PolicyEngine::new(store.clone(), kill_switch);
     let browser = BrowserDriver::new(&cdp_endpoint);
@@ -856,6 +867,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/browser/tabs/{id}/navigate", post(browser_navigate))
         .route("/api/browser/tabs/{id}/snapshot", post(browser_snapshot))
         .route("/api/browser/tabs/{id}/close", post(browser_close_tab))
+        .route("/api/browser/tabs/{id}/takeover", post(browser_takeover))
+        .route("/api/browser/tabs/{id}/handback", post(browser_handback))
+        .route("/api/leases", get(list_leases))
+        .route("/api/sessions/{id}/seed-url", post(seed_session_url))
         // Interactive Tool Runner, Approvals & Audit
         .route("/api/tools/list", get(api_list_tools))
         .route("/api/tools/call", post(api_call_tool))
@@ -1194,6 +1209,7 @@ async fn browser_open_tab(
     State(state): State<AppState>,
     Json(body): Json<UrlInput>,
 ) -> impl IntoResponse {
+    state.hub.provenance.seed_operator_url(&body.url);
     match state.hub.browser.open_tab(&body.url).await {
         Ok(tab) => (StatusCode::OK, Json(json!({ "ok": true, "tab": tab }))),
         Err(e) => (
@@ -1208,6 +1224,7 @@ async fn browser_navigate(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<UrlInput>,
 ) -> impl IntoResponse {
+    state.hub.provenance.seed_operator_url(&body.url);
     match state.hub.browser.navigate(&id, &body.url).await {
         Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))),
         Err(e) => (
@@ -1215,6 +1232,37 @@ async fn browser_navigate(
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
     }
+}
+
+async fn browser_takeover(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let lease = state.hub.leases.set_human_takeover(&id, true);
+    state.emit("tab:takeover", serde_json::to_value(&lease).unwrap());
+    Json(json!({ "ok": true, "lease": lease }))
+}
+
+async fn browser_handback(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let lease = state.hub.leases.set_human_takeover(&id, false);
+    state.emit("tab:handback", serde_json::to_value(&lease).unwrap());
+    Json(json!({ "ok": true, "lease": lease }))
+}
+
+async fn list_leases(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "leases": state.hub.leases.list() }))
+}
+
+async fn seed_session_url(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<UrlInput>,
+) -> Json<Value> {
+    state.hub.provenance.seed_session_url(&id, &body.url);
+    Json(json!({ "ok": true, "sessionId": id, "url": body.url }))
 }
 
 async fn browser_snapshot(

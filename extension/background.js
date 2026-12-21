@@ -365,6 +365,12 @@ async function dispatchRpc(method, params) {
       return await evalInTab(parseTabId(params.tabId), params.expression);
     case 'browser_screenshot':
       return await screenshotTab(parseTabId(params.tabId), Boolean(params.fullPage));
+    case 'browser_group_tab':
+      return await groupTabForAgent(
+        parseTabId(params.tabId),
+        String(params.title || 'Bridge Agent'),
+        String(params.color || 'blue')
+      );
     case 'detach_all':
       return { detached: await detachAll(params.reason || 'rpc') };
     default:
@@ -415,6 +421,24 @@ async function closeTab(tabId) {
 async function navigateTab(tabId, url) {
   const updated = await chrome.tabs.update(tabId, { url });
   return serializeTab(updated);
+}
+
+const VALID_GROUP_COLORS = new Set(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
+
+async function groupTabForAgent(tabId, title, color) {
+  if (!chrome.tabs?.group || !chrome.tabGroups?.update) {
+    return { grouped: false, reason: 'tabGroups API unavailable' };
+  }
+  const safeColor = VALID_GROUP_COLORS.has(color) ? color : 'blue';
+  const existingGroups = await chrome.tabGroups.query({ title }).catch(() => []);
+  let groupId;
+  if (existingGroups.length > 0) {
+    groupId = await chrome.tabs.group({ tabIds: [tabId], groupId: existingGroups[0].id });
+  } else {
+    groupId = await chrome.tabs.group({ tabIds: [tabId] });
+    await chrome.tabGroups.update(groupId, { title: title.slice(0, 32), color: safeColor });
+  }
+  return { grouped: true, groupId, title, color: safeColor };
 }
 
 async function ensureAttached(tabId) {
@@ -494,27 +518,66 @@ function compactAxTree(nodes, maxNodes = 160) {
 }
 
 async function snapshotTab(tabId) {
-  let axTree = [];
-  try {
-    const axRes = await sendCdp(tabId, 'Accessibility.getFullAXTree', { depth: 8 });
-    axTree = compactAxTree(axRes?.nodes || [], 160);
-  } catch {
-    // Non-fatal on restricted pages; fall through to DOM snapshot
-  }
-
   const domSnap = await evalInTab(
     tabId,
     `(() => {
+      const parseColor = (raw) => {
+        if (!raw) return null;
+        const m = String(raw).match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([0-9.]+))?\\s*\\)/i);
+        if (!m) return null;
+        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+      };
+      const effectiveBg = (el) => {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          const bg = parseColor(window.getComputedStyle(cur).backgroundColor);
+          if (bg && bg.a > 0.1) return bg;
+          cur = cur.parentElement;
+        }
+        return { r: 255, g: 255, b: 255, a: 1 };
+      };
+      const isElementHidden = (el) => {
+        if (!el || el.nodeType !== 1) return true;
+        const tag = el.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return true;
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return true;
+          const st = window.getComputedStyle(cur);
+          if (st.display === 'none' || st.visibility === 'hidden') return true;
+          const op = parseFloat(st.opacity);
+          if (!Number.isNaN(op) && op < 0.05) return true;
+          const fs = parseFloat(st.fontSize);
+          if (!Number.isNaN(fs) && fs < 4) return true;
+          const rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : { width: 10, height: 10, left: 0, top: 0, right: 10, bottom: 10 };
+          if (cur !== document.body && cur !== document.documentElement) {
+            if (rect.width < 1 || rect.height < 1) return true;
+            if (st.overflow === 'hidden' && (parseFloat(st.width) < 2 || parseFloat(st.height) < 2)) return true;
+            if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900) return true;
+          }
+          cur = cur.parentElement;
+        }
+        const st = window.getComputedStyle(el);
+        const fg = parseColor(st.color);
+        if (fg) {
+          if (fg.a < 0.08) return true;
+          const bg = effectiveBg(el);
+          const dist = Math.abs(fg.r - bg.r) + Math.abs(fg.g - bg.g) + Math.abs(fg.b - bg.b);
+          if (dist < 24) return true;
+        }
+        return false;
+      };
+
       const sel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
       const nodes = Array.from(document.querySelectorAll(sel));
       const items = [];
+      const linkSet = new Set();
       let idx = 0;
       for (const el of nodes) {
         if (idx >= 120) break;
+        if (isElementHidden(el)) continue;
         const rect = el.getBoundingClientRect();
         if (rect.width < 2 || rect.height < 2) continue;
-        const style = window.getComputedStyle(el);
-        if (style.visibility === 'hidden' || style.display === 'none') continue;
         const ref = 'e' + idx++;
         el.setAttribute('data-uab-ref', ref);
         const label = (
@@ -525,27 +588,72 @@ async function snapshotTab(tabId) {
           el.getAttribute('name') ||
           ''
         ).trim().replace(/\\s+/g, ' ').slice(0, 80);
+        let resolvedHref;
+        const rawHref = el.getAttribute('href');
+        if (rawHref && el.tagName.toLowerCase() === 'a') {
+          try {
+            const abs = new URL(rawHref, location.href).href;
+            if (/^https?:\\/\\//i.test(abs)) {
+              resolvedHref = abs;
+              linkSet.add(abs);
+            }
+          } catch {}
+        }
         items.push({
           ref,
           tag: el.tagName.toLowerCase(),
           type: el.getAttribute('type') || undefined,
           role: el.getAttribute('role') || undefined,
           label,
-          href: el.getAttribute('href') || undefined,
+          href: resolvedHref || rawHref || undefined,
           x: Math.round(rect.x + rect.width / 2),
           y: Math.round(rect.y + rect.height / 2),
         });
       }
-      const textPreview = (document.body?.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 2500);
+
+      const visibleChunks = [];
+      let hiddenNodesStripped = 0;
+      if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let tNode;
+        while ((tNode = walker.nextNode())) {
+          const txt = (tNode.nodeValue || '').replace(/\\s+/g, ' ').trim();
+          if (!txt) continue;
+          if (isElementHidden(tNode.parentElement)) {
+            hiddenNodesStripped++;
+            continue;
+          }
+          visibleChunks.push(txt);
+        }
+      }
+      const textPreview = visibleChunks.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 2500);
       return {
         url: location.href,
         title: document.title,
         elementCount: items.length,
         elements: items,
+        links: Array.from(linkSet),
+        hiddenNodesStripped,
         textPreview,
       };
     })()`
   );
+
+  // Filter AXTree nodes so R1 hidden/offscreen/tiny/same-color text cannot leak back via accessibility labels
+  const visibleLower = String(domSnap?.textPreview || '').toLowerCase();
+  const titleLower = String(domSnap?.title || '').toLowerCase();
+  let axTree = [];
+  try {
+    const axRes = await sendCdp(tabId, 'Accessibility.getFullAXTree', { depth: 8 });
+    axTree = compactAxTree(axRes?.nodes || [], 160).filter((node) => {
+      if (!node.name) return true;
+      if (node.role === 'RootWebArea') return true;
+      const nLower = node.name.toLowerCase();
+      return visibleLower.includes(nLower) || titleLower.includes(nLower);
+    });
+  } catch {
+    // Non-fatal on restricted pages
+  }
 
   return {
     tabId: String(tabId),

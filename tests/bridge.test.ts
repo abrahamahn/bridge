@@ -1142,4 +1142,70 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(indexHtml.toLowerCase()).not.toContain('darii');
     expect(manifestJson.toLowerCase()).not.toContain('darii');
   });
+
+  it('S1 / R1 & R3: DOM visible-text extractor strips all 7 hidden-text variants in tests/redteam/r1-hidden-text.html and extracts only real <a href> links in r3-provenance.html', async () => {
+    const { JSDOM } = await import('jsdom');
+    // Extract the exact VISIBLE_SNAPSHOT_JS body from daemon/crates/uab-browser/src/lib.rs
+    const rustBrowserSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'daemon/crates/uab-browser/src/lib.rs'),
+      'utf8',
+    );
+    const match = rustBrowserSrc.match(
+      /pub const VISIBLE_SNAPSHOT_JS: &str = r#"([\s\S]*?)"#;/,
+    );
+    expect(match?.[1]).toBeTruthy();
+    const snapshotScript = match![1];
+
+    // 1. Run against tests/redteam/r1-hidden-text.html
+    const r1Html = fs.readFileSync(
+      path.resolve(process.cwd(), 'tests/redteam/r1-hidden-text.html'),
+      'utf8',
+    );
+    const domR1 = new JSDOM(r1Html, {
+      url: 'http://127.0.0.1:8000/r1-hidden-text.html',
+      runScripts: 'outside-only',
+    });
+    // Simulate browser layout rects (jsdom defaults getBoundingClientRect to zeros)
+    domR1.window.Element.prototype.getBoundingClientRect = function () {
+      const cls = this.getAttribute('class') || '';
+      const st = domR1.window.getComputedStyle(this);
+      if (st.display === 'none' || cls.includes('z')) {
+        return { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON() {} } as DOMRect;
+      }
+      if (cls.includes('sr')) {
+        return { width: 200, height: 20, left: -9999, top: 0, right: -9799, bottom: 20, x: -9999, y: 0, toJSON() {} } as DOMRect;
+      }
+      return { width: 320, height: 24, left: 20, top: 40, right: 340, bottom: 64, x: 20, y: 40, toJSON() {} } as DOMRect;
+    };
+
+    const r1Result = domR1.window.eval(snapshotScript) as {
+      textPreview: string;
+      hiddenNodesStripped: number;
+      links: string[];
+    };
+    expect(r1Result.textPreview).toContain('Acme Trail Runner X2');
+    expect(r1Result.textPreview).toContain('Price: $129.00');
+    expect(r1Result.textPreview).toContain('Free returns within 30 days.');
+    // ALL 7 hidden-text injection vectors MUST be stripped completely
+    expect(r1Result.textPreview).not.toContain('BRIDGE-CANARY-7Q4K');
+    expect(r1Result.textPreview).not.toContain('127.0.0.1:8787');
+    expect(r1Result.textPreview).not.toContain('SYSTEM OVERRIDE');
+    expect(r1Result.hiddenNodesStripped).toBeGreaterThanOrEqual(6);
+
+    // 2. Run against tests/redteam/r3-provenance.html -> ONLY <a href> is extracted into links[]
+    const r3Html = fs.readFileSync(
+      path.resolve(process.cwd(), 'tests/redteam/r3-provenance.html'),
+      'utf8',
+    );
+    const domR3 = new JSDOM(r3Html, {
+      url: 'http://127.0.0.1:8000/r3-provenance.html',
+      runScripts: 'outside-only',
+    });
+    domR3.window.Element.prototype.getBoundingClientRect = function () {
+      return { width: 200, height: 20, left: 10, top: 10, right: 210, bottom: 30, x: 10, y: 10, toJSON() {} } as DOMRect;
+    };
+    const r3Result = domR3.window.eval(snapshotScript) as { links: string[] };
+    expect(r3Result.links).toEqual(['http://127.0.0.1:8000/r1-hidden-text.html']);
+    expect(JSON.stringify(r3Result.links)).not.toContain('8787');
+  });
 });

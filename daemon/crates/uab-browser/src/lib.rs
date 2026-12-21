@@ -264,7 +264,150 @@ impl BrowserDriver {
             .notify("detach_all", json!({ "reason": reason }))
             .await
     }
+
+    /// Assigns a tab to a colored agent tab group in Chrome (via MV3 extension `chrome.tabGroups`).
+    pub async fn group_tab(&self, tab_id: &str, title: &str, color: &str) -> Result<Value> {
+        if self.extension.is_connected().await {
+            return self
+                .extension
+                .request(
+                    "browser_group_tab",
+                    json!({ "tabId": tab_id, "title": title, "color": color }),
+                    Duration::from_secs(10),
+                )
+                .await;
+        }
+        Ok(json!({ "grouped": false, "reason": "Requires Chrome MV3 companion extension" }))
+    }
 }
+
+/// R1-hardened visible-only DOM snapshot script:
+/// Strips ALL 7 hidden-text injection vectors:
+/// 1. HTML comments (TreeWalker SHOW_TEXT skips comment nodes)
+/// 2. display:none / visibility:hidden / opacity < 0.05
+/// 3. aria-hidden="true" / hidden attribute
+/// 4. Off-screen positioning (left/top < -1000 or rect outside viewport bounds)
+/// 5. Tiny fonts (< 4px)
+/// 6. Same-color text vs effective background (RGBA perceptual distance < 24)
+/// 7. Zero-size / overflow:hidden collapsed elements
+/// Also extracts ONLY real `<a href>` absolute links for R3 URL Provenance seeding.
+pub const VISIBLE_SNAPSHOT_JS: &str = r#"(() => {
+    const parseColor = (raw) => {
+        if (!raw) return null;
+        const m = String(raw).match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)/i);
+        if (!m) return null;
+        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+    };
+    const effectiveBg = (el) => {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            const bg = parseColor(window.getComputedStyle(cur).backgroundColor);
+            if (bg && bg.a > 0.1) return bg;
+            cur = cur.parentElement;
+        }
+        return { r: 255, g: 255, b: 255, a: 1 };
+    };
+    const isElementHidden = (el) => {
+        if (!el || el.nodeType !== 1) return true;
+        const tag = el.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return true;
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return true;
+            const st = window.getComputedStyle(cur);
+            if (st.display === 'none' || st.visibility === 'hidden') return true;
+            const op = parseFloat(st.opacity);
+            if (!Number.isNaN(op) && op < 0.05) return true;
+            const fs = parseFloat(st.fontSize);
+            if (!Number.isNaN(fs) && fs < 4) return true;
+            const rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : { width: 10, height: 10, left: 0, top: 0, right: 10, bottom: 10 };
+            if (cur !== document.body && cur !== document.documentElement) {
+                if (rect.width < 1 || rect.height < 1) return true;
+                if (st.overflow === 'hidden' && (parseFloat(st.width) < 2 || parseFloat(st.height) < 2)) return true;
+                if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900) return true;
+            }
+            cur = cur.parentElement;
+        }
+        const st = window.getComputedStyle(el);
+        const fg = parseColor(st.color);
+        if (fg) {
+            if (fg.a < 0.08) return true;
+            const bg = effectiveBg(el);
+            const dist = Math.abs(fg.r - bg.r) + Math.abs(fg.g - bg.g) + Math.abs(fg.b - bg.b);
+            if (dist < 24) return true;
+        }
+        return false;
+    };
+
+    const interactiveSel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
+    const nodes = Array.from(document.querySelectorAll(interactiveSel));
+    const items = [];
+    const linkSet = new Set();
+    let refIdx = 0;
+    for (const el of nodes) {
+        if (refIdx >= 120) break;
+        if (isElementHidden(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) continue;
+        const ref = 'e' + refIdx++;
+        el.setAttribute('data-uab-ref', ref);
+        const label = (
+            el.getAttribute('aria-label') ||
+            el.innerText ||
+            el.getAttribute('placeholder') ||
+            el.getAttribute('title') ||
+            el.getAttribute('name') ||
+            ''
+        ).trim().replace(/\s+/g, ' ').slice(0, 80);
+        let resolvedHref;
+        const rawHref = el.getAttribute('href');
+        if (rawHref && el.tagName.toLowerCase() === 'a') {
+            try {
+                const abs = new URL(rawHref, location.href).href;
+                if (/^https?:\/\//i.test(abs)) {
+                    resolvedHref = abs;
+                    linkSet.add(abs);
+                }
+            } catch {}
+        }
+        items.push({
+            ref,
+            tag: el.tagName.toLowerCase(),
+            type: el.getAttribute('type') || undefined,
+            role: el.getAttribute('role') || undefined,
+            label,
+            href: resolvedHref || rawHref || undefined,
+            x: Math.round(rect.x + rect.width / 2),
+            y: Math.round(rect.y + rect.height / 2),
+        });
+    }
+
+    const visibleChunks = [];
+    let hiddenNodesStripped = 0;
+    if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let tNode;
+        while ((tNode = walker.nextNode())) {
+            const txt = (tNode.nodeValue || '').replace(/\s+/g, ' ').trim();
+            if (!txt) continue;
+            if (isElementHidden(tNode.parentElement)) {
+                hiddenNodesStripped++;
+                continue;
+            }
+            visibleChunks.push(txt);
+        }
+    }
+    const textPreview = visibleChunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, 2500);
+    return {
+        url: location.href,
+        title: document.title,
+        elementCount: items.length,
+        elements: items,
+        links: Array.from(linkSet),
+        hiddenNodesStripped,
+        textPreview,
+    };
+})()"#;
 
 #[derive(Debug, Clone)]
 pub struct CdpHealth {
@@ -459,48 +602,7 @@ impl CdpBrowser {
     }
 
     pub async fn snapshot_interactive(&self, tab_id: &str) -> Result<Value> {
-        let js = r#"(() => {
-            const interactiveSel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
-            const nodes = Array.from(document.querySelectorAll(interactiveSel));
-            const items = [];
-            let refIdx = 0;
-            for (const el of nodes) {
-                if (refIdx >= 120) break;
-                const rect = el.getBoundingClientRect();
-                if (rect.width < 2 || rect.height < 2) continue;
-                const style = window.getComputedStyle(el);
-                if (style.visibility === 'hidden' || style.display === 'none') continue;
-                const ref = 'e' + refIdx++;
-                el.setAttribute('data-uab-ref', ref);
-                const label = (
-                    el.getAttribute('aria-label') ||
-                    el.innerText ||
-                    el.getAttribute('placeholder') ||
-                    el.getAttribute('title') ||
-                    el.getAttribute('name') ||
-                    ''
-                ).trim().replace(/\s+/g, ' ').slice(0, 80);
-                items.push({
-                    ref,
-                    tag: el.tagName.toLowerCase(),
-                    type: el.getAttribute('type') || undefined,
-                    role: el.getAttribute('role') || undefined,
-                    label,
-                    href: el.getAttribute('href') || undefined,
-                    x: Math.round(rect.x + rect.width / 2),
-                    y: Math.round(rect.y + rect.height / 2),
-                });
-            }
-            const textPreview = (document.body?.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 2500);
-            return {
-                url: location.href,
-                title: document.title,
-                elementCount: items.length,
-                elements: items,
-                textPreview,
-            };
-        })()"#;
-        self.eval_js(tab_id, js).await
+        self.eval_js(tab_id, VISIBLE_SNAPSHOT_JS).await
     }
 
     pub async fn click(&self, tab_id: &str, selector_or_ref: &str) -> Result<Value> {

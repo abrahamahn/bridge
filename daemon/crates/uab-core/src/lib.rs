@@ -1,8 +1,13 @@
 pub mod policy;
+pub mod security;
 pub mod store;
 pub mod types;
 
 pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_sites};
+pub use security::{
+    ProvenanceTracker, TabLease, TabLeaseManager, extract_origin, fence_untrusted_data,
+    has_query_or_fragment, make_untrusted_mcp_wrapper, normalize_url,
+};
 pub use store::Store;
 pub use types::*;
 

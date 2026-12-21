@@ -1,7 +1,8 @@
 # Bridge — Universal Agent Browser
 
-> Single monorepo for the **Universal Agent Browser** (Rust MCP/OS/Browser daemon + MV3 Chrome Extension + Chromium fork layout) and the **Antigravity ⇄ Aside Session Bridge & Mobile Verification PWA**.
-> See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture and M0–M6 roadmap.
+> Local-first Universal Agent Browser platform: Rust Core daemon (`:4890`), Chrome/Edge/Brave MV3 Companion Extension, Tauri 2 + CEF desktop shell track (`apps/shell/`), and the session-scoped Antigravity ⇄ Aside Relay & Mobile Verification Control Center (`:4789`).
+>
+> See [`docs/MASTER_PROMPT.md`](docs/MASTER_PROMPT.md) (frozen v1.0) and [`docs/adr/0001-tauri-cef-window-ownership.md`](docs/adr/0001-tauri-cef-window-ownership.md) for architecture, security model, and sprint acceptance criteria.
 
 ---
 
@@ -9,98 +10,59 @@
 
 ```text
 bridge/
-  apps/browser/   # Full Desktop Browser (Electron Chromium WebContentsView + Antigravity/Aside UI + Aside-style Settings)
-  scripts/        # Native Windows launcher (launch-browser.ps1)
-  daemon/         # Rust workspace: Universal MCP Hub, browser driver, WSL/Windows OS agent, Native Messaging host (:4890)
-  extension/      # MV3 Chrome Agent Extension: Side Panel + Aside-style Settings + chrome.debugger AXTree/DOM driver
-  build/          # Windows Chromium M0 setup, args.dev.gn, patch runner, Chrome Native Messaging installer
-  BUILD.gn        # Chromium GN targets (Brave-style layout)
-  app/            # M1 browser branding placeholder
-  browser/        # M5 private C++ browser APIs placeholder
-  chromium_src/   # Compile-time upstream Chromium overrides (preferred over patches)
-  components/     # Shared C++ components
-  patches/series  # Explicit quilt-style Chromium patch series (empty in M0)
-  installer/      # M6 Windows installer & updater config
-  docs/           # Architecture & build plan (ARCHITECTURE.md)
-  src/ & web/     # Node/TypeScript Antigravity ⇄ Aside relay daemon + Mobile Companion PWA (:4789)
-  integrations/   # Antigravity hooks, skills & sidecar config
+  daemon/                # Rust Core workspace (:4890): MCP hub, Policy/Provenance/Leases, OS agent, Native Host, `connect`
+  extension/             # Chrome/Edge/Brave MV3 companion extension: Side Panel, Aside-style Settings, chrome.debugger driver
+  apps/shell/ui/         # Reusable desktop shell UI (ported for Tauri 2 + CEF Chrome-style windows)
+  src/ & web/            # TypeScript Antigravity ⇄ Aside relay daemon + Bridge Control Center & Mobile PWA (:4789)
+  integrations/          # Antigravity hooks, skills & sidecar config
+  tests/redteam/         # Red-team security regression suite (R1–R10) and S2 real-site fixtures
+  docs/                  # Frozen MASTER_PROMPT.md v1.0, ARCHITECTURE.md, and ADRs (`docs/adr/`)
+  scripts/               # Windows Native Messaging installer (`install-native-host.ps1`)
+  archive/chromium-fork/ # Archived Brave-style Chromium fork skeleton (superseded by Tauri 2 + CEF)
 ```
 
 ---
 
-## Part 1 — Full Universal Agent Browser (Desktop App + Stock Chrome)
+## Security Baseline (S0 + S1)
 
-### Option A — Launch the Standalone Bridge Desktop Browser (Antigravity + Aside UI & Settings)
+- **Localhost lockdown (`:4789` & `:4890`):** binds to `127.0.0.1` by default, zero wildcard CORS, strict `Host` (anti-DNS rebinding) & `Origin` allowlists, `Sec-Fetch-Site: cross-site` CSRF rejection, mandatory Bearer authentication on every `/api/*`, `/ws`, `/ws/extension`, and `/mcp` route, and masked tokens on all list/dashboard endpoints (explicit admin `reveal-token` + `rotate-tokens`).
+- **R1 Hidden-Text Stripping & Untrusted Fencing:** `browser_snapshot` strips all 7 hidden-text injection vectors (HTML comments, `display:none`/`visibility:hidden`, `aria-hidden`, off-screen rects, tiny fonts `< 4px`, same-color fg/bg, zero-size overflow) and wraps web/eval/relay/external MCP outputs in `[UNTRUSTED_*_DATA]` fencing (plus R2 URL query/fragment warnings).
+- **R3 URL Provenance Gate:** `browser_navigate` and `browser_open_tab` only permit URLs/origins originating from operator input, explicit session allowlists, open tabs, or real `<a href>` links (`PROVENANCE_DENIED` blocks invented plain-text URLs).
+- **R4 Extension & Approval UI Hardening:** no `externally_connectable`, strict `sender.id === chrome.runtime.id`, `ev.isTrusted` enforcement on privileged buttons, zero URL privilege flags.
+- **R10 Sanitized Control Center Markdown:** local `markdown-it` (`html: false`) + `DOMPurify` (zero CDN), strict `http/https/mailto` links, summary-first message cards (`<= 140` chars), and pinned Thread Digests.
+- **Concurrency & Human Control:** exclusive Tab Leases (`TAB_LEASE_CONFLICT`), Take Over / Hand Back, colored agent tab groups, typed `ask_human` / `wait_for_human` (approve, 2FA, PASS, KakaoPay, Toss, CAPTCHA, takeover), and Global Kill Switch (`Alt+Shift+K`).
 
-On **Windows** (from WSL2 or PowerShell — syncs to `%LOCALAPPDATA%\BridgeBrowser`, installs native Windows Electron on first launch, and auto-starts the Rust daemon on `:4890`):
+---
 
-```bash
-pnpm browser:win
-```
+## Part 1 — Bridge Core Rust Daemon & MV3 Companion (`:4890`)
 
-On **Linux / WSLg**:
-
-```bash
-pnpm browser:install
-pnpm daemon:dev     # terminal 1
-pnpm browser:dev    # terminal 2
-```
-
-Built-in shortcuts: `Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+L` omnibox · `Ctrl+,` Aside-style Settings & Custom Connectors · `Ctrl+\` left rail · `Ctrl+.` right Agent Panel · `Alt+Shift+K` Global Kill Switch.
-
-### Option B — Start Rust Daemon & Use MV3 Extension in Stock Chrome
-
-### 1. Start the Rust Daemon (`:4890`)
+### 1. Start Bridge Core (`:4890`)
 
 ```bash
 pnpm daemon:dev
-# or directly:
+# or:
 cd daemon && cargo run -p uab-daemon -- --port 4890
 ```
 
-- **Control Center UI**: `http://127.0.0.1:4890`
-- **Universal MCP (Streamable HTTP)**: `http://127.0.0.1:4890/mcp`
-- **Extension WebSocket Bridge**: `ws://127.0.0.1:4890/ws/extension`
-- **MCP Stdio mode**: `uab-daemon --mcp-stdio` (set `UAB_SESSION_TOKEN`)
+- **Control Center UI**: `http://127.0.0.1:4890` (operator token auto-generated at `~/.uab/admin.token`, `0600`)
+- **Universal MCP (Streamable HTTP)**: `http://127.0.0.1:4890/mcp` (requires `X-UAB-Session-Token`)
+- **Extension WebSocket Bridge**: `ws://127.0.0.1:4890/ws/extension` (requires operator token or Native Messaging)
+- **One-click MCP client connect**: `cargo run --manifest-path daemon/Cargo.toml -p uab-daemon -- connect <antigravity|claude-code|codex|gemini-cli|cursor|aside>`
 - **Chrome Native Messaging Host**: `uab-daemon --native-host --port 4890`
 
-### 2. Load the MV3 Agent Extension in Chrome
+### 2. Load the MV3 Companion Extension in Chrome
 
-1. Open `chrome://extensions` in Chrome and enable **Developer mode**.
-2. Click **Load unpacked** and select this repo's `extension/` directory (on Windows via WSL: `\\wsl.localhost\Ubuntu-24.04\home\<user>\projects\main\bridge\extension`).
-3. Click the **UAB Agent** icon to open the Side Panel (status dot turns green **WS**).
-   - For Chrome Native Messaging (`dev.uab.host`), run in Windows PowerShell:
-     ```powershell
-     .\build\install-native-host.ps1 -ExtensionId <your-extension-id>
-     ```
-
-### 3. Pair Any MCP Client (Antigravity, Claude Code, Codex, Gemini CLI)
-
-Create or select a session in the Side Panel (defaults to read-only **Guard** mode; switch to **Ask** for per-write approvals or **Auto** within allowlists), copy its token, and connect to `http://127.0.0.1:4890/mcp` with header:
-
-```text
-X-UAB-Session-Token: uab_ses_...
-```
-
-- **22 built-in MCP tools**: `browser_*` (tabs, navigate, AXTree + DOM ref snapshot, click, type, scroll, eval, screenshot), `os_*` (scoped FS, WSL2/PowerShell shell, Windows desktop window list/focus & desktop screenshot), `bridge_*` (paired session relay & approvals).
-- **External MCP Hub**: connect any Stdio or Streamable HTTP/SSE MCP server and scope access per session.
-- **Global Kill Switch** (`Alt+Shift+K` or header button): pauses every active session and detaches all `chrome.debugger` targets immediately.
-
-### 4. Windows Chromium M0 Setup (Optional)
-
-Run from Windows PowerShell (not WSL):
-
-```powershell
-.\build\setup-windows-m0.ps1
-# Once Visual Studio C++ (with MFC/ATL) + depot_tools are installed:
-.\build\setup-windows-m0.ps1 -Fetch
-```
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select `extension/`.
+3. For Chrome Native Messaging (`dev.uab.host`) on Windows PowerShell:
+   ```powershell
+   .\scripts\install-native-host.ps1 -ExtensionId <your-extension-id>
+   ```
+   Or paste your operator token from `~/.uab/admin.token` in Extension Settings and pass `--extension-id <id>` when starting the daemon.
 
 ---
 
-## Part 2 — Antigravity ⇄ Aside Session Bridge & Mobile Verification (`:4789`)
-
-Session-scoped, deny-by-default bidirectional relay connecting **Antigravity (WSL2/Linux)**, **Aside (Windows/macOS)**, and a **Mobile Companion PWA** (GitHub Mobile, Google Prompt, Apple, Google Authenticator, Facebook, Instagram).
+## Part 2 — Antigravity ⇄ Aside Session Relay & Mobile Verification (`:4789`)
 
 ### 1. Install & Auto-Configure Antigravity
 
@@ -109,29 +71,36 @@ pnpm install
 pnpm setup
 ```
 
-`pnpm setup` builds the TypeScript bridge, safely merges `agaside-bridge` MCP + identity-guard hooks + skill into `~/.gemini/config/`, verifies Aside CLI & Antigravity `agentapi`, and prints the 1-line Aside connector command.
+`pnpm setup` builds the TypeScript relay, merges the `agaside-bridge` stdio proxy MCP (authenticating via local `0600` `admin.token` with zero secrets stored in `mcp_config.json`), installs identity-guard hooks + skill, and prints the Aside connector command.
 
-### 2. Start the Relay Bridge
+### 2. Start the Relay
 
 ```bash
+pnpm start              # Strict localhost 127.0.0.1:4789 (recommended)
+# Optional LAN/mobile exposure (still requires Bearer/mobile-paired auth):
 pnpm start:lan          # HTTP on 0.0.0.0:4789
-# or local HTTPS:
 pnpm start:https        # Self-signed HTTPS on 0.0.0.0:4789
-# or trusted Tailscale HTTPS:
+# Recommended trusted HTTPS for mobile PWA:
 tailscale serve --bg 4789
 ```
 
-Open **`http://localhost:4789`** in Chrome/Edge to pair specific `Antigravity conversation ⇄ Aside session` channels, monitor live cross-communication, and pair your phone via QR code for 2FA verification handoffs.
+Rotate all active channel tokens at any time:
+
+```bash
+node dist/cli.js rotate-tokens
+```
+
+Open **`http://127.0.0.1:4789`** in Chrome/Edge to monitor channels in Summary-first mode, inspect pinned Thread Digests, bind sessions, and pair your phone via QR code for Mobile Verification handoffs.
 
 ---
 
 ## Testing & Verification
 
 ```bash
-pnpm typecheck && pnpm build && pnpm test   # Node/TypeScript bridge tests
-pnpm daemon:test && pnpm daemon:build       # Rust daemon workspace tests & build
+pnpm typecheck && pnpm build && pnpm test   # Node/TypeScript relay + S0/S0.5/R1/R5/R10 tests
+pnpm daemon:test && pnpm daemon:build       # Rust Core workspace + R1/R2/R3/R4/R5 tests
 ```
 
 ## License
 
-MIT / BSD-3 compatible only (do not import GPL-3.0 Chromium patches).
+MIT / BSD-3 compatible only.

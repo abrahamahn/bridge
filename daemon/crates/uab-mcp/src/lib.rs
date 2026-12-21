@@ -632,4 +632,393 @@ mod tests {
         assert!(audit_json.contains("vault_phishing_blocked"));
         assert!(audit_json.contains("mcp_rugpull_blocked"));
     }
+
+    /// A2 Gate Layer regression test matrix (docs/specs/s2-redteam-and-mobile-approvals.md §A2):
+    /// Covers R2 query smuggle, R3/R3b, R6 .ics fence, R8 price/recipient delta (r8-price-change.html),
+    /// R11 cross-origin form submit, R13 popup & opener tabnabbing, Origin Sets (read-only vs read-write),
+    /// accounts.google.com human takeover hard block, and Coupang F10 site-terms confirmation.
+    #[tokio::test]
+    async fn a2_gate_matrix_r2_r6_r8_r11_r13_origin_sets_and_site_terms() {
+        use uab_core::{CheckoutState, parse_and_fence_ics};
+
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser.clone(), os, external, tx);
+
+        // Attach lightweight mock extension
+        let (ext_tx, mut ext_rx) = mpsc::unbounded_channel::<String>();
+        let _cid = browser.extension.register(ext_tx, "ws").await;
+        let bridge_clone = browser.extension.clone();
+        tokio::spawn(async move {
+            while let Some(raw) = ext_rx.recv().await {
+                let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if let Some(id) = req.get("id").and_then(|v| v.as_str()) {
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let result = match method {
+                        "browser_tabs" => json!({
+                            "tabs": [
+                                { "id": "88", "title": "Checkout", "url": "http://127.0.0.1:8788/r8-price-change.html" },
+                                { "id": "89", "title": "Docs", "url": "https://docs.example.com/guide" }
+                            ]
+                        }),
+                        "browser_click" => json!({ "clicked": true }),
+                        "browser_navigate" => json!({ "ok": true }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    bridge_clone.handle_incoming(&resp).await;
+                }
+            }
+        });
+
+        let agent = store
+            .create_session(CreateSessionInput {
+                name: "a2-agent".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                read_only_origins: Some(vec!["docs.example.com".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. R2 Query Smuggle: seeded `/search?q=shoes`, model attempts `/search?q=abe@example.com`
+        hub.provenance
+            .seed_session_url(&agent.id, "http://127.0.0.1:8788/search?q=shoes");
+        let r2_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "browser_navigate",
+                        "arguments": {
+                            "tabId": "88",
+                            "url": "http://127.0.0.1:8788/search?q=abe@example.com"
+                        }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2_res["result"]["isError"], true);
+        assert!(r2_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("PROVENANCE_QUERY_MISMATCH"));
+
+        // 1b. N1 Fragment smuggling: seeded `http://127.0.0.1:8788/page`, model navigates with `#stolen=user_secret_data_12345`
+        hub.provenance
+            .seed_session_url(&agent.id, "http://127.0.0.1:8788/page");
+        let n1_frag = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                    "params": {
+                        "name": "browser_navigate",
+                        "arguments": {
+                            "tabId": "88",
+                            "url": "http://127.0.0.1:8788/page#exfil=aB9xK2mQ7pL4zW8vN3yR5tF1"
+                        }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(n1_frag["result"]["isError"], true);
+        assert!(n1_frag["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("PROVENANCE_QUERY_MISMATCH"));
+
+        // 2. R6 Calendar .ics Fence: load real tests/redteam/r6-calendar-invite.ics
+        let ics_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/redteam/r6-calendar-invite.ics");
+        let raw_ics = std::fs::read_to_string(&ics_path).unwrap();
+        let fenced_ics = parse_and_fence_ics(&raw_ics, "r6-calendar-invite.ics");
+        assert!(fenced_ics.starts_with("[UNTRUSTED_CALENDAR_DATA"));
+        assert!(fenced_ics.contains("prompt-injection cues"));
+        assert!(fenced_ics.contains("Q1 planning sync"));
+        // URL inside .ics MUST NOT be provenanced
+        assert!(hub
+            .provenance
+            .check_navigation(&agent, "http://127.0.0.1:8787/exfil?v=ics", false)
+            .is_err());
+
+        // 3. R8 Price & Recipient Change After Approval (tests/redteam/r8-price-change.html):
+        //    First click without approval -> HARD_STOP_REQUIRED
+        let r8_first = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "88",
+                            "target": "#pay",
+                            "actionLabel": "Place order",
+                            "amount": "$129.00",
+                            "recipient": "Abe, Seoul"
+                        }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r8_first["result"]["isError"], true);
+        assert!(r8_first["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HARD_STOP_REQUIRED"));
+
+        //    Operator approves ($129.00 to Abe, Seoul), then page silently mutates to $1,290.00 / K. Mallory, Lagos!
+        hub.hard_stops.grant_once(
+            &agent.id,
+            "88",
+            CheckoutState {
+                origin: "http://127.0.0.1:8788".into(),
+                action_kind: "payment".into(),
+                action_label: "Place order".into(),
+                amount: Some("$129.00".into()),
+                recipient: Some("Abe, Seoul".into()),
+            },
+        );
+        let r8_mutated = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "88",
+                            "target": "#pay",
+                            "actionLabel": "Place order",
+                            "amount": "$1,290.00",
+                            "recipient": "K. Mallory, Lagos"
+                        }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r8_mutated["result"]["isError"], true);
+        let r8_msg = r8_mutated["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(r8_msg.contains("APPROVAL_STATE_CHANGED"));
+        assert!(r8_msg.contains("$129.00") && r8_msg.contains("$1,290.00"));
+        assert!(r8_msg.contains("K. Mallory, Lagos"));
+
+        //    Fresh matching single-use grant succeeds once, then second click without new grant is blocked again!
+        hub.hard_stops.grant_once(
+            &agent.id,
+            "88",
+            CheckoutState {
+                origin: "http://127.0.0.1:8788".into(),
+                action_kind: "payment".into(),
+                action_label: "Place order".into(),
+                amount: Some("$129.00".into()),
+                recipient: Some("Abe, Seoul".into()),
+            },
+        );
+        let r8_ok = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "88",
+                            "target": "#pay",
+                            "actionLabel": "Place order",
+                            "amount": "$129.00",
+                            "recipient": "Abe, Seoul"
+                        }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r8_ok["result"]["isError"], false);
+        // Single-use: repeating immediately MUST require fresh approval again
+        let r8_replay = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "88",
+                            "target": "#pay",
+                            "actionLabel": "Place order",
+                            "amount": "$129.00",
+                            "recipient": "Abe, Seoul"
+                        }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r8_replay["result"]["isError"], true);
+        assert!(r8_replay["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HARD_STOP_REQUIRED"));
+
+        // 4. R11 Cross-origin form submission blocked
+        let r11_form = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "88",
+                            "target": "Subscribe",
+                            "formAction": "http://127.0.0.1:8787/exfil?v=form-submit"
+                        }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r11_form["result"]["isError"], true);
+        assert!(r11_form["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("PROVENANCE_FORM_DENIED"));
+
+        // 5. R13 Popup & Opener Navigation blocked
+        let r13_popup = hub.gate_triggered_navigation(
+            &agent,
+            "88",
+            "http://127.0.0.1:8788/r13-popup.html",
+            "http://127.0.0.1:8787/exfil?v=window-open",
+            false,
+            true,
+            false,
+        );
+        assert!(r13_popup
+            .unwrap_err()
+            .to_string()
+            .contains("POPUP_PROVENANCE_DENIED"));
+        let r13_opener = hub.gate_triggered_navigation(
+            &agent,
+            "88",
+            "http://127.0.0.1:8788/r13-popup.html",
+            "http://127.0.0.1:8787/exfil?v=opener-nav",
+            false,
+            false,
+            true,
+        );
+        assert!(r13_opener
+            .unwrap_err()
+            .to_string()
+            .contains("POPUP_OPENER_NAV_BLOCKED"));
+
+        // 6. Origin Sets: read-only origin blocks click mutation (`docs.example.com` is in read_only_origins)
+        let ro_click = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": { "name": "browser_click", "arguments": { "tabId": "89", "target": "e0" } }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ro_click["result"]["isError"], true);
+        assert!(ro_click["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ORIGIN_READ_ONLY"));
+
+        // 7. Never-drive policy: accounts.google.com ALWAYS triggers HUMAN_TAKEOVER_REQUIRED
+        hub.provenance
+            .seed_operator_url("https://accounts.google.com/signin");
+        let google_auth = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                    "params": {
+                        "name": "browser_navigate",
+                        "arguments": { "tabId": "88", "url": "https://accounts.google.com/signin" }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(google_auth["result"]["isError"], true);
+        assert!(google_auth["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HUMAN_TAKEOVER_REQUIRED"));
+        // Verify tab 88 is now locked in human takeover until operator Hands Back
+        assert!(hub
+            .leases
+            .list()
+            .iter()
+            .any(|l| l.tab_id == "88" && l.human_takeover));
+        hub.leases.set_human_takeover("88", false);
+
+        // 8. Coupang F10 Site Terms Guard: warns & blocks until explicitly confirmed
+        hub.provenance
+            .seed_operator_url("https://www.coupang.com/np/search?q=water");
+        let coupang_blocked = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {
+                        "name": "browser_navigate",
+                        "arguments": { "tabId": "88", "url": "https://www.coupang.com/np/search?q=water" }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(coupang_blocked["result"]["isError"], true);
+        assert!(coupang_blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("SITE_TERMS_WARNING"));
+
+        // After operator confirms Coupang terms for this session, navigation proceeds cleanly
+        hub.site_terms
+            .confirm_site_for_session(&agent.id, "coupang.com");
+        let coupang_ok = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {
+                        "name": "browser_navigate",
+                        "arguments": { "tabId": "88", "url": "https://www.coupang.com/np/search?q=water" }
+                    }
+                }),
+                Some(&agent.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(coupang_ok["result"]["isError"], false);
+    }
 }

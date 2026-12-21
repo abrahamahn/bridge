@@ -556,11 +556,11 @@ async fn security_middleware(
     }
 
     let mut resp = next.run(req).await;
-    // U5: Defense-in-depth anti-clickjacking & XSS headers on every response
+    // U5 & N4: Defense-in-depth anti-clickjacking & strict same-origin CSP (connect-src 'self' only)
     resp.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         ),
     );
     resp.headers_mut()
@@ -616,23 +616,28 @@ async fn auth_login_handler(
     headers: HeaderMap,
     Json(body): Json<UiLoginInput>,
 ) -> Response {
-    // M1-Note1: Operator login is strictly loopback-only
+    // M1-Note1 & N2: Operator login is strictly direct loopback (reject Tailscale Serve / proxy headers!)
     let host_ok = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(|h| matches!(extract_hostname(h).as_str(), "127.0.0.1" | "localhost" | "::1"))
         .unwrap_or(false);
-    if !host_ok {
+    let proxy_header_present = headers.contains_key("tailscale-user-login")
+        || headers.contains_key("tailscale-user-name")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("forwarded");
+    if !host_ok || proxy_header_present {
         let _ = state.hub.store.record_audit(
             "ui_login_remote_blocked",
             None,
             None,
             false,
-            "Blocked non-loopback /api/auth/login request",
+            "Blocked non-loopback or reverse-proxied /api/auth/login request",
         );
         return json_err(
             StatusCode::FORBIDDEN,
-            "Operator login is restricted to loopback (127.0.0.1/localhost).",
+            "Operator login is restricted to direct loopback (127.0.0.1/localhost). Proxied/Tailscale requests must use mobile pairing.",
         );
     }
     if !state.auth.allow_login_attempt() {
@@ -811,6 +816,7 @@ async fn main() -> Result<()> {
             allowed_mcps: Some(vec!["*".into()]),
             allowed_paths: Some(vec![cwd]),
             peer_session_ids: Some(vec![]),
+            ..Default::default()
         });
     }
 

@@ -150,9 +150,17 @@ impl Store {
             ",
         )?;
 
-        // Backwards-compatible migration if allowed_sites_json is missing
+        // Backwards-compatible migrations for columns added after initial schema
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN allowed_sites_json TEXT NOT NULL DEFAULT '[\"*\"]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN read_only_origins_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN read_write_origins_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
 
@@ -166,6 +174,12 @@ impl Store {
     fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
         let tabs_raw: String = row.get("allowed_tabs_json")?;
         let sites_raw: String = row.get("allowed_sites_json")?;
+        let ro_raw: String = row
+            .get("read_only_origins_json")
+            .unwrap_or_else(|_| "[]".to_string());
+        let rw_raw: String = row
+            .get("read_write_origins_json")
+            .unwrap_or_else(|_| "[]".to_string());
         let mcps_raw: String = row.get("allowed_mcps_json")?;
         let paths_raw: String = row.get("allowed_paths_json")?;
         let peers_raw: String = row.get("peer_session_ids_json")?;
@@ -185,6 +199,8 @@ impl Store {
             allow_bridge: row.get::<_, i64>("allow_bridge")? != 0,
             allowed_tabs: serde_json::from_str(&tabs_raw).unwrap_or_default(),
             allowed_sites: serde_json::from_str(&sites_raw).unwrap_or_else(|_| vec!["*".into()]),
+            read_only_origins: serde_json::from_str(&ro_raw).unwrap_or_default(),
+            read_write_origins: serde_json::from_str(&rw_raw).unwrap_or_default(),
             allowed_mcps: serde_json::from_str(&mcps_raw).unwrap_or_default(),
             allowed_paths: serde_json::from_str(&paths_raw).unwrap_or_default(),
             peer_session_ids: serde_json::from_str(&peers_raw).unwrap_or_default(),
@@ -220,6 +236,8 @@ impl Store {
             .allowed_sites
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec!["*".to_string()]);
+        let read_only_origins = input.read_only_origins.unwrap_or_default();
+        let read_write_origins = input.read_write_origins.unwrap_or_default();
         let allowed_mcps = input.allowed_mcps.unwrap_or_default();
         let allowed_paths = input.allowed_paths.unwrap_or_default();
         let peer_ids = input.peer_session_ids.unwrap_or_default();
@@ -228,9 +246,10 @@ impl Store {
             "INSERT INTO sessions (
                 id, name, status, token, permission_mode,
                 allow_browser, allow_os_fs, allow_os_shell, allow_os_windows, allow_bridge,
-                allowed_tabs_json, allowed_sites_json, allowed_mcps_json, allowed_paths_json, peer_session_ids_json,
+                allowed_tabs_json, allowed_sites_json, read_only_origins_json, read_write_origins_json,
+                allowed_mcps_json, allowed_paths_json, peer_session_ids_json,
                 created_at, updated_at
-            ) VALUES (?1, ?2, 'active', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            ) VALUES (?1, ?2, 'active', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 &id,
                 &name,
@@ -243,6 +262,8 @@ impl Store {
                 i64::from(input.allow_bridge.unwrap_or(true)),
                 serde_json::to_string(&allowed_tabs)?,
                 serde_json::to_string(&allowed_sites)?,
+                serde_json::to_string(&read_only_origins)?,
+                serde_json::to_string(&read_write_origins)?,
                 serde_json::to_string(&allowed_mcps)?,
                 serde_json::to_string(&allowed_paths)?,
                 serde_json::to_string(&peer_ids)?,
@@ -311,10 +332,11 @@ impl Store {
                 name = ?1, status = ?2, token = ?3, permission_mode = ?4,
                 allow_browser = ?5, allow_os_fs = ?6, allow_os_shell = ?7,
                 allow_os_windows = ?8, allow_bridge = ?9,
-                allowed_tabs_json = ?10, allowed_sites_json = ?11, allowed_mcps_json = ?12,
-                allowed_paths_json = ?13, peer_session_ids_json = ?14,
-                updated_at = ?15
-            WHERE id = ?16",
+                allowed_tabs_json = ?10, allowed_sites_json = ?11,
+                read_only_origins_json = ?12, read_write_origins_json = ?13,
+                allowed_mcps_json = ?14, allowed_paths_json = ?15, peer_session_ids_json = ?16,
+                updated_at = ?17
+            WHERE id = ?18",
             params![
                 patch.name.map(|n| slugify(&n)).unwrap_or(cur.name),
                 next_status.as_str(),
@@ -327,6 +349,12 @@ impl Store {
                 i64::from(patch.allow_bridge.unwrap_or(cur.allow_bridge)),
                 serde_json::to_string(&patch.allowed_tabs.unwrap_or(cur.allowed_tabs))?,
                 serde_json::to_string(&patch.allowed_sites.unwrap_or(cur.allowed_sites))?,
+                serde_json::to_string(
+                    &patch.read_only_origins.unwrap_or(cur.read_only_origins)
+                )?,
+                serde_json::to_string(
+                    &patch.read_write_origins.unwrap_or(cur.read_write_origins)
+                )?,
                 serde_json::to_string(&patch.allowed_mcps.unwrap_or(cur.allowed_mcps))?,
                 serde_json::to_string(&patch.allowed_paths.unwrap_or(cur.allowed_paths))?,
                 serde_json::to_string(&patch.peer_session_ids.unwrap_or(cur.peer_session_ids))?,

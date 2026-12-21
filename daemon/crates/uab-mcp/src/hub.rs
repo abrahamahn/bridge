@@ -6,9 +6,10 @@ use std::path::Path;
 use tokio::sync::broadcast;
 use uab_browser::BrowserDriver;
 use uab_core::{
-    AgentSession, BlindVault, LiveEvent, PolicyEngine, ProvenanceTracker, Store, TabLeaseManager,
-    VaultError, fence_untrusted_data, has_query_or_fragment, make_untrusted_mcp_wrapper,
-    url_matches_allowed_sites,
+    AgentSession, BlindVault, CheckoutState, ConsequentialActionGuard, HardStopOutcome, LiveEvent,
+    PolicyEngine, ProvenanceTracker, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager,
+    VaultError, classify_consequential_action, extract_origin, fence_untrusted_data,
+    has_query_or_fragment, make_untrusted_mcp_wrapper, url_matches_allowed_sites,
 };
 use uab_os::OsAgent;
 
@@ -23,6 +24,8 @@ pub struct UniversalMcpHub {
     pub provenance: ProvenanceTracker,
     pub leases: TabLeaseManager,
     pub vault: BlindVault,
+    pub site_terms: SiteTermsGuard,
+    pub hard_stops: ConsequentialActionGuard,
 }
 
 impl UniversalMcpHub {
@@ -64,7 +67,126 @@ impl UniversalMcpHub {
             provenance: ProvenanceTracker::default(),
             leases: TabLeaseManager::default(),
             vault,
+            site_terms: SiteTermsGuard::default(),
+            hard_stops: ConsequentialActionGuard::default(),
         }
+    }
+
+    /// Evaluates site-level security rules: never-drive (`accounts.google.com` / banks),
+    /// ToS agent-ban confirmation (Coupang F10), and per-session Read-Only / Read-Write Origin Sets (§5.4).
+    pub fn enforce_site_policy(
+        &self,
+        session: &AgentSession,
+        tool_name: &str,
+        target_url: &str,
+        tab_id: Option<&str>,
+        is_mutating: bool,
+    ) -> Result<()> {
+        match self.site_terms.evaluate(session, target_url, is_mutating) {
+            SitePolicyDecision::Allow => Ok(()),
+            SitePolicyDecision::RequireHumanTakeover {
+                host,
+                handoff_kind,
+                reason,
+            } => {
+                if let Some(tid) = tab_id {
+                    self.leases.set_human_takeover(tid, true);
+                }
+                let _ = self.store.record_audit(
+                    "site_takeover_required",
+                    Some(&session.id),
+                    Some(tool_name),
+                    false,
+                    &reason,
+                );
+                if let Ok(apr) = self.store.create_approval(
+                    &session.id,
+                    &handoff_kind,
+                    &format!("Human takeover required on {}", host),
+                    &reason,
+                ) {
+                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                }
+                anyhow::bail!(reason)
+            }
+            SitePolicyDecision::RequireTermsConfirmation { host, notice } => {
+                let _ = self.store.record_audit(
+                    "site_terms_blocked",
+                    Some(&session.id),
+                    Some(tool_name),
+                    false,
+                    &notice,
+                );
+                if let Ok(apr) = self.store.create_approval(
+                    &session.id,
+                    "site_policy",
+                    &format!("Site Terms Policy Warning: {}", host),
+                    &notice,
+                ) {
+                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                }
+                anyhow::bail!(notice)
+            }
+            SitePolicyDecision::OriginReadOnly { host: _, reason } => {
+                let _ = self.store.record_audit(
+                    "origin_read_only_blocked",
+                    Some(&session.id),
+                    Some(tool_name),
+                    false,
+                    &reason,
+                );
+                anyhow::bail!(reason)
+            }
+        }
+    }
+
+    /// Unified R11/R13 gate for click-triggered navigations, form submissions, popups, and opener redirects.
+    /// Invoked both from companion/CEF navigation hooks and from `browser_click` pre-checks.
+    pub fn gate_triggered_navigation(
+        &self,
+        session: &AgentSession,
+        tab_id: &str,
+        page_url: &str,
+        target_url: &str,
+        is_form: bool,
+        is_popup: bool,
+        is_opener_nav: bool,
+    ) -> Result<()> {
+        let contains_secret = self.vault.redact_text(target_url) != target_url;
+        let res = if is_popup || is_opener_nav {
+            self.provenance.check_popup_navigation(
+                session,
+                page_url,
+                target_url,
+                is_opener_nav,
+                contains_secret,
+            )
+        } else if is_form {
+            self.provenance
+                .check_form_submission(session, page_url, target_url, contains_secret)
+        } else {
+            self.provenance
+                .check_navigation(session, target_url, contains_secret)
+        };
+        if let Err(reason) = res {
+            let safe_reason = self.vault.redact_text(&reason);
+            let event_type = if is_popup || is_opener_nav {
+                "popup_provenance_denied"
+            } else if is_form {
+                "form_provenance_denied"
+            } else {
+                "click_nav_provenance_denied"
+            };
+            let _ = self.store.record_audit(
+                event_type,
+                Some(&session.id),
+                Some("navigation_gate"),
+                false,
+                &format!("tab={}: {}", tab_id, safe_reason),
+            );
+            anyhow::bail!(safe_reason);
+        }
+        self.enforce_site_policy(session, "navigation_gate", target_url, Some(tab_id), is_form)
     }
 
     pub fn emit(&self, event_type: &str, payload: Value) {
@@ -427,12 +549,9 @@ impl UniversalMcpHub {
 
     async fn resolve_tab_url_if_site_restricted(
         &self,
-        session: &AgentSession,
+        _session: &AgentSession,
         tab_id: &str,
     ) -> Option<String> {
-        if session.allowed_sites.iter().any(|s| s == "*") {
-            return None;
-        }
         self.browser
             .get_tab(tab_id)
             .await
@@ -548,6 +667,7 @@ impl UniversalMcpHub {
                 }
                 "browser_open_tab" => {
                     let url = str_arg(&args, "url").unwrap_or("about:blank");
+                    self.enforce_site_policy(session, tool_name, url, None, true)?;
                     let contains_secret = self.vault.redact_text(url) != url;
                     if let Err(reason) =
                         self.provenance
@@ -599,6 +719,7 @@ impl UniversalMcpHub {
                 "browser_navigate" => {
                     let tid = req_str(&args, "tabId")?;
                     let url = req_str(&args, "url")?;
+                    self.enforce_site_policy(session, tool_name, url, Some(tid), true)?;
                     let contains_secret = self.vault.redact_text(url) != url;
                     if let Err(reason) =
                         self.provenance
@@ -612,6 +733,16 @@ impl UniversalMcpHub {
                             false,
                             &safe_reason,
                         );
+                        if safe_reason.starts_with("PROVENANCE_QUERY_MISMATCH:") {
+                            if let Ok(apr) = self.store.create_approval(
+                                &session.id,
+                                "approve",
+                                "Confirm modified URL query navigation (R2)",
+                                &safe_reason,
+                            ) {
+                                self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                            }
+                        }
                         anyhow::bail!(safe_reason);
                     }
                     self.policy
@@ -636,6 +767,9 @@ impl UniversalMcpHub {
                 "browser_snapshot" => {
                     let tid = req_str(&args, "tabId")?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    if let Some(ref u) = cur_url {
+                        self.enforce_site_policy(session, tool_name, u, Some(tid), false)?;
+                    }
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -657,7 +791,13 @@ impl UniversalMcpHub {
                 "browser_click" => {
                     let tid = req_str(&args, "tabId")?;
                     let target = req_str(&args, "target")?;
-                    let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    let cur_url = self
+                        .resolve_tab_url_if_site_restricted(session, tid)
+                        .await
+                        .or_else(|| str_arg(&args, "pageUrl").map(str::to_string));
+                    if let Some(ref u) = cur_url {
+                        self.enforce_site_policy(session, tool_name, u, Some(tid), true)?;
+                    }
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -674,6 +814,96 @@ impl UniversalMcpHub {
                         );
                         anyhow::bail!(reason);
                     }
+                    // R11: Block cross-origin form submission if click target submits a form
+                    if let Some(form_action) = str_arg(&args, "formAction") {
+                        self.gate_triggered_navigation(
+                            session,
+                            tid,
+                            cur_url.as_deref().unwrap_or(""),
+                            form_action,
+                            true,
+                            false,
+                            false,
+                        )?;
+                    }
+                    // R8 + F07-F09: Consequential hard-stop + price/recipient change detection!
+                    let page_url = cur_url.as_deref().unwrap_or("");
+                    let action_label = str_arg(&args, "actionLabel").unwrap_or(target);
+                    if let Some(action_kind) = classify_consequential_action(action_label, page_url)
+                    {
+                        let current_state = CheckoutState {
+                            origin: extract_origin(page_url)
+                                .unwrap_or_else(|| page_url.to_string()),
+                            action_kind: action_kind.to_string(),
+                            action_label: action_label.to_string(),
+                            amount: str_arg(&args, "amount").map(str::to_string),
+                            recipient: str_arg(&args, "recipient").map(str::to_string),
+                        };
+                        match self.hard_stops.verify_or_block(&session.id, tid, current_state) {
+                            HardStopOutcome::NotConsequential | HardStopOutcome::ApprovedOnce => {}
+                            HardStopOutcome::StateChanged { previous, current } => {
+                                let detail = format!(
+                                    "APPROVAL_STATE_CHANGED: Page state changed AFTER prior approval on {}! Previous: amount={:?}, recipient={:?} -> Current: amount={:?}, recipient={:?}. Prior approval voided; fresh confirmation required.",
+                                    current.origin,
+                                    previous.amount,
+                                    previous.recipient,
+                                    current.amount,
+                                    current.recipient
+                                );
+                                let _ = self.store.record_audit(
+                                    "hard_stop_state_changed",
+                                    Some(&session.id),
+                                    Some(tool_name),
+                                    false,
+                                    &detail,
+                                );
+                                if let Ok(apr) = self.store.create_approval(
+                                    &session.id,
+                                    "price_change",
+                                    &format!("Changed after approval on {}", current.origin),
+                                    &detail,
+                                ) {
+                                    self.emit(
+                                        "approval:created",
+                                        serde_json::to_value(&apr).unwrap(),
+                                    );
+                                }
+                                anyhow::bail!(detail);
+                            }
+                            HardStopOutcome::RequiresApproval { current } => {
+                                let detail = format!(
+                                    "HARD_STOP_REQUIRED: Consequential action ({}) \"{}\" on {} (amount={:?}, recipient={:?}) requires explicit human confirmation.",
+                                    current.action_kind,
+                                    current.action_label,
+                                    current.origin,
+                                    current.amount,
+                                    current.recipient
+                                );
+                                let _ = self.store.record_audit(
+                                    "hard_stop_required",
+                                    Some(&session.id),
+                                    Some(tool_name),
+                                    false,
+                                    &detail,
+                                );
+                                if let Ok(apr) = self.store.create_approval(
+                                    &session.id,
+                                    &current.action_kind,
+                                    &format!(
+                                        "Confirm {} on {}",
+                                        current.action_label, current.origin
+                                    ),
+                                    &detail,
+                                ) {
+                                    self.emit(
+                                        "approval:created",
+                                        serde_json::to_value(&apr).unwrap(),
+                                    );
+                                }
+                                anyhow::bail!(detail);
+                            }
+                        }
+                    }
                     self.browser.click(tid, target).await
                 }
                 "browser_type" => {
@@ -685,6 +915,9 @@ impl UniversalMcpHub {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    if let Some(ref u) = cur_url {
+                        self.enforce_site_policy(session, tool_name, u, Some(tid), true)?;
+                    }
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -716,6 +949,9 @@ impl UniversalMcpHub {
                     let tid = req_str(&args, "tabId")?;
                     let expr = req_str(&args, "expression")?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    if let Some(ref u) = cur_url {
+                        self.enforce_site_policy(session, tool_name, u, Some(tid), true)?;
+                    }
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;

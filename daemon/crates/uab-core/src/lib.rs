@@ -1,15 +1,18 @@
 pub mod policy;
 pub mod security;
+pub mod site_terms;
 pub mod store;
 pub mod types;
 pub mod vault;
 
 pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_sites};
 pub use security::{
-    ProvenanceTracker, TabLease, TabLeaseManager, compute_tool_schema_hash, extract_origin,
+    CheckoutState, ConsequentialActionGuard, HardStopOutcome, ProvenanceTracker, TabLease,
+    TabLeaseManager, classify_consequential_action, compute_tool_schema_hash, extract_origin,
     fence_untrusted_data, has_query_or_fragment, make_untrusted_mcp_wrapper, normalize_url,
-    sha256_hex,
+    parse_and_fence_ics, sha256_hex,
 };
+pub use site_terms::{SitePolicyDecision, SiteTermsGuard};
 pub use store::Store;
 pub use types::*;
 pub use vault::{BlindVault, VaultCredentialMeta, VaultError, redact_token_prefixes};

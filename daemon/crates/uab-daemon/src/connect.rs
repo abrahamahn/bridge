@@ -30,6 +30,7 @@ fn ensure_agent_session(store: &Store, agent: &str) -> Result<uab_core::AgentSes
         allowed_mcps: Some(vec![]),
         allowed_paths: Some(vec![]),
         peer_session_ids: Some(vec![]),
+        ..Default::default()
     })
 }
 

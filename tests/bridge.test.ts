@@ -1352,6 +1352,29 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(ticketRes.ok).toBe(true);
     expect(ticketRes.ticket).toMatch(/^wst_/);
 
+    // N2: Proxied / Tailscale Serve headers on /api/auth/login MUST be blocked with 403 even over 127.0.0.1!
+    const proxiedLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Tailscale-User-Login': 'remote@example.com',
+      },
+      body: JSON.stringify({ adminToken }),
+    });
+    expect(proxiedLogin.status).toBe(403);
+    const xffLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '100.64.0.12',
+      },
+      body: JSON.stringify({ adminToken }),
+    });
+    expect(xffLogin.status).toBe(403);
+
+    // N4: CSP connect-src MUST NOT allow arbitrary ws:/wss: hosts
+    expect(indexRes.headers.get('content-security-policy')).toContain("connect-src 'self';");
+
     // L1: Arbitrary foreign *.ts.net Host header MUST BE BLOCKED with 403
     const foreignTsStatus = await new Promise<number>((resolve, reject) => {
       const req = httpMod.request(

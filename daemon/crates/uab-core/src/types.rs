@@ -79,6 +79,12 @@ pub struct AgentSession {
     pub allowed_tabs: Vec<String>,
     /// Allowed browser hostnames/URL prefixes or ["*"].
     pub allowed_sites: Vec<String>,
+    /// Origins restricted strictly to read-only operations (Origin Sets §5.4).
+    #[serde(default)]
+    pub read_only_origins: Vec<String>,
+    /// When non-empty, only these origins allow mutating browser writes (Origin Sets §5.4).
+    #[serde(default)]
+    pub read_write_origins: Vec<String>,
     /// External MCP connector names or ["*"].
     pub allowed_mcps: Vec<String>,
     /// Allowed filesystem root directories for OS FS tools.
@@ -101,6 +107,8 @@ pub struct CreateSessionInput {
     pub allow_bridge: Option<bool>,
     pub allowed_tabs: Option<Vec<String>>,
     pub allowed_sites: Option<Vec<String>>,
+    pub read_only_origins: Option<Vec<String>>,
+    pub read_write_origins: Option<Vec<String>>,
     pub allowed_mcps: Option<Vec<String>>,
     pub allowed_paths: Option<Vec<String>>,
     pub peer_session_ids: Option<Vec<String>>,
@@ -119,6 +127,8 @@ pub struct UpdateSessionInput {
     pub allow_bridge: Option<bool>,
     pub allowed_tabs: Option<Vec<String>>,
     pub allowed_sites: Option<Vec<String>>,
+    pub read_only_origins: Option<Vec<String>>,
+    pub read_write_origins: Option<Vec<String>>,
     pub allowed_mcps: Option<Vec<String>>,
     pub allowed_paths: Option<Vec<String>>,
     pub peer_session_ids: Option<Vec<String>>,

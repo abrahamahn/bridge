@@ -508,7 +508,7 @@ export function createBridgeHttpServer(
   };
 
   const SECURITY_CSP =
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
   const applySecurityHeaders = (res: ServerResponse) => {
     res.setHeader('Content-Security-Policy', SECURITY_CSP);
@@ -657,18 +657,28 @@ export function createBridgeHttpServer(
 
       if (method === 'POST' && pathname === '/api/auth/login') {
         const ip = req.socket.remoteAddress || 'unknown';
-        // M1-Note1: Operator adminToken / startup-code login is STRICTLY loopback-only (never over Tailscale/Funnel/LAN!)
-        if (!isLoopbackPeer(req.socket.remoteAddress) || !isLoopbackHost(hostHeader)) {
+        // M1-Note1 & N2: Operator login is STRICTLY direct loopback — reject Tailscale Serve / reverse-proxy headers!
+        const proxyHeaderPresent =
+          Boolean(req.headers['tailscale-user-login']) ||
+          Boolean(req.headers['tailscale-user-name']) ||
+          Boolean(req.headers['x-forwarded-for']) ||
+          Boolean(req.headers['x-forwarded-host']) ||
+          Boolean(req.headers['forwarded']);
+        if (
+          !isLoopbackPeer(req.socket.remoteAddress) ||
+          !isLoopbackHost(hostHeader) ||
+          proxyHeaderPresent
+        ) {
           router.store.recordAudit({
             eventType: 'ui_login_remote_blocked',
             actor: 'anonymous',
             allowed: false,
-            reason: `Blocked non-loopback /api/auth/login attempt from ${ip} (Host: ${String(hostHeader ?? '')})`,
+            reason: `Blocked non-loopback or proxied /api/auth/login attempt from ${ip} (Host: ${String(hostHeader ?? '')}, proxied=${proxyHeaderPresent})`,
           });
           sendJson(res, 403, {
             ok: false,
             error:
-              'Operator login is restricted to loopback (127.0.0.1/localhost). Use mobile pairing for remote devices.',
+              'Operator login is restricted to direct loopback (127.0.0.1/localhost). Proxied/Tailscale requests must use mobile pairing.',
           });
           return;
         }

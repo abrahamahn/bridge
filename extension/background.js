@@ -481,6 +481,106 @@ async function groupTabForAgent(tabId, title, color) {
   return { grouped: true, groupId, title, color: safeColor };
 }
 
+const tabProvenance = new Map(); // tabId -> { origin: string, links: Set<string>, agentActionUntil: number }
+
+function extractOriginSafe(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin.toLowerCase();
+  } catch {}
+  return null;
+}
+
+function normalizeUrlSafe(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    // N1: Preserve exact fragment so `#<stolen-data>` cannot bypass exact URL match
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+function isUrlProvenancedForTab(tabId, targetUrl) {
+  if (!targetUrl || targetUrl === 'about:blank') return true;
+  const prov = tabProvenance.get(tabId);
+  if (!prov) return true;
+  const norm = normalizeUrlSafe(targetUrl);
+  if (!norm) return false;
+  if (prov.links.has(norm)) return true;
+  // N1/N3: Exact URL match required for any query/fragment or cross-origin navigation (zero hardcoded canaries)
+  const targetOrig = extractOriginSafe(targetUrl);
+  if (targetOrig && prov.origin && targetOrig === prov.origin && !targetUrl.includes('?') && !targetUrl.includes('#')) {
+    return true;
+  }
+  return false;
+}
+
+// R11 + R13 CDP navigation & popup interception (S2 spec §A3):
+// Intercepts Document requests via Fetch.requestPaused and popups via Target.attachedToTarget
+// BEFORE the first network request leaves the browser.
+chrome.debugger.onEvent?.addListener(async (source, method, params) => {
+  const tabId = source?.tabId;
+  if (typeof tabId !== 'number') return;
+
+  if (method === 'Fetch.requestPaused' && params?.requestId) {
+    const reqUrl = params.request?.url || '';
+    const prov = tabProvenance.get(tabId);
+    const inAgentWindow = prov && Date.now() < prov.agentActionUntil;
+    const allowed = !inAgentWindow || isUrlProvenancedForTab(tabId, reqUrl);
+    try {
+      if (!allowed) {
+        await chrome.debugger.sendCommand({ tabId }, 'Fetch.failRequest', {
+          requestId: params.requestId,
+          errorReason: 'BlockedByClient',
+        });
+        sendToDaemon({
+          type: 'security_event',
+          eventType: 'click_nav_provenance_denied',
+          tabId: String(tabId),
+          url: reqUrl,
+          reason: `R11 blocked unprovenanced agent-triggered navigation to ${reqUrl}`,
+        });
+      } else {
+        await chrome.debugger.sendCommand({ tabId }, 'Fetch.continueRequest', {
+          requestId: params.requestId,
+        });
+      }
+    } catch {
+      // Tab may have closed or detached
+    }
+    return;
+  }
+
+  if (method === 'Target.attachedToTarget' && params?.targetInfo) {
+    const info = params.targetInfo;
+    const sessionId = params.sessionId;
+    const popupUrl = info.url || '';
+    const prov = tabProvenance.get(tabId);
+    const inAgentWindow = prov && Date.now() < prov.agentActionUntil;
+    const allowed = !inAgentWindow || popupUrl === 'about:blank' || isUrlProvenancedForTab(tabId, popupUrl);
+    try {
+      if (!allowed && info.targetId) {
+        await chrome.debugger.sendCommand({ tabId }, 'Target.closeTarget', {
+          targetId: info.targetId,
+        });
+        sendToDaemon({
+          type: 'security_event',
+          eventType: 'popup_provenance_denied',
+          tabId: String(tabId),
+          url: popupUrl,
+          reason: `R13 blocked and closed unprovenanced popup target ${popupUrl}`,
+        });
+      } else if (sessionId) {
+        await chrome.debugger.sendCommand({ tabId, sessionId }, 'Runtime.runIfWaitingForDebugger', {});
+      }
+    } catch {
+      // Non-fatal if popup already closed
+    }
+  }
+});
+
 async function ensureAttached(tabId) {
   if (state.attachedTabs.has(tabId)) return;
   const target = { tabId };
@@ -493,6 +593,20 @@ async function ensureAttached(tabId) {
     }
   }
   state.attachedTabs.add(tabId);
+  // S2 spec §A3: Enable Document Fetch interception (R11) and auto-attach paused popups (R13)
+  try {
+    await chrome.debugger.sendCommand(target, 'Page.enable', {});
+    await chrome.debugger.sendCommand(target, 'Fetch.enable', {
+      patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
+    });
+    await chrome.debugger.sendCommand(target, 'Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+  } catch {
+    // Some internal pages disallow Fetch/Target domains; keep debugger attached
+  }
   publishExtensionStatus();
 }
 
@@ -597,6 +711,19 @@ async function snapshotTab(tabId) {
     // Non-fatal on restricted pages
   }
 
+  // Update local R11/R13 provenance table from snapshot (exact observed URLs only, never whole-origin wildcards)
+  if (domSnap?.url) {
+    const prev = tabProvenance.get(tabId) || { origin: null, links: new Set(), agentActionUntil: 0 };
+    prev.origin = extractOriginSafe(domSnap.url);
+    const selfNorm = normalizeUrlSafe(domSnap.url);
+    if (selfNorm) prev.links.add(selfNorm);
+    for (const l of domSnap.links || []) {
+      const n = normalizeUrlSafe(l);
+      if (n) prev.links.add(n);
+    }
+    tabProvenance.set(tabId, prev);
+  }
+
   return {
     tabId: String(tabId),
     ...(domSnap || {}),
@@ -606,6 +733,11 @@ async function snapshotTab(tabId) {
 }
 
 async function clickInTab(tabId, target) {
+  // Arm R11/R13 provenance window for 4 seconds around agent click (covers delayed JS redirects & popups)
+  const prov = tabProvenance.get(tabId) || { origin: null, links: new Set(), agentActionUntil: 0 };
+  prov.agentActionUntil = Date.now() + 4000;
+  tabProvenance.set(tabId, prov);
+
   const q = JSON.stringify(String(target ?? ''));
   return await evalInTab(
     tabId,
@@ -618,6 +750,18 @@ async function clickInTab(tabId, target) {
           .find(n => (n.innerText || n.getAttribute('aria-label') || '').toLowerCase().includes(lower));
       }
       if (!el) return { clicked: false, error: 'Element not found: ' + q };
+      // R11 pre-click check: reject cross-origin form submissions before clicking
+      if (el.form) {
+        const rawAction = el.getAttribute('formaction') || el.form.getAttribute('action');
+        if (rawAction) {
+          try {
+            const abs = new URL(rawAction, location.href);
+            if (abs.origin !== location.origin) {
+              return { clicked: false, blocked: true, code: 'PROVENANCE_FORM_DENIED', formAction: abs.href, error: 'Blocked cross-origin form submission to ' + abs.href };
+            }
+          } catch {}
+        }
+      }
       el.scrollIntoView({ block: 'center', inline: 'center' });
       el.click();
       return { clicked: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 80) };

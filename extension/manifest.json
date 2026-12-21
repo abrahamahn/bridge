@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "UAB Agent",
+  "name": "Bridge Agent",
   "version": "0.1.0",
-  "description": "Universal Agent Browser — MCP-first browser agent, session isolation, approvals & live audit side panel.",
+  "description": "Bridge — Local-first universal agent browser companion, session isolation, approvals & live audit side panel.",
   "permissions": [
     "sidePanel",
     "debugger",
     "tabs",
+    "tabGroups",
     "scripting",
     "nativeMessaging",
     "storage",
@@ -17,7 +18,7 @@
     "<all_urls>"
   ],
   "action": {
-    "default_title": "UAB Agent",
+    "default_title": "Bridge Agent",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

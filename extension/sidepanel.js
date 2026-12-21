@@ -1,8 +1,11 @@
+// R4 security invariant: NEVER read privilege flags (skipPermissions/mode/autoApprove) from URL query/hash,
+// and ONLY process privileged actions on genuine human input (ev.isTrusted === true).
 const $ = (id) => document.getElementById(id);
 
 const ui = {
   ext: {
     daemonUrl: 'http://127.0.0.1:4890',
+    adminToken: '',
     transportMode: 'auto',
     activeTransport: null,
     connected: false,
@@ -34,9 +37,13 @@ function toast(msg) {
 }
 
 async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  if (ui.ext.adminToken) {
+    headers['Authorization'] = `Bearer ${ui.ext.adminToken}`;
+  }
   const res = await fetch(`${ui.ext.daemonUrl}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     ...opts,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -69,6 +76,7 @@ function renderExtState() {
   detBtn.textContent = `Detach (${count})`;
 
   $('cfg-url').value = ui.ext.daemonUrl;
+  if ($('cfg-token')) $('cfg-token').value = ui.ext.adminToken || '';
   $('cfg-transport').value = ui.ext.transportMode;
   $('conn-mode-label').textContent = ui.ext.activeTransport || ui.ext.transportMode;
 }
@@ -146,7 +154,7 @@ function renderSessions() {
               <option value="ask" ${s.permissionMode === 'ask' ? 'selected' : ''}>Ask</option>
               <option value="auto" ${s.permissionMode === 'auto' ? 'selected' : ''}>Auto</option>
             </select>
-            <button class="btn btn-xs" data-token="${esc(s.token)}">Token</button>
+            <button class="btn btn-xs" data-token="${esc(s.id)}">Token</button>
             <button class="btn btn-xs" data-toggle="${esc(s.id)}" data-next="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
             <button class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}">×</button>
           </div>
@@ -155,7 +163,8 @@ function renderSessions() {
     .join('');
 
   el.querySelectorAll('[data-mode]').forEach((sel) => {
-    sel.addEventListener('change', async () => {
+    sel.addEventListener('change', async (ev) => {
+      if (!ev.isTrusted) return;
       await api(`/api/sessions/${encodeURIComponent(sel.dataset.mode)}`, {
         method: 'PATCH',
         body: JSON.stringify({ permissionMode: sel.value }),
@@ -166,14 +175,24 @@ function renderSessions() {
   });
 
   el.querySelectorAll('[data-token]').forEach((b) => {
-    b.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(b.dataset.token);
-      toast('Token copied');
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      try {
+        const res = await api(
+          `/api/sessions/${encodeURIComponent(b.dataset.token)}/reveal-token`,
+          { method: 'POST', body: '{}' },
+        );
+        await navigator.clipboard.writeText(res.token || '');
+        toast('Token copied');
+      } catch (e) {
+        toast(e.message);
+      }
     });
   });
 
   el.querySelectorAll('[data-toggle]').forEach((b) => {
-    b.addEventListener('click', async () => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
       await api(`/api/sessions/${encodeURIComponent(b.dataset.toggle)}`, {
         method: 'PATCH',
         body: JSON.stringify({ status: b.dataset.next }),
@@ -183,7 +202,8 @@ function renderSessions() {
   });
 
   el.querySelectorAll('[data-del-ses]').forEach((b) => {
-    b.addEventListener('click', async () => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
       await api(`/api/sessions/${encodeURIComponent(b.dataset.delSes)}`, { method: 'DELETE' });
       refreshDaemon();
     });
@@ -218,7 +238,8 @@ function renderApprovals() {
     .join('');
 
   el.querySelectorAll('[data-apr]').forEach((b) => {
-    b.addEventListener('click', async () => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
       await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
         method: 'POST',
         body: JSON.stringify({ status: b.dataset.st }),
@@ -301,7 +322,8 @@ function connectEventsWs() {
     } catch {}
     ui.eventsWs = null;
   }
-  const wsUrl = ui.ext.daemonUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/ws';
+  const tokQ = ui.ext.adminToken ? `?token=${encodeURIComponent(ui.ext.adminToken)}` : '';
+  const wsUrl = ui.ext.daemonUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/ws' + tokQ;
   try {
     const sock = new WebSocket(wsUrl);
     ui.eventsWs = sock;
@@ -329,7 +351,8 @@ function wireEvents() {
     toast('Detached chrome.debugger');
   });
 
-  $('kill-btn').addEventListener('click', async () => {
+  $('kill-btn').addEventListener('click', async (ev) => {
+    if (!ev.isTrusted) return;
     const tripped = ui.status?.killSwitch?.tripped;
     if (tripped) {
       await api('/api/kill-switch/reset', { method: 'POST', body: '{}' });
@@ -365,9 +388,11 @@ function wireEvents() {
 
   $('cfg-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    if (!ev.isTrusted) return;
     const res = await chrome.runtime.sendMessage({
       type: 'uab:setConfig',
       daemonUrl: $('cfg-url').value.trim(),
+      adminToken: $('cfg-token')?.value.trim() || '',
       transportMode: $('cfg-transport').value,
     });
     if (res?.state) {

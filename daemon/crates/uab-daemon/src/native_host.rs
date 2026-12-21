@@ -42,8 +42,14 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(writer: &mut W, json_st
 
 /// Runs Chrome Native Messaging host mode (`uab-daemon --native-host --port 4890`).
 /// Bridges 4-byte length-prefixed JSON on stdin/stdout to `ws://127.0.0.1:{port}/ws/extension?transport=native`.
-pub async fn run_native_host(host: &str, port: u16) -> Result<()> {
-    let ws_url = format!("ws://{}:{}/ws/extension?transport=native", host, port);
+/// Automatically authenticates using the local operator `admin.token` (`0600`).
+pub async fn run_native_host(host: &str, port: u16, admin_token: &str) -> Result<()> {
+    let display_url = format!("ws://{}:{}/ws/extension?transport=native", host, port);
+    let ws_url = if admin_token.trim().is_empty() {
+        display_url.clone()
+    } else {
+        format!("{}&token={}", display_url, admin_token.trim())
+    };
     let (to_stdout_tx, mut to_stdout_rx) = mpsc::unbounded_channel::<String>();
     let (from_stdin_tx, mut from_stdin_rx) = mpsc::unbounded_channel::<String>();
 
@@ -75,7 +81,7 @@ pub async fn run_native_host(host: &str, port: u16) -> Result<()> {
         match tokio::time::timeout(Duration::from_secs(2), connect_async(&ws_url)).await {
             Ok(Ok((ws_stream, _))) => {
                 let _ = to_stdout_tx.send(
-                    json!({ "type": "daemon_connected", "url": ws_url }).to_string(),
+                    json!({ "type": "daemon_connected", "url": display_url }).to_string(),
                 );
                 let (mut ws_sink, mut ws_source) = ws_stream.split();
                 let mut stdin_closed = false;
@@ -115,7 +121,7 @@ pub async fn run_native_host(host: &str, port: u16) -> Result<()> {
                     break;
                 }
                 let _ = to_stdout_tx.send(
-                    json!({ "type": "daemon_disconnected", "url": ws_url }).to_string(),
+                    json!({ "type": "daemon_disconnected", "url": display_url }).to_string(),
                 );
             }
             _ => {
@@ -129,12 +135,12 @@ pub async fn run_native_host(host: &str, port: u16) -> Result<()> {
                                         let _ = to_stdout_tx.send(json!({
                                             "type": "pong",
                                             "daemonConnected": false,
-                                            "daemonUrl": ws_url,
+                                            "daemonUrl": display_url,
                                         }).to_string());
                                     } else {
                                         let _ = to_stdout_tx.send(json!({
                                             "type": "error",
-                                            "error": format!("uab-daemon offline at {}", ws_url),
+                                            "error": format!("bridge-daemon offline at {}", display_url),
                                         }).to_string());
                                     }
                                 }

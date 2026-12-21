@@ -1,6 +1,15 @@
 const $ = (id) => document.getElementById(id);
 
+function readBootstrappedAdminToken() {
+  const meta = document.querySelector('meta[name="uab-admin-token"]');
+  const val = meta?.getAttribute('content')?.trim() || '';
+  // Remove meta tag from DOM immediately after reading into memory
+  meta?.remove();
+  return val;
+}
+
 const state = {
+  adminToken: readBootstrappedAdminToken(),
   status: null,
   tabs: [],
   selectedTabId: null,
@@ -30,9 +39,13 @@ function toast(msg) {
 }
 
 async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  if (state.adminToken) {
+    headers['Authorization'] = `Bearer ${state.adminToken}`;
+  }
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     ...opts,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -211,7 +224,7 @@ function renderSessions() {
               <option value="ask" ${s.permissionMode === 'ask' ? 'selected' : ''}>Ask</option>
               <option value="auto" ${s.permissionMode === 'auto' ? 'selected' : ''}>Auto</option>
             </select>
-            <button class="btn btn-xs" data-copy-token="${esc(s.token)}">Token</button>
+            <button class="btn btn-xs" data-copy-token="${esc(s.id)}">Token</button>
             <button class="btn btn-xs" data-toggle-ses="${esc(s.id)}" data-next-status="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
             <button class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}">×</button>
           </div>
@@ -220,7 +233,8 @@ function renderSessions() {
     .join('');
 
   list.querySelectorAll('[data-mode-ses]').forEach((sel) => {
-    sel.addEventListener('change', async () => {
+    sel.addEventListener('change', async (ev) => {
+      if (!ev.isTrusted) return;
       await api(`/api/sessions/${encodeURIComponent(sel.dataset.modeSes)}`, {
         method: 'PATCH',
         body: JSON.stringify({ permissionMode: sel.value }),
@@ -231,9 +245,18 @@ function renderSessions() {
   });
 
   list.querySelectorAll('[data-copy-token]').forEach((b) => {
-    b.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(b.dataset.copyToken);
-      toast('Session token copied');
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      try {
+        const res = await api(
+          `/api/sessions/${encodeURIComponent(b.dataset.copyToken)}/reveal-token`,
+          { method: 'POST', body: '{}' },
+        );
+        await navigator.clipboard.writeText(res.token || '');
+        toast('Session token copied');
+      } catch (e) {
+        toast(e.message);
+      }
     });
   });
 
@@ -326,7 +349,8 @@ function renderApprovalsAndAudit() {
       .join('');
 
     aprEl.querySelectorAll('[data-apr]').forEach((b) => {
-      b.addEventListener('click', async () => {
+      b.addEventListener('click', async (ev) => {
+        if (!ev.isTrusted) return;
         await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
           method: 'POST',
           body: JSON.stringify({ status: b.dataset.st }),
@@ -388,7 +412,8 @@ function wireEvents() {
     toast(res.detachSent ? 'Detached debugger targets' : 'No extension connected');
   });
 
-  $('kill-btn').addEventListener('click', async () => {
+  $('kill-btn').addEventListener('click', async (ev) => {
+    if (!ev.isTrusted) return;
     const tripped = state.status?.killSwitch?.tripped;
     if (tripped) {
       await api('/api/kill-switch/reset', { method: 'POST', body: '{}' });
@@ -655,7 +680,8 @@ function wireEvents() {
 
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const query = state.adminToken ? `?token=${encodeURIComponent(state.adminToken)}` : '';
+  const ws = new WebSocket(`${proto}//${location.host}/ws${query}`);
   ws.onmessage = () => refreshAll();
   ws.onclose = () => setTimeout(connectWs, 2500);
 }

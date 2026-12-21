@@ -3,12 +3,14 @@ mod native_host;
 use anyhow::Result;
 use axum::{
     Json, Router,
+    body::Body,
     extract::{
-        Path as AxumPath, Query, State,
+        Path as AxumPath, Query, Request, State,
         ws::{Message as WsMsg, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
 use chrono::Utc;
@@ -17,17 +19,18 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
-use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_http::services::ServeDir;
 use uab_browser::{BrowserDriver, CdpBrowser};
 use uab_core::{
-    CreateConnectorInput, CreateSessionInput, KillSwitch, LiveEvent, PermissionMode, PolicyEngine,
-    SessionStatus, Store, UpdateSessionInput,
+    AgentSession, CreateConnectorInput, CreateSessionInput, KillSwitch, LiveEvent, PermissionMode,
+    PolicyEngine, SessionStatus, Store, UpdateSessionInput,
 };
 use uab_mcp::{ExternalMcpPool, UniversalMcpHub};
 use uab_os::OsAgent;
+use uuid::Uuid;
 
 #[derive(Clone)]
 struct AppState {
@@ -35,6 +38,9 @@ struct AppState {
     events: broadcast::Sender<LiveEvent>,
     cdp_endpoint: String,
     port: u16,
+    admin_token: String,
+    allowed_extension_ids: Vec<String>,
+    ui_dir: PathBuf,
 }
 
 impl AppState {
@@ -48,13 +54,419 @@ impl AppState {
 }
 
 fn default_data_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("UAB_DATA_DIR") {
+    if let Ok(explicit) = std::env::var("BRIDGE_DATA_DIR")
+        .or_else(|_| std::env::var("UAB_DATA_DIR"))
+    {
         if !explicit.trim().is_empty() {
             return PathBuf::from(explicit);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".uab")
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    let uab_dir = PathBuf::from(&home).join(".uab");
+    let bridge_dir = PathBuf::from(&home).join(".bridge");
+    if bridge_dir.exists() {
+        bridge_dir
+    } else if uab_dir.exists() {
+        uab_dir
+    } else {
+        uab_dir
+    }
+}
+
+fn load_or_create_admin_token(data_dir: &Path) -> Result<String> {
+    if let Ok(explicit) = std::env::var("BRIDGE_ADMIN_TOKEN")
+        .or_else(|_| std::env::var("UAB_ADMIN_TOKEN"))
+    {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    std::fs::create_dir_all(data_dir)?;
+    let token_path = data_dir.join("admin.token");
+    if token_path.exists() {
+        let existing = std::fs::read_to_string(&token_path)?.trim().to_string();
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+    let token = format!("adm_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    std::fs::write(&token_path, format!("{}\n", token))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(token)
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn mask_session_token(tok: &str) -> String {
+    let prefix: String = tok.chars().take(10).collect();
+    if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}...", prefix)
+    }
+}
+
+fn masked_session_json(s: &AgentSession) -> Value {
+    let mut val = serde_json::to_value(s).unwrap_or(Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("token".into(), Value::String(mask_session_token(&s.token)));
+    }
+    val
+}
+
+fn extract_hostname(host_header: &str) -> String {
+    let raw = host_header.trim().to_lowercase();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.starts_with('[') {
+        if let Some(end) = raw.find(']') {
+            return raw[1..end].to_string();
+        }
+        return raw;
+    }
+    raw.split(':').next().unwrap_or_default().to_string()
+}
+
+fn is_allowed_host(host_header: Option<&str>) -> bool {
+    let Some(h) = host_header else {
+        return false;
+    };
+    matches!(
+        extract_hostname(h).as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn is_allowed_origin(
+    origin: &str,
+    host_header: Option<&str>,
+    port: u16,
+    allowed_extension_ids: &[String],
+) -> bool {
+    let norm = origin.trim().trim_end_matches('/').to_lowercase();
+    if norm.is_empty() || norm == "null" {
+        return false;
+    }
+
+    if let Some(ext_id) = norm.strip_prefix("chrome-extension://") {
+        return allowed_extension_ids
+            .iter()
+            .any(|id| !id.trim().is_empty() && id.trim().eq_ignore_ascii_case(ext_id));
+    }
+
+    if let Some(h) = host_header {
+        let h_lower = h.trim().to_lowercase();
+        if norm == format!("http://{}", h_lower) || norm == format!("https://{}", h_lower) {
+            return true;
+        }
+    }
+
+    if let Ok(extra) = std::env::var("BRIDGE_ALLOWED_ORIGINS") {
+        for item in extra.split(',') {
+            let trimmed = item.trim().trim_end_matches('/').to_lowercase();
+            if !trimmed.is_empty() && trimmed == norm {
+                return true;
+            }
+        }
+    }
+
+    let allowed = [
+        format!("http://127.0.0.1:{}", port),
+        format!("http://localhost:{}", port),
+        format!("http://[::1]:{}", port),
+        format!("https://127.0.0.1:{}", port),
+        format!("https://localhost:{}", port),
+        format!("https://[::1]:{}", port),
+    ];
+    allowed.iter().any(|a| a == &norm)
+}
+
+fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        if parts.next() == Some(key) {
+            if let Some(val) = parts.next() {
+                if !val.trim().is_empty() {
+                    return Some(val.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_operator_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            if !tok.trim().is_empty() {
+                return Some(tok.trim().to_string());
+            }
+        }
+    }
+    for key in ["x-bridge-token", "x-uab-admin-token"] {
+        if let Some(tok) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            if !tok.trim().is_empty() {
+                return Some(tok.trim().to_string());
+            }
+        }
+    }
+    extract_query_param(query, "token")
+}
+
+fn extract_mcp_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    for key in [
+        "x-bridge-session-token",
+        "x-uab-session-token",
+        "x-ua-session-token",
+    ] {
+        if let Some(tok) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            if !tok.trim().is_empty() {
+                return Some(tok.trim().to_string());
+            }
+        }
+    }
+    extract_operator_token(headers, query)
+}
+
+fn json_err(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+}
+
+/// Strict localhost security layer (S1 §5.1 / R5 defense):
+/// 1. Host header allowlist (blocks DNS rebinding)
+/// 2. Origin allowlist + Sec-Fetch-Site CSRF rejection (zero wildcard CORS)
+/// 3. Mandatory Bearer authentication on /api/*, /ws, /ws/extension, and /mcp
+async fn security_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
+    let headers = req.headers();
+
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let origin_header = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let sec_fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    // 1. Host allowlist (blocks DNS rebinding)
+    if !is_allowed_host(host_header.as_deref()) {
+        let _ = state.hub.store.record_audit(
+            "host_blocked",
+            None,
+            None,
+            false,
+            &format!(
+                "Blocked {} {} with untrusted Host: {}",
+                method,
+                path,
+                host_header.as_deref().unwrap_or("(missing)")
+            ),
+        );
+        return json_err(StatusCode::FORBIDDEN, "Untrusted Host header.");
+    }
+
+    // 2. Origin allowlist & cross-site CSRF rejection (never echo ACAO for untrusted origins)
+    let origin_allowed = match origin_header.as_deref() {
+        Some(origin) => {
+            if !is_allowed_origin(
+                origin,
+                host_header.as_deref(),
+                state.port,
+                &state.allowed_extension_ids,
+            ) {
+                let _ = state.hub.store.record_audit(
+                    "origin_blocked",
+                    None,
+                    None,
+                    false,
+                    &format!("Blocked cross-origin {} {} from Origin: {}", method, path, origin),
+                );
+                return json_err(StatusCode::FORBIDDEN, "Cross-origin request blocked.");
+            }
+            true
+        }
+        None => false,
+    };
+
+    if sec_fetch_site == "cross-site" && !origin_allowed {
+        let _ = state.hub.store.record_audit(
+            "csrf_blocked",
+            None,
+            None,
+            false,
+            &format!("Blocked cross-site {} {} (Sec-Fetch-Site: cross-site)", method, path),
+        );
+        return json_err(StatusCode::FORBIDDEN, "Cross-site request blocked.");
+    }
+
+    // Handle preflight OPTIONS only for allowed or same-origin requests
+    if method == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if let Some(ref origin) = origin_header {
+            if let Ok(val) = HeaderValue::from_str(origin) {
+                resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+                resp.headers_mut()
+                    .insert(header::VARY, HeaderValue::from_static("Origin"));
+                resp.headers_mut().insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+                );
+                resp.headers_mut().insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static(
+                        "Content-Type, Authorization, X-Bridge-Token, X-UAB-Admin-Token, X-Bridge-Session-Token, X-UAB-Session-Token, X-UAB-Session-Id",
+                    ),
+                );
+            }
+        }
+        return resp;
+    }
+
+    // 3. Authentication enforcement
+    if path == "/mcp" {
+        let tok = extract_mcp_token(headers, query.as_deref());
+        let valid = match tok.as_deref() {
+            Some(t) if constant_time_eq(t, &state.admin_token) => true,
+            Some(t) => state
+                .hub
+                .store
+                .get_session_by_token(t)
+                .ok()
+                .flatten()
+                .map(|s| s.status == SessionStatus::Active)
+                .unwrap_or(false),
+            None => false,
+        };
+        if !valid {
+            let _ = state.hub.store.record_audit(
+                "mcp_auth_denied",
+                None,
+                None,
+                false,
+                "Blocked unauthenticated request to /mcp",
+            );
+            return json_err(
+                StatusCode::UNAUTHORIZED,
+                "Authentication required. Provide X-UAB-Session-Token or Authorization: Bearer <token>.",
+            );
+        }
+    } else if (path.starts_with("/api/") && path != "/api/health")
+        || path == "/ws"
+        || path == "/ws/extension"
+    {
+        let tok = extract_operator_token(headers, query.as_deref());
+        let ok = tok
+            .as_deref()
+            .map(|t| constant_time_eq(t, &state.admin_token))
+            .unwrap_or(false);
+        if !ok {
+            let _ = state.hub.store.record_audit(
+                "auth_denied",
+                None,
+                None,
+                false,
+                &format!("Blocked unauthenticated {} {}", method, path),
+            );
+            return json_err(
+                StatusCode::UNAUTHORIZED,
+                "Authentication required. Provide Authorization: Bearer <admin_token>.",
+            );
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(ref origin) = origin_header {
+        if origin_allowed {
+            if let Ok(val) = HeaderValue::from_str(origin) {
+                resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+                resp.headers_mut()
+                    .insert(header::VARY, HeaderValue::from_static("Origin"));
+            }
+        }
+    }
+    resp
+}
+
+async fn index_html_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let index_path = state.ui_dir.join("index.html");
+    let Ok(raw) = std::fs::read_to_string(&index_path) else {
+        return (StatusCode::NOT_FOUND, "Control Center UI not found").into_response();
+    };
+    let has_origin = headers.contains_key(header::ORIGIN);
+    let cross_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("cross-site"))
+        .unwrap_or(false);
+
+    let html = if !has_origin && !cross_site {
+        raw.replace(
+            "</head>",
+            &format!(
+                "  <meta name=\"uab-admin-token\" content=\"{}\" />\n  </head>",
+                state.admin_token
+            ),
+        )
+    } else {
+        raw
+    };
+
+    let mut resp = (StatusCode::OK, html).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    resp
 }
 
 fn resolve_ui_dir() -> PathBuf {
@@ -94,11 +506,33 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    if native_host_mode {
-        return native_host::run_native_host(&host, port).await;
+    let data_dir = default_data_dir();
+    let admin_token = load_or_create_admin_token(&data_dir)?;
+    let mut allowed_extension_ids: Vec<String> = Vec::new();
+    if let Some(flag_id) = parse_flag(&args, "--extension-id") {
+        allowed_extension_ids.extend(
+            flag_id
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
+    }
+    if let Ok(env_ids) = std::env::var("BRIDGE_EXTENSION_ID")
+        .or_else(|_| std::env::var("UAB_EXTENSION_ID"))
+    {
+        allowed_extension_ids.extend(
+            env_ids
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
     }
 
-    let db_path = default_data_dir().join("uab.db");
+    if native_host_mode {
+        return native_host::run_native_host(&host, port, &admin_token).await;
+    }
+
+    let db_path = data_dir.join("uab.db");
     let store = Store::open(&db_path)?;
     let kill_switch = KillSwitch::default();
     let policy = PolicyEngine::new(store.clone(), kill_switch);
@@ -150,63 +584,28 @@ async fn main() -> Result<()> {
         }
     });
 
+    let ui_dir = resolve_ui_dir();
     let state = AppState {
         hub: hub.clone(),
         events: tx,
         cdp_endpoint: cdp_endpoint.clone(),
         port,
+        admin_token: admin_token.clone(),
+        allowed_extension_ids,
+        ui_dir: ui_dir.clone(),
     };
 
-    let ui_dir = resolve_ui_dir();
-    let app = Router::new()
-        // Universal MCP Streamable HTTP endpoint
-        .route("/mcp", post(mcp_http_handler))
-        // Live UI event stream & MV3 Chrome Extension RPC bridge
-        .route("/ws", get(ws_events_handler))
-        .route("/ws/extension", get(ws_extension_handler))
-        // Status & Kill Switch
-        .route("/api/health", get(health_handler))
-        .route("/api/status", get(status_handler))
-        .route("/api/kill-switch/trip", post(trip_kill_switch))
-        .route("/api/kill-switch/reset", post(reset_kill_switch))
-        // Sessions & Pairing
-        .route("/api/sessions", get(list_sessions).post(create_session))
-        .route(
-            "/api/sessions/{id}",
-            patch(update_session).delete(delete_session),
-        )
-        .route("/api/sessions/pair", post(pair_sessions))
-        .route("/api/sessions/{id}/messages", get(list_session_messages))
-        // External MCP Hub
-        .route("/api/connectors", get(list_connectors).post(upsert_connector))
-        .route("/api/connectors/{id}", delete(delete_connector))
-        .route("/api/connectors/{id}/discover", post(discover_connector))
-        // Browser Control (Extension-first + CDP fallback)
-        .route("/api/browser/tabs", get(browser_list_tabs))
-        .route("/api/browser/detach", post(browser_detach_all))
-        .route("/api/browser/launch", post(browser_launch))
-        .route("/api/browser/tabs/open", post(browser_open_tab))
-        .route("/api/browser/tabs/{id}/navigate", post(browser_navigate))
-        .route("/api/browser/tabs/{id}/snapshot", post(browser_snapshot))
-        .route("/api/browser/tabs/{id}/close", post(browser_close_tab))
-        // Interactive Tool Runner, Approvals & Audit
-        .route("/api/tools/list", get(api_list_tools))
-        .route("/api/tools/call", post(api_call_tool))
-        .route("/api/approvals", get(list_approvals))
-        .route("/api/approvals/{id}/resolve", post(resolve_approval))
-        .route("/api/audit", get(list_audit))
-        .fallback_service(ServeDir::new(ui_dir).append_index_html_on_directories(true))
-        .layer(CorsLayer::permissive())
-        .with_state(state.clone());
+    let app = build_router(state.clone());
 
     let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
-    eprintln!("\nUAB Daemon (Rust) listening on http://{}", addr);
+    eprintln!("\nBridge Core Daemon (Rust) listening on http://{}", addr);
     eprintln!("  Control Center UI : http://127.0.0.1:{}", port);
     eprintln!("  Universal MCP     : http://127.0.0.1:{}/mcp", port);
     eprintln!("  Extension WS      : ws://127.0.0.1:{}/ws/extension", port);
     eprintln!("  CDP Fallback      : {}", cdp_endpoint);
+    eprintln!("  Admin Token File  : {}", data_dir.join("admin.token").display());
     eprintln!("  SQLite DB         : {}", db_path.display());
 
     let shutdown_store = store.clone();
@@ -418,7 +817,57 @@ async fn handle_extension_ws(socket: WebSocket, state: AppState, transport: Stri
 }
 
 async fn health_handler() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "uab-daemon", "runtime": "rust" }))
+    Json(json!({ "ok": true, "service": "bridge-core", "runtime": "rust" }))
+}
+
+fn build_router(state: AppState) -> Router {
+    let ui_dir = state.ui_dir.clone();
+    Router::new()
+        .route("/", get(index_html_handler))
+        .route("/index.html", get(index_html_handler))
+        // Universal MCP Streamable HTTP endpoint
+        .route("/mcp", post(mcp_http_handler))
+        // Live UI event stream & MV3 Chrome Extension RPC bridge
+        .route("/ws", get(ws_events_handler))
+        .route("/ws/extension", get(ws_extension_handler))
+        // Status & Kill Switch
+        .route("/api/health", get(health_handler))
+        .route("/api/status", get(status_handler))
+        .route("/api/kill-switch/trip", post(trip_kill_switch))
+        .route("/api/kill-switch/reset", post(reset_kill_switch))
+        // Sessions & Pairing
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/api/sessions/{id}",
+            patch(update_session).delete(delete_session),
+        )
+        .route("/api/sessions/{id}/reveal-token", post(reveal_session_token))
+        .route("/api/sessions/pair", post(pair_sessions))
+        .route("/api/sessions/{id}/messages", get(list_session_messages))
+        // External MCP Hub
+        .route("/api/connectors", get(list_connectors).post(upsert_connector))
+        .route("/api/connectors/{id}", delete(delete_connector))
+        .route("/api/connectors/{id}/discover", post(discover_connector))
+        // Browser Control (Extension-first + CDP fallback)
+        .route("/api/browser/tabs", get(browser_list_tabs))
+        .route("/api/browser/detach", post(browser_detach_all))
+        .route("/api/browser/launch", post(browser_launch))
+        .route("/api/browser/tabs/open", post(browser_open_tab))
+        .route("/api/browser/tabs/{id}/navigate", post(browser_navigate))
+        .route("/api/browser/tabs/{id}/snapshot", post(browser_snapshot))
+        .route("/api/browser/tabs/{id}/close", post(browser_close_tab))
+        // Interactive Tool Runner, Approvals & Audit
+        .route("/api/tools/list", get(api_list_tools))
+        .route("/api/tools/call", post(api_call_tool))
+        .route("/api/approvals", get(list_approvals))
+        .route("/api/approvals/{id}/resolve", post(resolve_approval))
+        .route("/api/audit", get(list_audit))
+        .fallback_service(ServeDir::new(ui_dir))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
+        .with_state(state)
 }
 
 async fn status_handler(State(state): State<AppState>) -> Json<Value> {
@@ -500,8 +949,32 @@ async fn reset_kill_switch(State(state): State<AppState>) -> Json<Value> {
 
 async fn list_sessions(State(state): State<AppState>) -> Json<Value> {
     match state.hub.store.list_sessions() {
-        Ok(sessions) => Json(json!({ "ok": true, "sessions": sessions })),
+        Ok(sessions) => {
+            // Never return raw session tokens from list endpoints (use POST /api/sessions/{id}/reveal-token)
+            let masked: Vec<Value> = sessions.iter().map(masked_session_json).collect();
+            Json(json!({ "ok": true, "sessions": masked }))
+        }
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn reveal_session_token(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    match state.hub.store.get_session_by_id(&id) {
+        Ok(Some(session)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "id": session.id, "token": session.token })),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Session not found" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
     }
 }
 
@@ -511,7 +984,7 @@ async fn create_session(
 ) -> impl IntoResponse {
     match state.hub.store.create_session(input) {
         Ok(session) => {
-            state.emit("session:updated", serde_json::to_value(&session).unwrap());
+            state.emit("session:updated", masked_session_json(&session));
             (
                 StatusCode::CREATED,
                 Json(json!({ "ok": true, "session": session })),
@@ -531,8 +1004,9 @@ async fn update_session(
 ) -> impl IntoResponse {
     match state.hub.store.update_session(&id, patch) {
         Ok(Some(session)) => {
-            state.emit("session:updated", serde_json::to_value(&session).unwrap());
-            (StatusCode::OK, Json(json!({ "ok": true, "session": session })))
+            let masked = masked_session_json(&session);
+            state.emit("session:updated", masked.clone());
+            (StatusCode::OK, Json(json!({ "ok": true, "session": masked })))
         }
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -864,4 +1338,165 @@ fn parse_flag(args: &[String], flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_test_server() -> (String, u16, String, Store, AgentSession) {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(CreateSessionInput {
+                name: "test-agent".into(),
+                permission_mode: Some(PermissionMode::Guard),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let admin_token = "adm_test_lockdown_token_987654321".to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = AppState {
+            hub,
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".into(),
+            port,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec!["abcdefghijklmnopabcdefghijklmnop".into()],
+            ui_dir: resolve_ui_dir(),
+        };
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{}", port), port, admin_token, store, session)
+    }
+
+    #[tokio::test]
+    async fn s1_r5_r4_lockdown_blocks_unauth_cors_csrf_rebinding_and_masks_tokens() {
+        let (base, port, admin_token, store, session) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated /api/*, /mcp, /ws, /ws/extension MUST return 401
+        assert_eq!(client.get(format!("{}/api/status", base)).send().await.unwrap().status(), 401);
+        assert_eq!(client.get(format!("{}/api/sessions", base)).send().await.unwrap().status(), 401);
+        assert_eq!(client.get(format!("{}/api/tools/list", base)).send().await.unwrap().status(), 401);
+        assert_eq!(
+            client
+                .post(format!("{}/mcp", base))
+                .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 2. Cross-origin web page (Origin: https://evil.example) MUST get 403 and ZERO ACAO header
+        let evil = client
+            .get(format!("{}/api/sessions", base))
+            .header("Origin", "https://evil.example")
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), 403);
+        assert!(evil.headers().get("access-control-allow-origin").is_none());
+
+        // 3. Unknown third-party chrome extension origin (R4) MUST get 403
+        let bad_ext = client
+            .get(format!("{}/api/status", base))
+            .header("Origin", "chrome-extension://evilthirdpartyextensionid123456")
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ext.status(), 403);
+        assert!(bad_ext.headers().get("access-control-allow-origin").is_none());
+
+        // Allowlisted extension ID with valid admin token succeeds
+        let good_ext = client
+            .get(format!("{}/api/status", base))
+            .header("Origin", "chrome-extension://abcdefghijklmnopabcdefghijklmnop")
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(good_ext.status(), 200);
+
+        // 4. Cross-site blind form POST (Sec-Fetch-Site: cross-site) MUST get 403
+        let csrf = client
+            .post(format!("{}/api/sessions", base))
+            .header("Sec-Fetch-Site", "cross-site")
+            .body(r#"{"name":"pwned"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), 403);
+
+        // 5. DNS rebinding foreign Host header MUST get 403
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let raw_req = format!(
+            "GET /api/status HTTP/1.1\r\nHost: rebind.evil.test:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            port, admin_token
+        );
+        tcp.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp_bytes = Vec::new();
+        tcp.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_str.starts_with("HTTP/1.1 403"), "got: {}", resp_str);
+
+        // 6. GET /api/sessions masks raw session token; reveal-token returns full token
+        let list_res: Value = client
+            .get(format!("{}/api/sessions", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!list_res.to_string().contains(&session.token));
+
+        let reveal_res: Value = client
+            .post(format!("{}/api/sessions/{}/reveal-token", base, session.id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reveal_res["token"].as_str(), Some(session.token.as_str()));
+
+        // 7. Authenticated /mcp with valid session token succeeds
+        let mcp_ok = client
+            .post(format!("{}/mcp", base))
+            .header("X-UAB-Session-Token", &session.token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_ok.status(), 200);
+
+        // 8. Verify every blocked attack is recorded in the SQLite audit log
+        let audit = store.list_audit(50).unwrap();
+        assert!(audit.iter().any(|e| e.event_type == "host_blocked" && !e.allowed));
+        assert!(audit.iter().any(|e| e.event_type == "origin_blocked" && !e.allowed));
+        assert!(audit.iter().any(|e| e.event_type == "csrf_blocked" && !e.allowed));
+        assert!(audit.iter().any(|e| e.event_type == "auth_denied" && !e.allowed));
+        assert!(audit.iter().any(|e| e.event_type == "mcp_auth_denied" && !e.allowed));
+    }
 }

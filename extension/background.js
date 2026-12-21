@@ -6,6 +6,7 @@ const CDP_VERSION = '1.3';
 
 const state = {
   daemonUrl: 'http://127.0.0.1:4890',
+  adminToken: '',
   transportMode: 'auto', // 'auto' | 'websocket' | 'native'
   activeTransport: null, // 'websocket' | 'native' | null
   connected: false,
@@ -63,9 +64,13 @@ chrome.commands?.onCommand?.addListener(async (command) => {
   if (command !== 'kill-switch') return;
   await detachAll('Global kill hotkey');
   try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.adminToken) {
+      headers['Authorization'] = `Bearer ${state.adminToken}`;
+    }
     await fetch(`${state.daemonUrl}/api/kill-switch/trip`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ reason: 'Global kill hotkey (Alt+Shift+K)' }),
     });
   } catch {
@@ -78,9 +83,12 @@ chrome.commands?.onCommand?.addListener(async (command) => {
 
 async function loadConfig() {
   try {
-    const saved = await chrome.storage.local.get(['daemonUrl', 'transportMode']);
+    const saved = await chrome.storage.local.get(['daemonUrl', 'transportMode', 'adminToken']);
     if (typeof saved.daemonUrl === 'string' && saved.daemonUrl.trim()) {
       state.daemonUrl = saved.daemonUrl.trim().replace(/\/+$/, '');
+    }
+    if (typeof saved.adminToken === 'string') {
+      state.adminToken = saved.adminToken.trim();
     }
     if (['auto', 'websocket', 'native'].includes(saved.transportMode)) {
       state.transportMode = saved.transportMode;
@@ -206,7 +214,8 @@ function connectNative(fallbackToWs) {
 
 function connectWebSocket() {
   const wsBase = state.daemonUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
-  const url = `${wsBase}/ws/extension?transport=websocket`;
+  const tokenParam = state.adminToken ? `&token=${encodeURIComponent(state.adminToken)}` : '';
+  const url = `${wsBase}/ws/extension?transport=websocket${tokenParam}`;
 
   try {
     const socket = new WebSocket(url);
@@ -293,6 +302,8 @@ function notifySidePanel() {
 function getPublicState() {
   return {
     daemonUrl: state.daemonUrl,
+    hasAdminToken: Boolean(state.adminToken),
+    adminToken: state.adminToken,
     transportMode: state.transportMode,
     activeTransport: state.activeTransport,
     connected: state.connected,
@@ -614,9 +625,14 @@ async function screenshotTab(tabId, fullPage) {
   return { data: res?.data || '' };
 }
 
-// ---------- Side Panel Internal Messaging ----------
+// ---------- Side Panel Internal Messaging (R4 hardened: strictly own extension ID only) ----------
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // Reject any message not originating from this exact extension (blocks R4 third-party extensions/pages)
+  if (!sender || sender.id !== chrome.runtime.id) {
+    sendResponse({ ok: false, error: 'FORBIDDEN_SENDER' });
+    return false;
+  }
   (async () => {
     if (msg?.type === 'uab:getState') {
       sendResponse({ ok: true, state: getPublicState() });
@@ -626,11 +642,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (typeof msg.daemonUrl === 'string' && msg.daemonUrl.trim()) {
         state.daemonUrl = msg.daemonUrl.trim().replace(/\/+$/, '');
       }
+      if (typeof msg.adminToken === 'string') {
+        state.adminToken = msg.adminToken.trim();
+      }
       if (['auto', 'websocket', 'native'].includes(msg.transportMode)) {
         state.transportMode = msg.transportMode;
       }
       await chrome.storage.local.set({
         daemonUrl: state.daemonUrl,
+        adminToken: state.adminToken,
         transportMode: state.transportMode,
       });
       connectDaemon();

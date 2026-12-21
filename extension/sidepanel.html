@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>UAB Side Panel</title>
+    <title>Bridge Side Panel</title>
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
@@ -11,7 +11,7 @@
       <header class="head">
         <div class="brand">
           <span class="mark">◈</span>
-          <span>UAB</span>
+          <span>Bridge</span>
           <span id="ext-pill" class="pill"><i class="dot"></i><span>Offline</span></span>
         </div>
         <div class="head-actions">
@@ -66,6 +66,7 @@
             </summary>
             <form id="cfg-form" class="stack" style="margin-top:8px">
               <input id="cfg-url" type="text" placeholder="http://127.0.0.1:4890" />
+              <input id="cfg-token" type="password" placeholder="Operator token (~/.uab/admin.token)" autocomplete="off" />
               <select id="cfg-transport">
                 <option value="auto">Auto (Native → WS)</option>
                 <option value="websocket">WebSocket (Dev)</option>

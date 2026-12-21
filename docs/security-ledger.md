@@ -29,7 +29,7 @@ Tracking all security, red-team, and architecture audit findings from Aside & An
 | R16 | Med | Agent clicking its own approval card via Windows UI Automation | Fixed (`os_win_focus` blocks Bridge/Approval/UAB/Aside titles + 5s approval cooldown + `X-Bridge-User-Gesture: trusted`) |
 | UX-1 | Med | User's own navigation blocked silently in leased tab | Fixed (`agentActionInFlight` tracking + in-tab Take Over bar when human navigates) |
 | CEF-1 | Med | CEF DevToolsRouter events, Inspect ID collisions, and missing pending timeouts | Fixed (browser+domain-scoped `on_event`, reserved `0x4000_0000`+ / CEF-assigned IDs, 30s `prune_expired`) |
-| RP1 | Low-Med | Replay frames stored page text by default | Fixed (`recordReplay` opt-in default `false`, never on H-class sites, 7-day startup prune) |
+| RP1 | Low-Med | Replay frames stored page text by default | Fixed (`recordReplay` opt-in default `false`, ChaCha20-Poly1305 encrypted at rest with `vault.key`, never on H-class sites, 7-day startup prune, `"● Recording"` badge in Mission Control) |
 | B1–B5 | Arch | Cryptographic mobile pairing & signed approvals | Implemented (`DeviceMesh`: 128-bit 5-attempt burn, desktop confirm, ECDSA P-256 + Ed25519 verification, single-use nonce, card-hash binding, empty wake push) |
 | U1–U7 | Low-Med | Control Center UI QA issues | Fixed (`dd33d6f`, verified in browser) |
 | L1–L4 | Low | `ts.net` wildcard, pair rate limit, token compare, R1 gaps | Fixed (`adfe51a` / `dd33d6f`) |

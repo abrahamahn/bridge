@@ -15,6 +15,9 @@ const state = {
   tasks: [],
   selectedTaskId: null,
   vaultCreds: [],
+  nodes: [],
+  localNodeId: null,
+  osWinLockedUntil: 0,
 };
 
 function esc(s) {
@@ -79,7 +82,7 @@ function setupTabs() {
 
 async function refreshAll() {
   try {
-    const [status, sesRes, connRes, tabsRes, aprRes, audRes, leaseRes, taskRes, vaultRes] =
+    const [status, sesRes, connRes, tabsRes, aprRes, audRes, leaseRes, taskRes, vaultRes, nodeRes] =
       await Promise.all([
         api('/api/status'),
         api('/api/sessions'),
@@ -90,6 +93,7 @@ async function refreshAll() {
         api('/api/leases').catch(() => ({ leases: [] })),
         api('/api/tasks').catch(() => ({ tasks: [] })),
         api('/api/vault').catch(() => ({ credentials: [] })),
+        api('/api/nodes').catch(() => ({ nodes: [], localNodeId: null })),
       ]);
 
     state.status = status;
@@ -101,6 +105,8 @@ async function refreshAll() {
     state.leases = leaseRes.leases || [];
     state.tasks = taskRes.tasks || [];
     state.vaultCreds = vaultRes.credentials || [];
+    state.nodes = nodeRes.nodes || [];
+    state.localNodeId = nodeRes.localNodeId || null;
 
     if (!state.activeSessionId && state.sessions.length) {
       state.activeSessionId = state.sessions[0].id;
@@ -116,6 +122,7 @@ async function refreshAll() {
     renderTabs();
     renderLeases();
     renderMissionControl();
+    renderMeshNodes();
     renderSessions();
     renderVault();
     renderConnectors();
@@ -402,6 +409,7 @@ function renderMissionControl() {
         <div>
           <div>
             <strong>${esc(t.goal)}</strong>
+            ${t.recordReplay ? '<span class="badge" style="margin-left:6px;background:#7f1d1d;color:#fecaca">● Recording</span>' : ''}
             <span class="subtle">${esc(t.status)} · ${esc(t.autonomyMode)} · node:${esc(t.nodeName)}</span>
           </div>
           <div class="row-sub">
@@ -476,6 +484,29 @@ async function loadTaskReplay(taskId) {
   } catch (e) {
     toast(e.message);
   }
+}
+
+function renderMeshNodes() {
+  const el = $('mesh-node-list');
+  if (!el) return;
+  if ($('local-node-id') && state.localNodeId) {
+    $('local-node-id').textContent = state.localNodeId;
+  }
+  if (!state.nodes.length) {
+    el.innerHTML = '<div class="subtle">No mesh nodes registered.</div>';
+    return;
+  }
+  el.innerHTML = state.nodes
+    .map(
+      (n) => `
+      <div class="row-item">
+        <div>
+          <div><i class="dot ${n.online ? 'green' : 'amber'}"></i> <strong>${esc(n.name)}</strong> <span class="subtle">${esc(n.platform)}${n.isLocal ? ' · local' : ''}</span></div>
+          <div class="row-sub">${esc(n.nodeId)} · caps: ${esc((n.capabilities || []).join(', '))}</div>
+        </div>
+      </div>`,
+    )
+    .join('');
 }
 
 function renderVault() {
@@ -600,6 +631,28 @@ async function runTool(toolName, argsObj) {
 
 function wireEvents() {
   $('refresh-btn').addEventListener('click', refreshAll);
+
+  $('b1-pair-start-btn')?.addEventListener('click', async (ev) => {
+    if (!ev.isTrusted) return;
+    try {
+      const res = await api('/api/mobile/pair/b1/start', { method: 'POST', body: '{}' });
+      const p = res.pairing || {};
+      const box = $('b1-pair-box');
+      if (box) {
+        box.innerHTML = `
+          <div class="row-item" style="margin-top:8px">
+            <div>
+              <div><strong>128-bit Pair Code</strong> <span class="subtle">expires in 5m · 5-attempt burn</span></div>
+              <div class="row-sub"><code>${esc(p.code || '')}</code></div>
+              <div class="row-sub">URI: <code>${esc(res.pairUri || '')}</code></div>
+            </div>
+          </div>`;
+      }
+      toast('Generated 128-bit B1 mobile pairing code');
+    } catch (e) {
+      toast(e.message);
+    }
+  });
 
   $('vault-add-form')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();

@@ -331,4 +331,120 @@ mod tests {
         .unwrap_err()
         .contains("HUMAN_TAKEOVER_REQUIRED"));
     }
+
+    /// S1 Windows Release Gate (`cargo test -p bridge-cef-core -- --ignored windows_renderer_sandbox_gate`):
+    /// Verifies every running `bridge-shell` renderer child (`--type=renderer`) on Windows runs at
+    /// Untrusted (`0x0000`) or Low (`0x1000`) integrity level AND inside a Windows Job Object (`IsProcessInJob`).
+    #[test]
+    #[ignore]
+    fn windows_renderer_sandbox_gate() {
+        #[cfg(not(target_os = "windows"))]
+        {
+            panic!("windows_renderer_sandbox_gate must be executed on Windows against a running bridge-shell instance.");
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::c_void;
+            use std::process::Command;
+
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            const TOKEN_QUERY: u32 = 0x0008;
+            const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+            const SECURITY_MANDATORY_LOW_RID: u32 = 0x0000_1000;
+
+            #[repr(C)]
+            struct SidAndAttributes {
+                sid: *mut c_void,
+                attributes: u32,
+            }
+            #[repr(C)]
+            struct TokenMandatoryLabel {
+                label: SidAndAttributes,
+            }
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+                fn IsProcessInJob(process: *mut c_void, job: *mut c_void, result: *mut i32) -> i32;
+                fn CloseHandle(handle: *mut c_void) -> i32;
+            }
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+                fn GetTokenInformation(
+                    token: *mut c_void,
+                    info_class: u32,
+                    info: *mut c_void,
+                    len: u32,
+                    ret_len: *mut u32,
+                ) -> i32;
+                fn GetSidSubAuthorityCount(sid: *mut c_void) -> *mut u8;
+                fn GetSidSubAuthority(sid: *mut c_void, sub_authority: u32) -> *mut u32;
+            }
+
+            let out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'bridge-shell' -and $_.CommandLine -match '--type=renderer' } | Select-Object -ExpandProperty ProcessId",
+                ])
+                .output()
+                .expect("failed to query bridge-shell renderer PIDs");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let pids: Vec<u32> = stdout
+                .split_whitespace()
+                .filter_map(|s| s.parse::<u32>().ok())
+                .collect();
+            assert!(
+                !pids.is_empty(),
+                "No running bridge-shell --type=renderer processes found; launch bridge-shell first."
+            );
+
+            for pid in pids {
+                unsafe {
+                    let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    assert!(!proc_h.is_null(), "OpenProcess failed for renderer PID {}", pid);
+
+                    let mut in_job: i32 = 0;
+                    assert_ne!(
+                        IsProcessInJob(proc_h, std::ptr::null_mut(), &mut in_job),
+                        0,
+                        "IsProcessInJob call failed for PID {}",
+                        pid
+                    );
+                    assert_ne!(in_job, 0, "SANDBOX FAIL: renderer PID {} is NOT in a Job Object!", pid);
+
+                    let mut tok_h: *mut c_void = std::ptr::null_mut();
+                    assert_ne!(OpenProcessToken(proc_h, TOKEN_QUERY, &mut tok_h), 0);
+                    let mut needed: u32 = 0;
+                    let _ = GetTokenInformation(tok_h, TOKEN_INTEGRITY_LEVEL, std::ptr::null_mut(), 0, &mut needed);
+                    let mut buf = vec![0u8; needed as usize];
+                    assert_ne!(
+                        GetTokenInformation(
+                            tok_h,
+                            TOKEN_INTEGRITY_LEVEL,
+                            buf.as_mut_ptr() as *mut c_void,
+                            needed,
+                            &mut needed,
+                        ),
+                        0
+                    );
+                    let label = &*(buf.as_ptr() as *const TokenMandatoryLabel);
+                    let count = *GetSidSubAuthorityCount(label.label.sid) as u32;
+                    let rid = *GetSidSubAuthority(label.label.sid, count - 1);
+                    CloseHandle(tok_h);
+                    CloseHandle(proc_h);
+
+                    assert!(
+                        rid <= SECURITY_MANDATORY_LOW_RID,
+                        "SANDBOX FAIL: renderer PID {} integrity RID 0x{:X} > Low (0x1000)!",
+                        pid,
+                        rid
+                    );
+                }
+            }
+        }
+    }
 }

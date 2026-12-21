@@ -629,14 +629,26 @@ mod tests {
             assert!(err_link.contains("FS_HARD_DENYLIST"), "got: {}", err_link);
         }
 
-        // S2-3: Sensitive agent configs, SSH, and Chrome profile dirs MUST be denied even with "*"!
+        // S2-3: Sensitive agent configs, SSH directory itself (os_fs_list), Windows /mnt/c dotfiles,
+        // DPAPI Protect, and Chrome profile dirs MUST ALL be denied even with "*"!
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let err_ssh_dir = os_agent
+            .fs_list(&wildcard_session, Path::new(&format!("{}/.ssh", home)), 1, 20)
+            .unwrap_err()
+            .to_string();
+        assert!(err_ssh_dir.contains("FS_HARD_DENYLIST"), "got: {}", err_ssh_dir);
+
         for sensitive in [
             format!("{}/.ssh/id_rsa", home),
             format!("{}/.claude.json", home),
             format!("{}/.gemini/config/mcp_config.json", home),
             format!("{}/.config/google-chrome/Default/Cookies", home),
             format!("{}/.aws/credentials", home),
+            "/mnt/c/Users/demo/.npmrc".to_string(),
+            "/mnt/c/Users/demo/.git-credentials".to_string(),
+            "/mnt/c/Users/demo/.netrc".to_string(),
+            "/mnt/c/Users/demo/AppData/Roaming/Microsoft/Credentials/cred".to_string(),
+            "/mnt/c/Users/demo/AppData/Roaming/Microsoft/Protect/key".to_string(),
         ] {
             let err = os_agent
                 .fs_read(&wildcard_session, Path::new(&sensitive), 4096)

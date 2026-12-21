@@ -52,6 +52,7 @@ pub struct BlindVault {
     entries: Arc<Mutex<HashMap<String, StoredCredential>>>,
     vault_path: Option<PathBuf>,
     key_path: Option<PathBuf>,
+    ephemeral_key: [u8; 32],
 }
 
 impl Default for BlindVault {
@@ -61,11 +62,19 @@ impl Default for BlindVault {
 }
 
 impl BlindVault {
+    fn random_key() -> [u8; 32] {
+        let rng = SystemRandom::new();
+        let mut key = [0u8; 32];
+        let _ = rng.fill(&mut key);
+        key
+    }
+
     pub fn in_memory() -> Self {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             vault_path: None,
             key_path: None,
+            ephemeral_key: Self::random_key(),
         }
     }
 
@@ -77,9 +86,73 @@ impl BlindVault {
             entries: Arc::new(Mutex::new(HashMap::new())),
             vault_path: Some(vault_path),
             key_path: Some(key_path),
+            ephemeral_key: Self::random_key(),
         };
         vault.load_from_disk()?;
         Ok(vault)
+    }
+
+    /// RP1: Encrypts a redacted replay payload at rest using ChaCha20-Poly1305 with the vault key.
+    /// Returns `"enc:v1:<base64(nonce12 || ciphertext+tag)>"` so raw page text is never plaintext on disk.
+    pub fn encrypt_text(&self, plaintext: &str) -> String {
+        let key_bytes = self
+            .load_or_create_key()
+            .unwrap_or(self.ephemeral_key);
+        let rng = SystemRandom::new();
+        let mut nonce_bytes = [0u8; 12];
+        if rng.fill(&mut nonce_bytes).is_err() {
+            return "[ENCRYPT_FAILED]".to_string();
+        }
+        let Ok(nonce) = Nonce::try_assume_unique_for_key(&nonce_bytes) else {
+            return "[ENCRYPT_FAILED]".to_string();
+        };
+        let Ok(unbound) = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes) else {
+            return "[ENCRYPT_FAILED]".to_string();
+        };
+        let key = LessSafeKey::new(unbound);
+        let mut in_out = plaintext.as_bytes().to_vec();
+        if key
+            .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+            .is_err()
+        {
+            return "[ENCRYPT_FAILED]".to_string();
+        }
+        let mut out = Vec::with_capacity(12 + in_out.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&in_out);
+        format!(
+            "enc:v1:{}",
+            base64::engine::general_purpose::STANDARD.encode(out)
+        )
+    }
+
+    /// RP1: Decrypts an `"enc:v1:..."` replay frame payload for authenticated operator display.
+    pub fn decrypt_text(&self, stored: &str) -> String {
+        let Some(b64) = stored.strip_prefix("enc:v1:") else {
+            return stored.to_string();
+        };
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            return "[DECRYPT_ERROR]".to_string();
+        };
+        if raw.len() < 12 + 16 {
+            return "[DECRYPT_ERROR]".to_string();
+        }
+        let key_bytes = self
+            .load_or_create_key()
+            .unwrap_or(self.ephemeral_key);
+        let (nonce_bytes, ct) = raw.split_at(12);
+        let Ok(nonce) = Nonce::try_assume_unique_for_key(nonce_bytes) else {
+            return "[DECRYPT_ERROR]".to_string();
+        };
+        let Ok(unbound) = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes) else {
+            return "[DECRYPT_ERROR]".to_string();
+        };
+        let key = LessSafeKey::new(unbound);
+        let mut buf = ct.to_vec();
+        match key.open_in_place(nonce, Aad::empty(), &mut buf) {
+            Ok(pt) => String::from_utf8_lossy(pt).into_owned(),
+            Err(_) => "[DECRYPT_ERROR]".to_string(),
+        }
     }
 
     fn load_or_create_key(&self) -> Result<[u8; 32]> {

@@ -956,8 +956,19 @@ impl UniversalMcpHub {
                             anyhow::bail!(safe_reason);
                         }
                     };
+                    // S3 §1 Mode Matrix: R1 (exact observed URL) is allowed in Ask mode without over-asking;
+                    // R2/E still require human approval in Ask mode; Guard blocks mutations.
+                    let is_exact_obs = self.provenance.is_exact_observed(&session.id, &canonical_url);
+                    let nav_needs_mutation_prompt =
+                        !(is_exact_obs && session.permission_mode == uab_core::PermissionMode::Ask);
                     self.policy
-                        .authorize_browser(session, tool_name, Some(tid), Some(&canonical_url), true)
+                        .authorize_browser(
+                            session,
+                            tool_name,
+                            Some(tid),
+                            Some(&canonical_url),
+                            nav_needs_mutation_prompt,
+                        )
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     if let Err(reason) =
                         self.leases
@@ -973,7 +984,6 @@ impl UniversalMcpHub {
                         anyhow::bail!(reason);
                     }
                     // C0: Wire Blind Critic + Action Class check on browser_navigate
-                    let is_exact_obs = self.provenance.is_exact_observed(&session.id, &canonical_url);
                     let _ = self.enforce_action_class_and_critic(
                         session,
                         tool_name,
@@ -1275,7 +1285,7 @@ impl UniversalMcpHub {
                     let typed_field_label = self
                         .resolve_observed_label(tid, target)
                         .unwrap_or_else(|| target.to_string());
-                    let _ = self.enforce_action_class_and_critic(
+                    let typed_class = self.enforce_action_class_and_critic(
                         session,
                         tool_name,
                         Some(&typed_field_label),
@@ -1287,8 +1297,18 @@ impl UniversalMcpHub {
                         str_arg(&args, "plannerRationale"),
                         vec![infer_value_shape(text)],
                     )?;
+                    // S3 §1 Mode Matrix: In Ask mode, reversible M1 (non-sensitive search/filter typing
+                    // after R14/C2 egress passed) is allowed without over-asking; Guard still blocks it!
+                    let type_needs_mutation_prompt = !(typed_class == ActionClass::M1
+                        && session.permission_mode == uab_core::PermissionMode::Ask);
                     self.policy
-                        .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
+                        .authorize_browser(
+                            session,
+                            tool_name,
+                            Some(tid),
+                            cur_url.as_deref(),
+                            type_needs_mutation_prompt,
+                        )
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     if let Err(reason) =
                         self.leases
@@ -1754,6 +1774,12 @@ impl UniversalMcpHub {
                     );
                     if record_replay && !is_h_site {
                         let safe_goal = redact_for_replay(&self.vault, goal);
+                        let redacted_dom = redact_for_replay(
+                            &self.vault,
+                            &format!("goal={} seed={}", goal, seed_url),
+                        );
+                        // RP1: Encrypt replay DOM summary at rest with vault ChaCha20-Poly1305 key!
+                        let encrypted_dom = self.vault.encrypt_text(&redacted_dom);
                         let _ = self.store.append_replay_frame(ReplayFrame {
                             id: String::new(),
                             task_id: task.id.clone(),
@@ -1763,10 +1789,7 @@ impl UniversalMcpHub {
                             path_shape,
                             ladder_rung: LadderRung::DomAx.as_str().to_string(),
                             action_summary: format!("Task started: {}", safe_goal),
-                            dom_summary_redacted: redact_for_replay(
-                                &self.vault,
-                                &format!("goal={} seed={}", goal, seed_url),
-                            ),
+                            dom_summary_redacted: encrypted_dom,
                             keyframe_hash: None,
                         })?;
                     }

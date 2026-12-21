@@ -1846,7 +1846,10 @@ async fn resolve_approval(
             // S1: If operator approved a pending shell command card, grant a single-use exact-command token
             if status == "approved" {
                 if let Some((ses_id, exact_cmd)) = state.hub.take_pending_shell_command(&id) {
-                    state.hub.policy.grant_shell_once(&ses_id, &exact_cmd);
+                    state
+                        .hub
+                        .policy
+                        .grant_shell_once_with_approval(&ses_id, &exact_cmd, &apr.id);
                 }
             } else {
                 let _ = state.hub.take_pending_shell_command(&id);
@@ -2015,7 +2018,10 @@ async fn mobile_signed_approval(
                         if let Some((ses_id, exact_cmd)) =
                             state.hub.take_pending_shell_command(&card.approval_id)
                         {
-                            state.hub.policy.grant_shell_once(&ses_id, &exact_cmd);
+                            state
+                                .hub
+                                .policy
+                                .grant_shell_once_with_approval(&ses_id, &exact_cmd, &apr.id);
                         }
                     } else {
                         let _ = state.hub.take_pending_shell_command(&card.approval_id);
@@ -2158,7 +2164,11 @@ async fn list_replay_frames_api(
     State(state): State<AppState>,
     AxumPath(task_id): AxumPath<String>,
 ) -> Json<Value> {
-    let frames = state.hub.store.list_replay_frames(&task_id).unwrap_or_default();
+    let mut frames = state.hub.store.list_replay_frames(&task_id).unwrap_or_default();
+    // RP1: Decrypt ChaCha20-Poly1305 encrypted replay summaries ONLY for authenticated operator UI
+    for f in &mut frames {
+        f.dom_summary_redacted = state.hub.vault.decrypt_text(&f.dom_summary_redacted);
+    }
     Json(json!({ "ok": true, "taskId": task_id, "frames": frames }))
 }
 
@@ -2579,5 +2589,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), 403);
+
+        // 12. R16: X-Bridge-User-Gesture header alone MUST NOT grant approval access without auth/CSRF/Origin!
+        let apr2 = store
+            .create_approval(&session.id, "shell_command", "Approve shell", "echo hi")
+            .unwrap();
+        let unauth_gesture = client
+            .post(format!("{}/api/approvals/{}/resolve", base, apr2.id))
+            .header("X-Bridge-User-Gesture", "trusted")
+            .json(&json!({ "status": "approved" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_gesture.status(), 401);
+
+        let evil_origin_gesture = client
+            .post(format!("{}/api/approvals/{}/resolve", base, apr2.id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .header("Origin", "https://evil.example")
+            .header("X-Bridge-User-Gesture", "trusted")
+            .json(&json!({ "status": "approved" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_origin_gesture.status(), 403);
     }
 }

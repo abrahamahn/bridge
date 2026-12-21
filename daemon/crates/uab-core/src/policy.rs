@@ -271,10 +271,16 @@ pub fn check_fs_hard_denylist(
         ("/.ssh/", "SSH credentials"),
         ("/.gnupg/", "GPG keyring"),
         ("/.aws/", "AWS credentials"),
+        ("/.kube/", "Kubernetes config"),
         ("/.claude/", "Claude config directory"),
         ("/.codex/", "Codex config directory"),
         ("/.cursor/", "Cursor config directory"),
         ("/.gemini/", "Gemini/Antigravity config directory"),
+        ("/.claude.json", "Claude MCP config"),
+        ("/.npmrc", "NPM auth config"),
+        ("/.git-credentials", "Git credentials"),
+        ("/.netrc", "Netrc credentials"),
+        ("/.docker/config.json", "Docker auth config"),
         ("/google/chrome/user data", "Chrome browser profile"),
         ("/microsoft/edge/user data", "Edge browser profile"),
         ("/bravesoftware/brave-browser/user data", "Brave browser profile"),
@@ -282,6 +288,11 @@ pub fn check_fs_hard_denylist(
         ("/appdata/local/microsoft/edge", "Edge browser profile"),
         ("/appdata/local/chromium", "Chromium browser profile"),
         ("/appdata/local/aside", "Aside browser profile"),
+        ("/appdata/roaming/microsoft/credentials", "Windows Credential Store"),
+        ("/appdata/local/microsoft/credentials", "Windows Credential Store"),
+        ("/appdata/roaming/microsoft/protect", "Windows DPAPI Protect store"),
+        ("/appdata/roaming/microsoft/vault", "Windows Vault"),
+        ("/appdata/local/microsoft/vault", "Windows Vault"),
         ("/library/application support/google/chrome", "Chrome browser profile"),
         ("/library/application support/microsoft edge", "Edge browser profile"),
         ("/library/keychains", "macOS Keychain"),
@@ -296,12 +307,13 @@ pub fn check_fs_hard_denylist(
         ("/.local/share/keyrings", "Linux OS keyring"),
     ];
     for (pat, label) in blocked_subpaths {
-        if norm.contains(pat) || norm.ends_with(pat.trim_end_matches('/')) {
+        let dir_only = pat.trim_end_matches('/');
+        if norm.contains(pat) || norm.ends_with(dir_only) {
             return Some(label);
         }
     }
 
-    // Exact sensitive filenames
+    // Exact sensitive filenames (covers Windows-side /mnt/c/Users/*/.npmrc etc.)
     if let Some(fname) = resolved.file_name().and_then(|f| f.to_str()) {
         let lower_fname = fname.to_ascii_lowercase();
         if matches!(
@@ -312,6 +324,9 @@ pub fn check_fs_hard_denylist(
                 | "uab.db"
                 | "bridge.db"
                 | ".claude.json"
+                | ".npmrc"
+                | ".git-credentials"
+                | ".netrc"
                 | "shadow"
                 | "gshadow"
         ) {
@@ -333,8 +348,9 @@ pub struct PolicyEngine {
     store: Store,
     kill_switch: KillSwitch,
     protected_data_dir: Option<PathBuf>,
-    /// S1: Single-use exact-command approvals granted by human operator (`(session_id, command) -> expires_at_unix`).
-    approved_shell_once: Arc<Mutex<HashMap<(String, String), i64>>>,
+    /// S1: Single-use exact byte-for-byte shell approvals granted by human operator
+    /// (`(session_id, exact_command) -> (approval_id, expires_at_unix)`).
+    approved_shell_once: Arc<Mutex<HashMap<(String, String), (String, i64)>>>,
     /// R16: Tracks most recent `os_win_focus` timestamp (unix secs) to block synthetic self-approval clicks.
     recent_os_win_ts: Arc<Mutex<HashMap<String, i64>>>,
 }
@@ -355,24 +371,32 @@ impl PolicyEngine {
         self
     }
 
-    /// S1: Grants a single-use human approval for an exact shell command on a session (valid 120s).
+    /// S1: Grants a single-use human approval for an EXACT byte-for-byte shell command (valid 120s).
     pub fn grant_shell_once(&self, session_id: &str, command: &str) {
+        self.grant_shell_once_with_approval(session_id, command, "operator_manual");
+    }
+
+    pub fn grant_shell_once_with_approval(
+        &self,
+        session_id: &str,
+        command: &str,
+        approval_id: &str,
+    ) {
         let now = Utc::now().timestamp();
         let mut map = self.approved_shell_once.lock().unwrap();
-        map.retain(|_, exp| *exp > now);
+        map.retain(|_, (_, exp)| *exp > now);
         map.insert(
-            (session_id.to_string(), command.trim().to_string()),
-            now + 120,
+            (session_id.to_string(), command.to_string()),
+            (approval_id.to_string(), now + 120),
         );
     }
 
-    fn consume_shell_once(&self, session_id: &str, command: &str) -> bool {
+    fn consume_shell_once(&self, session_id: &str, command: &str) -> Option<String> {
         let now = Utc::now().timestamp();
         let mut map = self.approved_shell_once.lock().unwrap();
-        map.retain(|_, exp| *exp > now);
-        map.remove(&(session_id.to_string(), command.trim().to_string()))
-            .map(|exp| exp > now)
-            .unwrap_or(false)
+        map.retain(|_, (_, exp)| *exp > now);
+        map.remove(&(session_id.to_string(), command.to_string()))
+            .and_then(|(apr_id, exp)| if exp > now { Some(apr_id) } else { None })
     }
 
     /// R16: Records that a session just invoked OS desktop window automation (`os_win_focus`).
@@ -657,8 +681,15 @@ impl PolicyEngine {
         }
 
         // S1 (High): In v1, os_shell_run executes as the same OS user as Bridge Core, so it is ALWAYS
-        // Class X — requiring an exact per-command human approval card in EVERY mode, including Auto!
-        if self.consume_shell_once(&session.id, command) {
+        // Class X — requiring an exact byte-for-byte per-command human approval card in EVERY mode, including Auto!
+        if let Some(apr_id) = self.consume_shell_once(&session.id, command) {
+            let _ = self.store.record_audit(
+                "shell_approved_executed",
+                Some(&session.id),
+                Some("os_shell_run"),
+                true,
+                &format!("Consumed single-use shell grant approvalId={}", apr_id),
+            );
             return Ok(());
         }
 

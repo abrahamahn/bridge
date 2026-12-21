@@ -1206,14 +1206,84 @@ mod tests {
             .unwrap();
         assert_eq!(steer_res["result"]["isError"], false);
 
-        // CI Secret Grep on replays + steps + audit: canary secret MUST NEVER appear!
-        let replays_json =
-            serde_json::to_string(&store.list_replay_frames(&task_id).unwrap()).unwrap();
+        // CI Secret Grep + RP1 Encryption Check on replays + steps + audit:
+        // On-disk SQLite replay summary MUST be ChaCha20-Poly1305 encrypted ("enc:v1:") and NEVER contain raw canary!
+        let frames = store.list_replay_frames(&task_id).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].dom_summary_redacted.starts_with("enc:v1:"));
+        let replays_json = serde_json::to_string(&frames).unwrap();
         let steps_json =
             serde_json::to_string(&store.list_task_steps(&task_id).unwrap()).unwrap();
         assert!(!replays_json.contains(canary_pw));
-        assert!(replays_json.contains("[REDACTED_VAULT_SECRET]"));
+        assert!(!replays_json.contains("seed=https://safe.example.com"));
+        let decrypted_dom = hub.vault.decrypt_text(&frames[0].dom_summary_redacted);
+        assert!(!decrypted_dom.contains(canary_pw));
+        assert!(decrypted_dom.contains("[REDACTED_VAULT_SECRET]"));
         assert!(!steps_json.contains(canary_pw));
+
+        // S3 §1 Ask-Mode Class Matrix: Ask mode ALLOWS R1 (exact observed navigate) & M1 (non-sensitive search typing)
+        // without over-asking, while STILL asking on M2 (clicks)!
+        let ask_ses = store
+            .create_session(CreateSessionInput {
+                name: "ask-matrix".into(),
+                permission_mode: Some(PermissionMode::Ask),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        hub.provenance
+            .seed_session_url(&ask_ses.id, "https://docs.example.com/intro");
+        let ask_r1 = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 51, "method": "tools/call",
+                    "params": {
+                        "name": "browser_navigate",
+                        "arguments": { "tabId": "10", "url": "https://docs.example.com/intro" }
+                    }
+                }),
+                Some(&ask_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_r1["result"]["isError"], false);
+
+        let ask_m1 = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 52, "method": "tools/call",
+                    "params": {
+                        "name": "browser_type",
+                        "arguments": { "tabId": "10", "target": "Search docs", "text": "rust async" }
+                    }
+                }),
+                Some(&ask_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_m1["result"]["isError"], false);
+
+        let ask_m2 = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 53, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": { "tabId": "10", "target": "#save-settings" }
+                    }
+                }),
+                Some(&ask_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_m2["result"]["isError"], true);
+        assert!(ask_m2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("APPROVAL_REQUIRED"));
     }
 
     /// R8b (claimed vs observed live DOM) + R14 (pre-keystroke class-E egress guard on browser_type)

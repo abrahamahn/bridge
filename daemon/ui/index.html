@@ -113,11 +113,19 @@
             <div class="surface">
               <div class="surface-head">
                 <span id="replay-title">StepLog &amp; Redacted Replay</span>
-                <span class="subtle">Secrets redacted before disk</span>
+                <span class="subtle">Opt-in · ChaCha20 encrypted at rest · 7d TTL</span>
               </div>
               <div id="replay-list" class="list-rows">
-                <div class="subtle">Select a task above to inspect its ladder rungs and redacted replay frames.</div>
+                <div class="subtle">Select a task above to inspect its ladder rungs and encrypted replay frames.</div>
               </div>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head">
+                <span>Device Mesh Nodes</span>
+                <span id="local-node-id" class="subtle">local</span>
+              </div>
+              <div id="mesh-node-list" class="list-rows"></div>
             </div>
           </div>
         </section>
@@ -206,6 +214,14 @@
         <!-- TAB 4: APPROVALS & AUDIT -->
         <section id="tab-os" class="panel">
           <div class="page">
+            <div class="surface">
+              <div class="surface-head">
+                <span>Mobile Signed Approvals (B1–B5 · P-256 / Ed25519)</span>
+                <button id="b1-pair-start-btn" class="btn btn-xs">Generate 128-bit Pair Code</button>
+              </div>
+              <div id="b1-pair-box" class="subtle">Generate a 5-minute single-use code (5-attempt burn) to pair your phone PWA with approve/takeover/view scopes (never admin).</div>
+            </div>
+
             <div class="surface">
               <div class="surface-head"><span>Approvals</span></div>
               <div id="approval-list" class="list-rows"></div>

@@ -330,6 +330,9 @@ export class BridgeStore {
             ? new Date(Date.now() + input.expiresInMinutes * 60_000).toISOString()
             : null
           : existing.expiresAt;
+      const isAlreadyExpired =
+        expiresAt !== null && new Date(expiresAt).getTime() <= Date.now();
+      const nextStatus = isAlreadyExpired ? 'paused' : 'active';
 
       let nextName = existing.name;
       if (input.name?.trim()) {
@@ -354,7 +357,7 @@ export class BridgeStore {
             direction = ?,
             agy_delivery_mode = ?,
             aside_delivery_mode = ?,
-            status = 'active',
+            status = ?,
             channel_token = ?,
             expires_at = ?,
             updated_at = ?
@@ -369,6 +372,7 @@ export class BridgeStore {
           input.direction ?? existing.direction,
           input.agyDeliveryMode ?? existing.agyDeliveryMode,
           input.asideDeliveryMode ?? existing.asideDeliveryMode,
+          nextStatus,
           nextToken,
           expiresAt,
           nowIso(),

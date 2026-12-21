@@ -1177,7 +1177,7 @@ export function createBridgeHttpServer(
         const markRead = url.searchParams.get('markRead') !== 'false';
         const bindings = router.policy
           .getBindingsForAntigravity(conversationId)
-          .filter((b) => b.status === 'active');
+          .filter((b) => b.status === 'active' && !router.policy.isExpired(b));
 
         const unreadBatches: Array<{
           binding: { id: string; name: string; asideSessionId: string; asideTitle: string };

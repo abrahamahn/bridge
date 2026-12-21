@@ -326,7 +326,11 @@ export class BridgeRouter extends EventEmitter {
     }
 
     for (const b of rotated) {
-      if (b.status !== 'active' || b.asideDeliveryMode === 'inbox') {
+      if (
+        b.status !== 'active' ||
+        this.policy.isExpired(b) ||
+        b.asideDeliveryMode === 'inbox'
+      ) {
         continue;
       }
       const prompt = [
@@ -658,6 +662,16 @@ export class BridgeRouter extends EventEmitter {
     if (!binding) {
       return { ok: false, error: `Binding "${opts.bindingRef}" not found.` };
     }
+    if (this.policy.isExpired(binding)) {
+      if (binding.status === 'active') {
+        this.store.updateBinding(binding.id, { status: 'paused' });
+      }
+      return {
+        ok: false,
+        policyCode: 'BINDING_EXPIRED',
+        error: `Binding "${binding.name}" expired at ${binding.expiresAt}. Re-bind with a new TTL or explicit permanent option before sending.`,
+      };
+    }
     if (binding.status !== 'active') {
       return {
         ok: false,
@@ -979,6 +993,17 @@ export class BridgeRouter extends EventEmitter {
           action,
           summary: '',
           error: `Provide instructions after /${action}, e.g. "/${action} focus on .dev domains only".`,
+        };
+      }
+      if (this.policy.isExpired(binding)) {
+        if (binding.status === 'active') {
+          this.store.updateBinding(binding.id, { status: 'paused' });
+        }
+        return {
+          ok: false,
+          action,
+          summary: '',
+          error: `Binding "${binding.name}" expired at ${binding.expiresAt}. Re-bind with a new TTL or explicit permanent option first.`,
         };
       }
       if (binding.status !== 'active') {

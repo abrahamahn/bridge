@@ -167,7 +167,9 @@ export class VerificationAutoWatcher {
       return { verificationsCreated: 0, repliesRelayed: 0 };
     }
 
-    const activeBindings = this.router.store.listBindings({ status: 'active' });
+    const activeBindings = this.router.store
+      .listBindings({ status: 'active' })
+      .filter((b) => !this.router.policy.isExpired(b));
     if (activeBindings.length === 0) {
       return { verificationsCreated: 0, repliesRelayed: 0 };
     }

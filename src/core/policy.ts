@@ -22,7 +22,7 @@ export interface PolicyDecision {
 export class SessionPolicyEngine {
   constructor(private readonly store: BridgeStore) {}
 
-  private isExpired(binding: SessionBinding): boolean {
+  isExpired(binding: SessionBinding): boolean {
     if (!binding.expiresAt) return false;
     return new Date(binding.expiresAt).getTime() <= Date.now();
   }

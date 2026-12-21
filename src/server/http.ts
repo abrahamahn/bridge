@@ -13,6 +13,7 @@ import {
 import {
   buildAntigravityConfigSnippets,
   buildAsideConnectorGuides,
+  buildUniversalAgentSnippets,
   detectTailscaleHttps,
   ensureLocalTlsCert,
   getAntigravityInstallStatus,
@@ -47,6 +48,7 @@ function buildCopyPasteConfigs(
     asideBridgeEntry: aside.mcpJsonEntryOnly,
     asideMcpHttp: aside.mcpJsonHttp,
     antigravityMcp: agy.mcpConfigFull,
+    universalAgents: buildUniversalAgentSnippets(4890, port),
     antigravityHooks: agy.hooksConfigFull,
     antigravitySidecar: agy.sidecarConfig,
   };

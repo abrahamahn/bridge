@@ -15,6 +15,11 @@ const ui = {
   sessions: [],
   approvals: [],
   connectors: [],
+  agentsCatalog: [],
+  modelProviders: [],
+  chatMessages: [],
+  chatThreadId: null,
+  chatBusy: false,
   audit: [],
   eventsWs: null,
 };
@@ -134,6 +139,91 @@ function renderDaemonState() {
   renderSessions();
   renderApprovals();
   renderConnectors();
+  renderExtAgentsAndModels();
+}
+
+function renderExtAgentsAndModels() {
+  const sel = $('ext-provider-select');
+  if (sel && ui.modelProviders.length) {
+    const prev = sel.value;
+    const groups = [
+      ['subscription_cli', 'Subscription CLIs (MCP)'],
+      ['mcp_connector', 'MCP Brains'],
+      ['byo_api', 'BYO API / Local'],
+    ];
+    sel.innerHTML = groups
+      .map(([kind, label]) => {
+        const items = ui.modelProviders.filter((p) => p.backendKind === kind);
+        if (!items.length) return '';
+        return `<optgroup label="${esc(label)}">${items
+          .map((p) => `<option value="${esc(p.id)}">${p.available ? '● ' : '○ '}${esc(p.name)}</option>`)
+          .join('')}</optgroup>`;
+      })
+      .join('');
+    if (prev && ui.modelProviders.some((p) => p.id === prev)) {
+      sel.value = prev;
+    } else {
+      const first = ui.modelProviders.find((p) => p.backendKind === 'subscription_cli' && p.available)
+        || ui.modelProviders[0];
+      if (first) sel.value = first.id;
+    }
+  }
+
+  const catEl = $('ext-agent-catalog');
+  if ($('ext-agent-count')) $('ext-agent-count').textContent = String(ui.agentsCatalog.length);
+  if (catEl) {
+    if (!ui.agentsCatalog.length) {
+      catEl.innerHTML = '<div class="subtle">Connect daemon to detect agent programs.</div>';
+    } else {
+      catEl.innerHTML = ui.agentsCatalog
+        .map((a) => `
+          <div class="item">
+            <div class="item-top">
+              <span class="item-title"><i class="dot ${a.connected ? 'green' : a.installed ? 'amber' : ''}"></i> ${esc(a.name)}</span>
+              <button class="btn btn-xs" data-ext-connect="${esc(a.id)}">${a.connected ? 'Reconnect' : 'Connect'}</button>
+            </div>
+            <div class="item-sub">${esc(a.vendor)}${a.supportsSubscriptionCli ? ' · Subscription CLI' : ''}</div>
+          </div>`)
+        .join('');
+      catEl.querySelectorAll('[data-ext-connect]').forEach((btn) => {
+        btn.addEventListener('click', async (ev) => {
+          if (!ev.isTrusted) return;
+          btn.disabled = true;
+          try {
+            const res = await api('/api/agents/connect', {
+              method: 'POST',
+              body: JSON.stringify({ agent: btn.dataset.extConnect, dryRun: false }),
+            });
+            toast(`Connected ${res.displayName || btn.dataset.extConnect}`);
+            refreshDaemon();
+          } catch (e) {
+            toast(e.message);
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+    }
+  }
+}
+
+function renderExtChat() {
+  const el = $('ext-chat-list');
+  if (!el) return;
+  if (!ui.chatMessages.length) {
+    el.innerHTML = '<div class="subtle">Run Claude, Codex (ChatGPT), Grok, Gemini, MCP brains, or BYO API with Bridge MCP attached.</div>';
+    return;
+  }
+  el.innerHTML = ui.chatMessages
+    .map((m) => `
+      <div class="item">
+        <div class="item-top">
+          <span class="item-title">${esc(m.label)}</span>
+          <span class="subtle">${esc(m.meta || '')}</span>
+        </div>
+        <div class="item-sub" style="white-space:pre-wrap;color:inherit">${esc(m.content)}</div>
+      </div>`)
+    .join('');
 }
 
 function renderAudit() {
@@ -334,18 +424,22 @@ function renderConnectors() {
 
 async function refreshDaemon() {
   try {
-    const [status, sesRes, aprRes, connRes, audRes] = await Promise.all([
+    const [status, sesRes, aprRes, connRes, audRes, catRes, modRes] = await Promise.all([
       api('/api/status'),
       api('/api/sessions'),
       api('/api/approvals'),
       api('/api/connectors'),
       api('/api/audit'),
+      api('/api/agents/catalog').catch(() => ({ agents: [] })),
+      api('/api/models/providers').catch(() => ({ providers: [] })),
     ]);
     ui.status = status;
     ui.sessions = sesRes.sessions || [];
     ui.approvals = aprRes.approvals || [];
     ui.connectors = connRes.connectors || [];
     ui.audit = audRes.events || [];
+    ui.agentsCatalog = catRes.agents || [];
+    ui.modelProviders = modRes.providers || [];
     renderDaemonState();
   } catch {
     // Daemon offline; UI stays responsive
@@ -387,6 +481,61 @@ async function connectEventsWs() {
 function wireEvents() {
   $('open-options-btn')?.addEventListener('click', () => {
     chrome.runtime.openOptionsPage();
+  });
+
+  $('ext-agent-new-btn')?.addEventListener('click', () => {
+    ui.chatMessages = [];
+    ui.chatThreadId = null;
+    renderExtChat();
+  });
+
+  $('ext-chat-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (!ev.isTrusted || ui.chatBusy) return;
+    const input = $('ext-chat-input');
+    const prompt = (input?.value || '').trim();
+    if (!prompt) return;
+    const providerId = $('ext-provider-select')?.value || 'claude-code';
+    const provider = ui.modelProviders.find((p) => p.id === providerId);
+    const model = ($('ext-model-input')?.value || '').trim() || undefined;
+    const attachActiveTab = Boolean($('ext-attach-tab')?.checked);
+
+    ui.chatMessages.push({ role: 'user', label: 'You', content: prompt, meta: attachActiveTab ? '+tab' : '' });
+    input.value = '';
+    ui.chatBusy = true;
+    $('ext-chat-send').disabled = true;
+    $('ext-chat-send').textContent = '...';
+    renderExtChat();
+    try {
+      const res = await api('/api/agent/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          providerId,
+          backendKind: provider?.backendKind,
+          model,
+          prompt,
+          threadId: ui.chatThreadId || undefined,
+          attachActiveTab,
+          mcpConnector: provider?.connectorName || undefined,
+          mcpTool: provider?.toolName || undefined,
+        }),
+      });
+      if (res.threadId) ui.chatThreadId = res.threadId;
+      ui.chatMessages.push({
+        role: 'assistant',
+        label: provider?.name || res.providerId,
+        content: res.reply || '(empty)',
+        meta: `${Math.round((res.latencyMs || 0) / 100) / 10}s${res.mcpAttached ? ' · MCP' : ''}`,
+      });
+      refreshDaemon();
+    } catch (e) {
+      ui.chatMessages.push({ role: 'assistant', label: 'Error', content: e.message, meta: 'failed' });
+    } finally {
+      ui.chatBusy = false;
+      $('ext-chat-send').disabled = false;
+      $('ext-chat-send').textContent = 'Send';
+      renderExtChat();
+    }
   });
 
   $('refresh-btn').addEventListener('click', refreshDaemon);

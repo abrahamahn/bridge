@@ -35,7 +35,7 @@ pub use site_terms::{SitePolicyDecision, SiteTermsGuard};
 pub use store::Store;
 pub use types::*;
 pub use llm::{
-    ByoLlmClient, LlmConfig, LlmProviderKind, LlmUsage, estimate_cost_usd,
+    ByoLlmClient, ChatMessage, LlmConfig, LlmProviderKind, LlmUsage, estimate_cost_usd,
     evaluate_critic_monotonic, parse_critic_verdict_json,
 };
 pub use vault::{BlindVault, VaultCredentialMeta, VaultError, VaultKeyBackend, redact_token_prefixes};

@@ -433,6 +433,40 @@ try {
   assert.equal(doc.checks.rp1EncryptedReplays, true);
   console.log(`[OK] Live StepLog (${stepsData.steps.length} steps incl. shell approvalId), encrypted Replay, & /api/doctor verified!`);
 
+  // Verify 15-agent compatibility catalog, dry-run connect (grok-bot -> grok), model providers & MCP tool
+  const catRes = await fetch(`${CORE_BASE}/api/agents/catalog`, { headers: { Cookie: cookiePair } });
+  assert.equal(catRes.status, 200);
+  const cat = await catRes.json();
+  assert.equal(cat.ok, true);
+  assert.equal(cat.agents.length, 15, `Expected 15 agent integrations, got ${cat.agents.length}`);
+  for (const id of ['claude-code', 'codex', 'chatgpt', 'grok', 'gemini-cli', 'opencode', 'cursor', 'windsurf', 'vscode', 'cline', 'zed', 'goose']) {
+    assert.ok(cat.agents.some((a) => a.id === id), `Missing agent "${id}" in catalog`);
+  }
+  const connDry = await fetch(`${CORE_BASE}/api/agents/connect`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ agent: 'grok-bot', dryRun: true }),
+  });
+  assert.equal(connDry.status, 200);
+  const connData = await connDry.json();
+  assert.equal(connData.ok, true);
+  assert.equal(connData.agent, 'grok');
+  assert.ok(connData.cliCommandHint.includes('grok mcp add bridge'));
+
+  const provRes = await fetch(`${CORE_BASE}/api/models/providers`, { headers: { Cookie: cookiePair } });
+  assert.equal(provRes.status, 200);
+  const provData = await provRes.json();
+  assert.ok(provData.providers.some((p) => p.id === 'claude-code' && p.backendKind === 'subscription_cli'));
+  assert.ok(provData.providers.some((p) => p.id === 'codex' && p.backendKind === 'subscription_cli'));
+  assert.ok(provData.providers.some((p) => p.id === 'grok' && p.backendKind === 'subscription_cli'));
+  assert.ok(provData.providers.some((p) => p.id === 'gemini-cli' && p.backendKind === 'subscription_cli'));
+  assert.ok(provData.providers.some((p) => p.id === 'api:grok' && p.backendKind === 'byo_api'));
+
+  const mcpProv = await mcpCall('bridge_list_model_providers', {});
+  assert.equal(mcpProv.isError, false);
+  assert.ok(mcpProv.content[0].text.includes('"grok"'));
+  console.log('[OK] Live 15-agent compatibility catalog, grok-bot connect dry-run, subscription/BYO model providers & MCP delegation tool verified!');
+
   console.log('\nALL LIVE END-TO-END CHECKS PASSED!');
 } finally {
   for (const p of procs) {

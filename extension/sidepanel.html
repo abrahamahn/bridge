@@ -22,7 +22,8 @@
       </header>
 
       <nav class="tabs">
-        <button class="tab active" data-tab="log">Log</button>
+        <button class="tab active" data-tab="agent">Agent</button>
+        <button class="tab" data-tab="log">Log</button>
         <button class="tab" data-tab="sessions">
           <span>Sessions</span>
           <span id="ses-count" class="count">0</span>
@@ -38,8 +39,34 @@
       </nav>
 
       <main class="main">
+        <!-- TAB 0: SUBSCRIPTION / MCP AGENT CHAT -->
+        <section id="tab-agent" class="panel active">
+          <div class="card">
+            <div class="card-head">
+              <span>Model / Subscription</span>
+              <button id="ext-agent-new-btn" class="btn btn-xs">New</button>
+            </div>
+            <div class="stack" style="margin-top:6px">
+              <select id="ext-provider-select"></select>
+              <div class="row-gap">
+                <input id="ext-model-input" type="text" placeholder="Model (default)" style="flex:1" />
+                <label class="subtle" style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="ext-attach-tab" /> Tab</label>
+              </div>
+            </div>
+          </div>
+          <div id="ext-chat-list" class="list">
+            <div class="subtle">Run Claude, Codex (ChatGPT), Grok, Gemini, MCP brains, or BYO API with Bridge MCP attached.</div>
+          </div>
+          <form id="ext-chat-form" class="card stack">
+            <textarea id="ext-chat-input" rows="2" placeholder="Ask agent or run browser task..."></textarea>
+            <div class="row-end">
+              <button id="ext-chat-send" type="submit" class="btn btn-primary btn-xs">Send</button>
+            </div>
+          </form>
+        </section>
+
         <!-- TAB 1: LIVE ACTION LOG & ACTIVE TAB SNAPSHOT -->
-        <section id="tab-log" class="panel active">
+        <section id="tab-log" class="panel">
           <div id="takeover-list" class="list"></div>
           <div class="card">
             <div class="card-head">
@@ -126,6 +153,14 @@
             </div>
             <input id="mcp-url" type="text" readonly value="http://127.0.0.1:4890/mcp" />
           </div>
+
+          <details class="card">
+            <summary class="card-head clickable">
+              <span>Connect Agent Program (15+)</span>
+              <span class="subtle" id="ext-agent-count">0</span>
+            </summary>
+            <div id="ext-agent-catalog" class="list" style="margin-top:8px"></div>
+          </details>
 
           <details class="card">
             <summary class="card-head clickable">

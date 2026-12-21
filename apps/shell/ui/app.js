@@ -20,6 +20,11 @@ const state = {
   sessions: [],
   activeSessionId: null,
   connectors: [],
+  agentsCatalog: [],
+  modelProviders: [],
+  chatMessages: [],
+  chatThreadId: null,
+  chatBusy: false,
   tools: [],
   approvals: [],
   audit: [],
@@ -429,6 +434,211 @@ function renderConnectors() {
   });
 }
 
+function renderAgentsCatalog() {
+  const el = $('settings-agents-list');
+  if (!el) return;
+  if (!state.agentsCatalog.length) {
+    el.innerHTML = '<div class="empty-sm">Start Bridge Core (:4890) to detect installed agent programs.</div>';
+    return;
+  }
+  el.innerHTML = state.agentsCatalog
+    .map((a) => {
+      const dot = a.connected ? 'green' : a.installed ? 'amber' : '';
+      const statusText = a.connected ? 'Connected' : a.installed ? 'Installed' : 'Not detected';
+      const subBadge = a.supportsSubscriptionCli ? ' · Subscription CLI' : '';
+      return `
+        <div class="item-card">
+          <div class="item-card-top">
+            <div>
+              <i class="dot ${dot}"></i> <strong>${esc(a.name)}</strong>
+              <span class="muted"> · ${esc(a.vendor)} · ${statusText}${subBadge}</span>
+              <div class="feed-sub">${esc(a.setupHint)}</div>
+            </div>
+            <div class="row-gap">
+              <button class="btn btn-primary btn-xs" data-connect-agent="${esc(a.id)}">${a.connected ? 'Reconnect' : 'Connect'}</button>
+              <button class="btn btn-xs" data-copy-agent="${esc(a.id)}">Copy</button>
+            </div>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  el.querySelectorAll('[data-connect-agent]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.connectAgent;
+      btn.disabled = true;
+      try {
+        const res = await daemonApi('/api/agents/connect', {
+          method: 'POST',
+          body: JSON.stringify({ agent: id, dryRun: false }),
+        });
+        toast(`Connected ${res.displayName || id}`);
+        refreshDaemon();
+      } catch (e) {
+        toast(e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  el.querySelectorAll('[data-copy-agent]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.copyAgent;
+      try {
+        const res = await daemonApi('/api/agents/connect', {
+          method: 'POST',
+          body: JSON.stringify({ agent: id, dryRun: true }),
+        });
+        const text = res.cliCommandHint || JSON.stringify(res.stdioSnippet || res.httpSnippet, null, 2);
+        await apiBridge.copyText(text);
+        toast(`Copied ${res.displayName || id} config`);
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+  });
+}
+
+function renderModelProviders() {
+  const sel = $('agent-provider-select');
+  if (!sel) return;
+  const prev = sel.value;
+  if (!state.modelProviders.length) {
+    sel.innerHTML = '<option value="claude-code">Claude Code (connect daemon)</option>';
+    return;
+  }
+  const groups = [
+    ['subscription_cli', 'Subscription CLIs (via MCP)'],
+    ['mcp_connector', 'External MCP Brains'],
+    ['byo_api', 'BYO API / Local'],
+  ];
+  sel.innerHTML = groups
+    .map(([kind, label]) => {
+      const items = state.modelProviders.filter((p) => p.backendKind === kind);
+      if (!items.length) return '';
+      const opts = items
+        .map((p) => {
+          const mark = p.available ? '● ' : '○ ';
+          return `<option value="${esc(p.id)}" data-kind="${esc(p.backendKind)}" data-default-model="${esc(p.defaultModel || '')}" data-mcp="${p.mcpAttached ? '1' : '0'}">${mark}${esc(p.name)}</option>`;
+        })
+        .join('');
+      return `<optgroup label="${esc(label)}">${opts}</optgroup>`;
+    })
+    .join('');
+
+  if (prev && state.modelProviders.some((p) => p.id === prev)) {
+    sel.value = prev;
+  } else {
+    const firstAvail = state.modelProviders.find((p) => p.backendKind === 'subscription_cli' && p.available)
+      || state.modelProviders.find((p) => p.available)
+      || state.modelProviders[0];
+    if (firstAvail) sel.value = firstAvail.id;
+  }
+  syncAgentProviderMeta();
+}
+
+function syncAgentProviderMeta() {
+  const sel = $('agent-provider-select');
+  if (!sel) return;
+  const p = state.modelProviders.find((x) => x.id === sel.value);
+  const badge = $('agent-mcp-badge');
+  const modelIn = $('agent-model-input');
+  if (badge) {
+    badge.classList.toggle('hidden', !p?.mcpAttached);
+  }
+  if (modelIn && p) {
+    modelIn.placeholder = `Model (${p.defaultModel || 'default'})`;
+  }
+}
+
+function renderChatFeed() {
+  const feed = $('agent-chat-feed');
+  if (!feed) return;
+  if (!state.chatMessages.length) {
+    feed.innerHTML =
+      '<div class="empty-sm">Pick a subscription CLI (Claude, Codex/ChatGPT, Grok, Gemini), an MCP brain, or BYO API and ask anything.</div>';
+    return;
+  }
+  feed.innerHTML = state.chatMessages
+    .map((m) => {
+      const metaRight = m.meta || '';
+      return `
+        <div class="chat-bubble ${m.role === 'user' ? 'user' : 'assistant'}">
+          <div class="chat-bubble-meta">
+            <span>${esc(m.label || (m.role === 'user' ? 'You' : 'Agent'))}</span>
+            <span>${esc(metaRight)}</span>
+          </div>
+          <div>${esc(m.content)}</div>
+        </div>`;
+    })
+    .join('');
+  feed.scrollTop = feed.scrollHeight;
+}
+
+async function sendAgentChat() {
+  if (state.chatBusy) return;
+  const input = $('agent-chat-input');
+  const prompt = (input?.value || '').trim();
+  if (!prompt) return;
+
+  const sel = $('agent-provider-select');
+  const providerId = sel?.value || 'claude-code';
+  const provider = state.modelProviders.find((p) => p.id === providerId);
+  const model = ($('agent-model-input')?.value || '').trim() || undefined;
+  const attachActiveTab = Boolean($('agent-attach-tab')?.checked);
+
+  state.chatMessages.push({ role: 'user', label: 'You', content: prompt, meta: attachActiveTab ? '+tab' : '' });
+  input.value = '';
+  state.chatBusy = true;
+  $('agent-send-btn').disabled = true;
+  $('agent-send-btn').textContent = '...';
+  renderChatFeed();
+
+  try {
+    const history = state.chatMessages
+      .slice(-8, -1)
+      .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content }));
+    const res = await daemonApi('/api/agent/chat', {
+      method: 'POST',
+      body: JSON.stringify({
+        providerId,
+        backendKind: provider?.backendKind,
+        model,
+        prompt,
+        history,
+        sessionId: state.activeSessionId || undefined,
+        threadId: state.chatThreadId || undefined,
+        attachActiveTab,
+        mcpConnector: provider?.connectorName || undefined,
+        mcpTool: provider?.toolName || undefined,
+      }),
+    });
+    if (res.threadId) state.chatThreadId = res.threadId;
+    const costStr = res.usage?.estimatedUsd ? ` · $${res.usage.estimatedUsd.toFixed(4)}` : '';
+    const mcpStr = res.mcpAttached ? ' · MCP' : '';
+    state.chatMessages.push({
+      role: 'assistant',
+      label: `${provider?.name || res.providerId} (${res.model})`,
+      content: res.reply || '(empty reply)',
+      meta: `${Math.round((res.latencyMs || 0) / 100) / 10}s${mcpStr}${costStr}`,
+    });
+    refreshDaemon();
+  } catch (e) {
+    state.chatMessages.push({
+      role: 'assistant',
+      label: 'Error',
+      content: e.message || 'Agent request failed',
+      meta: 'failed',
+    });
+  } finally {
+    state.chatBusy = false;
+    $('agent-send-btn').disabled = false;
+    $('agent-send-btn').textContent = 'Send';
+    renderChatFeed();
+  }
+}
+
 function renderAuditAndApprovals() {
   $('audit-count').textContent = state.audit.length;
   const audEl = $('live-audit-list');
@@ -506,21 +716,27 @@ async function refreshTools() {
 
 async function refreshDaemon() {
   try {
-    const [status, sesRes, connRes, aprRes, audRes] = await Promise.all([
+    const [status, sesRes, connRes, aprRes, audRes, catRes, modRes] = await Promise.all([
       daemonApi('/api/status'),
       daemonApi('/api/sessions'),
       daemonApi('/api/connectors'),
       daemonApi('/api/approvals'),
       daemonApi('/api/audit'),
+      daemonApi('/api/agents/catalog').catch(() => ({ agents: [] })),
+      daemonApi('/api/models/providers').catch(() => ({ providers: [] })),
     ]);
     state.daemonStatus = status;
     state.sessions = sesRes.sessions || [];
     state.connectors = connRes.connectors || [];
     state.approvals = aprRes.approvals || [];
     state.audit = audRes.events || [];
+    state.agentsCatalog = catRes.agents || [];
+    state.modelProviders = modRes.providers || [];
     renderDaemonStatus();
     renderSessions();
     renderConnectors();
+    renderAgentsCatalog();
+    renderModelProviders();
     renderAuditAndApprovals();
     refreshTools();
   } catch {
@@ -851,6 +1067,59 @@ function wireEvents() {
     });
 
   // Console Runner
+  $('agent-provider-select')?.addEventListener('change', () => {
+    state.chatThreadId = null;
+    syncAgentProviderMeta();
+  });
+  $('agent-reset-btn')?.addEventListener('click', () => {
+    state.chatMessages = [];
+    state.chatThreadId = null;
+    renderChatFeed();
+  });
+  $('agent-chat-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    void sendAgentChat();
+  });
+  $('agent-chat-input')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      void sendAgentChat();
+    }
+  });
+  $('refresh-agents-btn')?.addEventListener('click', () => refreshDaemon());
+  $('vault-llm-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const prov = $('vault-llm-provider').value;
+    const key = $('vault-llm-key').value.trim();
+    if (!key) {
+      toast('Enter an API key');
+      return;
+    }
+    const origins = {
+      grok: 'https://api.x.ai',
+      openai: 'https://api.openai.com',
+      anthropic: 'https://api.anthropic.com',
+      gemini: 'https://generativelanguage.googleapis.com',
+      openrouter: 'https://openrouter.ai',
+    };
+    try {
+      await daemonApi('/api/vault', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: `llm:${prov}`,
+          origin: origins[prov],
+          username: prov,
+          secret: key,
+        }),
+      });
+      $('vault-llm-key').value = '';
+      toast(`Saved ${prov} key in Blind Vault`);
+      refreshDaemon();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
   $('run-tool-btn').addEventListener('click', () => {
     let args = {};
     try {

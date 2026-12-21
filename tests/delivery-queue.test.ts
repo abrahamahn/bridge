@@ -353,6 +353,17 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     vi.spyOn(aside, 'listSessions').mockResolvedValue({
       sessions: [makeAsideSession('aside-fail', 'idle')],
     });
+    vi.spyOn(aside, 'checkHealth').mockResolvedValue({
+      available: true,
+      binPath: null,
+      version: 'test',
+    });
+    vi.spyOn(antigravity, 'checkHealth').mockResolvedValue({
+      available: true,
+      mechanism: 'test',
+      endpoint: null,
+      detail: 'test',
+    });
     const runSpy = vi.spyOn(aside, 'run').mockResolvedValue({
       ok: false,
       stdout: '',

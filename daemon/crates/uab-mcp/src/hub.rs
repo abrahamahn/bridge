@@ -723,6 +723,20 @@ impl UniversalMcpHub {
                     json!({}),
                 ),
                 tool_schema(
+                    "bridge_list_model_providers",
+                    "List available model providers (BYO APIs like Grok/OpenAI/Anthropic/Gemini/OpenRouter/Ollama, connected external MCP model tools, and detected subscription CLIs).",
+                    json!({}),
+                ),
+                tool_schema(
+                    "bridge_ask_model",
+                    "Consult a BYO LLM provider (grok, openai, anthropic, gemini, openrouter, ollama) or a connected external MCP model tool (`mcp:<connector>:<tool>`) via Bridge.",
+                    json!({
+                        "provider": { "type": "string", "description": "Provider id: grok, openai, anthropic, gemini, openrouter, ollama, or mcp:<connector>:<tool>" },
+                        "prompt": { "type": "string" },
+                        "model": { "type": "string" }
+                    }),
+                ),
+                tool_schema(
                     "bridge_send",
                     "Send a message to an explicitly paired peer session.",
                     json!({
@@ -1828,6 +1842,136 @@ impl UniversalMcpHub {
                         }
                     }
                     Ok(json!({ "sessionId": session.id, "peers": peers }))
+                }
+                "bridge_list_model_providers" => {
+                    let ext_tools = self.external.cached_tools().await;
+                    let mcp_models: Vec<Value> = ext_tools
+                        .into_iter()
+                        .filter(|t| {
+                            let l = t.original_name.to_ascii_lowercase();
+                            l.contains("chat")
+                                || l.contains("ask")
+                                || l.contains("prompt")
+                                || l.contains("complete")
+                                || l.contains("model")
+                                || l.contains("grok")
+                                || l.contains("claude")
+                                || l.contains("gpt")
+                                || l.contains("gemini")
+                        })
+                        .map(|t| {
+                            json!({
+                                "id": format!("mcp:{}:{}", t.connector_name, t.original_name),
+                                "connector": t.connector_name,
+                                "tool": t.original_name,
+                                "description": t.raw_description
+                            })
+                        })
+                        .collect();
+                    let byo: Vec<Value> = [
+                        uab_core::LlmProviderKind::Anthropic,
+                        uab_core::LlmProviderKind::OpenAi,
+                        uab_core::LlmProviderKind::Grok,
+                        uab_core::LlmProviderKind::Gemini,
+                        uab_core::LlmProviderKind::OpenRouter,
+                        uab_core::LlmProviderKind::Ollama,
+                    ]
+                    .into_iter()
+                    .map(|k| {
+                        let base = k.default_base_url();
+                        let has_vault = self
+                            .vault
+                            .resolve_for_fill(&format!("llm:{}", k.as_str()), base, "secret")
+                            .is_ok();
+                        let has_env = k
+                            .env_key_name()
+                            .and_then(|e| std::env::var(e).ok())
+                            .is_some_and(|v| !v.trim().is_empty());
+                        json!({
+                            "id": k.as_str(),
+                            "defaultModel": k.default_chat_model(),
+                            "configured": k == uab_core::LlmProviderKind::Ollama || has_vault || has_env
+                        })
+                    })
+                    .collect();
+                    Ok(json!({
+                        "byoProviders": byo,
+                        "mcpModelTools": mcp_models,
+                        "subscriptionCliHint": "Use Bridge Browser Agent Chat or POST /api/agent/chat for local subscription CLIs (claude-code, codex, grok, gemini-cli, opencode, aside)."
+                    }))
+                }
+                "bridge_ask_model" => {
+                    let prov_raw = req_str(&args, "provider")?;
+                    let prompt_txt = req_str(&args, "prompt")?;
+                    let model_opt = str_arg(&args, "model").map(str::to_string);
+                    if let Some(rest) = prov_raw.strip_prefix("mcp:") {
+                        let mut parts = rest.splitn(2, ':');
+                        let conn_name = parts.next().unwrap_or("");
+                        let orig_tool = parts.next().unwrap_or("");
+                        if conn_name.is_empty() || orig_tool.is_empty() {
+                            anyhow::bail!("Invalid mcp provider format; expected mcp:<connector>:<tool>");
+                        }
+                        self.policy
+                            .authorize_external_mcp(session, conn_name, orig_tool)
+                            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        let connectors = self.store.list_connectors()?;
+                        let connector = connectors
+                            .into_iter()
+                            .find(|c| c.name == conn_name && c.enabled)
+                            .ok_or_else(|| anyhow::anyhow!("MCP connector \"{}\" not found or disabled", conn_name))?;
+                        let mut call_args = json!({ "prompt": prompt_txt, "message": prompt_txt });
+                        if let Some(ref m) = model_opt {
+                            call_args["model"] = json!(m);
+                        }
+                        let raw_res = self.external.call_tool(&connector, orig_tool, call_args).await?;
+                        let fenced = fence_untrusted_data(
+                            &format!("mcp:{}:{}", conn_name, orig_tool),
+                            "MCP_MODEL",
+                            &raw_res,
+                            None,
+                        );
+                        return Ok(json!({
+                            "content": [{ "type": "text", "text": fenced }],
+                            "isError": false
+                        }));
+                    }
+                    let kind = uab_core::LlmProviderKind::parse(prov_raw.strip_prefix("api:").unwrap_or(prov_raw))
+                        .ok_or_else(|| anyhow::anyhow!("Unsupported provider \"{}\". Supported: grok, openai, anthropic, gemini, openrouter, ollama, or mcp:<connector>:<tool>", prov_raw))?;
+                    let base = kind.default_base_url();
+                    let api_key = self
+                        .vault
+                        .resolve_for_fill(&format!("llm:{}", kind.as_str()), base, "secret")
+                        .ok()
+                        .map(|(_, s)| s)
+                        .or_else(|| {
+                            kind.env_key_name()
+                                .and_then(|e| std::env::var(e).ok())
+                                .filter(|v| !v.trim().is_empty())
+                        });
+                    let model = model_opt.unwrap_or_else(|| kind.default_chat_model().to_string());
+                    let client = uab_core::ByoLlmClient::new(uab_core::LlmConfig {
+                        provider: kind,
+                        model: model.clone(),
+                        api_key,
+                        base_url: Some(base.to_string()),
+                        timeout_ms: 25_000,
+                    })?;
+                    let (reply, usage) = client
+                        .complete_chat(
+                            "You are a helpful model consulted via Bridge MCP. Be concise and accurate.",
+                            &[uab_core::ChatMessage {
+                                role: "user".into(),
+                                content: prompt_txt.to_string(),
+                            }],
+                            1024,
+                        )
+                        .await?;
+                    Ok(json!({
+                        "provider": kind.as_str(),
+                        "model": model,
+                        "reply": self.vault.redact_text(&reply),
+                        "usage": usage
+                    }))
                 }
                 "bridge_send" => {
                     let target_id = req_str(&args, "toSessionId")?;

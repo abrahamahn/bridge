@@ -503,3 +503,37 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--b
   background: var(--surface-3); border: 1px solid var(--border-strong);
   color: var(--text); padding: 7px 14px; border-radius: 999px; font-size: 12px;
 }
+
+/* Agent Chat (Subscription CLIs + MCP Brains + BYO API) */
+.agent-opts-row { display: flex; align-items: center; gap: 8px; }
+.agent-opts-row input[type="text"] { flex: 1; min-width: 0; }
+.agent-tab-check {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px;
+  color: var(--text-2); white-space: nowrap; cursor: pointer;
+}
+.agent-tab-check input { width: auto; }
+
+.chat-feed {
+  flex: 1; min-height: 120px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 2px 1px;
+}
+.chat-bubble {
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: 9px; padding: 9px 11px; font-size: 12.5px; line-height: 1.48;
+  white-space: pre-wrap; word-break: break-word;
+}
+.chat-bubble.user { background: var(--surface); border-color: var(--border-strong); }
+.chat-bubble-meta {
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 10.5px; color: var(--muted); margin-bottom: 4px;
+}
+.chat-composer {
+  display: flex; flex-direction: column; gap: 6px;
+  background: var(--rail); border: 1px solid var(--border);
+  border-radius: 9px; padding: 8px;
+}
+.chat-composer textarea {
+  resize: none; border: 0; background: transparent; padding: 0; min-height: 40px;
+}
+.chat-composer textarea:focus { outline: none; }

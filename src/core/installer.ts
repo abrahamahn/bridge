@@ -452,3 +452,174 @@ export function ensureLocalTlsCert(dataDir: string): {
   fs.chmodSync(keyPath, 0o600);
   return { certPath, keyPath, generated: true };
 }
+
+export interface UniversalAgentSnippet {
+  id: string;
+  name: string;
+  vendor: string;
+  connectCommand: string;
+  configPath: string;
+  supportsSubscriptionCli: boolean;
+  mcpConfig: Record<string, unknown>;
+}
+
+/**
+ * Generates copyable MCP connector snippets for all 15 supported agent programs
+ * (Claude Code, Claude Desktop, OpenAI Codex/ChatGPT, ChatGPT Connectors, Grok Bot/CLI,
+ * Gemini CLI, Antigravity, Aside, OpenCode, Cursor, Windsurf, VS Code/Copilot, Cline, Zed, Goose).
+ */
+export function buildUniversalAgentSnippets(
+  corePort = 4890,
+  relayPort = 4789,
+): UniversalAgentSnippet[] {
+  const coreUrl = `http://127.0.0.1:${corePort}/mcp`;
+  const stdioEntry = {
+    command: 'bridge',
+    args: ['mcp', '--port', String(corePort)],
+    env: { UAB_SESSION_TOKEN: '<session-token-from-bridge-connect>' },
+  };
+  const mcpJson = { mcpServers: { bridge: stdioEntry } };
+
+  return [
+    {
+      id: 'claude-code',
+      name: 'Claude Code',
+      vendor: 'Anthropic',
+      connectCommand: `bridge connect claude-code --port ${corePort}`,
+      configPath: '~/.claude.json',
+      supportsSubscriptionCli: true,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'claude-desktop',
+      name: 'Claude Desktop',
+      vendor: 'Anthropic',
+      connectCommand: `bridge connect claude-desktop --port ${corePort}`,
+      configPath: 'claude_desktop_config.json',
+      supportsSubscriptionCli: false,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'codex',
+      name: 'OpenAI Codex (ChatGPT CLI)',
+      vendor: 'OpenAI',
+      connectCommand: `bridge connect codex --port ${corePort}`,
+      configPath: '~/.codex/config.toml',
+      supportsSubscriptionCli: true,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'chatgpt',
+      name: 'ChatGPT Desktop / Connectors',
+      vendor: 'OpenAI',
+      connectCommand: `bridge connect chatgpt --port ${corePort}`,
+      configPath: 'ChatGPT Settings -> Connectors',
+      supportsSubscriptionCli: false,
+      mcpConfig: { url: coreUrl, headers: { 'X-UAB-Session-Token': '<session-token>' } },
+    },
+    {
+      id: 'grok',
+      name: 'Grok Bot / Grok CLI',
+      vendor: 'xAI',
+      connectCommand: `bridge connect grok --port ${corePort}`,
+      configPath: '~/.grok/config.toml',
+      supportsSubscriptionCli: true,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'gemini-cli',
+      name: 'Gemini CLI',
+      vendor: 'Google',
+      connectCommand: `bridge connect gemini-cli --port ${corePort}`,
+      configPath: '~/.gemini/settings.json',
+      supportsSubscriptionCli: true,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'antigravity',
+      name: 'Antigravity',
+      vendor: 'Google DeepMind',
+      connectCommand: `bridge connect antigravity --port ${corePort}`,
+      configPath: '~/.gemini/config/mcp_config.json',
+      supportsSubscriptionCli: false,
+      mcpConfig: {
+        mcpServers: {
+          'bridge-core': stdioEntry,
+          'agaside-bridge': { url: `http://127.0.0.1:${relayPort}/mcp/antigravity` },
+        },
+      },
+    },
+    {
+      id: 'aside',
+      name: 'Aside Browser',
+      vendor: 'Aside',
+      connectCommand: `bridge connect aside --port ${corePort}`,
+      configPath: 'Aside Settings -> Capabilities & Connectors',
+      supportsSubscriptionCli: true,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'opencode',
+      name: 'OpenCode',
+      vendor: 'OpenCode',
+      connectCommand: `bridge connect opencode --port ${corePort}`,
+      configPath: '~/.config/opencode/opencode.json',
+      supportsSubscriptionCli: true,
+      mcpConfig: { mcp: { bridge: { type: 'local', command: ['bridge', 'mcp', '--port', String(corePort)], enabled: true } } },
+    },
+    {
+      id: 'cursor',
+      name: 'Cursor',
+      vendor: 'Cursor',
+      connectCommand: `bridge connect cursor --port ${corePort}`,
+      configPath: '~/.cursor/mcp.json',
+      supportsSubscriptionCli: false,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'windsurf',
+      name: 'Windsurf',
+      vendor: 'Codeium',
+      connectCommand: `bridge connect windsurf --port ${corePort}`,
+      configPath: '~/.codeium/windsurf/mcp_config.json',
+      supportsSubscriptionCli: false,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'vscode',
+      name: 'VS Code / GitHub Copilot',
+      vendor: 'Microsoft',
+      connectCommand: `bridge connect vscode --port ${corePort}`,
+      configPath: 'VS Code User mcp.json',
+      supportsSubscriptionCli: false,
+      mcpConfig: { servers: { bridge: { type: 'stdio', ...stdioEntry } } },
+    },
+    {
+      id: 'cline',
+      name: 'Cline / Roo Code',
+      vendor: 'Cline',
+      connectCommand: `bridge connect cline --port ${corePort}`,
+      configPath: 'cline_mcp_settings.json',
+      supportsSubscriptionCli: false,
+      mcpConfig: mcpJson,
+    },
+    {
+      id: 'zed',
+      name: 'Zed Editor',
+      vendor: 'Zed',
+      connectCommand: `bridge connect zed --port ${corePort}`,
+      configPath: '~/.config/zed/settings.json',
+      supportsSubscriptionCli: false,
+      mcpConfig: { context_servers: { bridge: { command: { path: 'bridge', args: ['mcp', '--port', String(corePort)] } } } },
+    },
+    {
+      id: 'goose',
+      name: 'Block Goose',
+      vendor: 'Block',
+      connectCommand: `bridge connect goose --port ${corePort}`,
+      configPath: '~/.config/goose/config.yaml',
+      supportsSubscriptionCli: false,
+      mcpConfig: mcpJson,
+    },
+  ];
+}

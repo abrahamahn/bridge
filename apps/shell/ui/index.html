@@ -113,7 +113,8 @@
         <aside id="right-panel" class="right-panel">
           <div class="panel-top">
             <div class="segmented" id="panel-tabs">
-              <button class="seg active" data-panel="activity">Activity</button>
+              <button class="seg active" data-panel="agent">Agent</button>
+              <button class="seg" data-panel="activity">Activity</button>
               <button class="seg" data-panel="console">Console</button>
               <button class="seg" data-panel="approvals">
                 <span>Approvals</span>
@@ -122,8 +123,41 @@
             </div>
           </div>
 
+          <!-- AGENT CHAT TAB (Subscription CLIs + MCP Brains + BYO API) -->
+          <div id="panel-agent" class="panel-body active">
+            <div class="panel-card">
+              <div class="panel-card-head">
+                <span>Model / Agent</span>
+                <div class="row-gap">
+                  <span id="agent-mcp-badge" class="pill-ok" title="Bridge MCP server attached to subscription CLI">MCP</span>
+                  <button id="agent-reset-btn" class="btn btn-xs" title="Start new thread">New</button>
+                </div>
+              </div>
+              <div class="stack-sm">
+                <select id="agent-provider-select" aria-label="Select model or subscription agent"></select>
+                <div class="agent-opts-row">
+                  <input id="agent-model-input" type="text" placeholder="Model (default)" autocomplete="off" spellcheck="false" />
+                  <label class="agent-tab-check" title="Include fenced active-tab AXTree &amp; DOM snapshot">
+                    <input type="checkbox" id="agent-attach-tab" /> Tab
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div id="agent-chat-feed" class="chat-feed">
+              <div class="empty-sm">Pick a subscription CLI (Claude, Codex/ChatGPT, Grok, Gemini), an MCP brain, or BYO API and ask anything.</div>
+            </div>
+
+            <form id="agent-chat-form" class="chat-composer">
+              <textarea id="agent-chat-input" rows="2" placeholder="Ask agent or give browser task... (Enter to send)" spellcheck="true"></textarea>
+              <div class="row-end">
+                <button id="agent-send-btn" type="submit" class="btn btn-primary btn-xs">Send</button>
+              </div>
+            </form>
+          </div>
+
           <!-- ACTIVITY TAB -->
-          <div id="panel-activity" class="panel-body active">
+          <div id="panel-activity" class="panel-body">
             <div class="panel-card">
               <div class="panel-card-head">
                 <span>Page Inspector</span>
@@ -252,7 +286,7 @@
                 <div class="setting-row">
                   <div>
                     <div class="setting-title">Streamable HTTP Endpoint</div>
-                    <div class="setting-desc">Connect Antigravity, Claude Code, Codex, or Gemini CLI with <code>X-UAB-Session-Token</code>.</div>
+                    <div class="setting-desc">Connect Claude Code, Codex/ChatGPT, Grok, Gemini CLI, Antigravity, Cursor, Windsurf, VS Code, or any MCP client with <code>X-UAB-Session-Token</code>.</div>
                   </div>
                   <div class="row-gap">
                     <code id="set-mcp-url" class="code-pill">http://127.0.0.1:4890/mcp</code>
@@ -266,6 +300,33 @@
                   </div>
                   <button id="copy-stdio-json-btn" class="btn btn-xs">Copy JSON</button>
                 </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-head">
+                  <div>
+                    <div class="group-label" style="margin:0">Agent Programs (One-Click Connect)</div>
+                    <div class="setting-desc">Auto-wire Bridge MCP into Claude, ChatGPT/Codex, Grok, Gemini, Antigravity, Cursor, Windsurf, Copilot, OpenCode, and more.</div>
+                  </div>
+                  <button id="refresh-agents-btn" class="btn btn-xs">Refresh</button>
+                </div>
+                <div id="settings-agents-list" class="card-list"></div>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-label">BYO API Key (Optional · Blind Vault)</div>
+                <div class="setting-desc">Subscription CLIs need no API key. Add an API key only if you want direct BYO API calls (origin-bound in encrypted Vault).</div>
+                <form id="vault-llm-form" class="inline-3">
+                  <select id="vault-llm-provider">
+                    <option value="grok">xAI Grok (api.x.ai)</option>
+                    <option value="openai">OpenAI (api.openai.com)</option>
+                    <option value="anthropic">Anthropic (api.anthropic.com)</option>
+                    <option value="gemini">Google Gemini</option>
+                    <option value="openrouter">OpenRouter</option>
+                  </select>
+                  <input id="vault-llm-key" type="password" placeholder="Paste API key..." autocomplete="off" />
+                  <button type="submit" class="btn btn-sm">Save</button>
+                </form>
               </div>
 
               <div class="setting-group">

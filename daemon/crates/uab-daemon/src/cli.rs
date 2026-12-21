@@ -12,7 +12,14 @@ Usage:
   bridge mcp                                        Run MCP server over stdio JSON-RPC
   bridge native-host [--port 4890]                  Chrome MV3 Native Messaging host bridge
   bridge doctor [--port 4890]                       Run local security & health diagnostics
-  bridge connect <claude-code|codex|antigravity|gemini-cli> [--port 4890] [--dry-run]
+  bridge connect <agent> [--port 4890] [--dry-run]  Auto-connect an agent program via MCP:
+                                                    claude-code, claude-desktop, codex, chatgpt,
+                                                    grok, gemini-cli, antigravity, aside, opencode,
+                                                    cursor, windsurf, vscode, cline, zed, goose
+  bridge agents [--port 4890]                       List all 15 agent programs & live detection status
+  bridge models [--port 4890]                       List subscription CLIs, MCP brains & BYO providers
+  bridge ask <provider> "<prompt>" [--model M] [--tab] [--port 4890]
+                                                    Run a prompt using a subscription CLI, MCP brain, or BYO API
   bridge status [--port 4890]                       Inspect running Bridge Core status
   bridge nodes [--port 4890]                        List local and paired mesh nodes
   bridge kill [--reason "..."] [--port 4890]        Trip emergency global kill switch
@@ -50,7 +57,7 @@ pub async fn maybe_run_client_subcommand(
         return Ok(true);
     }
 
-    if !matches!(cmd, "status" | "nodes" | "kill" | "resume" | "task") {
+    if !matches!(cmd, "status" | "nodes" | "kill" | "resume" | "task" | "agents" | "models" | "ask") {
         return Ok(false);
     }
 
@@ -61,6 +68,66 @@ pub async fn maybe_run_client_subcommand(
     let auth_val = format!("Bearer {}", admin_token);
 
     match cmd {
+        "agents" => {
+            let resp: Value = client
+                .get(format!("{}/api/agents/catalog", base))
+                .header(AUTHORIZATION, &auth_val)
+                .send()
+                .await
+                .with_context(|| format!("Could not reach Bridge Core on {}", base))?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(true)
+        }
+        "models" => {
+            let resp: Value = client
+                .get(format!("{}/api/models/providers", base))
+                .header(AUTHORIZATION, &auth_val)
+                .send()
+                .await
+                .with_context(|| format!("Could not reach Bridge Core on {}", base))?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(true)
+        }
+        "ask" => {
+            let provider = args
+                .get(2)
+                .filter(|s| !s.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!("Usage: bridge ask <claude-code|codex|grok|gemini-cli|api:grok|...> \"<prompt>\" [--model M] [--tab]")
+                })?;
+            let prompt = args
+                .get(3)
+                .filter(|s| !s.starts_with("--"))
+                .cloned()
+                .or_else(|| parse_flag_val(args, "--prompt"))
+                .ok_or_else(|| anyhow!("Prompt text is required."))?;
+            let model = parse_flag_val(args, "--model");
+            let attach_tab = args.iter().any(|a| a == "--tab");
+            let thread_id = parse_flag_val(args, "--thread");
+            let resp: Value = client
+                .post(format!("{}/api/agent/chat", base))
+                .header(AUTHORIZATION, &auth_val)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&json!({
+                    "providerId": provider,
+                    "prompt": prompt,
+                    "model": model,
+                    "attachActiveTab": attach_tab,
+                    "threadId": thread_id
+                }))
+                .send()
+                .await
+                .with_context(|| format!("Could not reach Bridge Core on {}", base))?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(true)
+        }
         "status" => {
             let resp: Value = client
                 .get(format!("{}/api/status", base))

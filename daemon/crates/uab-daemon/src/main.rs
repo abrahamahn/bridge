@@ -1,3 +1,4 @@
+mod agents_runtime;
 mod cli;
 mod connect;
 mod native_host;
@@ -1170,6 +1171,107 @@ async fn health_handler() -> Json<Value> {
     Json(json!({ "ok": true, "service": "bridge-core", "runtime": "rust" }))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectAgentBody {
+    agent: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn list_agents_catalog_api(State(state): State<AppState>) -> Response {
+    match connect::list_agent_catalog(&state.hub.store) {
+        Ok(agents) => Json(json!({
+            "ok": true,
+            "count": agents.len(),
+            "mcpUrl": format!("http://127.0.0.1:{}/mcp", state.port),
+            "agents": agents
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn connect_agent_api(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectAgentBody>,
+) -> Response {
+    match connect::connect_agent(&state.hub.store, &body.agent, state.port, body.dry_run) {
+        Ok(outcome) => {
+            if !body.dry_run {
+                let _ = state.hub.store.record_audit(
+                    "agent_connected",
+                    Some(&outcome.session_id),
+                    Some(&outcome.agent),
+                    true,
+                    &format!("Connected agent \"{}\" via MCP", outcome.display_name),
+                );
+                state.emit(
+                    "agent:connected",
+                    json!({
+                        "agent": outcome.agent,
+                        "displayName": outcome.display_name,
+                        "sessionId": outcome.session_id
+                    }),
+                );
+            }
+            Json(serde_json::to_value(outcome).unwrap_or_else(|_| json!({ "ok": true })))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_model_providers_api(State(state): State<AppState>) -> Response {
+    match agents_runtime::list_model_providers(&state.hub).await {
+        Ok(providers) => Json(json!({
+            "ok": true,
+            "providers": providers
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn agent_chat_api(
+    State(state): State<AppState>,
+    Json(body): Json<agents_runtime::AgentChatRequest>,
+) -> Response {
+    match agents_runtime::run_agent_chat(&state.hub, state.port, body).await {
+        Ok(resp) => {
+            state.emit(
+                "agent:chat",
+                json!({
+                    "providerId": resp.provider_id,
+                    "backendKind": resp.backend_kind,
+                    "model": resp.model,
+                    "mcpAttached": resp.mcp_attached,
+                    "latencyMs": resp.latency_ms
+                }),
+            );
+            Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 fn build_router(state: AppState) -> Router {
     let ui_dir = state.ui_dir.clone();
     Router::new()
@@ -1204,6 +1306,11 @@ fn build_router(state: AppState) -> Router {
         .route("/api/connectors/{id}/discover", post(discover_connector))
         .route("/api/connectors/{id}/pins", get(list_connector_pins))
         .route("/api/connectors/{id}/pins/{tool}/approve", post(approve_connector_pin))
+        // Universal Agent Compatibility Catalog, One-Click Connect & In-Browser Subscription/MCP Chat
+        .route("/api/agents/catalog", get(list_agents_catalog_api))
+        .route("/api/agents/connect", post(connect_agent_api))
+        .route("/api/models/providers", get(list_model_providers_api))
+        .route("/api/agent/chat", post(agent_chat_api))
         // Blind Credential Vault (metadata only; secrets never returned)
         .route("/api/vault", get(list_vault_creds).post(put_vault_cred))
         .route("/api/vault/{id}", delete(delete_vault_cred))

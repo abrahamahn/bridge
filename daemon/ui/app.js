@@ -4,6 +4,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   status: null,
   tabs: [],
+  leases: [],
   selectedTabId: null,
   sessions: [],
   activeSessionId: null,
@@ -11,6 +12,9 @@ const state = {
   tools: [],
   approvals: [],
   audit: [],
+  tasks: [],
+  selectedTaskId: null,
+  vaultCreds: [],
 };
 
 function esc(s) {
@@ -75,14 +79,18 @@ function setupTabs() {
 
 async function refreshAll() {
   try {
-    const [status, sesRes, connRes, tabsRes, aprRes, audRes] = await Promise.all([
-      api('/api/status'),
-      api('/api/sessions'),
-      api('/api/connectors'),
-      api('/api/browser/tabs'),
-      api('/api/approvals'),
-      api('/api/audit'),
-    ]);
+    const [status, sesRes, connRes, tabsRes, aprRes, audRes, leaseRes, taskRes, vaultRes] =
+      await Promise.all([
+        api('/api/status'),
+        api('/api/sessions'),
+        api('/api/connectors'),
+        api('/api/browser/tabs'),
+        api('/api/approvals'),
+        api('/api/audit'),
+        api('/api/leases').catch(() => ({ leases: [] })),
+        api('/api/tasks').catch(() => ({ tasks: [] })),
+        api('/api/vault').catch(() => ({ credentials: [] })),
+      ]);
 
     state.status = status;
     state.sessions = sesRes.sessions || [];
@@ -90,6 +98,9 @@ async function refreshAll() {
     state.tabs = tabsRes.tabs || [];
     state.approvals = aprRes.approvals || [];
     state.audit = audRes.events || [];
+    state.leases = leaseRes.leases || [];
+    state.tasks = taskRes.tasks || [];
+    state.vaultCreds = vaultRes.credentials || [];
 
     if (!state.activeSessionId && state.sessions.length) {
       state.activeSessionId = state.sessions[0].id;
@@ -103,7 +114,10 @@ async function refreshAll() {
 
     renderStatus();
     renderTabs();
+    renderLeases();
+    renderMissionControl();
     renderSessions();
+    renderVault();
     renderConnectors();
     renderApprovalsAndAudit();
     await refreshTools();
@@ -130,6 +144,7 @@ function renderStatus() {
   $('mcp-hub-url').value = s.mcpUrl;
   $('mcp-count').textContent = s.counts.connectors;
   $('ses-count').textContent = s.counts.sessions;
+  if ($('task-count')) $('task-count').textContent = state.tasks.length;
 
   const pill = $('browser-pill');
   const mode = s.browser?.mode || 'disconnected';
@@ -333,6 +348,162 @@ function renderConnectors() {
   });
 }
 
+function renderLeases() {
+  const el = $('lease-list');
+  if (!el) return;
+  if (!state.leases.length) {
+    el.innerHTML = '<div class="subtle" style="padding:4px">No leased tabs</div>';
+    return;
+  }
+  el.innerHTML = state.leases
+    .map(
+      (l) => `
+      <div class="row-item" style="padding:6px 8px">
+        <div>
+          <div style="font-size:12px"><strong>Tab ${esc(l.tabId)}</strong> · ${esc(l.sessionName || 'agent')}</div>
+          <div class="row-sub">${l.humanTakeover ? 'Human takeover active' : 'Agent driving'}</div>
+        </div>
+        <button class="btn btn-xs" data-lease-tab="${esc(l.tabId)}" data-takeover="${l.humanTakeover ? '0' : '1'}">
+          ${l.humanTakeover ? 'Hand Back' : 'Take Over'}
+        </button>
+      </div>`,
+    )
+    .join('');
+
+  el.querySelectorAll('[data-lease-tab]').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      const tabId = btn.dataset.leaseTab;
+      const take = btn.dataset.takeover === '1';
+      await api(`/api/browser/tabs/${encodeURIComponent(tabId)}/${take ? 'takeover' : 'handback'}`, {
+        method: 'POST',
+        body: '{}',
+      });
+      toast(take ? `Took over tab ${tabId}` : `Handed back tab ${tabId}`);
+      refreshAll();
+    });
+  });
+}
+
+function renderMissionControl() {
+  const el = $('task-list');
+  if (!el) return;
+  if (!state.tasks.length) {
+    el.innerHTML = '<div class="subtle">No tasks yet. Start one via MCP tool <code>task_run</code>.</div>';
+    return;
+  }
+  el.innerHTML = state.tasks
+    .map(
+      (t) => `
+      <div class="row-item">
+        <div>
+          <div>
+            <strong>${esc(t.goal)}</strong>
+            <span class="subtle">${esc(t.status)} · ${esc(t.autonomyMode)} · node:${esc(t.nodeName)}</span>
+          </div>
+          <div class="row-sub">
+            steps: ${t.stepCount}/${t.maxSteps} · spend: $${Number(t.spentUsd || 0).toFixed(4)} / cap $${Number(t.costCapUsd || 1).toFixed(2)}
+            ${t.steerNote ? ` · note: ${esc(t.steerNote)}` : ''}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn btn-xs" data-inspect-task="${esc(t.id)}">Replay</button>
+          <button class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="${t.status === 'paused' ? 'running' : 'paused'}">${t.status === 'paused' ? 'Resume' : 'Pause'}</button>
+          <button class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="completed">Done</button>
+        </div>
+      </div>`,
+    )
+    .join('');
+
+  el.querySelectorAll('[data-inspect-task]').forEach((b) => {
+    b.addEventListener('click', () => void loadTaskReplay(b.dataset.inspectTask));
+  });
+  el.querySelectorAll('[data-steer-task]').forEach((b) => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      await api(`/api/tasks/${encodeURIComponent(b.dataset.steerTask)}/steer`, {
+        method: 'POST',
+        body: JSON.stringify({ status: b.dataset.steerSt }),
+      });
+      toast(`Task → ${b.dataset.steerSt}`);
+      refreshAll();
+    });
+  });
+}
+
+async function loadTaskReplay(taskId) {
+  state.selectedTaskId = taskId;
+  const el = $('replay-list');
+  if (!el) return;
+  try {
+    const [stepsRes, replayRes] = await Promise.all([
+      api(`/api/tasks/${encodeURIComponent(taskId)}/steps`),
+      api(`/api/replays/${encodeURIComponent(taskId)}`),
+    ]);
+    const steps = stepsRes.steps || [];
+    const frames = replayRes.frames || [];
+    if ($('replay-title')) {
+      $('replay-title').textContent = `StepLog (${steps.length}) & Redacted Replay (${frames.length}) — ${taskId}`;
+    }
+    if (!steps.length && !frames.length) {
+      el.innerHTML = '<div class="subtle">No recorded steps yet.</div>';
+      return;
+    }
+    el.innerHTML = [
+      ...steps.map(
+        (s) => `
+        <div class="row-item">
+          <div>
+            <div><strong>#${s.stepIndex} ${esc(s.tool)}</strong> <span class="subtle">[${esc(s.actionClass)}] rung:${esc(s.ladderRung)} · gate:${esc(s.gateDecision)}</span></div>
+            <div class="row-sub">${esc(s.origin)}${esc(s.pathShape)} · provenance:${esc(s.provenance)} · ${s.costTokens} tok ($${Number(s.costUsd || 0).toFixed(4)})</div>
+          </div>
+          <span class="row-sub">${esc(s.resultCode)}</span>
+        </div>`,
+      ),
+      ...frames.map(
+        (f) => `
+        <div class="row-item">
+          <div>
+            <div><strong>Replay #${f.stepIndex}</strong> <span class="subtle">${esc(f.origin)}${esc(f.pathShape)}</span></div>
+            <div class="row-sub">${esc(f.actionSummary)} — ${esc(f.domSummaryRedacted)}</div>
+          </div>
+        </div>`,
+      ),
+    ].join('');
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+function renderVault() {
+  const el = $('vault-list');
+  if (!el) return;
+  if (!state.vaultCreds.length) {
+    el.innerHTML = '<div class="subtle">No credentials stored in Blind Vault yet.</div>';
+    return;
+  }
+  el.innerHTML = state.vaultCreds
+    .map(
+      (c) => `
+      <div class="row-item">
+        <div>
+          <div><strong>${esc(c.name)}</strong> <span class="subtle">${esc(c.origin)}</span></div>
+          <div class="row-sub">user: ${esc(c.username)} · secret: [encrypted]</div>
+        </div>
+        <button class="btn btn-danger btn-xs" data-del-vault="${esc(c.id)}">×</button>
+      </div>`,
+    )
+    .join('');
+  el.querySelectorAll('[data-del-vault]').forEach((b) => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      await api(`/api/vault/${encodeURIComponent(b.dataset.delVault)}`, { method: 'DELETE' });
+      toast('Credential removed');
+      refreshAll();
+    });
+  });
+}
+
 function renderApprovalsAndAudit() {
   const aprEl = $('approval-list');
   if (!state.approvals.length) {
@@ -349,8 +520,8 @@ function renderApprovalsAndAudit() {
           ${
             a.status === 'pending'
               ? `<div style="display:flex;gap:6px">
-                  <button class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved">Approve</button>
-                  <button class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Reject</button>
+                  <button class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Deny</button>
+                  <button class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" disabled>Approve (1s)</button>
                 </div>`
               : ''
           }
@@ -358,9 +529,18 @@ function renderApprovalsAndAudit() {
       )
       .join('');
 
+    // 7 Card Rules: 1-second Approve arming delay + ev.isTrusted verification
+    aprEl.querySelectorAll('[data-arm-delay]').forEach((btn) => {
+      setTimeout(() => {
+        if (!btn.isConnected) return;
+        btn.disabled = false;
+        btn.textContent = 'Approve';
+      }, 1000);
+    });
+
     aprEl.querySelectorAll('[data-apr]').forEach((b) => {
       b.addEventListener('click', async (ev) => {
-        if (!ev.isTrusted) return;
+        if (!ev.isTrusted || b.disabled) return;
         await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
           method: 'POST',
           body: JSON.stringify({ status: b.dataset.st }),
@@ -416,6 +596,30 @@ async function runTool(toolName, argsObj) {
 
 function wireEvents() {
   $('refresh-btn').addEventListener('click', refreshAll);
+
+  $('vault-add-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (!ev.isTrusted) return;
+    try {
+      await api('/api/vault', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: $('vault-name').value.trim(),
+          origin: $('vault-origin').value.trim(),
+          username: $('vault-user').value.trim(),
+          secret: $('vault-secret').value,
+        }),
+      });
+      $('vault-name').value = '';
+      $('vault-origin').value = '';
+      $('vault-user').value = '';
+      $('vault-secret').value = '';
+      toast('Saved credential to Blind Vault');
+      refreshAll();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
 
   $('detach-btn').addEventListener('click', async () => {
     const res = await api('/api/browser/detach', { method: 'POST', body: '{}' });

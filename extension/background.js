@@ -360,6 +360,12 @@ async function handleDaemonMessage(msg) {
   if (msg.type === 'event') {
     if (msg.method === 'detach_all') {
       await detachAll(msg.params?.reason || 'daemon event');
+    } else if (msg.method === 'set_takeover' && msg.params?.tabId) {
+      const tid = Number(msg.params.tabId);
+      if (Number.isInteger(tid) && tid > 0) {
+        const prov = getOrInitTabProv(tid);
+        prov.humanTakeover = Boolean(msg.params.active);
+      }
     }
     return;
   }
@@ -460,6 +466,13 @@ async function closeTab(tabId) {
 }
 
 async function navigateTab(tabId, url) {
+  // Seed Core-approved navigation URL into tab provenance and arm lease (E2/E3)
+  const prov = getOrInitTabProv(tabId);
+  prov.leased = true;
+  const norm = normalizeUrlSafe(url);
+  if (norm) prov.links.add(norm);
+  const orig = extractOriginSafe(url);
+  if (orig) prov.origin = orig;
   const updated = await chrome.tabs.update(tabId, { url });
   return serializeTab(updated);
 }
@@ -482,7 +495,7 @@ async function groupTabForAgent(tabId, title, color) {
   return { grouped: true, groupId, title, color: safeColor };
 }
 
-const tabProvenance = new Map(); // tabId -> { origin: string, links: Set<string>, agentActionUntil: number }
+const tabProvenance = new Map(); // tabId -> { origin: string|null, links: Set<string>, leased: boolean, humanTakeover: boolean }
 
 function extractOriginSafe(rawUrl) {
   try {
@@ -503,10 +516,20 @@ function normalizeUrlSafe(rawUrl) {
   }
 }
 
+function getOrInitTabProv(tabId) {
+  let prov = tabProvenance.get(tabId);
+  if (!prov) {
+    prov = { origin: null, links: new Set(), leased: false, humanTakeover: false };
+    tabProvenance.set(tabId, prov);
+  }
+  return prov;
+}
+
 function isUrlProvenancedForTab(tabId, targetUrl) {
   if (!targetUrl || targetUrl === 'about:blank') return true;
   const prov = tabProvenance.get(tabId);
-  if (!prov) return true;
+  // E3: Default to DENY for any leased/attached tab until provenance is explicitly seeded!
+  if (!prov || (!prov.origin && prov.links.size === 0)) return false;
   const norm = normalizeUrlSafe(targetUrl);
   if (!norm) return false;
   if (prov.links.has(norm)) return true;
@@ -518,21 +541,23 @@ function isUrlProvenancedForTab(tabId, targetUrl) {
   return false;
 }
 
-// R11 + R13 CDP navigation & popup interception (S2 spec §A3):
-// Intercepts Document requests via Fetch.requestPaused and popups via Target.attachedToTarget
-// BEFORE the first network request leaves the browser.
+// R11 + R13 + E1/E2/E3 CDP navigation & popup interception:
+// - Gate stays armed for the ENTIRE tab lease (paused ONLY during explicit human Take Over, E2!)
+// - Child popup sessions (including `about:blank`, E1!) enable Fetch + Target.setAutoAttach BEFORE resuming!
 chrome.debugger.onEvent?.addListener(async (source, method, params) => {
   const tabId = source?.tabId;
   if (typeof tabId !== 'number') return;
+  const sessionTarget = source?.sessionId ? { tabId, sessionId: source.sessionId } : { tabId };
 
   if (method === 'Fetch.requestPaused' && params?.requestId) {
     const reqUrl = params.request?.url || '';
     const prov = tabProvenance.get(tabId);
-    const inAgentWindow = prov && Date.now() < prov.agentActionUntil;
-    const allowed = !inAgentWindow || isUrlProvenancedForTab(tabId, reqUrl);
+    // E2: Gate is active for the entire leased tab (paused only when human explicitly took over)
+    const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
+    const allowed = !gateActive || isUrlProvenancedForTab(tabId, reqUrl);
     try {
       if (!allowed) {
-        await chrome.debugger.sendCommand({ tabId }, 'Fetch.failRequest', {
+        await chrome.debugger.sendCommand(sessionTarget, 'Fetch.failRequest', {
           requestId: params.requestId,
           errorReason: 'BlockedByClient',
         });
@@ -541,29 +566,29 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
           eventType: 'click_nav_provenance_denied',
           tabId: String(tabId),
           url: reqUrl,
-          reason: `R11 blocked unprovenanced agent-triggered navigation to ${reqUrl}`,
+          reason: `R11 blocked unprovenanced navigation to ${reqUrl}`,
         });
       } else {
-        await chrome.debugger.sendCommand({ tabId }, 'Fetch.continueRequest', {
+        await chrome.debugger.sendCommand(sessionTarget, 'Fetch.continueRequest', {
           requestId: params.requestId,
         });
       }
     } catch {
-      // Tab may have closed or detached
+      // Tab or child session may have closed
     }
     return;
   }
 
   if (method === 'Target.attachedToTarget' && params?.targetInfo) {
     const info = params.targetInfo;
-    const sessionId = params.sessionId;
+    const childSessionId = params.sessionId;
     const popupUrl = info.url || '';
     const prov = tabProvenance.get(tabId);
-    const inAgentWindow = prov && Date.now() < prov.agentActionUntil;
-    const allowed = !inAgentWindow || popupUrl === 'about:blank' || isUrlProvenancedForTab(tabId, popupUrl);
+    const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
+    const allowed = !gateActive || popupUrl === 'about:blank' || isUrlProvenancedForTab(tabId, popupUrl);
     try {
       if (!allowed && info.targetId) {
-        await chrome.debugger.sendCommand({ tabId }, 'Target.closeTarget', {
+        await chrome.debugger.sendCommand(sessionTarget, 'Target.closeTarget', {
           targetId: info.targetId,
         });
         sendToDaemon({
@@ -573,8 +598,21 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
           url: popupUrl,
           reason: `R13 blocked and closed unprovenanced popup target ${popupUrl}`,
         });
-      } else if (sessionId) {
-        await chrome.debugger.sendCommand({ tabId, sessionId }, 'Runtime.runIfWaitingForDebugger', {});
+      } else if (childSessionId) {
+        // E1: Arm Fetch.enable (Document) + nested Target.setAutoAttach on the popup's child session
+        // BEFORE resuming it so `about:blank` -> delayed `w.location = exfil` (R13a) is ALWAYS caught!
+        const childTarget = { tabId, sessionId: childSessionId };
+        try {
+          await chrome.debugger.sendCommand(childTarget, 'Fetch.enable', {
+            patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
+          });
+          await chrome.debugger.sendCommand(childTarget, 'Target.setAutoAttach', {
+            autoAttach: true,
+            waitForDebuggerOnStart: true,
+            flatten: true,
+          });
+        } catch {}
+        await chrome.debugger.sendCommand(childTarget, 'Runtime.runIfWaitingForDebugger', {});
       }
     } catch {
       // Non-fatal if popup already closed
@@ -712,9 +750,10 @@ async function snapshotTab(tabId) {
     // Non-fatal on restricted pages
   }
 
-  // Update local R11/R13 provenance table from snapshot (exact observed URLs only, never whole-origin wildcards)
+  // Update local R11/R13 provenance table from snapshot (exact observed URLs only, armed for full lease)
   if (domSnap?.url) {
-    const prev = tabProvenance.get(tabId) || { origin: null, links: new Set(), agentActionUntil: 0 };
+    const prev = getOrInitTabProv(tabId);
+    prev.leased = true;
     prev.origin = extractOriginSafe(domSnap.url);
     const selfNorm = normalizeUrlSafe(domSnap.url);
     if (selfNorm) prev.links.add(selfNorm);
@@ -722,7 +761,6 @@ async function snapshotTab(tabId) {
       const n = normalizeUrlSafe(l);
       if (n) prev.links.add(n);
     }
-    tabProvenance.set(tabId, prev);
   }
 
   return {
@@ -734,10 +772,9 @@ async function snapshotTab(tabId) {
 }
 
 async function clickInTab(tabId, target) {
-  // Arm R11/R13 provenance window for 4 seconds around agent click (covers delayed JS redirects & popups)
-  const prov = tabProvenance.get(tabId) || { origin: null, links: new Set(), agentActionUntil: 0 };
-  prov.agentActionUntil = Date.now() + 4000;
-  tabProvenance.set(tabId, prov);
+  // E2: Mark tab leased for full duration (gate stays armed until human Take Over)
+  const prov = getOrInitTabProv(tabId);
+  prov.leased = true;
 
   const q = JSON.stringify(String(target ?? ''));
   return await evalInTab(

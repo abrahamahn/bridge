@@ -1,5 +1,5 @@
 use crate::policy::url_matches_allowed_sites;
-use crate::security::extract_origin;
+use crate::security::parse_safe_http_url;
 use crate::types::AgentSession;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -26,19 +26,14 @@ pub enum SitePolicyDecision {
     },
 }
 
-fn extract_host_lower(url: &str) -> Option<String> {
-    let origin = extract_origin(url)?;
-    let after = origin.split("://").nth(1)?;
-    let host = if let Some(s) = after.strip_prefix('[') {
-        s.split(']').next().unwrap_or("")
-    } else {
-        after.split(':').next().unwrap_or("")
-    };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_ascii_lowercase())
+/// E4/H2: Uses the single WHATWG `parse_safe_http_url` parser (zero separate hand-written host parser!).
+fn extract_host_lower(url: &str) -> Result<Option<String>, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(None);
     }
+    let parsed = parse_safe_http_url(trimmed)?;
+    Ok(parsed.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
 fn host_matches(host: &str, domain: &str) -> bool {
@@ -111,6 +106,8 @@ pub struct SiteTermsGuard {
 impl SiteTermsGuard {
     pub fn confirm_site_for_session(&self, session_id: &str, host_or_url: &str) {
         let host = extract_host_lower(host_or_url)
+            .ok()
+            .flatten()
             .unwrap_or_else(|| host_or_url.trim().to_ascii_lowercase());
         if host.is_empty() {
             return;
@@ -138,8 +135,16 @@ impl SiteTermsGuard {
         target_url: &str,
         is_mutating: bool,
     ) -> SitePolicyDecision {
-        let Some(host) = extract_host_lower(target_url) else {
-            return SitePolicyDecision::Allow;
+        let host = match extract_host_lower(target_url) {
+            Ok(Some(h)) => h,
+            Ok(None) => return SitePolicyDecision::Allow,
+            Err(reason) => {
+                // E4 fail-closed: malformed/backslash/userinfo URLs cannot bypass site_terms!
+                return SitePolicyDecision::OriginReadOnly {
+                    host: "invalid".to_string(),
+                    reason: format!("SITE_URL_REJECTED: {}", reason),
+                };
+            }
         };
 
         // 1. Never-drive sensitive identity / OAuth / banking portals (always human takeover)

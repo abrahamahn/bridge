@@ -222,14 +222,14 @@ function renderApprovals() {
       <div class="item">
         <div class="item-top">
           <span class="item-title">${esc(a.title)}</span>
-          <span class="subtle">${esc(a.status)}</span>
+          <span class="subtle">${esc(a.category || 'approve')} · ${esc(a.status)}</span>
         </div>
         <div class="item-sub">${esc(a.detail)}</div>
         ${
           a.status === 'pending'
             ? `<div class="item-actions">
-                <button class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved">Approve</button>
-                <button class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Reject</button>
+                <button class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected" data-default-deny="1">Deny</button>
+                <button class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" disabled>Approve (1s)</button>
               </div>`
             : ''
         }
@@ -237,14 +237,23 @@ function renderApprovals() {
     )
     .join('');
 
+  // 7 Card Rules: default focus on Deny + 1-second arming delay on Approve + ev.isTrusted check
+  el.querySelectorAll('[data-arm-delay]').forEach((btn) => {
+    setTimeout(() => {
+      if (!btn.isConnected) return;
+      btn.disabled = false;
+      btn.textContent = 'Approve';
+    }, 1000);
+  });
+
   el.querySelectorAll('[data-apr]').forEach((b) => {
     b.addEventListener('click', async (ev) => {
-      if (!ev.isTrusted) return;
+      if (!ev.isTrusted || b.disabled) return;
       await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
         method: 'POST',
         body: JSON.stringify({ status: b.dataset.st }),
       });
-      toast(b.dataset.st === 'approved' ? 'Approved' : 'Rejected');
+      toast(b.dataset.st === 'approved' ? 'Approved' : 'Denied');
       refreshDaemon();
     });
   });

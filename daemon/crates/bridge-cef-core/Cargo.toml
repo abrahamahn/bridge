@@ -1,0 +1,14 @@
+[package]
+name = "bridge-cef-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-independent CEF Views security & routing layer for Bridge Desktop Shell (per-session DevTools message-ID router, direct-child CefRequestContext validator, bridge://ui isolation, navigation/popup provenance hooks)."
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uab-core = { path = "../uab-core" }
+url.workspace = true

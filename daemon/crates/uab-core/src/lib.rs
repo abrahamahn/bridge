@@ -16,9 +16,10 @@ pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_site
 pub use replay::{AgentTask, CreateTaskInput, LadderRung, ReplayFrame, TaskStepRecord, redact_for_replay};
 pub use security::{
     CheckoutState, ConsequentialActionGuard, HardStopOutcome, ProvenanceTracker, TabLease,
-    TabLeaseManager, classify_consequential_action, compute_tool_schema_hash, extract_origin,
-    fence_untrusted_data, has_query_or_fragment, make_untrusted_mcp_wrapper, normalize_url,
-    parse_and_fence_ics, parse_safe_http_url, sha256_hex,
+    TabLeaseManager, classify_consequential_action, compute_tool_schema_hash,
+    extract_observed_checkout_from_snapshot, extract_origin, fence_untrusted_data,
+    has_query_or_fragment, make_untrusted_mcp_wrapper, normalize_url, parse_and_fence_ics,
+    parse_safe_http_url, sha256_hex,
 };
 pub use site_terms::{SitePolicyDecision, SiteTermsGuard};
 pub use store::Store;

@@ -1,0 +1,25 @@
+[package]
+name = "bridge-shell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Bridge Universal Agent Browser desktop shell: CEF Views (cef-rs 158.1.1) with sandboxed Windows renderers + Tauri 2 packaging/updater/tray."
+
+[dependencies]
+anyhow = "1.0"
+bridge-cef-core = { path = "../../../daemon/crates/bridge-cef-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Direct `cef` crate (cef-rs 158.1.1+158.0.7) enabled on Windows/macOS/Linux desktop builds
+# when the `cef-runtime` feature is active (requires CEF SDK + CMake/Ninja via scripts/setup-windows-s1.ps1).
+[dependencies.cef]
+version = "158.1.1"
+optional = true
+
+[features]
+default = []
+cef-runtime = ["dep:cef"]

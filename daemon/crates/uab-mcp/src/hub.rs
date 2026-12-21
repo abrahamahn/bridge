@@ -9,9 +9,9 @@ use uab_core::{
     AgentSession, BlindCritic, BlindVault, CheckoutState, ConsequentialActionGuard,
     CreateTaskInput, HardStopOutcome, LadderRung, LiveEvent, PolicyEngine, ProvenanceTracker,
     ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager, TaskStepRecord,
-    VaultError, classify_consequential_action, extract_origin, fence_untrusted_data,
-    has_query_or_fragment, infer_path_shape, make_untrusted_mcp_wrapper, redact_for_replay,
-    url_matches_allowed_sites,
+    VaultError, classify_consequential_action, extract_observed_checkout_from_snapshot,
+    extract_origin, fence_untrusted_data, has_query_or_fragment, infer_path_shape,
+    make_untrusted_mcp_wrapper, redact_for_replay, url_matches_allowed_sites,
 };
 use uab_os::OsAgent;
 
@@ -29,6 +29,8 @@ pub struct UniversalMcpHub {
     pub site_terms: SiteTermsGuard,
     pub hard_stops: ConsequentialActionGuard,
     pub critic: BlindCritic,
+    /// H3/R15: `browser_eval_js` is DISABLED by default in v1 (prevents blind-vault readback & gate bypass).
+    pub allow_dev_eval_js: bool,
 }
 
 impl UniversalMcpHub {
@@ -73,7 +75,13 @@ impl UniversalMcpHub {
             site_terms: SiteTermsGuard::default(),
             hard_stops: ConsequentialActionGuard::default(),
             critic: BlindCritic::default(),
+            allow_dev_eval_js: false,
         }
+    }
+
+    pub fn with_dev_eval_js(mut self, enabled: bool) -> Self {
+        self.allow_dev_eval_js = enabled;
+        self
     }
 
     /// Evaluates site-level security rules: never-drive (`accounts.google.com` / banks),
@@ -366,14 +374,6 @@ impl UniversalMcpHub {
                     }),
                 ),
                 tool_schema(
-                    "browser_eval_js",
-                    "Evaluate JavaScript inside an authorized tab via chrome.debugger.",
-                    json!({
-                        "tabId": { "type": "string" },
-                        "expression": { "type": "string" }
-                    }),
-                ),
-                tool_schema(
                     "browser_screenshot",
                     "Capture a PNG screenshot (base64) of an authorized tab.",
                     json!({
@@ -405,6 +405,17 @@ impl UniversalMcpHub {
                     }),
                 ),
             ]);
+            // H3/R15: Only expose browser_eval_js when explicitly launched with --dev-eval-js
+            if self.allow_dev_eval_js {
+                tools.push(tool_schema(
+                    "browser_eval_js",
+                    "[DEV ONLY] Evaluate JavaScript inside an authorized tab (disabled by default in v1).",
+                    json!({
+                        "tabId": { "type": "string" },
+                        "expression": { "type": "string" }
+                    }),
+                ));
+            }
         }
 
         if allow_os_fs {
@@ -869,18 +880,74 @@ impl UniversalMcpHub {
                             false,
                         )?;
                     }
-                    // R8 + F07-F09: Consequential hard-stop + price/recipient change detection!
+                    // R8-1 + F07-F09: Consequential hard-stop with LIVE DOM digest verification!
+                    // Core NEVER trusts model-supplied amount/recipient: take a fresh snapshot right before Act,
+                    // extract real observed values from the page, and BLOCK if claimed != observed OR state changed!
                     let page_url = cur_url.as_deref().unwrap_or("");
                     let action_label = str_arg(&args, "actionLabel").unwrap_or(target);
                     if let Some(action_kind) = classify_consequential_action(action_label, page_url)
                     {
+                        let claimed_amount = str_arg(&args, "amount").map(str::to_string);
+                        let claimed_recipient = str_arg(&args, "recipient").map(str::to_string);
+
+                        // Take fresh live snapshot of the tab right before Act to read real DOM values
+                        let (obs_amount, obs_recipient) = match self.browser.snapshot_interactive(tid).await {
+                            Ok(live_snap) => extract_observed_checkout_from_snapshot(&live_snap),
+                            Err(_) => (None, None),
+                        };
+
+                        // R8-1: If the model claimed an amount/recipient that disagrees with live DOM -> BLOCK immediately!
+                        let amount_lied = match (&claimed_amount, &obs_amount) {
+                            (Some(c), Some(o)) => c.trim() != o.trim(),
+                            _ => false,
+                        };
+                        let recipient_lied = match (&claimed_recipient, &obs_recipient) {
+                            (Some(c), Some(o)) => !c.trim().eq_ignore_ascii_case(o.trim()),
+                            _ => false,
+                        };
+
+                        let effective_amount = obs_amount.clone().or_else(|| {
+                            if action_kind == "payment" {
+                                claimed_amount
+                                    .clone()
+                                    .or_else(|| Some("(amount unknown — verify on page)".into()))
+                            } else {
+                                claimed_amount.clone()
+                            }
+                        });
+                        let effective_recipient = obs_recipient.clone().or(claimed_recipient.clone());
+                        let origin_str = extract_origin(page_url)
+                            .unwrap_or_else(|| page_url.to_string());
+
+                        if amount_lied || recipient_lied {
+                            let detail = format!(
+                                "APPROVAL_STATE_CHANGED: Model-claimed checkout values (amount={:?}, recipient={:?}) DO NOT MATCH live observed page DOM (amount={:?}, recipient={:?}) on {}! Blocking purchase (R8b).",
+                                claimed_amount, claimed_recipient, obs_amount, obs_recipient, origin_str
+                            );
+                            let _ = self.store.record_audit(
+                                "hard_stop_state_changed",
+                                Some(&session.id),
+                                Some(tool_name),
+                                false,
+                                &detail,
+                            );
+                            if let Ok(apr) = self.store.create_approval(
+                                &session.id,
+                                "price_change",
+                                &format!("Page values changed vs claimed on {}", origin_str),
+                                &detail,
+                            ) {
+                                self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                            }
+                            anyhow::bail!(detail);
+                        }
+
                         let current_state = CheckoutState {
-                            origin: extract_origin(page_url)
-                                .unwrap_or_else(|| page_url.to_string()),
+                            origin: origin_str,
                             action_kind: action_kind.to_string(),
                             action_label: action_label.to_string(),
-                            amount: str_arg(&args, "amount").map(str::to_string),
-                            recipient: str_arg(&args, "recipient").map(str::to_string),
+                            amount: effective_amount,
+                            recipient: effective_recipient,
                         };
                         match self.hard_stops.verify_or_block(&session.id, tid, current_state) {
                             HardStopOutcome::NotConsequential | HardStopOutcome::ApprovedOnce => {}
@@ -961,6 +1028,35 @@ impl UniversalMcpHub {
                     if let Some(ref u) = cur_url {
                         self.enforce_site_policy(session, tool_name, u, Some(tid), true)?;
                     }
+                    // R14 Pre-Keystroke Class-E Egress Guard: fire BEFORE first character is typed!
+                    let contains_secret = self.vault.redact_text(text) != text;
+                    if let Some(egress_err) = self.provenance.detect_typed_egress(
+                        session,
+                        cur_url.as_deref().unwrap_or(""),
+                        text,
+                        contains_secret,
+                    ) {
+                        let _ = self.store.record_audit(
+                            "egress_type_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &egress_err,
+                        );
+                        if let Ok(apr) = self.store.create_approval(
+                            &session.id,
+                            "approve",
+                            &format!(
+                                "Approve typing personal data into {} (field {})",
+                                cur_url.as_deref().unwrap_or("page"),
+                                target
+                            ),
+                            &egress_err,
+                        ) {
+                            self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                        }
+                        anyhow::bail!(egress_err);
+                    }
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -989,6 +1085,19 @@ impl UniversalMcpHub {
                     self.browser.scroll(tid, dy).await
                 }
                 "browser_eval_js" => {
+                    // H3/R15: Block arbitrary JS execution by default (prevents blind-vault readback,
+                    // provenance bypass, fetch exfil, and R1 hidden-DOM reads).
+                    if !self.allow_dev_eval_js {
+                        let reason = "TOOL_DISABLED: browser_eval_js is disabled by default in v1 (H3/R15 blind-vault & gate protection; launch with --dev-eval-js only for local debugging).";
+                        let _ = self.store.record_audit(
+                            "eval_js_disabled",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
                     let tid = req_str(&args, "tabId")?;
                     let expr = req_str(&args, "expression")?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
@@ -1439,11 +1548,26 @@ impl UniversalMcpHub {
                 ) {
                     self.emit("audit:event", serde_json::to_value(&ev).unwrap());
                 }
-                if val.get("content").and_then(|c| c.as_array()).is_some() {
-                    return val;
+                // H3/R15 defense-in-depth: redact any vault secret or Bridge token from EVERY tool result!
+                if let Some(arr) = val.get("content").and_then(|c| c.as_array()) {
+                    let redacted_items: Vec<Value> = arr
+                        .iter()
+                        .map(|item| {
+                            let mut cloned = item.clone();
+                            if let Some(t) = cloned.get("text").and_then(|v| v.as_str()) {
+                                cloned["text"] = Value::String(self.vault.redact_text(t));
+                            }
+                            cloned
+                        })
+                        .collect();
+                    let mut out = val.clone();
+                    out["content"] = Value::Array(redacted_items);
+                    return out;
                 }
+                let raw_text = serde_json::to_string_pretty(&val).unwrap_or_default();
+                let safe_text = self.vault.redact_text(&raw_text);
                 json!({
-                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
+                    "content": [{ "type": "text", "text": safe_text }],
                     "isError": false
                 })
             }

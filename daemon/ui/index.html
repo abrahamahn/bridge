@@ -16,16 +16,20 @@
           </div>
           <nav class="tabs">
             <button class="tab active" data-tab="browser">Browser</button>
+            <button class="tab" data-tab="mission">
+              <span>Mission Control</span>
+              <span id="task-count" class="subtle">0</span>
+            </button>
             <button class="tab" data-tab="mcp">
               <span>MCP Hub</span>
               <span id="mcp-count" class="subtle">0</span>
             </button>
             <button class="tab" data-tab="sessions">
-              <span>Sessions</span>
+              <span>Sessions &amp; Vault</span>
               <span id="ses-count" class="subtle">0</span>
             </button>
             <button class="tab" data-tab="os">
-              <span>Audit</span>
+              <span>Approvals &amp; Audit</span>
               <span id="apr-badge" class="badge hidden">0</span>
             </button>
           </nav>
@@ -53,6 +57,10 @@
                 <button type="submit" class="btn btn-xs">+</button>
               </form>
               <div id="tab-list" class="rail-list"></div>
+              <div class="rail-head" style="margin-top:12px">
+                <span class="label">Active Leases</span>
+              </div>
+              <div id="lease-list" class="rail-list"></div>
             </aside>
 
             <div class="center">
@@ -88,6 +96,29 @@
               </div>
               <pre id="tool-output" class="output">Ready.</pre>
             </aside>
+          </div>
+        </section>
+
+        <!-- TAB 1B: MISSION CONTROL & REDACTED REPLAY -->
+        <section id="tab-mission" class="panel">
+          <div class="page">
+            <div class="surface">
+              <div class="surface-head">
+                <span>Mission Control — Crash-Resumable Tasks</span>
+                <span class="subtle">Shapes-only StepLog · Hard spend cap</span>
+              </div>
+              <div id="task-list" class="list-rows"></div>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head">
+                <span id="replay-title">StepLog &amp; Redacted Replay</span>
+                <span class="subtle">Secrets redacted before disk</span>
+              </div>
+              <div id="replay-list" class="list-rows">
+                <div class="subtle">Select a task above to inspect its ladder rungs and redacted replay frames.</div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -152,6 +183,22 @@
             <div class="surface">
               <div class="surface-head"><span>Sessions</span></div>
               <div id="session-list" class="list-rows"></div>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head">
+                <span>Blind Credential Vault (Origin-Bound · Secrets Never Returned)</span>
+              </div>
+              <form id="vault-add-form" class="grid-form">
+                <input id="vault-name" type="text" placeholder="Credential name (e.g. github-prod)" required />
+                <input id="vault-origin" type="text" placeholder="Exact origin (https://github.com)" required />
+                <input id="vault-user" type="text" placeholder="Username / email" required />
+                <input id="vault-secret" type="password" placeholder="Secret / password (stored encrypted)" required />
+                <div class="span-2 row-end">
+                  <button type="submit" class="btn btn-primary btn-xs">Save to Vault</button>
+                </div>
+              </form>
+              <div id="vault-list" class="list-rows" style="margin-top:10px"></div>
             </div>
           </div>
         </section>

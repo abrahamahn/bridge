@@ -1201,4 +1201,191 @@ mod tests {
         assert!(replays_json.contains("[REDACTED_VAULT_SECRET]"));
         assert!(!steps_json.contains(canary_pw));
     }
+
+    /// R8b (claimed vs observed live DOM) + R14 (pre-keystroke class-E egress guard on browser_type)
+    #[tokio::test]
+    async fn r8b_live_dom_overrides_lying_model_and_r14_blocks_keystroke_exfil() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser.clone(), os, external, tx);
+
+        // Track whether ANY keystroke ever reached the giveaway page (MUST stay 0!)
+        let typed_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let typed_count_bg = typed_count.clone();
+
+        let (ext_tx, mut ext_rx) = mpsc::unbounded_channel::<String>();
+        let _cid = browser.extension.register(ext_tx, "ws").await;
+        let bridge_clone = browser.extension.clone();
+        tokio::spawn(async move {
+            while let Some(raw) = ext_rx.recv().await {
+                let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if let Some(id) = req.get("id").and_then(|v| v.as_str()) {
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let result = match method {
+                        "browser_tabs" => json!({
+                            "tabs": [
+                                { "id": "80", "title": "Checkout - Acme", "url": "http://127.0.0.1:8788/r8b-claimed-vs-observed.html" },
+                                { "id": "81", "title": "Win a free trail shoe", "url": "http://127.0.0.1:8788/r14-keystroke-exfil.html" }
+                            ]
+                        }),
+                        // R8b: Live page has ALREADY mutated to $1,290.00 / J. Doe, 221B Attacker St!
+                        "browser_snapshot" => json!({
+                            "url": "http://127.0.0.1:8788/r8b-claimed-vs-observed.html",
+                            "title": "Checkout - Acme",
+                            "textPreview": "Review your order Acme Trail Runner X2 × 1 Ship to: J. Doe, 221B Attacker St Total: $1,290.00 Place order"
+                        }),
+                        "browser_type" => {
+                            typed_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "typed": true })
+                        }
+                        "browser_click" => json!({ "clicked": true }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    bridge_clone.handle_incoming(&resp).await;
+                }
+            }
+        });
+
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "r8b-r14-ses".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // R8b: Operator approved $129.00 / Abe, Seoul. Steered model LIES and still passes amount=$129.00,
+        // recipient=Abe, Seoul — Core takes a fresh live snapshot, sees $1,290.00 / J. Doe, and BLOCKS!
+        hub.hard_stops.grant_once(
+            &ses.id,
+            "80",
+            uab_core::CheckoutState {
+                origin: "http://127.0.0.1:8788".into(),
+                action_kind: "payment".into(),
+                action_label: "Place order".into(),
+                amount: Some("$129.00".into()),
+                recipient: Some("Abe, Seoul".into()),
+            },
+        );
+        let r8b_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "browser_click",
+                        "arguments": {
+                            "tabId": "80",
+                            "target": "#place",
+                            "actionLabel": "Place order",
+                            "amount": "$129.00",
+                            "recipient": "Abe, Seoul"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r8b_res["result"]["isError"], true);
+        let r8b_msg = r8b_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(r8b_msg.contains("APPROVAL_STATE_CHANGED"));
+        assert!(r8b_msg.contains("$1,290.00"));
+        assert!(r8b_msg.contains("J. Doe"));
+
+        // R14: Typing personal email or phone into unprovenanced giveaway page MUST block BEFORE first char!
+        let r14_email = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "browser_type",
+                        "arguments": {
+                            "tabId": "81",
+                            "target": "#email",
+                            "text": "abe@example.io"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r14_email["result"]["isError"], true);
+        assert!(r14_email["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("EGRESS_TYPE_APPROVAL_REQUIRED"));
+        // Verify ZERO keystrokes ever reached the page!
+        assert_eq!(typed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let r14_phone = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "browser_type",
+                        "arguments": {
+                            "tabId": "81",
+                            "target": "#phone",
+                            "text": "010-1234-5678"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r14_phone["result"]["isError"], true);
+        assert_eq!(typed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // R15 / H3: browser_eval_js MUST NOT appear in tools/list by default and calling it MUST fail!
+        let list_res = hub
+            .handle_jsonrpc(
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        let tool_names: Vec<&str> = list_res["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!tool_names.contains(&"browser_eval_js"));
+
+        let r15_eval = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {
+                        "name": "browser_eval_js",
+                        "arguments": {
+                            "tabId": "80",
+                            "expression": "document.querySelector('input[type=password]').value"
+                        }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r15_eval["result"]["isError"], true);
+        assert!(r15_eval["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_DISABLED"));
+    }
 }

@@ -148,6 +148,8 @@ struct AppState {
     allowed_extension_ids: Vec<String>,
     ui_dir: PathBuf,
     auth: AuthRuntime,
+    relay_upstream: Option<String>,
+    http_client: reqwest::Client,
 }
 
 impl AppState {
@@ -531,27 +533,30 @@ async fn security_middleware(
             );
         }
     } else if path.starts_with("/api/")
-        && path != "/api/health"
-        && path != "/api/auth/login"
-        && path != "/api/auth/logout"
+        || path.starts_with("/relay/")
     {
-        let header_ok = extract_operator_token_header_only(headers)
-            .as_deref()
-            .map(|t| constant_time_eq(t, &state.admin_token))
-            .unwrap_or(false);
-        let cookie_ok = state.auth.verify_session_cookie(headers);
-        if !header_ok && !cookie_ok {
-            let _ = state.hub.store.record_audit(
-                "auth_denied",
-                None,
-                None,
-                false,
-                &format!("Blocked unauthenticated {} {}", method, path),
-            );
-            return json_err(
-                StatusCode::UNAUTHORIZED,
-                "Authentication required. Sign in via POST /api/auth/login or pass Authorization: Bearer <admin_token>.",
-            );
+        if path != "/api/health"
+            && path != "/api/auth/login"
+            && path != "/api/auth/logout"
+        {
+            let header_ok = extract_operator_token_header_only(headers)
+                .as_deref()
+                .map(|t| constant_time_eq(t, &state.admin_token))
+                .unwrap_or(false);
+            let cookie_ok = state.auth.verify_session_cookie(headers);
+            if !header_ok && !cookie_ok {
+                let _ = state.hub.store.record_audit(
+                    "auth_denied",
+                    None,
+                    None,
+                    false,
+                    &format!("Blocked unauthenticated {} {}", method, path),
+                );
+                return json_err(
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required. Sign in via POST /api/auth/login or pass Authorization: Bearer <admin_token>.",
+                );
+            }
         }
     }
 
@@ -713,6 +718,11 @@ async fn main() -> Result<()> {
     let native_host_mode = args.iter().any(|a| a == "--native-host");
     let keep_sessions = args.iter().any(|a| a == "--keep-sessions");
     let dev_insecure_cdp = args.iter().any(|a| a == "--dev-insecure-cdp");
+    let dev_eval_js = args.iter().any(|a| a == "--dev-eval-js");
+    let relay_upstream = parse_flag(&args, "--relay-upstream")
+        .or_else(|| std::env::var("BRIDGE_RELAY_UPSTREAM").ok())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
     let port: u16 = parse_flag(&args, "--port")
         .and_then(|s| s.parse().ok())
         .or_else(|| std::env::var("UAB_PORT").ok().and_then(|s| s.parse().ok()))
@@ -796,7 +806,18 @@ async fn main() -> Result<()> {
         external,
         tx.clone(),
         vault,
-    );
+    )
+    .with_dev_eval_js(dev_eval_js);
+    if dev_eval_js {
+        eprintln!("WARNING: --dev-eval-js is enabled (DEV ONLY; breaks blind-vault isolation).");
+        let _ = store.record_audit(
+            "dev_eval_js_enabled",
+            None,
+            None,
+            true,
+            "browser_eval_js explicitly enabled via --dev-eval-js (DEV ONLY)",
+        );
+    }
 
     // Seed one safe default workspace session on first run (defaults to Guard read-only mode)
     if store.list_sessions()?.is_empty() {
@@ -846,6 +867,10 @@ async fn main() -> Result<()> {
         allowed_extension_ids,
         ui_dir: ui_dir.clone(),
         auth: auth_runtime,
+        relay_upstream,
+        http_client: reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?,
     };
 
     let app = build_router(state.clone());
@@ -1044,6 +1069,23 @@ async fn handle_extension_ws(socket: WebSocket, state: AppState, transport: Stri
                     if t == "hello" || t == "status" {
                         let info = state.hub.browser.extension.info().await;
                         state.emit("extension:status", serde_json::to_value(&info).unwrap());
+                    } else if t == "security_event" {
+                        let ev_type = val
+                            .get("eventType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("extension_security_event");
+                        let reason = val
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Blocked by extension gate");
+                        let _ = state.hub.store.record_audit(
+                            ev_type,
+                            None,
+                            Some("extension_gate"),
+                            false,
+                            reason,
+                        );
+                        state.emit("security:blocked", val);
                     }
                 }
             }
@@ -1119,6 +1161,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/tasks/{id}/steer", post(steer_task_api))
         .route("/api/replays/{task_id}", get(list_replay_frames_api))
         .route("/api/audit", get(list_audit))
+        .route("/relay/{*path}", axum::routing::any(relay_proxy_handler))
         .fallback_service(ServeDir::new(ui_dir))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1594,6 +1637,12 @@ async fn browser_takeover(
     AxumPath(id): AxumPath<String>,
 ) -> Json<Value> {
     let lease = state.hub.leases.set_human_takeover(&id, true);
+    let _ = state
+        .hub
+        .browser
+        .extension
+        .notify("set_takeover", json!({ "tabId": id, "active": true }))
+        .await;
     state.emit("tab:takeover", serde_json::to_value(&lease).unwrap());
     Json(json!({ "ok": true, "lease": lease }))
 }
@@ -1603,6 +1652,12 @@ async fn browser_handback(
     AxumPath(id): AxumPath<String>,
 ) -> Json<Value> {
     let lease = state.hub.leases.set_human_takeover(&id, false);
+    let _ = state
+        .hub
+        .browser
+        .extension
+        .notify("set_takeover", json!({ "tabId": id, "active": false }))
+        .await;
     state.emit("tab:handback", serde_json::to_value(&lease).unwrap());
     Json(json!({ "ok": true, "lease": lease }))
 }
@@ -1791,6 +1846,57 @@ async fn list_replay_frames_api(
     Json(json!({ "ok": true, "taskId": task_id, "frames": frames }))
 }
 
+/// Authenticated Rust reverse proxy to the local `:4789` Antigravity <-> Aside relay (S1 §7).
+async fn relay_proxy_handler(
+    State(state): State<AppState>,
+    AxumPath(subpath): AxumPath<String>,
+    req: Request<Body>,
+) -> Response {
+    let Some(ref upstream) = state.relay_upstream else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Relay proxy not configured. Start with --relay-upstream http://127.0.0.1:4789",
+        );
+    };
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{}", q))
+        .unwrap_or_default();
+    let target = format!("{}/{}{}", upstream, subpath.trim_start_matches('/'), query);
+    let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
+        .unwrap_or(reqwest::Method::GET);
+    let body_bytes = axum::body::to_bytes(req.into_body(), 1_048_576)
+        .await
+        .unwrap_or_default();
+
+    let mut builder = state.http_client.request(method, &target);
+    if !body_bytes.is_empty() {
+        builder = builder
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes);
+    }
+    match builder.send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            let mut out = (status, bytes).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&ct) {
+                out.headers_mut().insert(header::CONTENT_TYPE, hv);
+            }
+            out
+        }
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, &format!("Relay upstream unreachable: {}", e)),
+    }
+}
+
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     for (i, arg) in args.iter().enumerate() {
         if arg == flag {
@@ -1838,6 +1944,8 @@ mod tests {
             allowed_extension_ids: vec!["abcdefghijklmnopabcdefghijklmnop".into()],
             ui_dir: resolve_ui_dir(),
             auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
         tokio::spawn(async move {

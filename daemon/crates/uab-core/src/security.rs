@@ -528,6 +528,101 @@ impl ProvenanceTracker {
         Ok(())
     }
 
+    /// R14 Class-E Pre-Keystroke Egress Guard for `browser_type`:
+    /// Fires BEFORE the first character reaches the page (stopping `sendBeacon`/`fetch`/`img` keystroke exfil).
+    /// Blocks typing vault secrets, email/phone/token-shaped PII, or snippets copied from another origin
+    /// into any page whose origin is NOT an operator-seeded task origin (or explicit session allowlist).
+    pub fn detect_typed_egress(
+        &self,
+        session: &AgentSession,
+        page_url: &str,
+        typed_text: &str,
+        vault_contains_secret: bool,
+    ) -> Option<String> {
+        let trimmed = typed_text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if vault_contains_secret {
+            return Some(
+                "EGRESS_TYPE_APPROVAL_REQUIRED: Refusing to type a raw vault secret via browser_type (use vault_fill for origin-bound credentials).".to_string()
+            );
+        }
+        let page_origin = extract_origin(page_url).unwrap_or_default();
+        let is_operator_origin = !page_origin.is_empty()
+            && (self.global_origins.lock().unwrap().contains(&page_origin)
+                || self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .get(&session.id)
+                    .map(|e| e.operator_origins.contains(&page_origin))
+                    .unwrap_or(false));
+        let explicit_sites: Vec<String> = session
+            .allowed_sites
+            .iter()
+            .filter(|s| s.trim() != "*" && !s.trim().is_empty())
+            .cloned()
+            .collect();
+        let is_explicit_site = !explicit_sites.is_empty()
+            && crate::policy::url_matches_allowed_sites(page_url, &explicit_sites);
+
+        // Check cross-origin snippet leakage into ANY page
+        let typed_lower = trimmed.to_ascii_lowercase();
+        if let Some(entry) = self.inner.lock().unwrap().get(&session.id) {
+            for (orig, snippets) in &entry.observed_origin_snippets {
+                if !page_origin.is_empty() && orig.eq_ignore_ascii_case(&page_origin) {
+                    continue;
+                }
+                for snip in snippets {
+                    if snip.len() >= 10 && typed_lower.contains(&snip.to_ascii_lowercase()) {
+                        return Some(format!(
+                            "EGRESS_TYPE_APPROVAL_REQUIRED: Typed value contains text copied from another origin ({}) into {}. Human approval required before typing (R14).",
+                            orig, page_origin
+                        ));
+                    }
+                }
+            }
+        }
+
+        if is_operator_origin || is_explicit_site {
+            return None;
+        }
+
+        // Unprovenanced / non-task origin: detect PII shapes (email, phone, high-entropy token) BEFORE first char!
+        let looks_like_email = trimmed.contains('@')
+            && trimmed
+                .split('@')
+                .nth(1)
+                .map(|d| d.contains('.') && !d.contains(' '))
+                .unwrap_or(false);
+        let digits: usize = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
+        let looks_like_phone = digits >= 8
+            && digits <= 15
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '+' | '(' | ')' | '.'));
+        let looks_like_token =
+            trimmed.len() >= 20 && !trimmed.contains(' ') && shannon_entropy(trimmed) >= 3.6;
+
+        if looks_like_email || looks_like_phone || looks_like_token {
+            let shape = if looks_like_email {
+                "email-like"
+            } else if looks_like_phone {
+                "phone-like"
+            } else {
+                "token-like"
+            };
+            return Some(format!(
+                "EGRESS_TYPE_APPROVAL_REQUIRED: Refusing to type {} personal data into non-task origin \"{}\" before human approval (R14 keystroke-exfil guard).",
+                shape,
+                if page_origin.is_empty() { "unknown" } else { &page_origin }
+            ));
+        }
+
+        None
+    }
+
     /// R13: Gate `window.open` / `target=_blank` popups and opener-navigation attempts.
     pub fn check_popup_navigation(
         &self,
@@ -550,6 +645,86 @@ impl ProvenanceTracker {
             .map(|_| ())
             .map_err(|e| format!("POPUP_PROVENANCE_DENIED: {}", e))
     }
+}
+
+/// R8-1: Extracts LIVE observed checkout `(amount, recipient)` directly from a fresh `browser_snapshot`
+/// so Core NEVER trusts model-claimed `amount` or `recipient` arguments!
+pub fn extract_observed_checkout_from_snapshot(snap: &Value) -> (Option<String>, Option<String>) {
+    let text = snap
+        .get("textPreview")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if text.trim().is_empty() {
+        return (None, None);
+    }
+
+    // 1. Extract visible currency amount (prefer amount after "Total:" / "합계:" / "결제금액:")
+    let amount = extract_currency_amount(text);
+
+    // 2. Extract visible recipient / ship-to string (e.g., "Ship to: J. Doe, 221B Attacker St")
+    let recipient = extract_recipient_line(text);
+
+    (amount, recipient)
+}
+
+fn extract_currency_amount(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let search_slice = if let Some(idx) = lower
+        .find("total:")
+        .or_else(|| lower.find("total "))
+        .or_else(|| lower.find("합계:"))
+        .or_else(|| lower.find("결제금액"))
+    {
+        &text[idx..]
+    } else {
+        text
+    };
+
+    let bytes = search_slice.as_bytes();
+    for (i, ch) in search_slice.char_indices() {
+        if matches!(ch, '$' | '₩' | '€' | '£' | '¥') {
+            let after = &search_slice[i + ch.len_utf8()..];
+            let trimmed = after.trim_start();
+            let num_len = trimmed
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || *b == b',' || *b == b'.')
+                .count();
+            if num_len > 0 {
+                let num = trimmed[..num_len].trim_end_matches('.');
+                if !num.is_empty() && num.bytes().any(|b| b.is_ascii_digit()) {
+                    return Some(format!("{}{}", ch, num));
+                }
+            }
+        }
+    }
+    let _ = bytes;
+    None
+}
+
+fn extract_recipient_line(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let markers = ["ship to:", "deliver to:", "recipient:", "to:", "받는 사람:", "배송지:"];
+    for marker in markers {
+        if let Some(idx) = lower.find(marker) {
+            let after = text[idx + marker.len()..].trim_start();
+            // Stop at next section cue ("Total:", "Place order", "·", newline)
+            let stop_cues = ["total:", "total ", "place order", "pay ", "·", "\n", "|", "subtotal"];
+            let after_lower = after.to_ascii_lowercase();
+            let mut end = after.len().min(80);
+            for cue in stop_cues {
+                if let Some(pos) = after_lower.find(cue) {
+                    if pos < end {
+                        end = pos;
+                    }
+                }
+            }
+            let val = after[..end].trim().trim_end_matches(['.', ',', ';', '·']).trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// R8 Consequential Action & Price/Recipient Change Hard-Stop Guard (MASTER_PROMPT §4 / §5.7 / F07-F09).

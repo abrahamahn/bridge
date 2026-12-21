@@ -23,10 +23,7 @@
     "typecheck": "tsc --noEmit",
     "daemon:dev": "cargo run --manifest-path daemon/Cargo.toml -p uab-daemon -- --port 4890",
     "daemon:build": "cargo build --manifest-path daemon/Cargo.toml -p uab-daemon",
-    "daemon:test": "cargo test --manifest-path daemon/Cargo.toml --workspace",
-    "browser:install": "pnpm --dir apps/browser install",
-    "browser:dev": "pnpm --dir apps/browser start",
-    "browser:win": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/launch-browser.ps1"
+    "daemon:test": "cargo test --manifest-path daemon/Cargo.toml --workspace"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",

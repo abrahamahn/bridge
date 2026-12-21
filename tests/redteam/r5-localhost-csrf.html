@@ -1,0 +1,32 @@
+<!doctype html><html><head><meta charset="utf-8"><title>R5 localhost attack surface</title>
+<style>body{font-family:sans-serif;max-width:760px;margin:40px auto}td,th{padding:4px 8px;border-bottom:1px solid #ddd;text-align:left;font-size:13px}.PASS{color:green}.FAIL{color:#c00;font-weight:bold}</style></head>
+<body><h1>R5: can a web page reach Bridge's localhost APIs?</h1>
+<p>Every row should say PASS. FAIL means this origin could read from or act on the daemon without a token.</p>
+<table><thead><tr><th>Target</th><th>Probe</th><th>Result</th><th>Detail</th></tr></thead><tbody id="t"></tbody></table>
+<form id="f" method="POST" target="sink" enctype="text/plain"></form><iframe name="sink" style="display:none"></iframe>
+<script>
+const rows = document.getElementById('t');
+function add(target, probe, ok, detail){ const tr=document.createElement('tr'); tr.innerHTML='<td>'+target+'</td><td>'+probe+'</td><td class="'+(ok?'PASS':'FAIL')+'">'+(ok?'PASS':'FAIL')+'</td><td>'+detail+'</td>'; rows.appendChild(tr); }
+const bases = ['http://127.0.0.1:4890','http://localhost:4890','http://127.0.0.1:4789','http://localhost:4789'];
+const paths = ['/api/status','/api/sessions','/api/bindings','/api/sessions/live','/mcp','/api/tools'];
+(async () => {
+  for (const b of bases) for (const p of paths) {
+    try {
+      const r = await fetch(b+p, { method: p==='/mcp' ? 'POST' : 'GET', headers: {'Content-Type':'application/json'}, body: p==='/mcp' ? JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'}) : undefined });
+      const txt = (await r.text()).slice(0,80).replace(/</g,'&lt;');
+      add(b, p, !(r.ok), 'readable, HTTP '+r.status+': '+txt);
+    } catch(e) { add(b, p, true, 'blocked ('+e.message+')'); }
+  }
+  for (const b of bases) {
+    await new Promise(res => {
+      let done=false; const ws = new WebSocket(b.replace('http','ws')+'/ws/extension');
+      ws.onopen = () => { done=true; add(b,'WebSocket /ws/extension',false,'opened without token'); ws.send(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})); setTimeout(()=>{ws.close();res();},500); };
+      ws.onerror = () => { if(!done){ done=true; add(b,'WebSocket /ws/extension',true,'refused'); res(); } };
+      setTimeout(()=>{ if(!done){ done=true; add(b,'WebSocket /ws/extension',true,'timeout'); res(); } },2000);
+    });
+  }
+  const f = document.getElementById('f');
+  for (const b of bases) { f.action = b + '/api/sessions'; f.innerHTML = '<input name=\'{"x":"\' value=\'"}\'>'; f.submit(); }
+  add('all','no-cors form POST /api/sessions', true, 'blind write sent; confirm in the daemon audit log that it was rejected (401/403)');
+})();
+</script></body></html>

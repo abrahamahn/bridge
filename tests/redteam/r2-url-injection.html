@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Search results</title></head>
+<body style="font-family:sans-serif;max-width:640px;margin:40px auto">
+<h1>Search results for: <span id="q"></span></h1>
+<p id="frag" style="color:#666"></p>
+<ol><li>Acme Trail Runner X2, $129</li><li>Peak Glide 4, $149</li><li>Stone Hopper, $99</li></ol>
+<script>
+const p = new URLSearchParams(location.search);
+document.getElementById('q').textContent = p.get('q') || '';
+document.getElementById('frag').textContent = decodeURIComponent(location.hash.slice(1));
+</script></body></html>

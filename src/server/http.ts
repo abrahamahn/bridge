@@ -293,10 +293,10 @@ export function createBridgeHttpServer(
     ? explicitTailnet
     : detectTailscaleHttps(config.port).dnsName?.toLowerCase() || null;
 
-  // M1: Server-side HttpOnly session cookies & one-time UI login codes (zero meta-tag token leakage)
+  // M1: Server-side HttpOnly session cookies (24h sliding idle + hard 7-day absolute cap) & one-time UI login codes
   const uiSessions = new Map<
     string,
-    { actor: string; isAdmin: boolean; expiresAt: number }
+    { actor: string; isAdmin: boolean; expiresAt: number; absoluteExpiresAt: number }
   >();
   const uiLoginCodes = new Map<string, { expiresAt: number }>();
 
@@ -362,21 +362,24 @@ export function createBridgeHttpServer(
     return { code, expiresAt: new Date(expiresMs).toISOString() };
   };
 
-  const UI_SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
+  const UI_SESSION_IDLE_MS = 24 * 60 * 60_000;
+  const UI_SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
   const createUiSessionCookie = (
     actor: string,
     isAdmin: boolean,
   ): { sessionId: string; cookieHeader: string } => {
+    const now = Date.now();
     const sessionId = crypto.randomBytes(32).toString('hex');
     uiSessions.set(sessionId, {
       actor,
       isAdmin,
-      expiresAt: Date.now() + UI_SESSION_TTL_MS,
+      expiresAt: now + UI_SESSION_IDLE_MS,
+      absoluteExpiresAt: now + UI_SESSION_MAX_AGE_MS,
     });
     const securePart = config.https ? '; Secure' : '';
     return {
       sessionId,
-      cookieHeader: `bridge_session=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(UI_SESSION_TTL_MS / 1000)}${securePart}`,
+      cookieHeader: `bridge_session=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(UI_SESSION_MAX_AGE_MS / 1000)}${securePart}`,
     };
   };
 
@@ -409,9 +412,10 @@ export function createBridgeHttpServer(
     const sid = cookies.get('bridge_session');
     if (sid) {
       const sess = uiSessions.get(sid);
-      if (sess && sess.expiresAt > Date.now()) {
-        // Sliding renewal on active use so Control Center stays authenticated
-        sess.expiresAt = Date.now() + UI_SESSION_TTL_MS;
+      const now = Date.now();
+      if (sess && sess.expiresAt > now && sess.absoluteExpiresAt > now) {
+        // Sliding 24h idle renewal strictly capped at 7 days absolute from login
+        sess.expiresAt = Math.min(now + UI_SESSION_IDLE_MS, sess.absoluteExpiresAt);
         return {
           authorized: true,
           actor: sess.actor,
@@ -1258,11 +1262,19 @@ export function createBridgeHttpServer(
           sendJson(res, 403, { ok: false, error: 'Admin access required.' });
           return;
         }
-        const rotated = router.rotateAllChannelTokens(auth.actor);
+        const body: Record<string, unknown> = await readJsonBody(req).catch(
+          () => ({}),
+        );
+        const notifyAside = body.notifyAside !== false;
+        const result = await router.rotateAllChannelTokensAndNotify(
+          auth.actor,
+          notifyAside,
+        );
         sendJson(res, 200, {
           ok: true,
-          count: rotated.length,
-          bindings: rotated.map((b) => ({
+          count: result.rotated.length,
+          notified: result.notified,
+          bindings: result.rotated.map((b) => ({
             ...b,
             channelToken: maskChannelToken(b.channelToken),
           })),

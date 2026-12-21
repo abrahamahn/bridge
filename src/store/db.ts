@@ -323,14 +323,13 @@ export class BridgeStore {
     // if this pair already exists, update & activate it in place instead of spawning duplicates.
     const existing = this.getBindingBySessionPair(agyId, asideId);
     if (existing) {
+      // Preserve original expiresAt when expiresInMinutes is omitted; require explicit null/0 to switch to permanent.
       const expiresAt =
         input.expiresInMinutes !== undefined
           ? input.expiresInMinutes && input.expiresInMinutes > 0
             ? new Date(Date.now() + input.expiresInMinutes * 60_000).toISOString()
             : null
-          : existing.expiresAt && new Date(existing.expiresAt).getTime() <= Date.now()
-            ? null
-            : existing.expiresAt;
+          : existing.expiresAt;
 
       let nextName = existing.name;
       if (input.name?.trim()) {

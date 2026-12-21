@@ -51,7 +51,7 @@ Usage:
              [--aside-mode push_resume|push_queue|push_steer|inbox]
              [--ttl <minutes>]
   bridge bindings
-  bridge rotate-tokens
+  bridge rotate-tokens [--no-notify]
   bridge pause <binding-id-or-name>
   bridge resume <binding-id-or-name>
   bridge revoke <binding-id-or-name>
@@ -343,12 +343,17 @@ async function main() {
     }
 
     if (cmd === 'rotate-tokens') {
-      const rotated = router.rotateAllChannelTokens('cli');
+      const notifyAside = !hasFlag(rest, 'no-notify');
+      const { rotated, notified } = await router.rotateAllChannelTokensAndNotify(
+        'cli',
+        notifyAside,
+      );
       console.log(
         JSON.stringify(
           {
             ok: true,
             rotatedCount: rotated.length,
+            notified,
             bindings: rotated.map((b) => ({
               id: b.id,
               name: b.name,

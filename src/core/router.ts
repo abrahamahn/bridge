@@ -303,6 +303,56 @@ export class BridgeRouter extends EventEmitter {
   }
 
   /**
+   * Rotates every binding's channel token IN-PLACE without unbinding or pausing active channels,
+   * invalidating all previous tokens immediately, and delivers fresh tokens to active Aside sessions.
+   */
+  async rotateAllChannelTokensAndNotify(
+    actor = 'operator',
+    notifyAside = true,
+  ): Promise<{
+    rotated: SessionBinding[];
+    notified: Array<{ bindingId: string; name: string; delivered: boolean; detail: string }>;
+  }> {
+    const rotated = this.rotateAllChannelTokens(actor);
+    const notified: Array<{
+      bindingId: string;
+      name: string;
+      delivered: boolean;
+      detail: string;
+    }> = [];
+
+    if (!notifyAside) {
+      return { rotated, notified };
+    }
+
+    for (const b of rotated) {
+      if (b.status !== 'active' || b.asideDeliveryMode === 'inbox') {
+        continue;
+      }
+      const prompt = [
+        `[Bridge | Channel: ${b.name} | Token Rotated]`,
+        `Your channel token for "${b.name}" was rotated in-place (channel stayed active; previous token invalidated).`,
+        `New channelToken="${b.channelToken}".`,
+        `Use this new channelToken on future \`bridge_send_to_antigravity\` calls. No reply is needed unless you have pending work.`,
+      ].join('\n');
+      const push = await this.aside.pushToSession(
+        b.asideSessionId,
+        prompt,
+        'push_queue',
+        { waitSeconds: 8 },
+      );
+      notified.push({
+        bindingId: b.id,
+        name: b.name,
+        delivered: push.delivered,
+        detail: push.detail,
+      });
+    }
+
+    return { rotated, notified };
+  }
+
+  /**
    * Reconnects a paused/revoked binding with a fresh channel token and
    * automatically notifies the bound Aside session of its new token so Aside
    * can resume calling bridge_send_to_antigravity immediately.

@@ -22,6 +22,8 @@ import type {
   VerificationHandoff,
 } from '../types.js';
 
+export const MIGRATION_RECENT_WINDOW_MS = 60 * 60_000;
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -206,8 +208,10 @@ export class BridgeStore {
   }
 
   /**
-   * Q1 migration: adds persistent delivery queue columns to `messages` idempotently
-   * and migrates any previously stuck `delivery_status='queued'` rows so they drain on first boot.
+   * Q1 migration: adds persistent delivery queue columns to `messages` idempotently.
+   * Only recent unread `queued` rows (created within the last 1 hour) are auto-queued
+   * on boot; older rows are marked `failed` ("stale, use Retry to send") silently with
+   * no per-row alert spam.
    */
   private migrateDeliveryQueueColumns(): void {
     const cols = this.db
@@ -219,6 +223,9 @@ export class BridgeStore {
     }
     if (!existing.has('attempts')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!existing.has('queued_at')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN queued_at INTEGER');
     }
     if (!existing.has('next_attempt_at')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN next_attempt_at INTEGER');
@@ -232,18 +239,68 @@ export class BridgeStore {
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_messages_delivery_queue ON messages(delivery_state, next_attempt_at, created_at);',
     );
-    // Migrate legacy stuck `queued` rows into the active DeliveryWorker queue
     const nowMs = Date.now();
+    const recentCutoffIso = new Date(nowMs - MIGRATION_RECENT_WINDOW_MS).toISOString();
+
+    // 1. Recent legacy unread `queued` rows (<= 1h old) enter the active DeliveryWorker queue
+    //    with `queued_at = nowMs` so they get a full 10-min retry window instead of failing on attempt 1.
     this.db
       .prepare(
         `UPDATE messages
-         SET delivery_state = 'queued', next_attempt_at = COALESCE(next_attempt_at, ?)
+         SET delivery_state = 'queued',
+             queued_at = COALESCE(queued_at, ?),
+             next_attempt_at = COALESCE(next_attempt_at, ?)
          WHERE delivery_state IS NULL
            AND delivery_status = 'queued'
            AND read_at IS NULL
-           AND recipient IN ('aside', 'antigravity', 'both')`,
+           AND recipient IN ('aside', 'antigravity', 'both')
+           AND created_at >= ?`,
+      )
+      .run(nowMs, nowMs, recentCutoffIso);
+
+    // 2. Stale legacy unread `queued` rows (> 1h old) are marked failed silently (no per-row alerts)
+    //    so days-old messages are NEVER auto-resumed into agent sessions on upgrade.
+    this.db
+      .prepare(
+        `UPDATE messages
+         SET delivery_state = 'failed',
+             delivery_status = 'failed',
+             next_attempt_at = NULL,
+             delivery_detail = 'stale, use Retry to send'
+         WHERE delivery_state IS NULL
+           AND delivery_status = 'queued'
+           AND read_at IS NULL
+           AND recipient IN ('aside', 'antigravity', 'both')
+           AND created_at < ?`,
+      )
+      .run(recentCutoffIso);
+
+    // 3. Upgrade guard for any DB briefly opened before `queued_at` existed:
+    //    mark untouched >1h queued rows stale, and backfill `queued_at` on active rows.
+    this.db
+      .prepare(
+        `UPDATE messages
+         SET delivery_state = 'failed',
+             delivery_status = 'failed',
+             next_attempt_at = NULL,
+             delivery_detail = 'stale, use Retry to send'
+         WHERE delivery_state = 'queued'
+           AND queued_at IS NULL
+           AND attempts = 0
+           AND read_at IS NULL
+           AND recipient IN ('aside', 'antigravity', 'both')
+           AND created_at < ?`,
+      )
+      .run(recentCutoffIso);
+    this.db
+      .prepare(
+        `UPDATE messages
+         SET queued_at = ?
+         WHERE delivery_state IN ('queued', 'handed_off')
+           AND queued_at IS NULL`,
       )
       .run(nowMs);
+
     this.db
       .prepare(
         `UPDATE messages
@@ -649,6 +706,10 @@ export class BridgeStore {
         ? (String(row.delivery_state) as DeliveryState)
         : null,
       attempts: typeof row.attempts === 'number' ? row.attempts : Number(row.attempts ?? 0),
+      queuedAt:
+        row.queued_at !== null && row.queued_at !== undefined
+          ? Number(row.queued_at)
+          : null,
       nextAttemptAt:
         row.next_attempt_at !== null && row.next_attempt_at !== undefined
           ? Number(row.next_attempt_at)
@@ -678,12 +739,15 @@ export class BridgeStore {
     deliveryDetail?: string | null;
     deliveryState?: DeliveryState | null;
     attempts?: number;
+    queuedAt?: number | null;
     nextAttemptAt?: number | null;
     handedOffRev?: number | null;
     handedOffAt?: number | null;
+    createdAt?: string;
   }): BridgeMessage {
     const id = `msg_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const now = nowIso();
+    const nowMs = Date.now();
+    const now = input.createdAt ?? new Date(nowMs).toISOString();
     const deliveryStatus = input.deliveryStatus ?? 'queued';
     const deliveryState: DeliveryState | null =
       input.deliveryState !== undefined
@@ -697,20 +761,26 @@ export class BridgeStore {
               : deliveryStatus === 'failed'
                 ? 'failed'
                 : 'delivered';
+    const queuedAt =
+      input.queuedAt !== undefined
+        ? input.queuedAt
+        : deliveryState === 'queued'
+          ? nowMs
+          : null;
     const nextAttemptAt =
       input.nextAttemptAt !== undefined
         ? input.nextAttemptAt
         : deliveryState === 'queued'
-          ? Date.now()
+          ? nowMs
           : null;
     this.db
       .prepare(
         `INSERT INTO messages (
           id, binding_id, sender, recipient, kind, body,
           metadata_json, attachments_json, delivery_status, delivery_detail,
-          delivery_state, attempts, next_attempt_at, handed_off_rev, handed_off_at,
+          delivery_state, attempts, queued_at, next_attempt_at, handed_off_rev, handed_off_at,
           created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -725,6 +795,7 @@ export class BridgeStore {
         input.deliveryDetail ?? null,
         deliveryState,
         input.attempts ?? 0,
+        queuedAt,
         nextAttemptAt,
         input.handedOffRev ?? null,
         input.handedOffAt ?? null,
@@ -855,14 +926,14 @@ export class BridgeStore {
           delivery_state = 'queued',
           delivery_status = 'queued',
           attempts = 0,
+          queued_at = ?,
           next_attempt_at = ?,
           handed_off_rev = NULL,
           handed_off_at = NULL,
-          created_at = ?,
           delivery_detail = 'Queued for manual retry.'
         WHERE id = ?`,
       )
-      .run(nowMs, new Date(nowMs).toISOString(), id);
+      .run(nowMs, nowMs, id);
     return this.getMessageById(id);
   }
 

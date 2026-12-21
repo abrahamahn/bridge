@@ -3,7 +3,7 @@ import type { BridgeMessage, SessionBinding } from '../types.js';
 
 export const DELIVERY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 export const DELIVERY_GIVE_UP_MS = 10 * 60_000;
-export const STUCK_HANDOFF_GRACE_MS = 4_000;
+export const IDLE_HANDOFF_TICKS_BEFORE_RESUME = 2;
 export const MAX_COALESCE_BYTES = 24_000;
 
 interface DestBatch {
@@ -263,17 +263,29 @@ export class DeliveryWorker {
         }
       }
 
-      // Single Aside `session list --json` CLI call per tick across all pending Aside destinations
+      // Single Aside `session list --json --limit 200` call per tick, with direct
+      // `inspectSession` fallback for any older bound session outside the list window.
       if (asideGroups.size > 0) {
-        const listed = await this.router.aside.listSessions();
+        const listed = await this.router.aside.listSessions({ limit: 200 });
         const stateOf = new Map(listed.sessions.map((s) => [s.id, s.status]));
         for (const batch of asideGroups.values()) {
+          let sessionStatus = stateOf.get(batch.destId);
+          let sessionError = listed.error;
+          if (!sessionStatus) {
+            const inspected = await this.router.aside.inspectSession(batch.destId);
+            if (inspected.ok && typeof inspected.session?.status === 'string') {
+              sessionStatus = inspected.session.status;
+              sessionError = undefined;
+            } else if (inspected.error) {
+              sessionError = inspected.error;
+            }
+          }
           await this.deliverAside(
             batch.destId,
             batch.binding,
             batch.messages,
-            stateOf.get(batch.destId),
-            listed.error,
+            sessionStatus,
+            sessionError,
             nowMs,
           );
           processed += 1;
@@ -298,44 +310,56 @@ export class DeliveryWorker {
     listError: string | undefined,
     now: number,
   ): Promise<void> {
-    // 1. Reconcile any in-flight `handed_off` messages first (strict FIFO: newer queued rows wait!)
-    const handed = msgs.filter((m) => m.deliveryState === 'handed_off');
+    // 0. Short-circuit any messages already pulled through Aside MCP (`readAt` set)
+    // so we never double-deliver them into the session.
+    const alreadyRead = msgs.filter((m) => Boolean(m.readAt));
+    if (alreadyRead.length > 0) {
+      this.markAsideComplete(alreadyRead, 'delivered', 'Delivered via Aside MCP inbox.');
+    }
+    const activeMsgs = msgs.filter((m) => !m.readAt);
+    if (activeMsgs.length === 0) {
+      this.idleHandoffTicks.delete(sessionId);
+      return;
+    }
+
+    // 1. Reconcile any in-flight `handed_off` messages first (strict FIFO: newer queued rows wait!).
+    // NEVER treat transcriptRevision advancing as proof of delivery — a running turn
+    // continuously bumps revision while our queued prompt still sits un-drained.
+    const handed = activeMsgs.filter((m) => m.deliveryState === 'handed_off');
     if (handed.length > 0) {
       const head = handed[0];
-      const rev = await this.router.aside.transcriptRevision(sessionId);
-
-      // Transcript advanced past handedOffRev -> Aside actually consumed and ran the queued turn!
-      if (rev !== null && head.handedOffRev !== null && rev > head.handedOffRev) {
-        this.idleHandoffTicks.delete(sessionId);
-        this.markAsideComplete(handed, 'delivered', 'Aside session processed queued turn (transcript revision advanced).');
-        return;
-      }
-
       if (status === 'idle') {
         const ticks = (this.idleHandoffTicks.get(sessionId) ?? 0) + 1;
         this.idleHandoffTicks.set(sessionId, ticks);
-        const elapsed = now - (head.handedOffAt ?? 0);
-        const revUnchanged =
-          rev !== null && head.handedOffRev !== null && rev === head.handedOffRev;
-        const stuck =
-          (revUnchanged && elapsed > STUCK_HANDOFF_GRACE_MS) ||
-          (ticks >= 2 && elapsed > STUCK_HANDOFF_GRACE_MS) ||
-          (head.handedOffRev === null && elapsed > STUCK_HANDOFF_GRACE_MS);
-
-        if (stuck) {
+        if (ticks >= IDLE_HANDOFF_TICKS_BEFORE_RESUME) {
           this.idleHandoffTicks.delete(sessionId);
-          await this.resumeAside(sessionId, binding, handed, now, true);
+          const marker = `[Bridge msg ${head.id}`;
+          const inTranscript = await this.router.aside.transcriptContains(
+            sessionId,
+            marker,
+          );
+          if (inTranscript === true) {
+            this.markAsideComplete(
+              handed,
+              'delivered',
+              'Confirmed in Aside session transcript.',
+            );
+          } else {
+            // Either confirmed missing from transcript OR CLI cannot expose transcript text:
+            // resume once with the [Bridge msg <id>] idempotency header.
+            await this.resumeAside(sessionId, binding, handed, now, true);
+          }
         }
         return;
       }
 
-      // Session still running (or temporarily busy): reset idle tick counter and wait
+      // Session is still running (or temporarily unavailable): stay handed_off and reset idle counter
       this.idleHandoffTicks.delete(sessionId);
       return;
     }
 
     // 2. Strict FIFO on `queued` rows: if the head is waiting in backoff, NEVER jump msg 2 ahead!
-    const queued = msgs.filter((m) => m.deliveryState === 'queued');
+    const queued = activeMsgs.filter((m) => m.deliveryState === 'queued');
     if (queued.length === 0) return;
     const head = queued[0];
     if ((head.nextAttemptAt ?? 0) > now) return;
@@ -533,7 +557,8 @@ export class DeliveryWorker {
   ): void {
     for (const m of batch) {
       const attempts = (m.attempts ?? 0) + 1;
-      const age = now - Date.parse(m.createdAt);
+      const queuedSince = m.queuedAt ?? Date.parse(m.createdAt);
+      const age = now - queuedSince;
       if (age >= DELIVERY_GIVE_UP_MS) {
         const failDetail = err || 'Delivery failed after 10 minutes of retries.';
         const updated = this.router.store.updateDelivery(m.id, {

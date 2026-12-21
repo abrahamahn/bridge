@@ -110,6 +110,7 @@ export interface BridgeMessage {
   deliveryDetail: string | null;
   deliveryState: DeliveryState | null;
   attempts: number;
+  queuedAt: number | null;
   nextAttemptAt: number | null;
   handedOffRev: number | null;
   handedOffAt: number | null;

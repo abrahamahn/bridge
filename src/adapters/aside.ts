@@ -175,11 +175,15 @@ export class AsideAdapter {
     };
   }
 
-  async listSessions(): Promise<{
+  async listSessions(opts?: { limit?: number }): Promise<{
     sessions: LiveAsideSession[];
     error?: string;
   }> {
-    const res = await this.run(['session', 'list', '--json'], 12_000);
+    const limit = Math.max(1, Math.min(opts?.limit ?? 200, 200));
+    const res = await this.run(
+      ['session', 'list', '--json', '--limit', String(limit)],
+      12_000,
+    );
     if (!res.ok || !res.json) {
       return {
         sessions: [],
@@ -232,6 +236,47 @@ export class AsideAdapter {
     if (!inspected.ok) return null;
     const rev = inspected.session?.transcriptRevision;
     return typeof rev === 'number' && Number.isFinite(rev) ? rev : null;
+  }
+
+  /**
+   * Checks whether the Aside session transcript already contains `marker` (e.g. `[Bridge msg <id>`).
+   * Returns:
+   *  - `true`  if transcript text was returned and contains `marker`,
+   *  - `false` if transcript text was returned and does NOT contain `marker`, or `marker` is still pending in `queuedMessages`,
+   *  - `null`  if the CLI does not expose transcript text (e.g. `session inspect` only returns `{ session, answer }`).
+   */
+  async transcriptContains(
+    sessionId: string,
+    marker: string,
+  ): Promise<boolean | null> {
+    const inspected = await this.inspectSession(sessionId);
+    if (!inspected.ok) return null;
+
+    const session = inspected.session;
+    const raw = inspected.raw;
+
+    // Positive proof it's still sitting un-drained in Aside's follow-up queue
+    const pendingQueued = session?.queuedMessages;
+    if (Array.isArray(pendingQueued) && JSON.stringify(pendingQueued).includes(marker)) {
+      return false;
+    }
+
+    // Check any transcript / messages payload returned by inspect
+    const candidates: unknown[] = [
+      raw?.transcript,
+      raw?.messages,
+      session?.transcript,
+      session?.messages,
+    ].filter((c) => c !== undefined && c !== null);
+
+    if (candidates.length === 0) {
+      return null;
+    }
+    for (const c of candidates) {
+      const text = typeof c === 'string' ? c : JSON.stringify(c);
+      if (text.includes(marker)) return true;
+    }
+    return false;
   }
 
   async stopSession(sessionId: string): Promise<{

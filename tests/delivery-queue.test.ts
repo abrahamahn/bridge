@@ -122,7 +122,7 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     store.close();
   });
 
-  it('2. Running Aside session: queues into follow-up (handed_off) and marks delivered once transcriptRevision advances', async () => {
+  it('2. Running Aside session: stays handed_off even when revision advances, marks delivered only when msg id confirmed in transcript after 2 idle ticks', async () => {
     const { store, aside, router, worker } = makeQueueHarness();
     const binding = router.createBinding({
       name: 'q1-running',
@@ -132,10 +132,15 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
 
     let currentStatus = 'running';
     let currentRev = 10;
+    let transcriptText = 'Previous running turn output';
     vi.spyOn(aside, 'listSessions').mockImplementation(async () => ({
       sessions: [makeAsideSession('aside-run', currentStatus)],
     }));
-    vi.spyOn(aside, 'transcriptRevision').mockImplementation(async () => currentRev);
+    vi.spyOn(aside, 'inspectSession').mockImplementation(async () => ({
+      ok: true,
+      session: { id: 'aside-run', status: currentStatus, transcriptRevision: currentRev },
+      raw: { transcript: transcriptText },
+    }));
     const runSpy = vi.spyOn(aside, 'run').mockResolvedValue({
       ok: true,
       stdout: '{"queued":true}',
@@ -165,16 +170,26 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     expect(row.handedOffRev).toBe(10);
     expect(row.handedOffAt).toBe(t0);
 
-    // Still running at same rev -> waits cleanly without resending
+    // Revision advances twice while session is still running -> MUST stay handed_off!
+    currentRev = 11;
     await worker.tick(t0 + 2_000);
+    expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('handed_off');
+    currentRev = 12;
+    await worker.tick(t0 + 4_000);
+    expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('handed_off');
     expect(runSpy).toHaveBeenCalledTimes(1);
+
+    // Aside drains queue, writes [Bridge msg <id>] into transcript, and goes idle
+    transcriptText = `Previous turn...\n[Bridge msg ${sent.message!.id} | Channel: q1-running]\nNext check the billing page`;
+    currentStatus = 'idle';
+
+    // Idle tick 1 -> waits (1/2)
+    await worker.tick(t0 + 6_000);
     expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('handed_off');
 
-    // Aside drains queue and advances transcriptRevision -> delivered!
-    currentRev = 11;
-    currentStatus = 'idle';
-    await worker.tick(t0 + 4_000);
-    expect(runSpy).toHaveBeenCalledTimes(1); // No duplicate resume!
+    // Idle tick 2 -> confirms id in transcript -> marks delivered with ZERO duplicate resume!
+    await worker.tick(t0 + 8_000);
+    expect(runSpy).toHaveBeenCalledTimes(1);
     row = store.getMessageById(sent.message!.id)!;
     expect(row.deliveryState).toBe('delivered');
     expect(row.deliveryStatus).toBe('delivered');
@@ -182,7 +197,7 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     store.close();
   });
 
-  it('3. Stuck-handoff reconciliation: queued into running session, session goes idle without draining -> resumes once with idempotency header', async () => {
+  it('3. Stuck-handoff reconciliation: queued into running session, revision advances twice, session goes idle without id in transcript -> resumes exactly once', async () => {
     const { store, aside, router, worker } = makeQueueHarness();
     const binding = router.createBinding({
       name: 'q1-stuck',
@@ -191,11 +206,16 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     });
 
     let currentStatus = 'running';
-    const currentRev = 42;
+    let currentRev = 42;
     vi.spyOn(aside, 'listSessions').mockImplementation(async () => ({
       sessions: [makeAsideSession('aside-stuck', currentStatus)],
     }));
-    vi.spyOn(aside, 'transcriptRevision').mockImplementation(async () => currentRev);
+    vi.spyOn(aside, 'inspectSession').mockImplementation(async () => ({
+      ok: true,
+      session: { id: 'aside-stuck', status: currentStatus, transcriptRevision: currentRev },
+      // Simulates real Aside CLI returning only { session, answer } (or transcript without the id)
+      raw: { session: { id: 'aside-stuck', status: currentStatus, transcriptRevision: currentRev }, answer: 'Finished old turn' },
+    }));
     const runSpy = vi.spyOn(aside, 'run').mockResolvedValue({
       ok: true,
       stdout: '{"outcome":"timed_out"}',
@@ -216,16 +236,24 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     expect(runSpy.mock.calls[0][0][1]).toBe('queue');
     expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('handed_off');
 
-    // Session turns idle WITHOUT draining follow-up queue (rev stays 42)
+    // Running turn keeps writing and bumps revision TWICE (42 -> 43 -> 44) without draining queued prompt!
+    currentRev = 43;
+    await worker.tick(t0 + 2_000);
+    expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('handed_off');
+    currentRev = 44;
+    await worker.tick(t0 + 4_000);
+    expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('handed_off');
+
+    // Session turns idle WITHOUT draining follow-up queue (id not in transcript)
     currentStatus = 'idle';
 
-    // Within 4s grace window -> waits
-    await worker.tick(t0 + 2_000);
+    // Idle tick 1 -> waits (1/2)
+    await worker.tick(t0 + 6_000);
     expect(runSpy).toHaveBeenCalledTimes(1);
     expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('handed_off');
 
-    // Past 4s grace window -> reconciles by resuming ONCE with idempotency notice
-    await worker.tick(t0 + 5_000);
+    // Idle tick 2 -> reconciles by resuming ONCE with idempotency notice
+    await worker.tick(t0 + 8_000);
     expect(runSpy).toHaveBeenCalledTimes(2);
     const resumeArgs = runSpy.mock.calls[1][0];
     expect(resumeArgs.slice(0, 6)).toEqual([
@@ -241,7 +269,7 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('started');
 
     // Subsequent tick -> zero duplicate resumes
-    await worker.tick(t0 + 7_000);
+    await worker.tick(t0 + 10_000);
     expect(runSpy).toHaveBeenCalledTimes(2);
 
     store.close();
@@ -498,52 +526,118 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     store.close();
   });
 
-  it('7. Relay restart persistence & DB migration: legacy stuck queued row drains on first boot', async () => {
+  it('7. Relay restart persistence & 1h migration cap: recent row auto-queues with fresh queuedAt budget; >1h stale row marked failed silently until Retry', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-q1-migrate-'));
     tempDirs.push(dir);
     const dbPath = path.join(dir, 'bridge.db');
 
-    // Phase 1: create binding + simulate legacy pre-Q1 queued row (delivery_state=NULL)
+    const nowMs = Date.now();
+    const thirtyMinAgo = new Date(nowMs - 30 * 60_000).toISOString();
+    const threeHoursAgo = new Date(nowMs - 3 * 60 * 60_000).toISOString();
+
+    // Phase 1: create binding + simulate legacy pre-Q1 queued rows (one recent 30m old, one stale 3h old)
     const store1 = new BridgeStore(dbPath);
     const binding = store1.createBinding({
       name: 'q1-restart',
       antigravityConversationId: 'conv-res',
       asideSessionId: 'aside-res',
     });
-    const stuckMsg = store1.createMessage({
+    const recentMsg = store1.createMessage({
       bindingId: binding.id,
       sender: 'antigravity',
       recipient: 'aside',
-      body: 'Stuck pre-upgrade message waiting for relay restart',
+      body: 'Recent stuck pre-upgrade message (30m old)',
       deliveryStatus: 'queued',
       deliveryState: null,
+      queuedAt: null,
       nextAttemptAt: null,
+      createdAt: thirtyMinAgo,
     });
-    expect(stuckMsg.deliveryState).toBeNull();
+    const staleMsg = store1.createMessage({
+      bindingId: binding.id,
+      sender: 'antigravity',
+      recipient: 'aside',
+      body: 'Days-old stale message that must NOT auto-resume',
+      deliveryStatus: 'queued',
+      deliveryState: null,
+      queuedAt: null,
+      nextAttemptAt: null,
+      createdAt: threeHoursAgo,
+    });
     store1.close();
 
     // Phase 2: restart relay (new BridgeStore + DeliveryWorker on same DB)
-    const { store: store2, aside, worker } = makeQueueHarness(dbPath);
-    const migrated = store2.getMessageById(stuckMsg.id)!;
-    expect(migrated.deliveryState).toBe('queued');
-    expect(migrated.nextAttemptAt).not.toBeNull();
+    const { store: store2, aside, router: router2, worker } = makeQueueHarness(dbPath);
+    const migratedRecent = store2.getMessageById(recentMsg.id)!;
+    expect(migratedRecent.deliveryState).toBe('queued');
+    expect(migratedRecent.queuedAt).not.toBeNull();
+    expect(migratedRecent.nextAttemptAt).not.toBeNull();
+
+    // Stale >1h row is marked failed silently ("stale, use Retry to send") with ZERO per-row alert audit events
+    const migratedStale = store2.getMessageById(staleMsg.id)!;
+    expect(migratedStale.deliveryState).toBe('failed');
+    expect(migratedStale.deliveryStatus).toBe('failed');
+    expect(migratedStale.deliveryDetail).toBe('stale, use Retry to send');
+    expect(
+      store2.listAuditEvents(50).filter((a) => a.eventType === 'delivery_failed').length,
+    ).toBe(0);
 
     vi.spyOn(aside, 'listSessions').mockResolvedValue({
       sessions: [makeAsideSession('aside-res', 'idle')],
     });
-    const runSpy = vi.spyOn(aside, 'run').mockResolvedValue({
-      ok: true,
-      stdout: '{"outcome":"timed_out"}',
-      stderr: '',
-      json: { outcome: 'timed_out' },
-    });
+    const runSpy = vi
+      .spyOn(aside, 'run')
+      // Transient failure on attempt 1 for 30m-old recentMsg MUST retry (give-up measured from queuedAt, NOT createdAt!)
+      .mockResolvedValueOnce({
+        ok: false,
+        stdout: '',
+        stderr: 'transient blip',
+        error: 'transient blip',
+      })
+      .mockResolvedValue({
+        ok: true,
+        stdout: '{"outcome":"timed_out"}',
+        stderr: '',
+        json: { outcome: 'timed_out' },
+      });
 
-    await worker.tick(Date.now() + 500);
-    expect(runSpy).toHaveBeenCalledTimes(1);
-    expect(runSpy.mock.calls[0][0][6]).toContain(
-      'Stuck pre-upgrade message waiting for relay restart',
+    const tBoot = Date.now() + 500;
+    await worker.tick(tBoot);
+    // Attempt 1 failed -> MUST still be queued (retrying), NOT failed!
+    const afterBlip = store2.getMessageById(recentMsg.id)!;
+    expect(afterBlip.deliveryState).toBe('queued');
+    expect(afterBlip.attempts).toBe(1);
+
+    // Attempt 2 after 2s backoff succeeds -> delivers ONLY recentMsg, NEVER staleMsg!
+    await worker.tick(tBoot + 2_500);
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    expect(runSpy.mock.calls[1][0][6]).toContain(
+      'Recent stuck pre-upgrade message (30m old)',
     );
-    expect(store2.getMessageById(stuckMsg.id)!.deliveryState).toBe('started');
+    expect(runSpy.mock.calls[1][0][6]).not.toContain('Days-old stale message');
+    expect(store2.getMessageById(recentMsg.id)!.deliveryState).toBe('started');
+    expect(store2.getMessageById(staleMsg.id)!.deliveryState).toBe('failed');
+
+    // Manual Retry on 3h-old staleMsg resets queuedAt (keeps original createdAt) and gets a fresh 10-min retry window!
+    const tRetry = tBoot + 5_000;
+    const retried = router2.retryFailedMessage(staleMsg.id, 'operator', tRetry);
+    expect(retried.ok).toBe(true);
+    expect(retried.message!.createdAt).toBe(threeHoursAgo);
+    expect(retried.message!.queuedAt).toBe(tRetry);
+
+    runSpy.mockResolvedValueOnce({
+      ok: false,
+      stdout: '',
+      stderr: 'first retry blip',
+      error: 'first retry blip',
+    });
+    await worker.tick(tRetry);
+    // Does NOT fail immediately despite 3h-old createdAt!
+    expect(store2.getMessageById(staleMsg.id)!.deliveryState).toBe('queued');
+    expect(store2.getMessageById(staleMsg.id)!.attempts).toBe(1);
+
+    await worker.tick(tRetry + 2_500);
+    expect(store2.getMessageById(staleMsg.id)!.deliveryState).toBe('started');
 
     store2.close();
   });
@@ -618,6 +712,97 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     // Next tick does NOT double-push
     await worker.tick(t0 + 15_000);
     expect(pushSpy).toHaveBeenCalledTimes(4);
+
+    store.close();
+  });
+
+  it('9. Older Aside session outside listSessions window falls back directly to inspectSession', async () => {
+    const { store, aside, router, worker } = makeQueueHarness();
+    const binding = router.createBinding({
+      name: 'q1-older-session',
+      antigravityConversationId: 'conv-old',
+      asideSessionId: 'aside-old-250',
+    });
+
+    const listSpy = vi.spyOn(aside, 'listSessions').mockResolvedValue({
+      sessions: [makeAsideSession('aside-newer-1', 'idle')], // aside-old-250 omitted!
+    });
+    const inspectSpy = vi.spyOn(aside, 'inspectSession').mockResolvedValue({
+      ok: true,
+      session: { id: 'aside-old-250', status: 'idle', transcriptRevision: 3 },
+    });
+    const runSpy = vi.spyOn(aside, 'run').mockResolvedValue({
+      ok: true,
+      stdout: '{"outcome":"timed_out"}',
+      stderr: '',
+      json: { outcome: 'timed_out' },
+    });
+
+    const sent = await router.sendFromAntigravity({
+      conversationId: 'conv-old',
+      bindingRef: binding.name,
+      body: 'Message for older bound session',
+    });
+
+    await worker.tick();
+    expect(listSpy).toHaveBeenCalledWith({ limit: 200 });
+    expect(inspectSpy).toHaveBeenCalledWith('aside-old-250');
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('started');
+
+    store.close();
+  });
+
+  it('10. Aside-bound messages short-circuit on readAt (pulled via MCP) with zero duplicate push or resume', async () => {
+    const { store, aside, router, worker } = makeQueueHarness();
+    const binding = router.createBinding({
+      name: 'q1-aside-read',
+      antigravityConversationId: 'conv-ar',
+      asideSessionId: 'aside-ar',
+    });
+
+    vi.spyOn(aside, 'listSessions').mockResolvedValue({
+      sessions: [makeAsideSession('aside-ar', 'idle')],
+    });
+    const runSpy = vi.spyOn(aside, 'run').mockResolvedValue({
+      ok: true,
+      stdout: '{"outcome":"timed_out"}',
+      stderr: '',
+      json: { outcome: 'timed_out' },
+    });
+
+    const sent = await router.sendFromAntigravity({
+      conversationId: 'conv-ar',
+      bindingRef: binding.name,
+      body: 'Already pulled via MCP bridge_receive_from_antigravity',
+    });
+
+    // Simulate Aside pulling message via MCP (sets readAt)
+    const recv = router.receiveForAside({
+      asideSessionId: 'aside-ar',
+      unreadOnly: true,
+      markRead: true,
+    });
+    expect(recv.ok).toBe(true);
+    expect(recv.messages?.length).toBe(1);
+
+    // Also test a handed_off message whose readAt is set before idle tick 2 -> zero resume!
+    const sent2 = await router.sendFromAntigravity({
+      conversationId: 'conv-ar',
+      bindingRef: binding.name,
+      body: 'Handed off then pulled via MCP',
+    });
+    store.updateDelivery(sent2.message!.id, {
+      deliveryState: 'handed_off',
+      deliveryStatus: 'handed_off',
+      handedOffAt: Date.now(),
+    });
+    store.markMessagesRead([sent2.message!.id]);
+
+    await worker.tick();
+    expect(runSpy).toHaveBeenCalledTimes(0);
+    expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('delivered');
+    expect(store.getMessageById(sent2.message!.id)!.deliveryState).toBe('delivered');
 
     store.close();
   });

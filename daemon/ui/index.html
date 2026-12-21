@@ -103,24 +103,10 @@
             </div>
 
             <div class="surface">
-              <div class="surface-head"><span>Add External MCP Server</span></div>
-              <form id="add-connector-form" class="grid-form">
-                <input id="conn-name" type="text" placeholder="Name (e.g. github, notion, bridge)" required />
-                <select id="conn-transport">
-                  <option value="http">Streamable HTTP</option>
-                  <option value="stdio">Stdio Command</option>
-                </select>
-                <input id="conn-url" type="text" placeholder="URL (http://127.0.0.1:4789/mcp/aside)" />
-                <input id="conn-cmd" type="text" placeholder="Command (e.g. npx)" class="hidden" />
-                <input id="conn-args" type="text" placeholder='Args JSON (e.g. ["-y","@modelcontextprotocol/server-github"])' class="hidden span-2" />
-                <div class="span-2 row-end">
-                  <button type="submit" class="btn btn-primary btn-sm">Connect</button>
-                </div>
-              </form>
-            </div>
-
-            <div class="surface">
-              <div class="surface-head"><span>Connected MCP Servers</span></div>
+              <div class="surface-head">
+                <span>Custom Connectors</span>
+                <button id="open-conn-dialog-btn" class="btn btn-primary btn-xs">Add a custom connector</button>
+              </div>
               <div id="connector-list" class="list-rows"></div>
             </div>
           </div>
@@ -185,6 +171,44 @@
           </div>
         </section>
       </main>
+    </div>
+
+    <!-- Aside-style Add a custom connector modal -->
+    <div id="conn-modal-backdrop" class="modal-backdrop hidden">
+      <form id="add-connector-form" class="dialog-card">
+        <div class="dialog-head">
+          <h3>Add a custom connector</h3>
+          <button type="button" id="close-conn-dialog-btn" class="close-circle">×</button>
+        </div>
+        <div class="field">
+          <label for="conn-name">Name</label>
+          <input id="conn-name" type="text" placeholder="e.g. GitHub, Notion, Aside-Antigravity" required />
+        </div>
+        <div class="field">
+          <label>Type</label>
+          <div class="segmented" id="conn-type-seg">
+            <button type="button" class="seg" data-type="http">Remote HTTPS</button>
+            <button type="button" class="seg active" data-type="stdio">Command</button>
+          </div>
+        </div>
+        <div class="field hidden" id="conn-url-wrap">
+          <label for="conn-url">URL</label>
+          <input id="conn-url" type="text" placeholder="https://example.com/mcp or http://127.0.0.1:4789/mcp/aside" />
+        </div>
+        <div class="field" id="conn-cmd-wrap">
+          <label for="conn-cmd">Command</label>
+          <input id="conn-cmd" type="text" placeholder="npx -y @modelcontextprotocol/server-github" />
+        </div>
+        <div class="field">
+          <label for="conn-env">Environment variables</label>
+          <textarea id="conn-env" rows="3" placeholder="TOKEN=value&#10;API_KEY=value" spellcheck="false"></textarea>
+        </div>
+        <div class="subtle" id="conn-note">The command runs on this computer with your permissions.</div>
+        <div class="row-end">
+          <button type="button" id="cancel-conn-dialog-btn" class="btn btn-sm">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Add</button>
+        </div>
+      </form>
     </div>
 
     <div id="toast" class="toast hidden"></div>

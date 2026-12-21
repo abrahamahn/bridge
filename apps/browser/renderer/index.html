@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bridge — Universal Agent Browser</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- TOP CHROME: Frameless drag bar + minimal tab strip + window controls -->
+      <header class="titlebar">
+        <div class="titlebar-left no-drag">
+          <button id="toggle-left-btn" class="icon-btn" title="Toggle Sidebar (Ctrl+\)">◧</button>
+          <span class="brand-mark" title="Bridge Universal Agent Browser">◈</span>
+        </div>
+
+        <div class="tabstrip-wrap">
+          <div id="tabstrip" class="tabstrip no-drag"></div>
+          <button id="new-tab-btn" class="icon-btn tab-add no-drag" title="New Tab (Ctrl+T)">+</button>
+        </div>
+
+        <div class="titlebar-right no-drag">
+          <button id="daemon-pill" class="status-pill" title="Daemon connection — open Settings">
+            <i class="dot"></i><span>Offline</span>
+          </button>
+          <button id="kill-btn" class="pill-btn danger" title="Global Kill Switch (Alt+Shift+K)">Kill</button>
+          <button id="open-settings-btn" class="icon-btn" title="Settings (Ctrl+,)">⚙</button>
+          <div class="win-controls">
+            <button id="win-min" class="win-btn" title="Minimize">─</button>
+            <button id="win-max" class="win-btn" title="Maximize">□</button>
+            <button id="win-close" class="win-btn close" title="Close">×</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- MINIMAL NAVIGATION BAR -->
+      <div class="navbar">
+        <div class="nav-controls">
+          <button id="nav-back" class="icon-btn" title="Back (Alt+Left)">←</button>
+          <button id="nav-fwd" class="icon-btn" title="Forward (Alt+Right)">→</button>
+          <button id="nav-reload" class="icon-btn" title="Reload (Ctrl+R)">↻</button>
+        </div>
+
+        <form id="omnibox-form" class="omnibox">
+          <span id="omni-lock" class="omni-icon">◎</span>
+          <input id="omnibox-input" type="text" placeholder="Search or enter URL..." autocomplete="off" spellcheck="false" />
+          <span id="omni-mode-tag" class="omni-tag">Guard</span>
+          <button type="button" id="bookmark-btn" class="omni-star" title="Bookmark this page">☆</button>
+        </form>
+
+        <div class="nav-actions">
+          <button id="inspect-btn" class="pill-btn" title="Snapshot active tab AXTree & DOM refs">Inspect</button>
+          <button id="devtools-btn" class="icon-btn" title="Toggle DevTools (Ctrl+Shift+I)">&lt;/&gt;</button>
+          <button id="toggle-right-btn" class="icon-btn active" title="Toggle Agent Panel (Ctrl+.)">◨</button>
+        </div>
+      </div>
+
+      <!-- MAIN 3-PANE WORKSPACE -->
+      <div class="workspace">
+        <!-- LEFT RAIL: Sessions & Bookmarks (Antigravity / Aside style) -->
+        <aside id="left-rail" class="left-rail">
+          <div class="rail-section">
+            <div class="rail-head">
+              <span class="rail-label">Sessions</span>
+              <button id="quick-new-session-btn" class="icon-btn-sm" title="New isolated session">+</button>
+            </div>
+            <div id="rail-sessions" class="rail-list"></div>
+          </div>
+
+          <div class="rail-section grow">
+            <div class="rail-head">
+              <span class="rail-label">Bookmarks</span>
+            </div>
+            <div id="rail-bookmarks" class="rail-list"></div>
+          </div>
+
+          <div class="rail-footer">
+            <button id="rail-relay-btn" class="rail-foot-btn">
+              <span>⇄</span><span>Relay Bridge</span>
+            </button>
+            <button id="rail-settings-btn" class="rail-foot-btn">
+              <span>⚙</span><span>Settings</span>
+            </button>
+          </div>
+        </aside>
+
+        <!-- CENTER VIEWPORT: Live Chromium WebContentsView OR minimal New Tab Start Page -->
+        <main id="viewport-host" class="viewport-host">
+          <div id="newtab-page" class="newtab-page">
+            <div class="newtab-inner">
+              <div class="newtab-brand">
+                <div class="newtab-glyph">◈</div>
+                <h1>Bridge</h1>
+              </div>
+
+              <form id="newtab-search-form" class="newtab-search">
+                <input id="newtab-search-input" type="text" placeholder="Search the web or open any URL..." autocomplete="off" />
+                <button type="submit" class="btn btn-primary btn-sm">Go</button>
+              </form>
+
+              <div id="newtab-pins" class="newtab-pins"></div>
+
+              <div class="newtab-footer-meta">
+                <span id="newtab-status-line">Connecting to Rust MCP daemon...</span>
+                <button id="newtab-open-settings" class="link-btn">Settings &amp; Connectors</button>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- RIGHT AGENT SIDE PANEL (Aside / Antigravity style) -->
+        <aside id="right-panel" class="right-panel">
+          <div class="panel-top">
+            <div class="segmented" id="panel-tabs">
+              <button class="seg active" data-panel="activity">Activity</button>
+              <button class="seg" data-panel="console">Console</button>
+              <button class="seg" data-panel="approvals">
+                <span>Approvals</span>
+                <span id="apr-badge" class="badge hidden">0</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- ACTIVITY TAB -->
+          <div id="panel-activity" class="panel-body active">
+            <div class="panel-card">
+              <div class="panel-card-head">
+                <span>Page Inspector</span>
+                <div class="row-gap">
+                  <button id="panel-snap-btn" class="btn btn-xs">Snapshot</button>
+                  <button id="panel-detach-btn" class="btn btn-xs hidden">Detach</button>
+                </div>
+              </div>
+              <div id="inspector-box" class="inspector-box">
+                <div class="empty-sm">Open a webpage and click Snapshot to inspect its AXTree &amp; clickable refs.</div>
+              </div>
+            </div>
+
+            <div class="panel-card grow-card">
+              <div class="panel-card-head">
+                <span>Live Audit</span>
+                <span id="audit-count" class="muted">0</span>
+              </div>
+              <div id="live-audit-list" class="feed-list"></div>
+            </div>
+          </div>
+
+          <!-- CONSOLE TAB -->
+          <div id="panel-console" class="panel-body">
+            <div class="panel-card">
+              <div class="panel-card-head">
+                <span>MCP Tool</span>
+                <span id="console-ses-pill" class="muted">main</span>
+              </div>
+              <div class="stack-sm">
+                <select id="tool-select"></select>
+                <textarea id="tool-args" rows="4" spellcheck="false">{}</textarea>
+                <div class="quick-chips">
+                  <button class="chip" data-quick-tool="browser_tabs" data-quick-args="{}">tabs</button>
+                  <button class="chip" data-quick-tool="os_win_list" data-quick-args="{}">windows</button>
+                  <button class="chip" data-quick-tool="os_shell_run" data-quick-args='{"command":"uname -a","target":"wsl"}'>wsl</button>
+                  <button class="chip" data-quick-tool="bridge_list_peers" data-quick-args="{}">peers</button>
+                </div>
+                <div class="row-end">
+                  <button id="run-tool-btn" class="btn btn-primary btn-xs">Run Tool</button>
+                </div>
+              </div>
+            </div>
+
+            <pre id="tool-output" class="console-output">Ready.</pre>
+          </div>
+
+          <!-- APPROVALS TAB -->
+          <div id="panel-approvals" class="panel-body">
+            <div id="approvals-list" class="feed-list"></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- ASIDE-STYLE SETTINGS MODAL -->
+    <div id="settings-backdrop" class="modal-backdrop hidden">
+      <div class="settings-modal" role="dialog" aria-modal="true" aria-label="Settings">
+        <aside class="settings-nav">
+          <div class="settings-nav-title">Settings</div>
+          <button class="snav-item active" data-sec="general">General</button>
+          <button class="snav-item" data-sec="connectors">Capabilities &amp; Connectors</button>
+          <button class="snav-item" data-sec="sessions">Sessions &amp; Pairing</button>
+          <button class="snav-item" data-sec="safety">Permissions &amp; Safety</button>
+          <button class="snav-item" data-sec="os">OS Agent</button>
+          <button class="snav-item" data-sec="bridge">Bridge &amp; Mobile</button>
+          <button class="snav-item" data-sec="about">About</button>
+        </aside>
+
+        <section class="settings-content">
+          <div class="settings-header">
+            <h2 id="settings-section-title">General</h2>
+            <button id="close-settings-btn" class="close-circle" title="Close (Esc)">×</button>
+          </div>
+
+          <div class="settings-scroll">
+            <!-- 1. GENERAL -->
+            <div id="sec-general" class="ssec active">
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Default Search Engine</div>
+                    <div class="setting-desc">Used when typing non-URL queries in the omnibox.</div>
+                  </div>
+                  <select id="set-search-engine" class="w-180">
+                    <option value="google">Google</option>
+                    <option value="duckduckgo">DuckDuckGo</option>
+                    <option value="perplexity">Perplexity</option>
+                    <option value="kagi">Kagi</option>
+                  </select>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Rust Daemon URL</div>
+                    <div class="setting-desc">Local MCP hub &amp; OS agent endpoint.</div>
+                  </div>
+                  <div class="row-gap">
+                    <input id="set-daemon-url" class="w-220" type="text" placeholder="http://127.0.0.1:4890" />
+                    <button id="save-general-btn" class="btn btn-primary btn-xs">Save</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Auto-disconnect Sessions on Quit</div>
+                    <div class="setting-desc">Revokes &amp; rotates tokens whenever the daemon shuts down.</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="set-auto-disconnect" checked />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-label">Connection Health</div>
+                <div id="health-grid" class="health-grid"></div>
+              </div>
+            </div>
+
+            <!-- 2. CAPABILITIES & CONNECTORS (Aside Style) -->
+            <div id="sec-connectors" class="ssec">
+              <div class="setting-group">
+                <div class="group-label">Bridge MCP Server</div>
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Streamable HTTP Endpoint</div>
+                    <div class="setting-desc">Connect Antigravity, Claude Code, Codex, or Gemini CLI with <code>X-UAB-Session-Token</code>.</div>
+                  </div>
+                  <div class="row-gap">
+                    <code id="set-mcp-url" class="code-pill">http://127.0.0.1:4890/mcp</code>
+                    <button id="copy-mcp-endpoint-btn" class="btn btn-xs">Copy</button>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Stdio Config JSON</div>
+                    <div class="setting-desc">Copy MCP client JSON snippet for direct stdio clients.</div>
+                  </div>
+                  <button id="copy-stdio-json-btn" class="btn btn-xs">Copy JSON</button>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-head">
+                  <div>
+                    <div class="group-label" style="margin:0">Custom Connectors</div>
+                    <div class="setting-desc">Connect external Remote HTTPS or Command MCP servers into the unified hub.</div>
+                  </div>
+                  <button id="open-add-connector-btn" class="btn btn-primary btn-sm">Add a custom connector</button>
+                </div>
+                <div id="settings-connectors-list" class="card-list"></div>
+              </div>
+            </div>
+
+            <!-- 3. SESSIONS & PAIRING -->
+            <div id="sec-sessions" class="ssec">
+              <div class="setting-group">
+                <div class="group-head">
+                  <div class="group-label" style="margin:0">Isolated Agent Sessions</div>
+                  <button id="open-new-session-btn" class="btn btn-primary btn-sm">New session</button>
+                </div>
+                <div id="settings-sessions-list" class="card-list"></div>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-label">Pair Two Sessions</div>
+                <form id="settings-pair-form" class="inline-3">
+                  <select id="pair-a"></select>
+                  <select id="pair-b"></select>
+                  <button type="submit" class="btn btn-sm">Pair ⇄</button>
+                </form>
+              </div>
+            </div>
+
+            <!-- 4. PERMISSIONS & SAFETY -->
+            <div id="sec-safety" class="ssec">
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Global Kill Switch</div>
+                    <div class="setting-desc">Immediately pauses all active sessions and detaches every CDP debugger. Shortcut: <code>Alt+Shift+K</code>.</div>
+                  </div>
+                  <button id="settings-kill-btn" class="btn btn-danger btn-sm">Trip Kill Switch</button>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Active Debugger Targets</div>
+                    <div class="setting-desc" id="settings-attached-desc">0 tabs attached</div>
+                  </div>
+                  <button id="settings-detach-btn" class="btn btn-sm">Detach All</button>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-label">Policy Architecture</div>
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Guard / Ask / Auto Modes</div>
+                    <div class="setting-desc"><strong>Guard</strong> allows read-only inspection. <strong>Ask</strong> enqueues write actions into Approvals. <strong>Auto</strong> runs within allowlists.</div>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Destructive Shell Guard</div>
+                    <div class="setting-desc">Unconditionally blocks catastrophic system commands (<code>rm -rf /</code>, <code>format c:</code>, <code>bcdedit</code>, <code>reg delete</code>).</div>
+                  </div>
+                  <span class="pill-ok">Active</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 5. OS AGENT -->
+            <div id="sec-os" class="ssec">
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Default Shell Target</div>
+                    <div class="setting-desc">Preferred runtime for <code>os_shell_run</code> calls.</div>
+                  </div>
+                  <div class="segmented w-220" id="shell-target-seg">
+                    <button type="button" class="seg active" data-val="wsl">WSL2 Bash</button>
+                    <button type="button" class="seg" data-val="powershell">PowerShell</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Live OS Diagnostics</div>
+                    <div class="setting-desc">Verify WSL2 shell &amp; Windows desktop automation from the active session.</div>
+                  </div>
+                  <div class="row-gap">
+                    <button id="test-win-list-btn" class="btn btn-xs">List Windows</button>
+                    <button id="test-wsl-btn" class="btn btn-xs">Test WSL</button>
+                  </div>
+                </div>
+              </div>
+              <pre id="os-diag-output" class="console-output small-pre">No diagnostics run yet.</pre>
+            </div>
+
+            <!-- 6. BRIDGE & MOBILE -->
+            <div id="sec-bridge" class="ssec">
+              <div class="setting-group">
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Antigravity ⇄ Aside Relay Bridge</div>
+                    <div class="setting-desc">Companion relay &amp; Mobile Verification Action Center (<code>:4789</code>).</div>
+                  </div>
+                  <div class="row-gap">
+                    <span id="relay-status-pill" class="code-pill">Checking...</span>
+                    <button id="open-relay-tab-btn" class="btn btn-primary btn-xs">Open in Tab</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 7. ABOUT -->
+            <div id="sec-about" class="ssec">
+              <div class="setting-group">
+                <div class="group-label">Bridge Universal Agent Browser</div>
+                <div id="about-grid" class="health-grid"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ASIDE-STYLE "ADD A CUSTOM CONNECTOR" MODAL -->
+    <div id="connector-backdrop" class="modal-backdrop hidden nested-modal">
+      <form id="add-connector-modal" class="dialog-card" role="dialog" aria-modal="true" aria-label="Add a custom connector">
+        <div class="dialog-head">
+          <h3>Add a custom connector</h3>
+          <button type="button" id="close-connector-btn" class="close-circle">×</button>
+        </div>
+
+        <div class="field">
+          <label for="conn-name">Name</label>
+          <input id="conn-name" type="text" placeholder="e.g. GitHub, Notion, Aside-Antigravity" required />
+        </div>
+
+        <div class="field">
+          <label>Type</label>
+          <div class="segmented full-seg" id="conn-type-seg">
+            <button type="button" class="seg" data-type="http">Remote HTTPS</button>
+            <button type="button" class="seg active" data-type="stdio">Command</button>
+          </div>
+        </div>
+
+        <div class="field hidden" id="conn-url-field">
+          <label for="conn-url">URL</label>
+          <input id="conn-url" type="text" placeholder="https://example.com/mcp or http://127.0.0.1:4789/mcp/aside" />
+        </div>
+
+        <div class="field" id="conn-cmd-field">
+          <label for="conn-cmd">Command</label>
+          <input id="conn-cmd" type="text" placeholder="npx -y @modelcontextprotocol/server-github" />
+        </div>
+
+        <div class="field">
+          <label for="conn-env">Environment variables</label>
+          <textarea id="conn-env" rows="3" placeholder="TOKEN=value&#10;API_KEY=value" spellcheck="false"></textarea>
+        </div>
+
+        <div class="dialog-note" id="conn-note">The command runs on this computer with your permissions.</div>
+
+        <div class="dialog-actions">
+          <button type="button" id="cancel-connector-btn" class="btn btn-sm">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Add</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- NEW SESSION MODAL -->
+    <div id="session-backdrop" class="modal-backdrop hidden nested-modal">
+      <form id="new-session-modal" class="dialog-card" role="dialog" aria-modal="true" aria-label="New isolated session">
+        <div class="dialog-head">
+          <h3>New isolated session</h3>
+          <button type="button" id="close-session-btn" class="close-circle">×</button>
+        </div>
+
+        <div class="field">
+          <label for="ns-name">Session name</label>
+          <input id="ns-name" type="text" placeholder="e.g. antigravity-dev, research" required />
+        </div>
+
+        <div class="field">
+          <label>Permission mode</label>
+          <div class="segmented full-seg" id="ns-mode-seg">
+            <button type="button" class="seg active" data-mode="guard">Guard</button>
+            <button type="button" class="seg" data-mode="ask">Ask</button>
+            <button type="button" class="seg" data-mode="auto">Auto</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="ns-sites">Allowed sites</label>
+          <input id="ns-sites" type="text" value="*" placeholder="* or github.com, docs.rs" />
+        </div>
+
+        <div class="field">
+          <label for="ns-paths">Allowed filesystem paths</label>
+          <input id="ns-paths" type="text" placeholder="Optional comma-separated folders" />
+        </div>
+
+        <div class="field">
+          <label>Capabilities</label>
+          <div class="cap-checks">
+            <label><input type="checkbox" id="ns-browser" checked /> Browser</label>
+            <label><input type="checkbox" id="ns-fs" /> OS Files</label>
+            <label><input type="checkbox" id="ns-shell" /> OS Shell</label>
+            <label><input type="checkbox" id="ns-win" /> OS Windows</label>
+            <label><input type="checkbox" id="ns-bridge" checked /> Bridge</label>
+          </div>
+        </div>
+
+        <div class="dialog-actions">
+          <button type="button" id="cancel-session-btn" class="btn btn-sm">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Create</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "bridge-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Bridge — Full Universal Agent Browser desktop app (Chromium WebContentsView + Antigravity/Aside UI + Aside-style Settings + Rust MCP Daemon bridge)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:dev": "electron . --enable-logging"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^35.1.5"
+  }
+}

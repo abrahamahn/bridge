@@ -183,6 +183,32 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--b
   color: var(--text); padding: 7px 14px; border-radius: 999px; font-size: 12px; z-index: 60;
 }
 
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.68); backdrop-filter: blur(5px);
+  display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 50;
+}
+.dialog-card {
+  width: min(500px, 94vw); background: #1b1b1e; border: 1px solid var(--border-strong);
+  border-radius: 14px; padding: 20px 22px; display: flex; flex-direction: column; gap: 13px;
+}
+.dialog-head { display: flex; align-items: center; justify-content: space-between; }
+.dialog-head h3 { margin: 0; font-size: 15.5px; font-weight: 600; }
+.close-circle {
+  width: 26px; height: 26px; border-radius: 50%; border: 0;
+  background: var(--surface-2); color: var(--text-2); font-size: 15px; cursor: pointer;
+}
+.field { display: flex; flex-direction: column; gap: 5px; }
+.field label { font-size: 12px; font-weight: 500; color: var(--text-2); }
+.segmented {
+  display: flex; gap: 2px; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 3px;
+}
+.seg {
+  flex: 1; border: 0; background: transparent; color: var(--muted);
+  border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+}
+.seg.active { background: #2a2a31; color: var(--text); }
+
 @media (max-width: 900px) {
   .workspace-3 { grid-template-columns: 1fr; }
   .rail, .sidepanel { border: 0; border-top: 1px solid var(--border); }

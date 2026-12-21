@@ -318,6 +318,10 @@ function connectEventsWs() {
 }
 
 function wireEvents() {
+  $('open-options-btn')?.addEventListener('click', () => {
+    chrome.runtime.openOptionsPage();
+  });
+
   $('refresh-btn').addEventListener('click', refreshDaemon);
 
   $('detach-btn').addEventListener('click', async () => {

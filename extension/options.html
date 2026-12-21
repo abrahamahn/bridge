@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bridge — Settings</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <div class="settings-shell">
+      <aside class="nav">
+        <div class="nav-brand"><span class="mark">◈</span><span>Bridge Settings</span></div>
+        <button class="nav-item active" data-sec="general">General</button>
+        <button class="nav-item" data-sec="connectors">Capabilities &amp; Connectors</button>
+        <button class="nav-item" data-sec="sessions">Sessions &amp; Pairing</button>
+        <button class="nav-item" data-sec="safety">Permissions &amp; Safety</button>
+      </aside>
+
+      <main class="content">
+        <header class="content-head">
+          <h1 id="sec-title">General</h1>
+          <span id="status-pill" class="pill"><i class="dot"></i><span>Checking...</span></span>
+        </header>
+
+        <div class="content-body">
+          <!-- GENERAL -->
+          <section id="sec-general" class="sec active">
+            <div class="group">
+              <div class="row">
+                <div>
+                  <div class="title">Daemon Endpoint</div>
+                  <div class="desc">Rust MCP hub &amp; OS agent address.</div>
+                </div>
+                <input id="opt-daemon-url" class="w-240" type="text" placeholder="http://127.0.0.1:4890" />
+              </div>
+              <div class="row">
+                <div>
+                  <div class="title">Extension Transport</div>
+                  <div class="desc">Auto tries Native Messaging (<code>dev.uab.host</code>) and falls back to WebSocket.</div>
+                </div>
+                <div class="row-gap">
+                  <select id="opt-transport" class="w-180">
+                    <option value="auto">Auto (Native → WS)</option>
+                    <option value="websocket">WebSocket</option>
+                    <option value="native">Native Messaging</option>
+                  </select>
+                  <button id="save-conn-btn" class="btn btn-primary btn-sm">Save</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- CAPABILITIES & CONNECTORS (Aside Style) -->
+          <section id="sec-connectors" class="sec">
+            <div class="group">
+              <div class="row">
+                <div>
+                  <div class="title">Bridge MCP Endpoint</div>
+                  <div class="desc">Connect Antigravity, Claude Code, Codex, or Gemini CLI with <code>X-UAB-Session-Token</code>.</div>
+                </div>
+                <div class="row-gap">
+                  <code id="mcp-endpoint" class="code-pill">http://127.0.0.1:4890/mcp</code>
+                  <button id="copy-mcp-btn" class="btn btn-xs">Copy</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="group">
+              <div class="group-head">
+                <div>
+                  <div class="title">Custom Connectors</div>
+                  <div class="desc">Add Remote HTTPS or local Command MCP servers into the unified hub.</div>
+                </div>
+                <button id="open-conn-modal" class="btn btn-primary btn-sm">Add a custom connector</button>
+              </div>
+              <div id="connectors-list" class="stack"></div>
+            </div>
+          </section>
+
+          <!-- SESSIONS & PAIRING -->
+          <section id="sec-sessions" class="sec">
+            <div class="group">
+              <div class="group-head">
+                <div class="title">Isolated Sessions</div>
+                <button id="refresh-all-btn" class="btn btn-xs">Refresh</button>
+              </div>
+              <div id="sessions-list" class="stack"></div>
+            </div>
+          </section>
+
+          <!-- PERMISSIONS & SAFETY -->
+          <section id="sec-safety" class="sec">
+            <div class="group">
+              <div class="row">
+                <div>
+                  <div class="title">Global Kill Switch</div>
+                  <div class="desc">Pauses every session and detaches all <code>chrome.debugger</code> tabs. Shortcut: <code>Alt+Shift+K</code>.</div>
+                </div>
+                <button id="kill-btn" class="btn btn-danger btn-sm">Trip Kill Switch</button>
+              </div>
+              <div class="row">
+                <div>
+                  <div class="title">Detach Active Debuggers</div>
+                  <div class="desc" id="attached-desc">0 tabs attached</div>
+                </div>
+                <button id="detach-btn" class="btn btn-sm">Detach All</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <!-- ASIDE-STYLE ADD A CUSTOM CONNECTOR MODAL -->
+    <div id="conn-backdrop" class="backdrop hidden">
+      <form id="conn-form" class="dialog">
+        <div class="dialog-head">
+          <h2>Add a custom connector</h2>
+          <button type="button" id="close-conn-modal" class="close-circle">×</button>
+        </div>
+
+        <div class="field">
+          <label for="c-name">Name</label>
+          <input id="c-name" type="text" placeholder="e.g. GitHub, Notion, Aside-Antigravity" required />
+        </div>
+
+        <div class="field">
+          <label>Type</label>
+          <div class="segmented" id="c-type-seg">
+            <button type="button" class="seg" data-type="http">Remote HTTPS</button>
+            <button type="button" class="seg active" data-type="stdio">Command</button>
+          </div>
+        </div>
+
+        <div class="field hidden" id="c-url-wrap">
+          <label for="c-url">URL</label>
+          <input id="c-url" type="text" placeholder="https://example.com/mcp" />
+        </div>
+
+        <div class="field" id="c-cmd-wrap">
+          <label for="c-cmd">Command</label>
+          <input id="c-cmd" type="text" placeholder="npx -y @modelcontextprotocol/server-github" />
+        </div>
+
+        <div class="field">
+          <label for="c-env">Environment variables</label>
+          <textarea id="c-env" rows="3" placeholder="TOKEN=value&#10;API_KEY=value" spellcheck="false"></textarea>
+        </div>
+
+        <div class="desc" id="c-note">The command runs on this computer with your permissions.</div>
+
+        <div class="row-end">
+          <button type="button" id="cancel-conn-modal" class="btn btn-sm">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Add</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

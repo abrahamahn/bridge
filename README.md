@@ -9,8 +9,10 @@
 
 ```text
 bridge/
+  apps/browser/   # Full Desktop Browser (Electron Chromium WebContentsView + Antigravity/Aside UI + Aside-style Settings)
+  scripts/        # Native Windows launcher (launch-browser.ps1)
   daemon/         # Rust workspace: Universal MCP Hub, browser driver, WSL/Windows OS agent, Native Messaging host (:4890)
-  extension/      # MV3 Chrome Agent Extension: Side Panel UI + chrome.debugger AXTree/DOM driver (load unpacked today)
+  extension/      # MV3 Chrome Agent Extension: Side Panel + Aside-style Settings + chrome.debugger AXTree/DOM driver
   build/          # Windows Chromium M0 setup, args.dev.gn, patch runner, Chrome Native Messaging installer
   BUILD.gn        # Chromium GN targets (Brave-style layout)
   app/            # M1 browser branding placeholder
@@ -26,9 +28,27 @@ bridge/
 
 ---
 
-## Part 1 — Universal Agent Browser (Stock Chrome Quickstart — M2 / M3 / M4)
+## Part 1 — Full Universal Agent Browser (Desktop App + Stock Chrome)
 
-Runs immediately in **stock Chrome** while Chromium fork work runs in parallel.
+### Option A — Launch the Standalone Bridge Desktop Browser (Antigravity + Aside UI & Settings)
+
+On **Windows** (from WSL2 or PowerShell — syncs to `%LOCALAPPDATA%\BridgeBrowser`, installs native Windows Electron on first launch, and auto-starts the Rust daemon on `:4890`):
+
+```bash
+pnpm browser:win
+```
+
+On **Linux / WSLg**:
+
+```bash
+pnpm browser:install
+pnpm daemon:dev     # terminal 1
+pnpm browser:dev    # terminal 2
+```
+
+Built-in shortcuts: `Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+L` omnibox · `Ctrl+,` Aside-style Settings & Custom Connectors · `Ctrl+\` left rail · `Ctrl+.` right Agent Panel · `Alt+Shift+K` Global Kill Switch.
+
+### Option B — Start Rust Daemon & Use MV3 Extension in Stock Chrome
 
 ### 1. Start the Rust Daemon (`:4890`)
 

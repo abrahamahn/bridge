@@ -544,39 +544,57 @@ function wireEvents() {
     toast('MCP URL copied');
   });
 
-  $('conn-transport').addEventListener('change', (ev) => {
-    const isStdio = ev.target.value === 'stdio';
-    $('conn-url').classList.toggle('hidden', isStdio);
-    $('conn-cmd').classList.toggle('hidden', !isStdio);
-    $('conn-args').classList.toggle('hidden', !isStdio);
+  let connType = 'stdio';
+  const setConnType = (t) => {
+    connType = t;
+    $('conn-type-seg')
+      .querySelectorAll('.seg')
+      .forEach((b) => b.classList.toggle('active', b.dataset.type === t));
+    const isHttp = t === 'http';
+    $('conn-url-wrap').classList.toggle('hidden', !isHttp);
+    $('conn-cmd-wrap').classList.toggle('hidden', isHttp);
+    $('conn-note').textContent = isHttp
+      ? 'Sends MCP requests to this remote endpoint using optional headers below.'
+      : 'The command runs on this computer with your permissions.';
+  };
+  const closeConnDialog = () => {
+    $('conn-modal-backdrop').classList.add('hidden');
+    $('add-connector-form').reset();
+  };
+  $('open-conn-dialog-btn').addEventListener('click', () => {
+    $('conn-modal-backdrop').classList.remove('hidden');
+    setConnType('stdio');
+    $('conn-name').focus();
   });
+  $('close-conn-dialog-btn').addEventListener('click', closeConnDialog);
+  $('cancel-conn-dialog-btn').addEventListener('click', closeConnDialog);
+  $('conn-modal-backdrop').addEventListener('click', (ev) => {
+    if (ev.target === $('conn-modal-backdrop')) closeConnDialog();
+  });
+  $('conn-type-seg')
+    .querySelectorAll('.seg')
+    .forEach((b) => b.addEventListener('click', () => setConnType(b.dataset.type)));
 
   $('add-connector-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const transport = $('conn-transport').value;
-    let args = [];
-    if (transport === 'stdio' && $('conn-args').value.trim()) {
-      try {
-        args = JSON.parse($('conn-args').value.trim());
-      } catch {
-        toast('Args must be a JSON array');
-        return;
-      }
+    const kv = {};
+    for (const line of ($('conn-env').value || '').split('\n')) {
+      const s = line.trim();
+      const eq = s.indexOf('=');
+      if (eq > 0 && !s.startsWith('#')) kv[s.slice(0, eq).trim()] = s.slice(eq + 1).trim();
     }
+    const tokens = [];
+    const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let m;
+    while ((m = re.exec($('conn-cmd').value.trim())) !== null) tokens.push(m[1] ?? m[2] ?? m[3]);
     try {
-      const res = await api('/api/connectors', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: $('conn-name').value.trim(),
-          transport,
-          url: transport === 'http' ? $('conn-url').value.trim() : null,
-          command: transport === 'stdio' ? $('conn-cmd').value.trim() : null,
-          args,
-        }),
-      });
+      const payload =
+        connType === 'http'
+          ? { name: $('conn-name').value.trim(), transport: 'http', url: $('conn-url').value.trim(), headers: kv }
+          : { name: $('conn-name').value.trim(), transport: 'stdio', command: tokens[0] || '', args: tokens.slice(1), env: kv };
+      const res = await api('/api/connectors', { method: 'POST', body: JSON.stringify(payload) });
       toast(`Connected (${res.discoveredTools || 0} tools)`);
-      ev.target.reset();
-      $('conn-transport').dispatchEvent(new Event('change'));
+      closeConnDialog();
       refreshAll();
     } catch (e) {
       toast(e.message);

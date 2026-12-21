@@ -766,7 +766,12 @@ impl UniversalMcpHub {
         tool_name: &str,
         args: Value,
     ) -> Value {
+        let started_at = std::time::Instant::now();
         let args_preview = serde_json::to_string(&args).unwrap_or_default();
+        let step_url_hint = str_arg(&args, "url")
+            .or_else(|| str_arg(&args, "pageUrl"))
+            .unwrap_or("local")
+            .to_string();
         let outcome: Result<Value> = async {
             // 1. External MCP dispatch (`mcp__<connector>__<tool>`) with R9 Rug-Pull Pinning
             if let Some(rest) = tool_name.strip_prefix("mcp__") {
@@ -1836,6 +1841,7 @@ impl UniversalMcpHub {
         }
         .await;
 
+        let latency_ms = started_at.elapsed().as_millis() as u64;
         match outcome {
             Ok(val) => {
                 if let Ok(ev) = self.store.record_audit(
@@ -1847,6 +1853,15 @@ impl UniversalMcpHub {
                 ) {
                     self.emit("audit:event", serde_json::to_value(&ev).unwrap());
                 }
+                self.record_live_step_if_task_running(
+                    session,
+                    tool_name,
+                    &step_url_hint,
+                    "allow",
+                    None,
+                    "ok",
+                    latency_ms,
+                );
                 // H3/R15 defense-in-depth: redact any vault secret or Bridge token from EVERY tool result!
                 if let Some(arr) = val.get("content").and_then(|c| c.as_array()) {
                     let redacted_items: Vec<Value> = arr
@@ -1873,8 +1888,9 @@ impl UniversalMcpHub {
             Err(e) => {
                 let mut msg = self.vault.redact_text(&e.to_string());
                 let safe_args = self.vault.redact_text(&args_preview);
+                let mut linked_approval_id: Option<String> = extract_bracket_approval_id(&msg);
                 // In Ask mode, automatically create a pending ApprovalRequest card so it appears in the Side Panel
-                if msg.starts_with("APPROVAL_REQUIRED:") {
+                if msg.starts_with("APPROVAL_REQUIRED:") && linked_approval_id.is_none() {
                     let detail = format!("{} | args: {}", msg, safe_args.chars().take(240).collect::<String>());
                     if let Ok(apr) = self.store.create_approval(
                         &session.id,
@@ -1883,9 +1899,24 @@ impl UniversalMcpHub {
                         &detail,
                     ) {
                         self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                        linked_approval_id = Some(apr.id.clone());
                         msg = format!("{} [approvalId={}]", msg, apr.id);
                     }
                 }
+                let gate_dec = if linked_approval_id.is_some() || msg.contains("APPROVAL") {
+                    "ask"
+                } else {
+                    "block"
+                };
+                self.record_live_step_if_task_running(
+                    session,
+                    tool_name,
+                    &step_url_hint,
+                    gate_dec,
+                    linked_approval_id,
+                    "blocked",
+                    latency_ms,
+                );
                 self.emit(
                     "audit:event",
                     json!({
@@ -1900,6 +1931,78 @@ impl UniversalMcpHub {
                 tool_err(msg)
             }
         }
+    }
+
+    /// S3 + SH-1: Appends a real shapes-only StepLog row to the session's active `"running"` task
+    /// (recording action class, origin/path shape, gate decision, approvalId, and latency).
+    #[allow(clippy::too_many_arguments)]
+    fn record_live_step_if_task_running(
+        &self,
+        session: &AgentSession,
+        tool_name: &str,
+        url_hint: &str,
+        gate_decision: &str,
+        approval_id: Option<String>,
+        result_code: &str,
+        latency_ms: u64,
+    ) {
+        if matches!(tool_name, "task_run" | "task_status" | "task_steer") {
+            return;
+        }
+        let Ok(Some(task)) = self.store.find_running_task_for_session(&session.id) else {
+            return;
+        };
+        let class = classify_action_with_egress(
+            tool_name,
+            None,
+            Some(url_hint),
+            Some(url_hint),
+            None,
+            false,
+            false,
+            false,
+        );
+        let origin = extract_origin(url_hint).unwrap_or_else(|| "local".to_string());
+        let path_shape = if url_hint == "local" {
+            "/".to_string()
+        } else {
+            infer_path_shape(url_hint)
+        };
+        let _ = self.store.append_task_step(TaskStepRecord {
+            id: String::new(),
+            task_id: task.id,
+            step_index: task.step_count + 1,
+            ts: String::new(),
+            session_id: session.id.clone(),
+            agent: session.name.clone(),
+            action_class: class.as_str().to_string(),
+            ladder_rung: LadderRung::DomAx.as_str().to_string(),
+            tool: tool_name.to_string(),
+            origin,
+            path_shape,
+            provenance: "runtime".to_string(),
+            critic_decision: None,
+            gate_decision: gate_decision.to_string(),
+            approval_id,
+            digest_hash: None,
+            result_code: result_code.to_string(),
+            cost_tokens: 0,
+            cost_usd: 0.0,
+            latency_ms,
+            screenshot_ref: None,
+        });
+    }
+}
+
+fn extract_bracket_approval_id(msg: &str) -> Option<String> {
+    let start = msg.find("[approvalId=")?;
+    let rest = &msg[start + "[approvalId=".len()..];
+    let end = rest.find(']')?;
+    let id = rest[..end].trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
     }
 }
 

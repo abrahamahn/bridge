@@ -1,0 +1,9 @@
+{
+  "name": "Bridge Mobile Approvals",
+  "short_name": "Bridge",
+  "start_url": "/mobile.html",
+  "display": "standalone",
+  "background_color": "#0c0c0e",
+  "theme_color": "#0c0c0e",
+  "description": "Cryptographically signed ECDSA P-256 mobile approval center for Bridge Universal Agent Browser."
+}

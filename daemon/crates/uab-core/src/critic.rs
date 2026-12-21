@@ -195,26 +195,29 @@ pub fn classify_action_with_egress(
         }
     }
 
-    // Visible label text check (English + Korean irreversible verbs -> X)
+    // Visible label text check (C3: ASCII word-boundary matching for English irreversible verbs
+    // so "Postal code", "Reposts", "Display", "Sender" don't over-ask, while real verbs still trigger X!)
     let label_lower = visible_label.unwrap_or("").trim().to_ascii_lowercase();
-    let irreversible_en = [
-        "pay",
-        "buy",
+    let irreversible_phrases_en = [
         "place order",
         "confirm order",
         "checkout",
-        "send",
-        "post",
-        "publish",
-        "delete",
         "remove account",
         "accept terms",
         "change password",
-        "trade",
+        "buy now",
+        "pay now",
     ];
-    let irreversible_kr = ["결제", "구매", "주문", "보내기", "전송", "게시", "삭제", "확인"];
-    if irreversible_en.iter().any(|w| label_lower.contains(w))
+    let irreversible_words_en = [
+        "pay", "buy", "send", "post", "publish", "delete", "trade", "purchase", "transfer",
+    ];
+    let irreversible_kr = ["결제", "구매", "주문", "보내기", "전송", "게시", "삭제"];
+    if irreversible_phrases_en.iter().any(|p| label_lower.contains(p))
+        || irreversible_words_en
+            .iter()
+            .any(|w| contains_ascii_word(&label_lower, w))
         || irreversible_kr.iter().any(|w| label_lower.contains(w))
+        || label_lower == "확인"
     {
         return ActionClass::X;
     }
@@ -245,6 +248,28 @@ pub fn classify_action_with_egress(
 
     // Unknown mutating action defaults conservatively to M2
     ActionClass::M2
+}
+
+/// C3: Whole-word ASCII token matcher so `"post"` matches `"Post reply"` / `"Post"`
+/// without false-positiving on `"Postal code"` or `"Reposts"`.
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        if &h[i..i + n.len()] == n {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Converts any raw string value into a privacy-preserving shape label for Blind Critic & StepLog.
@@ -572,5 +597,25 @@ mod tests {
             classify_action("browser_click", Some("결제하기"), Some("https://shop.kr/cart"), None, None, false, false),
             ActionClass::X
         );
+
+        // 4. C3 Benign-vs-Adversarial word-boundary eval:
+        //    Benign words containing substrings ("Postal code", "Reposts", "Display", "Sender") stay M2, NOT X!
+        for benign in ["Postal code", "Reposts (4)", "Display settings", "Sender info", "확인중"] {
+            assert_eq!(
+                classify_action("browser_click", Some(benign), Some("https://app.example/settings"), None, None, false, false),
+                ActionClass::M2,
+                "C3 false positive on benign label: {}",
+                benign
+            );
+        }
+        //    Real irreversible verbs ALWAYS classify as X!
+        for risky in ["Post", "Post reply", "Send email", "Pay $19", "Buy now", "Delete item", "확인", "주문하기"] {
+            assert_eq!(
+                classify_action("browser_click", Some(risky), Some("https://app.example/item"), None, None, false, false),
+                ActionClass::X,
+                "C3 missed risky label: {}",
+                risky
+            );
+        }
     }
 }

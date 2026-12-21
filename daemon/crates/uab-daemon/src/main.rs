@@ -539,6 +539,7 @@ async fn security_middleware(
             && path != "/api/auth/login"
             && path != "/api/auth/logout"
             && path != "/api/mobile/pair/b1/redeem"
+            && path != "/api/mobile/pending-cards"
             && path != "/api/mobile/signed-approval"
         {
             let header_ok = extract_operator_token_header_only(headers)
@@ -1235,9 +1236,12 @@ fn build_router(state: AppState) -> Router {
         .route("/api/audit", get(list_audit))
         // S3 Device Mesh & B1–B5 Cryptographic Mobile Approvals (P-256 / Ed25519)
         .route("/api/nodes", get(list_mesh_nodes))
+        .route("/api/mobile/devices", get(mobile_list_devices))
+        .route("/api/mobile/devices/{id}", delete(mobile_revoke_device))
         .route("/api/mobile/pair/b1/start", post(mobile_pair_b1_start))
         .route("/api/mobile/pair/b1/redeem", post(mobile_pair_b1_redeem))
         .route("/api/mobile/pair/b1/confirm", post(mobile_pair_b1_confirm))
+        .route("/api/mobile/pending-cards", get(mobile_pending_cards))
         .route("/api/mobile/cards/{approval_id}", post(mobile_issue_card))
         .route("/api/mobile/signed-approval", post(mobile_signed_approval))
         .route("/relay/{*path}", axum::routing::any(relay_proxy_handler))
@@ -1933,6 +1937,88 @@ async fn list_mesh_nodes(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+async fn mobile_list_devices(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "devices": state.hub.mesh.list_mobile_devices(),
+    }))
+}
+
+async fn mobile_revoke_device(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let ok = state.hub.mesh.revoke_mobile_device(&id);
+    if ok {
+        let _ = state.hub.store.record_audit(
+            "mobile_b1_revoked",
+            None,
+            None,
+            true,
+            &format!("Revoked paired mobile device {}", id),
+        );
+    }
+    Json(json!({ "ok": ok }))
+}
+
+/// B4: Mobile PWA fetches pending approval cards using a P-256 / Ed25519 signed View header
+/// (`X-Bridge-Mobile-Device`, `X-Bridge-Mobile-Ts`, `X-Bridge-Mobile-Sig`) — NEVER requires or grants admin!
+async fn mobile_pending_cards(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let device_id = headers
+        .get("x-bridge-mobile-device")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ts_unix: i64 = headers
+        .get("x-bridge-mobile-ts")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let sig_b64 = headers
+        .get("x-bridge-mobile-sig")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    if let Err(reason) = state
+        .hub
+        .mesh
+        .verify_mobile_view_request(device_id, ts_unix, sig_b64)
+    {
+        return json_err(StatusCode::FORBIDDEN, &reason);
+    }
+
+    let pending = state
+        .hub
+        .store
+        .list_approvals(true, 30)
+        .unwrap_or_default();
+    let cards: Vec<Value> = pending
+        .into_iter()
+        .map(|apr| {
+            let card = state.hub.mesh.get_or_issue_approval_card(
+                &apr.id,
+                &apr.category,
+                &apr.title,
+                "bridge-core",
+                None,
+                None,
+                &uab_core::sha256_hex(&apr.detail),
+            );
+            let card_hash = card.canonical_hash();
+            json!({
+                "card": card,
+                "cardHash": card_hash,
+                "detail": apr.detail,
+                "createdAt": apr.created_at,
+            })
+        })
+        .collect();
+
+    (StatusCode::OK, Json(json!({ "ok": true, "cards": cards }))).into_response()
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct StartB1PairInput {
@@ -2596,10 +2682,41 @@ mod tests {
             .unwrap();
         assert_eq!(confirm_resp.status(), 200);
 
-        // Create approval + issue canonical mobile card + sign with P-256 + submit
+        // Create approval + test B4 signed GET /api/mobile/pending-cards (never grants admin!)
         let apr = store
             .create_approval(&session.id, "payment", "Confirm $12.00", "test")
             .unwrap();
+        let view_ts = Utc::now().timestamp();
+        let view_msg = format!("view|{}|{}", dev_id, view_ts);
+        let view_sig = kp.sign(&rng, view_msg.as_bytes()).unwrap();
+        let view_sig_b64 = base64::engine::general_purpose::STANDARD.encode(view_sig.as_ref());
+        let pending_res: Value = client
+            .get(format!("{}/api/mobile/pending-cards", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", view_ts.to_string())
+            .header("X-Bridge-Mobile-Sig", &view_sig_b64)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending_res["ok"], true);
+        assert_eq!(pending_res["cards"].as_array().unwrap().len(), 1);
+        // Forged/unsigned pending-cards request MUST return 403
+        assert_eq!(
+            client
+                .get(format!("{}/api/mobile/pending-cards", base))
+                .header("X-Bridge-Mobile-Device", &dev_id)
+                .header("X-Bridge-Mobile-Ts", view_ts.to_string())
+                .header("X-Bridge-Mobile-Sig", "AAAA")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        // Issue canonical mobile card + sign with P-256 + submit
         let card_res: Value = client
             .post(format!("{}/api/mobile/cards/{}", base, apr.id))
             .header("Authorization", format!("Bearer {}", admin_token))

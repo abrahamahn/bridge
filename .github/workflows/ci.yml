@@ -45,7 +45,9 @@ jobs:
         with:
           node-version: 22
       - name: Install Playwright & Chromium for A1 red-team DOM suite
-        run: npx --yes playwright install --with-deps chromium && npm install --no-save playwright
+        run: |
+          mkdir -p /tmp/pw && npm --prefix /tmp/pw init -y && npm --prefix /tmp/pw install playwright && /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
+          mkdir -p node_modules && ln -sfn /tmp/pw/node_modules/playwright node_modules/playwright
       - name: Run tests/redteam/ci/run-redteam-dom.mjs against extension/snapshot-dom.js
         run: node tests/redteam/ci/run-redteam-dom.mjs --snapshot extension/snapshot-dom.js
 

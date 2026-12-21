@@ -360,6 +360,103 @@ impl DeviceMesh {
         Ok(dev.clone())
     }
 
+    pub fn list_mobile_devices(&self) -> Vec<PairedMobileKey> {
+        let mut list: Vec<PairedMobileKey> = self
+            .mobile_keys
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list
+    }
+
+    pub fn revoke_mobile_device(&self, device_id: &str) -> bool {
+        self.mobile_keys.lock().unwrap().remove(device_id).is_some()
+    }
+
+    /// B4: Verifies a phone's scoped `View` request (`"view|{device_id}|{ts_unix}"` within 60s window).
+    /// Grants read access ONLY to pending approval cards — NEVER grants `admin` capability!
+    pub fn verify_mobile_view_request(
+        &self,
+        device_id: &str,
+        ts_unix: i64,
+        sig_b64: &str,
+    ) -> Result<PairedMobileKey, String> {
+        let now = Utc::now().timestamp();
+        if (now - ts_unix).abs() > 60 {
+            return Err("MOBILE_AUTH_EXPIRED: signature timestamp outside 60s window".to_string());
+        }
+        let device = self
+            .mobile_keys
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .cloned()
+            .ok_or_else(|| "DEVICE_UNKNOWN: unpaired mobile device".to_string())?;
+        if !device.desktop_confirmed {
+            return Err("DEVICE_UNCONFIRMED: mobile device awaiting desktop confirmation".to_string());
+        }
+        if !device.scopes.contains(&MobileScope::View) {
+            return Err("DEVICE_SCOPE_DENIED: device lacks view scope".to_string());
+        }
+        let pub_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&device.public_key_b64)
+            .map_err(|_| "DEVICE_KEY_CORRUPT".to_string())?;
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(sig_b64.trim())
+            .map_err(|_| "SIGNATURE_INVALID_BASE64".to_string())?;
+        let msg = format!("view|{}|{}", device_id, ts_unix);
+        let ok = match device.algo {
+            DeviceKeyAlgo::EcdsaP256 => {
+                let fixed_key =
+                    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &pub_bytes);
+                let asn1_key =
+                    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, &pub_bytes);
+                fixed_key.verify(msg.as_bytes(), &sig_bytes).is_ok()
+                    || asn1_key.verify(msg.as_bytes(), &sig_bytes).is_ok()
+            }
+            DeviceKeyAlgo::Ed25519 => {
+                let key = signature::UnparsedPublicKey::new(&signature::ED25519, &pub_bytes);
+                key.verify(msg.as_bytes(), &sig_bytes).is_ok()
+            }
+        };
+        if !ok {
+            return Err("SIGNATURE_INVALID: mobile view auth failed".to_string());
+        }
+        Ok(device)
+    }
+
+    /// Returns an existing unexpired canonical card for `approval_id` or issues a fresh 120s card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_issue_approval_card(
+        &self,
+        approval_id: &str,
+        kind: &str,
+        summary: &str,
+        origin_host: &str,
+        amount: Option<String>,
+        recipient: Option<String>,
+        step_log_hash: &str,
+    ) -> MobileApprovalCard {
+        let now = Utc::now().timestamp();
+        if let Some(existing) = self.issued_cards.lock().unwrap().get(approval_id).cloned() {
+            if existing.expires_at_unix > now + 15 {
+                return existing;
+            }
+        }
+        self.issue_approval_card(
+            approval_id,
+            kind,
+            summary,
+            origin_host,
+            amount,
+            recipient,
+            step_log_hash,
+        )
+    }
+
     // ---------- B2 & B3: Issue Approval Card + Verify Cryptographic Signature ----------
 
     pub fn issue_approval_card(

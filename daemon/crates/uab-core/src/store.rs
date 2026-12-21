@@ -1182,4 +1182,20 @@ impl Store {
         let removed = conn.execute("DELETE FROM replays WHERE ts < ?1", params![cutoff])?;
         Ok(removed)
     }
+
+    /// Returns the most recent actively `"running"` task for `session_id` (used for live StepLog recording).
+    pub fn find_running_task_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::replay::AgentTask>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT * FROM tasks WHERE session_id = ?1 AND status = 'running' ORDER BY updated_at DESC LIMIT 1",
+                params![session_id],
+                Self::map_task,
+            )
+            .optional()?;
+        Ok(row)
+    }
 }

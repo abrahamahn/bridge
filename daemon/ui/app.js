@@ -17,6 +17,7 @@ const state = {
   vaultCreds: [],
   nodes: [],
   localNodeId: null,
+  mobileDevices: [],
   osWinLockedUntil: 0,
 };
 
@@ -82,7 +83,7 @@ function setupTabs() {
 
 async function refreshAll() {
   try {
-    const [status, sesRes, connRes, tabsRes, aprRes, audRes, leaseRes, taskRes, vaultRes, nodeRes] =
+    const [status, sesRes, connRes, tabsRes, aprRes, audRes, leaseRes, taskRes, vaultRes, nodeRes, mobRes] =
       await Promise.all([
         api('/api/status'),
         api('/api/sessions'),
@@ -94,6 +95,7 @@ async function refreshAll() {
         api('/api/tasks').catch(() => ({ tasks: [] })),
         api('/api/vault').catch(() => ({ credentials: [] })),
         api('/api/nodes').catch(() => ({ nodes: [], localNodeId: null })),
+        api('/api/mobile/devices').catch(() => ({ devices: [] })),
       ]);
 
     state.status = status;
@@ -107,6 +109,7 @@ async function refreshAll() {
     state.vaultCreds = vaultRes.credentials || [];
     state.nodes = nodeRes.nodes || [];
     state.localNodeId = nodeRes.localNodeId || null;
+    state.mobileDevices = mobRes.devices || [];
 
     if (!state.activeSessionId && state.sessions.length) {
       state.activeSessionId = state.sessions[0].id;
@@ -126,6 +129,7 @@ async function refreshAll() {
     renderSessions();
     renderVault();
     renderConnectors();
+    renderMobileDevices();
     renderApprovalsAndAudit();
     await refreshTools();
   } catch (err) {
@@ -533,6 +537,59 @@ function renderVault() {
       if (!ev.isTrusted) return;
       await api(`/api/vault/${encodeURIComponent(b.dataset.delVault)}`, { method: 'DELETE' });
       toast('Credential removed');
+      refreshAll();
+    });
+  });
+}
+
+function renderMobileDevices() {
+  const el = $('b1-device-list');
+  if (!el) return;
+  if (!state.mobileDevices.length) {
+    el.innerHTML = '<div class="subtle">No paired mobile devices yet. Open <code>/mobile.html</code> on your phone to pair.</div>';
+    return;
+  }
+  el.innerHTML = state.mobileDevices
+    .map(
+      (d) => `
+      <div class="row-item">
+        <div>
+          <div>
+            <i class="dot ${d.desktopConfirmed ? 'green' : 'amber'}"></i>
+            <strong>${esc(d.deviceName)}</strong>
+            <span class="subtle">${esc(d.algo)} · ${d.desktopConfirmed ? 'Confirmed' : 'Awaiting desktop confirmation'}</span>
+          </div>
+          <div class="row-sub">${esc(d.deviceId)} · scopes: ${esc((d.scopes || []).join(', '))}</div>
+        </div>
+        <div style="display:flex;gap:6px">
+          ${
+            !d.desktopConfirmed
+              ? `<button class="btn btn-primary btn-xs" data-confirm-mob="${esc(d.deviceId)}">Confirm</button>`
+              : ''
+          }
+          <button class="btn btn-danger btn-xs" data-revoke-mob="${esc(d.deviceId)}">Revoke</button>
+        </div>
+      </div>`,
+    )
+    .join('');
+
+  el.querySelectorAll('[data-confirm-mob]').forEach((b) => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      await api('/api/mobile/pair/b1/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId: b.dataset.confirmMob }),
+      });
+      toast('Mobile device confirmed');
+      refreshAll();
+    });
+  });
+
+  el.querySelectorAll('[data-revoke-mob]').forEach((b) => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      await api(`/api/mobile/devices/${encodeURIComponent(b.dataset.revokeMob)}`, { method: 'DELETE' });
+      toast('Mobile device revoked');
       refreshAll();
     });
   });

@@ -57,11 +57,15 @@ function extractSseJsonPayloads(rawText: string): JSONRPCMessage[] {
 async function runStdioHttpProxy(
   baseUrl: string,
   role: McpRole,
+  adminToken: string,
 ): Promise<void> {
   const endpoint = `${baseUrl}/mcp/${role}`;
   const transport = new StdioServerTransport();
 
   const extraHeaders: Record<string, string> = {};
+  if (adminToken) {
+    extraHeaders['Authorization'] = `Bearer ${adminToken}`;
+  }
   if (process.env.BRIDGE_CHANNEL_TOKEN?.trim()) {
     extraHeaders['X-Bridge-Channel-Token'] =
       process.env.BRIDGE_CHANNEL_TOKEN.trim();
@@ -159,7 +163,7 @@ async function main() {
     process.env.AGASIDE_STDIO_DIRECT !== '1' &&
     (await isDaemonReachable(baseUrl))
   ) {
-    await runStdioHttpProxy(baseUrl, role);
+    await runStdioHttpProxy(baseUrl, role, config.adminToken);
     return;
   }
 

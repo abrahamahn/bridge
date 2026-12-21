@@ -525,6 +525,7 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     const spoofRes = await fetch(`${baseUrl}/mcp/antigravity`, {
       method: 'POST',
       headers: {
+        Authorization: `Bearer ${adminToken}`,
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
       },
@@ -551,6 +552,7 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     const ownerRes = await fetch(`${baseUrl}/mcp/antigravity`, {
       method: 'POST',
       headers: {
+        Authorization: `Bearer ${adminToken}`,
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
       },
@@ -628,8 +630,12 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
         fs.readFileSync(path.join(tmpDir, 'mcp_config.json'), 'utf8'),
       );
       expect(mergedMcp.mcpServers.existing.url).toBe('http://localhost:9999/mcp');
-      expect(mergedMcp.mcpServers['agaside-bridge'].url).toBe(
-        'http://127.0.0.1:4789/mcp/antigravity',
+      expect(mergedMcp.mcpServers['agaside-bridge'].command).toBe(process.execPath);
+      expect(mergedMcp.mcpServers['agaside-bridge'].args).toEqual(
+        expect.arrayContaining(['--role', 'antigravity']),
+      );
+      expect(mergedMcp.mcpServers['agaside-bridge'].env?.AGASIDE_BRIDGE_URL).toBe(
+        'http://127.0.0.1:4789',
       );
       expect(fs.existsSync(path.join(tmpDir, 'mcp_config.json.bak'))).toBe(true);
 
@@ -856,5 +862,123 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(afterSync.map((s) => s.id).sort()).toEqual(['conv-bridge-1', 'conv-phd-2']);
     expect(afterSync.find((s) => s.id === 'conv-bridge-1')?.title).toBe('bridge');
     expect(afterSync.find((s) => s.id === 'conv-phd-2')?.title).toBe('phd');
+  });
+
+  it('S0/R5 localhost lockdown: blocks unauth access, wildcard CORS, cross-origin/CSRF, DNS rebinding, and masks channelTokens', async () => {
+    const httpMod = await import('node:http');
+    const binding = router.createBinding({
+      name: 'secret-pair',
+      antigravityConversationId: 'conv-sec',
+      asideSessionId: 'aside-sec',
+    });
+    const rawToken = binding.channelToken;
+
+    // 1. Unauthenticated /api/* and /mcp/* must return 401
+    expect((await fetch(`${baseUrl}/api/status`)).status).toBe(401);
+    expect((await fetch(`${baseUrl}/api/bindings`)).status).toBe(401);
+    expect((await fetch(`${baseUrl}/api/sessions/live`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${baseUrl}/mcp/antigravity`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+        })
+      ).status,
+    ).toBe(401);
+
+    // 2. Cross-origin Origin: https://evil.example must return 403 and NEVER echo ACAO
+    const evilGet = await fetch(`${baseUrl}/api/bindings`, {
+      headers: {
+        Origin: 'https://evil.example',
+        Authorization: `Bearer ${adminToken}`,
+      },
+    });
+    expect(evilGet.status).toBe(403);
+    expect(evilGet.headers.get('access-control-allow-origin')).toBeNull();
+
+    const evilOpt = await fetch(`${baseUrl}/api/bindings`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example' },
+    });
+    expect(evilOpt.status).toBe(403);
+    expect(evilOpt.headers.get('access-control-allow-origin')).toBeNull();
+
+    // 3. Cross-site Sec-Fetch-Site blind POST must return 403
+    const blindCsrf = await fetch(`${baseUrl}/api/bindings`, {
+      method: 'POST',
+      headers: {
+        'Sec-Fetch-Site': 'cross-site',
+        'Content-Type': 'text/plain',
+      },
+      body: JSON.stringify({ antigravityConversationId: 'x', asideSessionId: 'y' }),
+    });
+    expect(blindCsrf.status).toBe(403);
+
+    // 4. DNS rebinding foreign Host header must return 403
+    const boundPort = Number(new URL(baseUrl).port);
+    const rebindStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpMod.request(
+        {
+          host: '127.0.0.1',
+          port: boundPort,
+          path: '/api/status',
+          method: 'GET',
+          headers: {
+            Host: `rebind.evil.test:${boundPort}`,
+            Authorization: `Bearer ${adminToken}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    expect(rebindStatus).toBe(403);
+
+    // 5. GET /api/bindings, /api/dashboard, /api/bindings/:id/context MUST NOT leak raw channelToken
+    const listRes = await fetch(`${baseUrl}/api/bindings`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+    expect(listRes.ok).toBe(true);
+    expect(JSON.stringify(listRes)).not.toContain(rawToken);
+    expect(listRes.bindings[0].channelToken).toMatch(/\.\.\.$/);
+
+    const dashRes = await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+    expect(JSON.stringify(dashRes)).not.toContain(rawToken);
+
+    const ctxRes = await fetch(`${baseUrl}/api/bindings/${binding.id}/context`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+    expect(JSON.stringify(ctxRes)).not.toContain(rawToken);
+
+    // 6. Admin-only reveal-token returns full token, rotate-all rotates every channelToken
+    const revealed = await fetch(`${baseUrl}/api/bindings/${binding.id}/reveal-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+    expect(revealed.ok).toBe(true);
+    expect(revealed.channelToken).toBe(rawToken);
+
+    const rotated = await fetch(`${baseUrl}/api/bindings/rotate-all`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+    expect(rotated.ok).toBe(true);
+    expect(rotated.count).toBe(1);
+    expect(store.getBindingById(binding.id)?.channelToken).not.toBe(rawToken);
+
+    // 7. Blocked attacks must be recorded in audit log
+    const blockedEvents = store.listAuditEvents(50).filter((e) => !e.allowed);
+    expect(blockedEvents.some((e) => e.eventType === 'host_blocked')).toBe(true);
+    expect(blockedEvents.some((e) => e.eventType === 'origin_blocked')).toBe(true);
+    expect(blockedEvents.some((e) => e.eventType === 'csrf_blocked')).toBe(true);
+    expect(blockedEvents.some((e) => e.eventType === 'auth_denied')).toBe(true);
+    expect(blockedEvents.some((e) => e.eventType === 'mcp_auth_denied')).toBe(true);
   });
 });

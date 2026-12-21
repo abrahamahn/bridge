@@ -316,7 +316,33 @@ async function main() {
     }
 
     if (cmd === 'bindings') {
-      console.log(JSON.stringify(store.listBindings(), null, 2));
+      const masked = store.listBindings().map((b) => ({
+        ...b,
+        channelToken: `${b.channelToken.slice(0, 10)}...`,
+      }));
+      console.log(JSON.stringify(masked, null, 2));
+      store.close();
+      return;
+    }
+
+    if (cmd === 'rotate-tokens') {
+      const rotated = router.rotateAllChannelTokens('cli');
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            rotatedCount: rotated.length,
+            bindings: rotated.map((b) => ({
+              id: b.id,
+              name: b.name,
+              status: b.status,
+              channelTokenPrefix: `${b.channelToken.slice(0, 10)}...`,
+            })),
+          },
+          null,
+          2,
+        ),
+      );
       store.close();
       return;
     }

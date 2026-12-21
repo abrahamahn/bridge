@@ -104,10 +104,16 @@ export function buildAntigravityConfigSnippets(
   const host = opts?.host ?? '127.0.0.1';
   const nodeBin = process.execPath;
   const distCli = path.join(PROJECT_ROOT, 'dist', 'cli.js');
+  const distStdio = path.join(PROJECT_ROOT, 'dist', 'mcp', 'stdio.js');
   const hooksDir = path.join(PROJECT_ROOT, 'integrations', 'antigravity', 'hooks');
 
+  // Use stdio proxy so Antigravity authenticates via local 0600 admin.token without putting secrets in mcp_config.json
   const mcpServerEntry = {
-    url: `${scheme}://${host}:${port}/mcp/antigravity`,
+    command: nodeBin,
+    args: [distStdio, '--role', 'antigravity'],
+    env: {
+      AGASIDE_BRIDGE_URL: `${scheme}://${host}:${port}`,
+    },
   };
 
   const hookEntry = {

@@ -156,12 +156,12 @@ export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig 
   const asideTimeoutMs =
     overrides.asideTimeoutMs ?? Number(process.env.ASIDE_TIMEOUT_MS ?? '90000');
 
-  // Loopback requests from local desktop UI/hooks are allowed without bearer header by default
-  // when bound to localhost, while any non-loopback (LAN/Tailscale mobile) request ALWAYS
-  // requires a valid admin token or paired mobile device token.
+  // Strict security default (P0 lockdown): require Bearer auth even on loopback so
+  // untrusted browser tabs / third-party extensions on localhost cannot access APIs.
+  // The Control Center UI bootstraps its operator token only via same-origin HTML navigation.
   const allowUnauthenticatedLoopback =
     overrides.allowUnauthenticatedLoopback ??
-    process.env.BRIDGE_REQUIRE_LOOPBACK_AUTH !== 'true';
+    process.env.BRIDGE_ALLOW_UNAUTH_LOOPBACK === 'true';
 
   return {
     host,

@@ -1,7 +1,15 @@
 const TOKEN_KEY = 'agaside_auth_token';
 
+function readBootstrappedAdminToken() {
+  const meta = document.querySelector('meta[name="bridge-admin-token"]');
+  const val = meta?.getAttribute('content')?.trim() || '';
+  // Remove meta tag from DOM immediately after reading into memory
+  meta?.remove();
+  return val;
+}
+
 const state = {
-  token: localStorage.getItem(TOKEN_KEY) || '',
+  token: readBootstrappedAdminToken() || localStorage.getItem(TOKEN_KEY) || '',
   status: null,
   presets: {},
   bindings: [],
@@ -392,7 +400,8 @@ function renderHandoffs() {
     });
 
     pendingEl.querySelectorAll('[data-resolve]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
+      btn.addEventListener('click', async (ev) => {
+        if (!ev.isTrusted) return;
         const id = btn.dataset.resolve;
         const status = btn.dataset.status;
         const input = $(`code-${id}`);
@@ -542,7 +551,7 @@ function renderBindings() {
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-xs" data-open-relay="${escapeHtml(b.id)}">Open</button>
-            <button type="button" class="btn btn-xs" data-copy-token="${escapeHtml(b.channelToken)}">Token</button>
+            <button type="button" class="btn btn-xs" data-copy-token="${escapeHtml(b.id)}">Token</button>
             ${
               b.status === 'active'
                 ? `<button type="button" class="btn btn-xs" data-set-status="${escapeHtml(b.id)}" data-status="paused">Pause</button>`
@@ -566,11 +575,20 @@ function renderBindings() {
   });
 
   listEl.querySelectorAll('[data-copy-token]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      await navigator.clipboard
-        .writeText(btn.dataset.copyToken)
-        .catch(() => undefined);
-      showToast('Token copied');
+    btn.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      try {
+        const res = await api(
+          `/api/bindings/${encodeURIComponent(btn.dataset.copyToken)}/reveal-token`,
+          { method: 'POST', body: {} },
+        );
+        await navigator.clipboard
+          .writeText(res.channelToken || '')
+          .catch(() => undefined);
+        showToast('Token copied');
+      } catch (err) {
+        showToast(err.message);
+      }
     });
   });
 

@@ -262,6 +262,29 @@ export class BridgeRouter extends EventEmitter {
     return updated;
   }
 
+  rotateAllChannelTokens(actor = 'operator'): SessionBinding[] {
+    const bindings = this.store.listBindings();
+    const rotated: SessionBinding[] = [];
+    for (const b of bindings) {
+      const updated = this.store.rotateChannelToken(b.id);
+      if (updated) {
+        rotated.push(updated);
+        this.emitEvent('binding:updated', updated);
+      }
+    }
+    if (rotated.length > 0) {
+      const audit = this.store.recordAudit({
+        eventType: 'bindings_tokens_rotated',
+        actor,
+        allowed: true,
+        reason: `Rotated channel tokens for ${rotated.length} binding(s)`,
+        details: { bindingIds: rotated.map((b) => b.id) },
+      });
+      this.emitEvent('audit:created', audit);
+    }
+    return rotated;
+  }
+
   /**
    * Reconnects a paused/revoked binding with a fresh channel token and
    * automatically notifies the bound Aside session of its new token so Aside

@@ -70,6 +70,107 @@ function isLoopbackAddress(remoteAddress: string | undefined): boolean {
   );
 }
 
+function extractHostnameFromHostHeader(hostHeader: string | undefined): string {
+  const raw = String(hostHeader ?? '').trim().toLowerCase();
+  if (!raw) return '';
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    return end > 0 ? raw.slice(1, end) : raw;
+  }
+  const colon = raw.lastIndexOf(':');
+  return colon > 0 ? raw.slice(0, colon) : raw;
+}
+
+function getLocalLanIpv4s(): Set<string> {
+  const out = new Set<string>(['127.0.0.1', 'localhost', '::1']);
+  for (const url of listReachableNetworkAddresses(0, 'http')) {
+    try {
+      out.add(new URL(url).hostname.toLowerCase());
+    } catch {
+      // ignore
+    }
+  }
+  return out;
+}
+
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  bindHost: string,
+): boolean {
+  const hostname = extractHostnameFromHostHeader(hostHeader);
+  if (!hostname) return false;
+  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1') {
+    return true;
+  }
+  if (hostname.endsWith('.ts.net')) return true;
+  if (bindHost === '0.0.0.0' && getLocalLanIpv4s().has(hostname)) {
+    return true;
+  }
+  if (bindHost !== '127.0.0.1' && bindHost !== '0.0.0.0' && hostname === bindHost.toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
+function isAllowedOriginHeader(
+  originHeader: string | undefined,
+  reqHostHeader: string | undefined,
+  scheme: 'http' | 'https',
+  port: number,
+): boolean {
+  if (!originHeader) return true;
+  const normalized = originHeader.trim().replace(/\/+$/, '').toLowerCase();
+  if (!normalized || normalized === 'null') return false;
+
+  const extra = (process.env.BRIDGE_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean);
+  if (extra.includes(normalized)) return true;
+
+  if (reqHostHeader) {
+    const sameHttp = `http://${reqHostHeader.trim().toLowerCase()}`;
+    const sameHttps = `https://${reqHostHeader.trim().toLowerCase()}`;
+    if (normalized === sameHttp || normalized === sameHttps) return true;
+  }
+
+  const loopbackAllowed = new Set([
+    `http://127.0.0.1:${port}`,
+    `http://localhost:${port}`,
+    `https://127.0.0.1:${port}`,
+    `https://localhost:${port}`,
+    `${scheme}://127.0.0.1:${port}`,
+    `${scheme}://localhost:${port}`,
+  ]);
+  return loopbackAllowed.has(normalized);
+}
+
+function maskChannelToken(token: string): string {
+  if (!token) return '';
+  return `${token.slice(0, 10)}...`;
+}
+
+function redactBindingToken(binding: Record<string, unknown>): Record<string, unknown> {
+  if (typeof binding.channelToken === 'string') {
+    return { ...binding, channelToken: maskChannelToken(binding.channelToken) };
+  }
+  return binding;
+}
+
+function sanitizeWsEvent(event: BridgeWsEvent): BridgeWsEvent {
+  if (
+    event.payload &&
+    typeof event.payload === 'object' &&
+    'channelToken' in (event.payload as Record<string, unknown>)
+  ) {
+    return {
+      ...event,
+      payload: redactBindingToken(event.payload as Record<string, unknown>),
+    };
+  }
+  return event;
+}
+
 function extractBearer(req: IncomingMessage, url: URL): string | null {
   const auth = req.headers.authorization;
   if (auth && auth.toLowerCase().startsWith('bearer ')) {
@@ -204,18 +305,22 @@ export function createBridgeHttpServer(
     const conversationId =
       agyConvHeader || url.searchParams.get('conversationId') || undefined;
 
-    // Non-loopback MCP access requires either bearer auth or a valid active channelToken
-    if (!isLoopbackAddress(req.socket.remoteAddress)) {
-      const auth = authorizeRequest(req, url);
-      const validChannel = channelToken
-        ? router.store.getBindingByChannelToken(channelToken)
-        : null;
-      if (!auth.authorized && !validChannel) {
-        sendJson(res, 401, {
-          error: 'Unauthorized MCP request from non-loopback address.',
-        });
-        return;
-      }
+    // Every MCP endpoint requires valid Bearer admin/mobile auth OR a valid active channelToken
+    const auth = authorizeRequest(req, url);
+    const validChannel = channelToken
+      ? router.store.getBindingByChannelToken(channelToken)
+      : null;
+    if (!auth.authorized && !validChannel) {
+      router.store.recordAudit({
+        eventType: 'mcp_auth_denied',
+        actor: 'anonymous',
+        allowed: false,
+        reason: `Unauthenticated MCP request to /mcp/${role} blocked`,
+      });
+      sendJson(res, 401, {
+        error: 'Unauthorized MCP request. Provide Authorization: Bearer <token> or X-Bridge-Channel-Token.',
+      });
+      return;
     }
 
     if (req.method === 'GET' || req.method === 'DELETE') {
@@ -261,7 +366,11 @@ export function createBridgeHttpServer(
     await transport.handleRequest(req, res, parsedBody);
   };
 
-  const serveStatic = (urlPath: string, res: ServerResponse): boolean => {
+  const serveStatic = (
+    urlPath: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): boolean => {
     const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
     const resolved = path.resolve(WEB_DIR, rel);
     if (!resolved.startsWith(WEB_DIR)) {
@@ -272,9 +381,31 @@ export function createBridgeHttpServer(
       return false;
     }
     const ext = path.extname(resolved).toLowerCase();
+    // Bootstrap operator token ONLY into same-origin loopback index.html navigation
+    if (
+      rel === 'index.html' &&
+      isLoopbackAddress(req.socket.remoteAddress) &&
+      !req.headers.origin &&
+      String(req.headers['sec-fetch-site'] ?? '').toLowerCase() !== 'cross-site'
+    ) {
+      const html = fs
+        .readFileSync(resolved, 'utf8')
+        .replace(
+          '</head>',
+          `  <meta name="bridge-admin-token" content="${config.adminToken}" />\n  </head>`,
+        );
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "frame-ancestors 'none'",
+      });
+      res.end(html);
+      return true;
+    }
     res.writeHead(200, {
       'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+      'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
     });
     fs.createReadStream(resolved).pipe(res);
     return true;
@@ -291,22 +422,72 @@ export function createBridgeHttpServer(
 
   const requestHandler = async (req: IncomingMessage, res: ServerResponse) => {
     const method = req.method ?? 'GET';
+    const hostHeader = req.headers.host;
+    const originHeader =
+      typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
+
+    // 1. Strict Host header allowlist (blocks DNS rebinding)
+    if (!isAllowedHostHeader(hostHeader, config.host)) {
+      router.store.recordAudit({
+        eventType: 'host_blocked',
+        actor: 'anonymous',
+        allowed: false,
+        reason: `Blocked request with untrusted Host header: ${String(hostHeader ?? '(missing)')}`,
+      });
+      sendJson(res, 403, { ok: false, error: 'Untrusted Host header.' });
+      return;
+    }
+
     const url = new URL(
       req.url ?? '/',
-      `${scheme}://${req.headers.host ?? `127.0.0.1:${config.port}`}`,
+      `${scheme}://${hostHeader ?? `127.0.0.1:${config.port}`}`,
     );
     const pathname = url.pathname;
+    const effectivePort = Number(url.port || config.port);
 
-    // Minimal CORS for local PWA/Shortcuts/Aside tools
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader(
-      'Access-Control-Allow-Methods',
-      'GET, POST, PATCH, DELETE, OPTIONS',
-    );
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Bridge-Token, X-Bridge-Channel-Token, X-Aside-Session-Id, X-Antigravity-Conversation-Id, Mcp-Session-Id',
-    );
+    // 2. Strict Origin allowlist & cross-site CSRF rejection (NO wildcard CORS!)
+    if (
+      originHeader &&
+      !isAllowedOriginHeader(originHeader, hostHeader, scheme, effectivePort)
+    ) {
+      router.store.recordAudit({
+        eventType: 'origin_blocked',
+        actor: 'anonymous',
+        allowed: false,
+        reason: `Blocked cross-origin ${method} ${pathname} from Origin: ${originHeader}`,
+      });
+      sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+
+    if (
+      secFetchSite === 'cross-site' &&
+      (!originHeader ||
+        !isAllowedOriginHeader(originHeader, hostHeader, scheme, effectivePort))
+    ) {
+      router.store.recordAudit({
+        eventType: 'csrf_blocked',
+        actor: 'anonymous',
+        allowed: false,
+        reason: `Blocked cross-site ${method} ${pathname} (Sec-Fetch-Site: cross-site)`,
+      });
+      sendJson(res, 403, { ok: false, error: 'Cross-site request blocked.' });
+      return;
+    }
+
+    if (originHeader) {
+      res.setHeader('Access-Control-Allow-Origin', originHeader);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET, POST, PATCH, DELETE, OPTIONS',
+      );
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Bridge-Token, X-Bridge-Channel-Token, X-Aside-Session-Id, X-Antigravity-Conversation-Id, Mcp-Session-Id',
+      );
+    }
     if (method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -370,9 +551,9 @@ export function createBridgeHttpServer(
 
       // ---------- Static PWA Assets ----------
       if (method === 'GET' && !pathname.startsWith('/api/')) {
-        if (serveStatic(pathname, res)) return;
+        if (serveStatic(pathname, req, res)) return;
         // SPA fallback to index.html
-        if (serveStatic('/', res)) return;
+        if (serveStatic('/', req, res)) return;
         sendJson(res, 404, { error: 'Not found' });
         return;
       }
@@ -380,6 +561,12 @@ export function createBridgeHttpServer(
       // ---------- Protected API Routes ----------
       const auth = authorizeRequest(req, url);
       if (!auth.authorized) {
+        router.store.recordAudit({
+          eventType: 'auth_denied',
+          actor: 'anonymous',
+          allowed: false,
+          reason: `Unauthenticated ${method} ${pathname} rejected`,
+        });
         sendJson(res, 401, {
           ok: false,
           error:
@@ -502,9 +689,8 @@ export function createBridgeHttpServer(
           const asideLive = asideById.get(b.asideSessionId) ?? null;
           return {
             ...b,
-            channelToken: auth.isAdmin
-              ? b.channelToken
-              : `${b.channelToken.slice(0, 8)}...`,
+            // Never return raw channelToken from list/dashboard endpoints
+            channelToken: maskChannelToken(b.channelToken),
             unreadForAntigravity: router.store.countUnreadForBinding(
               b.id,
               'antigravity',
@@ -552,9 +738,7 @@ export function createBridgeHttpServer(
           ok: true,
           binding: {
             ...binding,
-            channelToken: auth.isAdmin
-              ? binding.channelToken
-              : `${binding.channelToken.slice(0, 8)}...`,
+            channelToken: maskChannelToken(binding.channelToken),
           },
           hops: router.getAutoHopStatus(binding.id),
           antigravity: agyConv,
@@ -688,8 +872,8 @@ export function createBridgeHttpServer(
         const bindings = router.store.listBindings();
         const enriched = bindings.map((b) => ({
           ...b,
-          // Never expose raw channelToken to non-admin mobile devices unless admin
-          channelToken: auth.isAdmin ? b.channelToken : `${b.channelToken.slice(0, 8)}...`,
+          // Never expose raw channelToken from list endpoints (use POST /api/bindings/:id/reveal-token)
+          channelToken: maskChannelToken(b.channelToken),
           unreadForAntigravity: router.store.countUnreadForBinding(
             b.id,
             'antigravity',
@@ -697,6 +881,40 @@ export function createBridgeHttpServer(
           unreadForAside: router.store.countUnreadForBinding(b.id, 'aside'),
         }));
         sendJson(res, 200, { ok: true, bindings: enriched });
+        return;
+      }
+
+      const revealMatch = pathname.match(
+        /^\/api\/bindings\/([^/]+)\/reveal-token$/,
+      );
+      if (method === 'POST' && revealMatch) {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const b = router.store.getBindingByIdOrName(decodeURIComponent(revealMatch[1]));
+        if (!b) {
+          sendJson(res, 404, { ok: false, error: 'Binding not found.' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, id: b.id, channelToken: b.channelToken });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/bindings/rotate-all') {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const rotated = router.rotateAllChannelTokens(auth.actor);
+        sendJson(res, 200, {
+          ok: true,
+          count: rotated.length,
+          bindings: rotated.map((b) => ({
+            ...b,
+            channelToken: maskChannelToken(b.channelToken),
+          })),
+        });
         return;
       }
 
@@ -988,16 +1206,54 @@ export function createBridgeHttpServer(
   const wss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (req, socket, head) => {
+    const hostHeader = req.headers.host;
+    const originHeader =
+      typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+
+    if (!isAllowedHostHeader(hostHeader, config.host)) {
+      router.store.recordAudit({
+        eventType: 'ws_host_blocked',
+        actor: 'anonymous',
+        allowed: false,
+        reason: `Blocked WebSocket with untrusted Host: ${String(hostHeader ?? '(missing)')}`,
+      });
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     const url = new URL(
       req.url ?? '/',
-      `http://${req.headers.host ?? `127.0.0.1:${config.port}`}`,
+      `${scheme}://${hostHeader ?? `127.0.0.1:${config.port}`}`,
     );
+    const effectivePort = Number(url.port || config.port);
+    if (
+      originHeader &&
+      !isAllowedOriginHeader(originHeader, hostHeader, scheme, effectivePort)
+    ) {
+      router.store.recordAudit({
+        eventType: 'ws_origin_blocked',
+        actor: 'anonymous',
+        allowed: false,
+        reason: `Blocked WebSocket from untrusted Origin: ${originHeader}`,
+      });
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       socket.destroy();
       return;
     }
     const auth = authorizeRequest(req, url);
     if (!auth.authorized) {
+      router.store.recordAudit({
+        eventType: 'ws_auth_denied',
+        actor: 'anonymous',
+        allowed: false,
+        reason: 'Blocked unauthenticated WebSocket upgrade on /ws',
+      });
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
@@ -1023,7 +1279,7 @@ export function createBridgeHttpServer(
   });
 
   const onBridgeEvent = (event: BridgeWsEvent) => {
-    const serialized = JSON.stringify(event);
+    const serialized = JSON.stringify(sanitizeWsEvent(event));
     for (const client of wsClients) {
       if (client.readyState === 1) {
         client.send(serialized);

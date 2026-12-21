@@ -16,18 +16,38 @@ const BRIDGE_URL = (process.env.AGASIDE_BRIDGE_URL || 'http://127.0.0.1:4789').r
   '',
 );
 
+function resolveDataDir() {
+  const dariiDir = path.join(os.homedir(), '.darii');
+  const legacyDir = path.join(os.homedir(), '.agaside-bridge');
+  return (
+    process.env.DARII_DATA_DIR?.trim() ||
+    process.env.BRIDGE_DATA_DIR?.trim() ||
+    (!fs.existsSync(dariiDir) && fs.existsSync(legacyDir) ? legacyDir : dariiDir)
+  );
+}
+
+function readLocalAdminToken() {
+  if (process.env.BRIDGE_ADMIN_TOKEN?.trim()) {
+    return process.env.BRIDGE_ADMIN_TOKEN.trim();
+  }
+  try {
+    const p = path.join(resolveDataDir(), 'admin.token');
+    if (fs.existsSync(p)) {
+      return fs.readFileSync(p, 'utf8').trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
 function persistRuntimeCredentialsLocally() {
   const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
   const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
   const projectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim();
   if (!lsAddress || !csrfToken) return;
 
-  const dariiDir = path.join(os.homedir(), '.darii');
-  const legacyDir = path.join(os.homedir(), '.agaside-bridge');
-  const dataDir =
-    process.env.DARII_DATA_DIR?.trim() ||
-    process.env.BRIDGE_DATA_DIR?.trim() ||
-    (!fs.existsSync(dariiDir) && fs.existsSync(legacyDir) ? legacyDir : dariiDir);
+  const dataDir = resolveDataDir();
   const runtimePath = path.join(dataDir, 'runtime.json');
   try {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -104,12 +124,15 @@ async function main() {
     Boolean(payload.parentConversationId) ||
     Boolean(rootConvId && rootConvId !== convId);
 
+  const adminToken = readLocalAdminToken();
+  const authHeaders = adminToken ? { Authorization: `Bearer ${adminToken}` } : {};
+
   try {
     // 1. Lightweight heartbeat so the bridge knows active top-level conversation + LS creds
     if (!isChildSubagent) {
       await fetch(`${BRIDGE_URL}/api/sessions/antigravity/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           conversationId: convId,
           title: typeof payload.title === 'string' ? payload.title : undefined,
@@ -125,7 +148,7 @@ async function main() {
     // 2. Pull unread messages exclusively for THIS conversationId
     const res = await fetch(
       `${BRIDGE_URL}/api/hooks/inbox/${encodeURIComponent(convId)}?markRead=true`,
-      { signal: AbortSignal.timeout(900) },
+      { headers: authHeaders, signal: AbortSignal.timeout(900) },
     );
     if (!res.ok) {
       process.stdout.write('{}\n');

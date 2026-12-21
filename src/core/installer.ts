@@ -146,11 +146,11 @@ export function buildAntigravityConfigSnippets(
   };
 
   const sidecarConfig = {
-    display_name: 'Darii Session Bridge',
+    display_name: 'Bridge Session Relay',
     description:
-      'Runs the Darii (darii.dev) session-scoped Antigravity <-> Aside <-> Mobile Bridge daemon with Sidecar agentapi push delivery.',
+      'Runs the Bridge session-scoped Antigravity <-> Aside <-> Mobile relay daemon with Sidecar agentapi push delivery.',
     command: nodeBin,
-    args: [distCli, 'serve', '--lan', '--port', String(port)],
+    args: [distCli, 'serve', '--port', String(port)],
     restart_policy: 'always',
   };
 

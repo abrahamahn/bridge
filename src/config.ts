@@ -119,17 +119,28 @@ export function discoverAsideBinary(): string | null {
 }
 
 export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig {
-  const defaultDariiDir = path.join(os.homedir(), '.darii');
-  const legacyDir = path.join(os.homedir(), '.agaside-bridge');
-  const resolvedDefaultDir =
-    !fs.existsSync(defaultDariiDir) && fs.existsSync(legacyDir)
-      ? legacyDir
-      : defaultDariiDir;
+  const defaultBridgeDir = path.join(os.homedir(), '.bridge');
+  const legacyDariiDir = path.join(os.homedir(), '.darii');
+  const legacyAgasideDir = path.join(os.homedir(), '.agaside-bridge');
+
+  if (process.env.DARII_DATA_DIR?.trim() && !process.env.BRIDGE_DATA_DIR?.trim()) {
+    console.warn(
+      '[bridge] Deprecation warning: DARII_DATA_DIR is deprecated and will be removed in v1.0; use BRIDGE_DATA_DIR instead.',
+    );
+  }
+
+  const resolvedDefaultDir = fs.existsSync(defaultBridgeDir)
+    ? defaultBridgeDir
+    : fs.existsSync(legacyDariiDir)
+      ? legacyDariiDir
+      : fs.existsSync(legacyAgasideDir)
+        ? legacyAgasideDir
+        : defaultBridgeDir;
 
   const dataDir =
     overrides.dataDir ??
-    process.env.DARII_DATA_DIR?.trim() ??
     process.env.BRIDGE_DATA_DIR?.trim() ??
+    process.env.DARII_DATA_DIR?.trim() ??
     resolvedDefaultDir;
 
   ensureDir(dataDir);

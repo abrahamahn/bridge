@@ -1,4 +1,7 @@
+import { renderSafeMarkdown } from '/markdown.js';
+
 const TOKEN_KEY = 'agaside_auth_token';
+const VIEW_MODE_PREFIX = 'bridge_view_mode_';
 
 function readBootstrappedAdminToken() {
   const meta = document.querySelector('meta[name="bridge-admin-token"]');
@@ -6,6 +9,16 @@ function readBootstrappedAdminToken() {
   // Remove meta tag from DOM immediately after reading into memory
   meta?.remove();
   return val;
+}
+
+function getChannelViewMode(bindingId) {
+  const key = `${VIEW_MODE_PREFIX}${bindingId || 'all'}`;
+  return localStorage.getItem(key) === 'full' ? 'full' : 'summary';
+}
+
+function setChannelViewMode(bindingId, mode) {
+  const key = `${VIEW_MODE_PREFIX}${bindingId || 'all'}`;
+  localStorage.setItem(key, mode === 'full' ? 'full' : 'summary');
 }
 
 const state = {
@@ -24,12 +37,18 @@ const state = {
   selectedAsideTitle: '',
   activeRelayBindingId: '',
   relayMessages: [],
+  activeDigest: null,
+  editingDigest: false,
+  msgFilter: 'all',
+  expandedMsgIds: new Set(),
   dashboardBridges: [],
   globalFeed: [],
   feedScope: 'selected',
   activeContext: null,
   showContextStrip: false,
   ws: null,
+  wsReconnectTimer: null,
+  wsOfflineTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -240,19 +259,210 @@ function renderCanvasHeader() {
   }
 }
 
+function renderThreadDigest() {
+  const panel = $('thread-digest-panel');
+  const toolbar = $('stream-toolbar');
+  if (!panel || !toolbar) return;
+
+  const isGlobal = state.feedScope === 'all';
+  const hasScope = isGlobal || Boolean(state.activeRelayBindingId);
+  toolbar.classList.toggle('hidden', !hasScope);
+
+  if (hasScope) {
+    const mode = getChannelViewMode(isGlobal ? 'all' : state.activeRelayBindingId);
+    toolbar.querySelectorAll('[data-view-mode]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.viewMode === mode);
+    });
+    toolbar.querySelectorAll('[data-msg-filter]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.msgFilter === state.msgFilter);
+    });
+  }
+
+  if (isGlobal || !state.activeRelayBindingId || !state.activeDigest) {
+    panel.classList.add('hidden');
+    return;
+  }
+
+  const d = state.activeDigest;
+  panel.classList.remove('hidden');
+
+  const renderEntryList = (items, emptyText) => {
+    if (!items || items.length === 0) {
+      return `<div class="muted">${escapeHtml(emptyText)}</div>`;
+    }
+    return `<ul class="digest-list">${items
+      .map(
+        (it) =>
+          `<li>${escapeHtml(it.text)} ${it.who || it.when ? `<span class="digest-who">(${escapeHtml([it.who, it.when].filter(Boolean).join(', '))})</span>` : ''}</li>`,
+      )
+      .join('')}</ul>`;
+  };
+
+  const nextLines = [
+    ...(d.nextActions?.antigravity || []).map((t) => ({ who: 'Antigravity', text: t })),
+    ...(d.nextActions?.aside || []).map((t) => ({ who: 'Aside', text: t })),
+    ...(d.nextActions?.operator || []).map((t) => ({ who: 'Abe', text: t })),
+  ];
+
+  const editFormHtml = state.editingDigest
+    ? `
+      <form id="digest-edit-form" class="digest-edit-form">
+        <label class="field">
+          <span>Goal</span>
+          <input id="digest-goal-input" type="text" value="${escapeHtml(d.goal || '')}" />
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Decisions (one per line)</span>
+            <textarea id="digest-decisions-input">${escapeHtml((d.decisions || []).map((x) => x.text).join('\n'))}</textarea>
+          </label>
+          <label class="field">
+            <span>Open questions (one per line)</span>
+            <textarea id="digest-open-input">${escapeHtml((d.openQuestions || []).map((x) => x.text).join('\n'))}</textarea>
+          </label>
+        </div>
+        <div class="row-end">
+          ${d.pinned ? '<button type="button" class="btn btn-xs" id="digest-reset-btn">Reset to auto</button>' : ''}
+          <button type="button" class="btn btn-xs" id="digest-cancel-btn">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-xs">Pin digest</button>
+        </div>
+      </form>`
+    : '';
+
+  panel.innerHTML = `
+    <div class="digest-inner">
+      <div class="digest-head">
+        <div class="digest-goal" title="${escapeHtml(d.goal || '')}">
+          <span class="type-chip">${d.pinned ? 'Pinned' : 'Digest'}</span>
+          <span class="digest-goal-text">${escapeHtml(d.goal || 'Channel digest')}</span>
+        </div>
+        <div class="msg-head-right">
+          <span class="muted">${d.lastActivityAt ? `Updated ${formatTime(d.lastActivityAt)}` : ''}</span>
+          <button type="button" class="btn btn-xs" id="digest-edit-toggle">${state.editingDigest ? 'Close' : 'Edit'}</button>
+        </div>
+      </div>
+      ${
+        state.editingDigest
+          ? editFormHtml
+          : `
+      <div class="digest-grid">
+        <div class="digest-col">
+          <div class="digest-label">Decisions</div>
+          ${renderEntryList(d.decisions, 'None yet')}
+        </div>
+        <div class="digest-col">
+          <div class="digest-label">Open / Blockers</div>
+          ${renderEntryList([...(d.blockers || []), ...(d.openQuestions || [])], 'None')}
+        </div>
+        <div class="digest-col">
+          <div class="digest-label">Next actions</div>
+          ${
+            nextLines.length === 0
+              ? '<div class="muted">None</div>'
+              : `<ul class="digest-list">${nextLines
+                  .map(
+                    (n) =>
+                      `<li><span class="digest-who">${escapeHtml(n.who)}:</span> ${escapeHtml(n.text)}</li>`,
+                  )
+                  .join('')}</ul>`
+          }
+        </div>
+      </div>`
+      }
+    </div>`;
+
+  $('digest-edit-toggle')?.addEventListener('click', () => {
+    state.editingDigest = !state.editingDigest;
+    renderThreadDigest();
+  });
+  $('digest-cancel-btn')?.addEventListener('click', () => {
+    state.editingDigest = false;
+    renderThreadDigest();
+  });
+  $('digest-reset-btn')?.addEventListener('click', async () => {
+    try {
+      const res = await api(
+        `/api/bindings/${encodeURIComponent(state.activeRelayBindingId)}/digest`,
+        { method: 'PATCH', body: { reset: true } },
+      );
+      state.activeDigest = res.digest;
+      state.editingDigest = false;
+      renderThreadDigest();
+      showToast('Digest reset to auto');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $('digest-edit-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const parseLines = (val) =>
+      String(val || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((text) => ({
+          text,
+          who: 'Abe',
+          when: new Date().toLocaleDateString('en-US', {
+            month: 'short',
+            day: 'numeric',
+          }),
+        }));
+    try {
+      const res = await api(
+        `/api/bindings/${encodeURIComponent(state.activeRelayBindingId)}/digest`,
+        {
+          method: 'PATCH',
+          body: {
+            goal: $('digest-goal-input')?.value.trim() || d.goal,
+            decisions: parseLines($('digest-decisions-input')?.value),
+            openQuestions: parseLines($('digest-open-input')?.value),
+            pinned: true,
+          },
+        },
+      );
+      state.activeDigest = res.digest;
+      state.editingDigest = false;
+      renderThreadDigest();
+      showToast('Digest pinned');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+function matchesMessageFilter(m) {
+  const f = state.msgFilter;
+  if (f === 'all') return true;
+  const type = m.summaryInfo?.messageType || 'status';
+  if (f === 'decisions') return type === 'decision';
+  if (f === 'blockers') return type === 'blocker';
+  if (f === 'abe') return m.sender === 'operator' || m.sender === 'mobile';
+  return true;
+}
+
 function renderStream() {
+  renderThreadDigest();
   const el = $('relay-messages');
   const isGlobal = state.feedScope === 'all';
-  const list = isGlobal ? state.globalFeed : state.relayMessages;
+  const rawList = isGlobal ? state.globalFeed : state.relayMessages;
 
   if (!isGlobal && !state.activeRelayBindingId) {
     el.innerHTML = '<div class="empty-state">Bind two sessions to start.</div>';
     return;
   }
-  if (list.length === 0) {
+  if (rawList.length === 0) {
     el.innerHTML = '<div class="empty-state">No messages yet.</div>';
     return;
   }
+
+  const list = rawList.filter(matchesMessageFilter);
+  if (list.length === 0) {
+    el.innerHTML = '<div class="empty-state">No messages match this filter.</div>';
+    return;
+  }
+
+  const viewMode = getChannelViewMode(isGlobal ? 'all' : state.activeRelayBindingId);
 
   const labelFor = (s) =>
     s === 'antigravity'
@@ -262,7 +472,7 @@ function renderStream() {
         : s === 'mobile'
           ? 'Mobile'
           : s === 'operator'
-            ? 'You'
+            ? 'Abe'
             : 'System';
 
   el.innerHTML = list
@@ -273,20 +483,106 @@ function renderStream() {
           : m.deliveryStatus === 'failed'
             ? 'failed'
             : m.deliveryStatus;
+      const info = m.summaryInfo || {
+        headline: String(m.body || '').slice(0, 140),
+        messageType: 'status',
+        chips: [],
+      };
+      const isExpanded = viewMode === 'full' || state.expandedMsgIds.has(m.id);
+      const isLongBody =
+        String(m.body || '').length > 160 || String(m.body || '').includes('\n');
+      const showSummaryHeader = viewMode === 'summary';
+
+      const chipsHtml = (info.chips || [])
+        .map((c) => {
+          if (c.kind === 'done') {
+            return `<span class="detail-chip detail-chip-done" title="Exchange complete">DONE</span>`;
+          }
+          if (c.kind === 'meta') {
+            return `<span class="detail-chip detail-chip-meta">${escapeHtml(c.label)}</span>`;
+          }
+          return `<button type="button" class="detail-chip" data-copy-chip="${escapeHtml(c.value)}" title="Copy ${escapeHtml(c.value)}">${escapeHtml(c.label)}</button>`;
+        })
+        .join('');
+
+      const toggleBtn =
+        showSummaryHeader && (isLongBody || true)
+          ? `<button type="button" class="btn btn-xs" data-toggle-msg="${escapeHtml(m.id)}">${isExpanded ? 'Collapse' : 'Show full'}</button>`
+          : '';
+
+      const renderedBody = isExpanded
+        ? `<div class="md-body ${showSummaryHeader ? '' : 'md-direct'}">${renderSafeMarkdown(m.body)}</div>`
+        : '';
+
       return `
-        <div class="msg msg-${escapeHtml(m.sender)}">
+        <article class="msg msg-${escapeHtml(m.sender)}" data-msg-id="${escapeHtml(m.id)}">
           <div class="msg-head">
-            <span>
-              ${isGlobal && m.bindingName ? `<span class="mono-tag" style="margin-right:6px">${escapeHtml(m.bindingName)}</span>` : ''}
+            <span class="msg-head-left">
+              ${isGlobal && m.bindingName ? `<span class="mono-tag">${escapeHtml(m.bindingName)}</span>` : ''}
               <span class="msg-sender">${escapeHtml(labelFor(m.sender))}</span>
-              → ${escapeHtml(labelFor(m.recipient))}
+              <span>→ ${escapeHtml(labelFor(m.recipient))}</span>
+              <span class="type-chip type-${escapeHtml(info.messageType)}">${escapeHtml(info.messageType)}</span>
             </span>
-            <span title="${escapeHtml(m.deliveryDetail || '')}">${escapeHtml(statusShort)} · ${formatTime(m.createdAt)}</span>
+            <span class="msg-head-right" title="${escapeHtml(m.deliveryDetail || '')}">
+              <span>${escapeHtml(statusShort)} · ${formatTime(m.createdAt)}</span>
+            </span>
           </div>
-          <div class="msg-body">${escapeHtml(m.body)}</div>
-        </div>`;
+          ${
+            showSummaryHeader
+              ? `<div class="msg-headline">${escapeHtml(info.headline)}</div>`
+              : ''
+          }
+          ${
+            chipsHtml || toggleBtn
+              ? `<div class="msg-meta-row">
+                   <div class="msg-chips">${chipsHtml}</div>
+                   ${toggleBtn}
+                 </div>`
+              : ''
+          }
+          ${renderedBody}
+        </article>`;
     })
     .join('');
+
+  el.querySelectorAll('[data-toggle-msg]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.toggleMsg;
+      if (state.expandedMsgIds.has(id)) {
+        state.expandedMsgIds.delete(id);
+      } else {
+        state.expandedMsgIds.add(id);
+      }
+      renderStream();
+    });
+  });
+
+  el.querySelectorAll('[data-copy-chip]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await navigator.clipboard
+        .writeText(btn.dataset.copyChip || '')
+        .catch(() => undefined);
+      showToast('Copied');
+    });
+  });
+
+  el.querySelectorAll('[data-copy-path]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await navigator.clipboard
+        .writeText(btn.dataset.copyPath || '')
+        .catch(() => undefined);
+      showToast('Path copied');
+    });
+  });
+
+  el.querySelectorAll('.md-copy-code').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const code = btn.closest('.md-code-box')?.querySelector('pre code')?.textContent || '';
+      await navigator.clipboard.writeText(code).catch(() => undefined);
+      showToast('Code copied');
+    });
+  });
+
   el.scrollTop = el.scrollHeight;
 }
 
@@ -860,6 +1156,7 @@ async function loadBridgeContext(bindingId, openStrip = false) {
       `/api/bindings/${encodeURIComponent(bindingId)}/context`,
     );
     state.activeContext = data;
+    state.activeDigest = data.digest || null;
     state.relayMessages = data.messages || [];
     if (openStrip) state.showContextStrip = true;
     renderCanvasHeader();
@@ -874,6 +1171,7 @@ async function loadMessagesOnly(bindingId) {
   try {
     const data = await api(`/api/bindings/${encodeURIComponent(bindingId)}/messages`);
     state.relayMessages = data.messages || [];
+    if (data.digest) state.activeDigest = data.digest;
     renderStream();
   } catch {
     // ignore
@@ -960,19 +1258,48 @@ async function refreshAll() {
 
 // ---------- WebSocket ----------
 
+function setWsPill(mode) {
+  const el = $('ws-pill');
+  if (!el) return;
+  if (mode === 'live') {
+    el.innerHTML = '<i class="dot green"></i><span>Live</span>';
+  } else if (mode === 'connecting') {
+    el.innerHTML = '<i class="dot amber"></i><span>Connecting</span>';
+  } else {
+    el.innerHTML = '<i class="dot amber"></i><span>Offline</span>';
+  }
+}
+
 function connectWs() {
-  if (state.ws && state.ws.readyState <= 1) return;
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  clearTimeout(state.wsReconnectTimer);
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const query = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
   const ws = new WebSocket(`${proto}//${location.host}/ws${query}`);
   state.ws = ws;
 
   ws.onopen = () => {
-    $('ws-pill').innerHTML = '<i class="dot green"></i><span>Live</span>';
+    if (state.ws !== ws) return;
+    clearTimeout(state.wsOfflineTimer);
+    setWsPill('live');
   };
   ws.onclose = () => {
-    $('ws-pill').innerHTML = '<i class="dot amber"></i><span>Offline</span>';
-    setTimeout(connectWs, 3000);
+    if (state.ws !== ws) return;
+    state.ws = null;
+    clearTimeout(state.wsOfflineTimer);
+    // Debounce Offline pill so transient reconnects don't flicker
+    state.wsOfflineTimer = setTimeout(() => {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        setWsPill('offline');
+      }
+    }, 900);
+    clearTimeout(state.wsReconnectTimer);
+    state.wsReconnectTimer = setTimeout(connectWs, 2500);
+  };
+  ws.onerror = () => {
+    // onclose will handle reconnect cleanly
   };
   ws.onmessage = (event) => {
     try {
@@ -1050,8 +1377,24 @@ function wireEvents() {
 
   $('feed-scope-all')?.addEventListener('click', () => {
     state.feedScope = 'all';
+    state.editingDigest = false;
     renderMonitor();
     void loadDashboard();
+  });
+
+  document.querySelectorAll('[data-msg-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.msgFilter = btn.dataset.msgFilter || 'all';
+      renderStream();
+    });
+  });
+
+  document.querySelectorAll('[data-view-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const scopeKey = state.feedScope === 'all' ? 'all' : state.activeRelayBindingId;
+      setChannelViewMode(scopeKey, btn.dataset.viewMode || 'summary');
+      renderStream();
+    });
   });
 
   $('refresh-btn').addEventListener('click', () => {
@@ -1250,6 +1593,8 @@ function wireEvents() {
 async function boot() {
   wireEvents();
   await handleAutoPairFromUrl();
+  // Connect WebSocket immediately so status stabilizes cleanly without flickering
+  connectWs();
   const initialHash = location.hash.replace('#', '');
   if (['relay', 'verify', 'bindings', 'setup'].includes(initialHash)) {
     switchTab(initialHash);
@@ -1258,7 +1603,6 @@ async function boot() {
   if (state.activeRelayBindingId) {
     await loadMessagesOnly(state.activeRelayBindingId);
   }
-  connectWs();
 }
 
 void boot();

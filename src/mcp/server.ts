@@ -20,6 +20,17 @@ const attachmentSchema = z.object({
   note: z.string().optional(),
 });
 
+const messageTypeSchema = z.enum([
+  'proposal',
+  'critique',
+  'status',
+  'decision',
+  'question',
+  'blocker',
+  'done',
+  'note',
+]);
+
 const handoffCategorySchema = z.enum([
   'github_mobile',
   'google_prompt',
@@ -130,6 +141,14 @@ export function createBridgeMcpServer(
           .enum(['message', 'task_result', 'context_handoff'])
           .optional()
           .describe('Message classification.'),
+        summary: z
+          .string()
+          .max(140)
+          .optional()
+          .describe('Optional concise <=140 char summary headline for Control Center cards.'),
+        type: messageTypeSchema
+          .optional()
+          .describe('Optional message type badge (proposal, critique, status, decision, question, blocker, done, note).'),
         attachments: z
           .array(attachmentSchema)
           .optional()
@@ -154,6 +173,8 @@ export function createBridgeMcpServer(
           conversationId: convId,
           bindingRef: args.binding,
           body: args.message,
+          summary: args.summary,
+          messageType: args.type,
           kind: args.kind,
           attachments: args.attachments,
           deliveryOverride: args.deliveryMode,
@@ -448,6 +469,14 @@ export function createBridgeMcpServer(
       kind: z
         .enum(['message', 'task_result', 'context_handoff'])
         .optional(),
+      summary: z
+        .string()
+        .max(140)
+        .optional()
+        .describe('Optional concise <=140 char summary headline for Control Center cards.'),
+      type: messageTypeSchema
+        .optional()
+        .describe('Optional message type badge (proposal, critique, status, decision, question, blocker, done, note).'),
       attachments: z.array(attachmentSchema).optional(),
       deliveryMode: z.enum(['hybrid', 'push', 'inbox']).optional(),
     },
@@ -458,6 +487,8 @@ export function createBridgeMcpServer(
         channelToken: id.channelToken,
         bindingRef: args.binding,
         body: args.message,
+        summary: args.summary,
+        messageType: args.type,
         kind: args.kind,
         attachments: args.attachments,
         deliveryOverride: args.deliveryMode,

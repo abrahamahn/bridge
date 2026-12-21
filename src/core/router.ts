@@ -31,10 +31,16 @@ function formatBridgePromptForAside(
   senderLabel: string,
   body: string,
   attachments: AttachmentRef[],
-  opts?: { autoTurnsLeft?: number },
+  opts?: { autoTurnsLeft?: number; summary?: string; messageType?: string },
 ): string {
+  const metaSuffix = [
+    opts?.messageType ? `Type: ${opts.messageType}` : '',
+    opts?.summary ? `Summary: ${opts.summary}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
   const lines = [
-    `[Darii | Channel: ${binding.name} | From: ${senderLabel}]`,
+    `[Bridge | Channel: ${binding.name} | From: ${senderLabel}${metaSuffix ? ` | ${metaSuffix}` : ''}]`,
     body,
   ];
   if (attachments.length > 0) {
@@ -52,7 +58,7 @@ function formatBridgePromptForAside(
       : '';
   lines.push(
     '',
-    `[Cross-Communication Instructions: Complete the browser task and reply normally here — Darii will automatically capture your reply and send it back to the paired Antigravity conversation (or you may call MCP tool \`bridge_send_to_antigravity\` with channelToken="${binding.channelToken}"). Include [BRIDGE_DONE] in your final message once no further back-and-forth with Antigravity is needed.${turnsNote}]`,
+    `[Cross-Communication Instructions: Complete the browser task and reply normally here — Bridge will automatically capture your reply and send it back to the paired Antigravity conversation (or you may call MCP tool \`bridge_send_to_antigravity\` with channelToken="${binding.channelToken}"). Include [BRIDGE_DONE] in your final message once no further back-and-forth with Antigravity is needed.${turnsNote}]`,
   );
   return lines.join('\n');
 }
@@ -62,10 +68,21 @@ function formatBridgePromptForAntigravity(
   senderLabel: string,
   body: string,
   attachments: AttachmentRef[],
-  opts?: { autoTurnsLeft?: number; stopped?: boolean },
+  opts?: {
+    autoTurnsLeft?: number;
+    stopped?: boolean;
+    summary?: string;
+    messageType?: string;
+  },
 ): string {
+  const metaSuffix = [
+    opts?.messageType ? `Type: ${opts.messageType}` : '',
+    opts?.summary ? `Summary: ${opts.summary}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
   const lines = [
-    `[Darii | Channel: ${binding.name} | From: ${senderLabel} (Aside session ${binding.asideSessionId})]`,
+    `[Bridge | Channel: ${binding.name} | From: ${senderLabel} (Aside session ${binding.asideSessionId})${metaSuffix ? ` | ${metaSuffix}` : ''}]`,
     body,
   ];
   if (attachments.length > 0) {
@@ -315,7 +332,7 @@ export class BridgeRouter extends EventEmitter {
     }
 
     const handshakePrompt = [
-      `[Darii | Channel: ${updated.name} | Reconnected]`,
+      `[Bridge | Channel: ${updated.name} | Reconnected]`,
       `This binding ("${updated.name}") has been reconnected with a fresh scoped token.`,
       `New channelToken="${updated.channelToken}".`,
       `You can now resume calling \`bridge_send_to_antigravity(channelToken="${updated.channelToken}", message="...")\` or reply normally here. If no action is pending, no reply is required.`,
@@ -371,6 +388,8 @@ export class BridgeRouter extends EventEmitter {
     conversationId?: string;
     bindingRef?: string;
     body: string;
+    summary?: string;
+    messageType?: string;
     kind?: MessageKind;
     attachments?: AttachmentRef[];
     deliveryOverride?: 'push_resume' | 'push_queue' | 'push_steer' | 'inbox';
@@ -408,6 +427,8 @@ export class BridgeRouter extends EventEmitter {
         antigravityConversationId: binding.antigravityConversationId,
         asideSessionId: binding.asideSessionId,
         requestedMode: mode,
+        ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
+        ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
       },
       deliveryStatus: 'queued',
       deliveryDetail:
@@ -425,7 +446,11 @@ export class BridgeRouter extends EventEmitter {
       `Antigravity (${binding.antigravityTitle || binding.antigravityConversationId.slice(0, 8)})`,
       opts.body,
       attachments,
-      { autoTurnsLeft: hop.remaining },
+      {
+        autoTurnsLeft: hop.remaining,
+        summary: opts.summary,
+        messageType: opts.messageType,
+      },
     );
 
     const push = await this.aside.pushToSession(
@@ -482,6 +507,8 @@ export class BridgeRouter extends EventEmitter {
     channelToken?: string;
     bindingRef?: string;
     body: string;
+    summary?: string;
+    messageType?: string;
     kind?: MessageKind;
     attachments?: AttachmentRef[];
     deliveryOverride?: 'hybrid' | 'push' | 'inbox';
@@ -521,6 +548,8 @@ export class BridgeRouter extends EventEmitter {
         asideSessionId: binding.asideSessionId,
         antigravityConversationId: binding.antigravityConversationId,
         requestedMode: mode,
+        ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
+        ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
       },
       deliveryStatus: 'queued',
       deliveryDetail:
@@ -544,6 +573,8 @@ export class BridgeRouter extends EventEmitter {
       {
         autoTurnsLeft: hop.remaining,
         stopped: hasDoneMarker || !hop.allowed,
+        summary: opts.summary,
+        messageType: opts.messageType,
       },
     );
 

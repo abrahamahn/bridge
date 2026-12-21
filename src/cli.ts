@@ -38,32 +38,39 @@ function hasFlag(args: string[], name: string): boolean {
 
 function printHelp(): void {
   console.log(`
-Darii (darii.dev) — Session-scoped Antigravity <-> Aside <-> Mobile Bridge
+Bridge — Session-scoped Antigravity <-> Aside <-> Mobile Relay
 
 Usage:
-  darii setup [--port 4789] [--https] [--no-sidecar] [--dry-run]
-  darii serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>] [--keep-bindings]
-  darii doctor
-  darii sessions
-  darii bind --agy <conv-id> --aside <session-id> [--name <slug>]
+  bridge setup [--port 4789] [--https] [--no-sidecar] [--dry-run]
+  bridge serve [--host 127.0.0.1|0.0.0.0] [--port 4789] [--lan] [--https] [--tls-cert <path> --tls-key <path>] [--keep-bindings]
+  bridge doctor
+  bridge sessions
+  bridge bind --agy <conv-id> --aside <session-id> [--name <slug>]
              [--direction bidirectional|agy_to_aside|aside_to_agy]
              [--agy-mode hybrid|push|inbox]
              [--aside-mode push_resume|push_queue|push_steer|inbox]
              [--ttl <minutes>]
-  darii bindings
-  darii pause <binding-id-or-name>
-  darii resume <binding-id-or-name>
-  darii revoke <binding-id-or-name>
-  darii send <binding-id-or-name> --to <aside|antigravity|both> "<message>"
-  darii handoff list
-  darii handoff create --category <github_mobile|google_prompt|apple_verify|google_authenticator|facebook_verify|instagram_verify|2fa_code|oauth_login|approval|custom>
+  bridge bindings
+  bridge rotate-tokens
+  bridge pause <binding-id-or-name>
+  bridge resume <binding-id-or-name>
+  bridge revoke <binding-id-or-name>
+  bridge send <binding-id-or-name> --to <aside|antigravity|both> "<message>"
+  bridge handoff list
+  bridge handoff create --category <github_mobile|google_prompt|apple_verify|google_authenticator|facebook_verify|instagram_verify|2fa_code|oauth_login|approval|custom>
                        --title "<title>" [--code "<2-digit-number>"] [--account "<email>"] [--binding <id>]
-  darii handoff resolve <handoff-id> [--status completed|approved|rejected] [--note "<code-or-note>"]
-  darii pair-mobile [--label "My Phone"] [--url "http://<ip>:4789"]
+  bridge handoff resolve <handoff-id> [--status completed|approved|rejected] [--note "<code-or-note>"]
+  bridge pair-mobile [--label "My Phone"] [--url "http://<ip>:4789"]
 `);
 }
 
 async function main() {
+  const invokedAs = (process.argv[1] ?? '').toLowerCase();
+  if (invokedAs.endsWith('/darii') || invokedAs.endsWith('\\darii')) {
+    console.warn(
+      '[bridge] Deprecation warning: the `darii` CLI alias is deprecated and will be removed in v1.0; use `bridge` instead.',
+    );
+  }
   const args = process.argv.slice(2);
   const cmd = args[0] ?? 'help';
   const rest = args.slice(1);
@@ -123,7 +130,7 @@ async function main() {
         tailscale.httpsUrl,
       );
 
-      console.log('\n=== Darii (darii.dev) Quickstart Setup ===\n');
+      console.log('\n=== Bridge Quickstart Setup ===\n');
       console.log(`1. Antigravity integration (${result.configDir}):`);
       for (const c of result.changes) {
         console.log(
@@ -155,7 +162,7 @@ async function main() {
         '   - Optional (gives Aside direct MCP tools): open Aside -> Settings -> Capabilities -> Connectors -> Add a custom connector:',
       );
       console.log('     * Option A (Command — works everywhere):');
-      console.log(`       Name    : Darii`);
+      console.log(`       Name    : Bridge`);
       console.log(`       Type    : Command`);
       console.log(`       Command : ${asideGuides.commandLine}`);
       if (asideGuides.remoteHttpsUrl) {

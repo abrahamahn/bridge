@@ -1,11 +1,11 @@
 {
-  "name": "darii",
+  "name": "bridge",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "homepage": "https://darii.dev",
-  "description": "Bridge — Universal Agent Browser (Rust MCP/OS daemon + MV3 Chrome Extension + Chromium fork) and session-scoped Antigravity ⇄ Aside bridge",
+  "description": "Bridge — Local-first Universal Agent Browser platform (Rust Core daemon + MV3 Chrome Extension + Tauri/CEF shell + session-scoped relay)",
   "bin": {
+    "bridge": "./dist/cli.js",
     "darii": "./dist/cli.js",
     "agaside": "./dist/cli.js"
   },
@@ -30,14 +30,19 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",
+    "dompurify": "^3.5.2",
+    "markdown-it": "^15.1.1",
     "qrcode": "^1.5.4",
     "ws": "^8.18.3",
     "zod": "^3.25.0"
   },
   "devDependencies": {
+    "@types/jsdom": "^30.0.0",
+    "@types/markdown-it": "^14.2.0",
     "@types/node": "^22.15.0",
     "@types/qrcode": "^1.5.5",
     "@types/ws": "^8.18.1",
+    "jsdom": "^31.3.0",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3",
     "vitest": "^3.1.3"

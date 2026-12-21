@@ -17,13 +17,15 @@ const BRIDGE_URL = (process.env.AGASIDE_BRIDGE_URL || 'http://127.0.0.1:4789').r
 );
 
 function resolveDataDir() {
+  const bridgeDir = path.join(os.homedir(), '.bridge');
   const dariiDir = path.join(os.homedir(), '.darii');
   const legacyDir = path.join(os.homedir(), '.agaside-bridge');
-  return (
-    process.env.DARII_DATA_DIR?.trim() ||
-    process.env.BRIDGE_DATA_DIR?.trim() ||
-    (!fs.existsSync(dariiDir) && fs.existsSync(legacyDir) ? legacyDir : dariiDir)
-  );
+  if (process.env.BRIDGE_DATA_DIR?.trim()) return process.env.BRIDGE_DATA_DIR.trim();
+  if (process.env.DARII_DATA_DIR?.trim()) return process.env.DARII_DATA_DIR.trim();
+  if (fs.existsSync(bridgeDir)) return bridgeDir;
+  if (fs.existsSync(dariiDir)) return dariiDir;
+  if (fs.existsSync(legacyDir)) return legacyDir;
+  return bridgeDir;
 }
 
 function readLocalAdminToken() {

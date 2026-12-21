@@ -21,6 +21,7 @@ import {
 import type { BridgeRouter } from '../core/router.js';
 import { VERIFICATION_PRESETS } from '../core/verifiers.js';
 import { createBridgeMcpServer, type McpRole } from '../mcp/server.js';
+import { computeThreadDigest, summarizeMessage } from '../core/summary.js';
 import type {
   BridgeWsEvent,
   CreateBindingInput,
@@ -507,7 +508,7 @@ export function createBridgeHttpServer(
 
       // ---------- Public Health & Mobile Pair Redeem ----------
       if (method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, service: 'darii', version: '0.1.0' });
+        sendJson(res, 200, { ok: true, service: 'bridge', version: '0.1.0' });
         return;
       }
 
@@ -711,6 +712,7 @@ export function createBridgeHttpServer(
           globalFeed: recentAll.map((m) => ({
             ...m,
             bindingName: bindingMap.get(m.bindingId)?.name ?? m.bindingId,
+            summaryInfo: summarizeMessage(m),
           })),
           pendingHandoffs,
         });
@@ -734,6 +736,8 @@ export function createBridgeHttpServer(
           bindingId: binding.id,
           limit: 80,
         });
+        const digestOverride = router.store.getBindingDigestOverride(binding.id);
+        const digest = computeThreadDigest(binding, messages, digestOverride);
         sendJson(res, 200, {
           ok: true,
           binding: {
@@ -741,6 +745,7 @@ export function createBridgeHttpServer(
             channelToken: maskChannelToken(binding.channelToken),
           },
           hops: router.getAutoHopStatus(binding.id),
+          digest,
           antigravity: agyConv,
           aside: asideInspected.ok
             ? {
@@ -749,9 +754,75 @@ export function createBridgeHttpServer(
                 latestAnswer: asideInspected.answer ?? null,
               }
             : { ok: false, error: asideInspected.error },
-          messages,
+          messages: messages.map((m) => ({
+            ...m,
+            summaryInfo: summarizeMessage(m),
+          })),
         });
         return;
+      }
+
+      // Thread Digest GET & PATCH (manual edit / pin / reset)
+      const digestMatch = pathname.match(/^\/api\/bindings\/([^/]+)\/digest$/);
+      if (digestMatch) {
+        const id = decodeURIComponent(digestMatch[1]);
+        const binding = router.store.getBindingByIdOrName(id);
+        if (!binding) {
+          sendJson(res, 404, { ok: false, error: 'Binding not found.' });
+          return;
+        }
+        const messages = router.store.listMessages({
+          bindingId: binding.id,
+          limit: 120,
+        });
+        if (method === 'GET') {
+          const override = router.store.getBindingDigestOverride(binding.id);
+          sendJson(res, 200, {
+            ok: true,
+            digest: computeThreadDigest(binding, messages, override),
+          });
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          if (body.reset === true) {
+            router.store.clearBindingDigestOverride(binding.id);
+          } else {
+            const existing = computeThreadDigest(
+              binding,
+              messages,
+              router.store.getBindingDigestOverride(binding.id),
+            );
+            router.store.saveBindingDigestOverride(binding.id, {
+              goal: typeof body.goal === 'string' ? body.goal : existing.goal,
+              decisions: Array.isArray(body.decisions)
+                ? (body.decisions as Array<{ text: string; who: string; when: string }>)
+                : existing.decisions,
+              openQuestions: Array.isArray(body.openQuestions)
+                ? (body.openQuestions as Array<{ text: string; who: string; when: string }>)
+                : existing.openQuestions,
+              blockers: Array.isArray(body.blockers)
+                ? (body.blockers as Array<{ text: string; who: string; when: string }>)
+                : existing.blockers,
+              nextActions:
+                body.nextActions && typeof body.nextActions === 'object'
+                  ? (body.nextActions as {
+                      antigravity: string[];
+                      aside: string[];
+                      operator: string[];
+                    })
+                  : existing.nextActions,
+              pinned: body.pinned !== false,
+            });
+          }
+          const updated = computeThreadDigest(
+            binding,
+            messages,
+            router.store.getBindingDigestOverride(binding.id),
+          );
+          sendJson(res, 200, { ok: true, digest: updated });
+          return;
+        }
       }
 
       // Execute in-bridge command (/aside, /agy, /both, /steer, /queue, /inspect, /stop, /pause, /resume, /reset-hops, /verify)
@@ -997,8 +1068,24 @@ export function createBridgeHttpServer(
       if (method === 'GET' && msgListMatch) {
         const id = decodeURIComponent(msgListMatch[1]);
         const limit = Number(url.searchParams.get('limit') ?? '80');
-        const messages = router.store.listMessages({ bindingId: id, limit });
-        sendJson(res, 200, { ok: true, messages });
+        const binding = router.store.getBindingByIdOrName(id);
+        const targetId = binding?.id ?? id;
+        const messages = router.store.listMessages({ bindingId: targetId, limit });
+        const digest = binding
+          ? computeThreadDigest(
+              binding,
+              messages,
+              router.store.getBindingDigestOverride(binding.id),
+            )
+          : null;
+        sendJson(res, 200, {
+          ok: true,
+          digest,
+          messages: messages.map((m) => ({
+            ...m,
+            summaryInfo: summarizeMessage(m),
+          })),
+        });
         return;
       }
 
@@ -1278,6 +1365,19 @@ export function createBridgeHttpServer(
     ws.on('error', () => wsClients.delete(ws));
   });
 
+  const wsPingInterval = setInterval(() => {
+    for (const client of wsClients) {
+      if (client.readyState === 1) {
+        try {
+          client.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 25_000);
+  wsPingInterval.unref?.();
+
   const onBridgeEvent = (event: BridgeWsEvent) => {
     const serialized = JSON.stringify(sanitizeWsEvent(event));
     for (const client of wsClients) {
@@ -1306,10 +1406,11 @@ export function createBridgeHttpServer(
       });
     },
     stop() {
+      clearInterval(wsPingInterval);
       router.off('bridge:event', onBridgeEvent);
       for (const client of wsClients) {
         try {
-          client.close(1001, 'Darii shutting down');
+          client.close(1001, 'Bridge shutting down');
         } catch {
           // ignore already-closed socket
         }

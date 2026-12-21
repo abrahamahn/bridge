@@ -184,6 +184,17 @@ export class BridgeStore {
         project_id TEXT,
         update_time TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS binding_digests (
+        binding_id TEXT PRIMARY KEY REFERENCES bindings(id) ON DELETE CASCADE,
+        goal TEXT NOT NULL DEFAULT '',
+        decisions_json TEXT NOT NULL DEFAULT '[]',
+        open_questions_json TEXT NOT NULL DEFAULT '[]',
+        blockers_json TEXT NOT NULL DEFAULT '[]',
+        next_actions_json TEXT NOT NULL DEFAULT '{}',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     this.deduplicatePairBindings();
@@ -1128,5 +1139,81 @@ export class BridgeStore {
         source: 'hook_registry',
       };
     });
+  }
+
+  // ---------- Binding Thread Digests ----------
+
+  getBindingDigestOverride(bindingId: string): {
+    goal?: string;
+    decisions?: Array<{ text: string; who: string; when: string }>;
+    openQuestions?: Array<{ text: string; who: string; when: string }>;
+    blockers?: Array<{ text: string; who: string; when: string }>;
+    nextActions?: { antigravity: string[]; aside: string[]; operator: string[] };
+    pinned: boolean;
+    updatedAt: string;
+  } | null {
+    const row = this.db
+      .prepare('SELECT * FROM binding_digests WHERE binding_id = ?')
+      .get(bindingId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      goal: String(row.goal ?? ''),
+      decisions: safeJsonParse(String(row.decisions_json ?? '[]'), []),
+      openQuestions: safeJsonParse(String(row.open_questions_json ?? '[]'), []),
+      blockers: safeJsonParse(String(row.blockers_json ?? '[]'), []),
+      nextActions: safeJsonParse(String(row.next_actions_json ?? '{}'), {
+        antigravity: [],
+        aside: [],
+        operator: [],
+      }),
+      pinned: Boolean(row.pinned),
+      updatedAt: String(row.updated_at ?? ''),
+    };
+  }
+
+  saveBindingDigestOverride(
+    bindingId: string,
+    input: {
+      goal?: string;
+      decisions?: Array<{ text: string; who: string; when: string }>;
+      openQuestions?: Array<{ text: string; who: string; when: string }>;
+      blockers?: Array<{ text: string; who: string; when: string }>;
+      nextActions?: { antigravity: string[]; aside: string[]; operator: string[] };
+      pinned?: boolean;
+    },
+  ): void {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO binding_digests (
+           binding_id, goal, decisions_json, open_questions_json, blockers_json, next_actions_json, pinned, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(binding_id) DO UPDATE SET
+           goal = excluded.goal,
+           decisions_json = excluded.decisions_json,
+           open_questions_json = excluded.open_questions_json,
+           blockers_json = excluded.blockers_json,
+           next_actions_json = excluded.next_actions_json,
+           pinned = excluded.pinned,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        bindingId,
+        String(input.goal ?? ''),
+        JSON.stringify(input.decisions ?? []),
+        JSON.stringify(input.openQuestions ?? []),
+        JSON.stringify(input.blockers ?? []),
+        JSON.stringify(
+          input.nextActions ?? { antigravity: [], aside: [], operator: [] },
+        ),
+        input.pinned === false ? 0 : 1,
+        ts,
+      );
+  }
+
+  clearBindingDigestOverride(bindingId: string): void {
+    this.db
+      .prepare('DELETE FROM binding_digests WHERE binding_id = ?')
+      .run(bindingId);
   }
 }

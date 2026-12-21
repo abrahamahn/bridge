@@ -37,7 +37,7 @@
   "devDependencies": {
     "@types/jsdom": "^30.0.0",
     "@types/markdown-it": "^14.2.0",
-    "@types/node": "^22.15.0",
+    "@types/node": "^26.6.12",
     "@types/qrcode": "^1.5.5",
     "@types/ws": "^8.18.1",
     "jsdom": "^31.3.0",

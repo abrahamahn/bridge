@@ -315,15 +315,23 @@ async function refreshDaemon() {
   }
 }
 
-function connectEventsWs() {
+async function connectEventsWs() {
   if (ui.eventsWs) {
     try {
       ui.eventsWs.close();
     } catch {}
     ui.eventsWs = null;
   }
-  const tokQ = ui.ext.adminToken ? `?token=${encodeURIComponent(ui.ext.adminToken)}` : '';
-  const wsUrl = ui.ext.daemonUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/ws' + tokQ;
+  let ticket = '';
+  try {
+    const res = await api('/api/ws-ticket', { method: 'POST', body: '{}' });
+    ticket = res.ticket || '';
+  } catch {
+    setTimeout(() => void connectEventsWs(), 3000);
+    return;
+  }
+  const ticketQ = ticket ? `?ticket=${encodeURIComponent(ticket)}` : '';
+  const wsUrl = ui.ext.daemonUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/ws' + ticketQ;
   try {
     const sock = new WebSocket(wsUrl);
     ui.eventsWs = sock;
@@ -331,11 +339,11 @@ function connectEventsWs() {
     sock.onclose = () => {
       if (ui.eventsWs === sock) {
         ui.eventsWs = null;
-        setTimeout(connectEventsWs, 3000);
+        setTimeout(() => void connectEventsWs(), 3000);
       }
     };
   } catch {
-    setTimeout(connectEventsWs, 3000);
+    setTimeout(() => void connectEventsWs(), 3000);
   }
 }
 

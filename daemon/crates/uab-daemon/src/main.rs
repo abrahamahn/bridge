@@ -33,6 +33,92 @@ use uab_mcp::{ExternalMcpPool, UniversalMcpHub};
 use uab_os::OsAgent;
 use uuid::Uuid;
 
+#[derive(Clone, Default)]
+struct AuthRuntime {
+    ui_sessions: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    ui_login_codes: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    ws_tickets: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    login_attempts: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+}
+
+impl AuthRuntime {
+    fn issue_login_code(&self, ttl_secs: i64) -> String {
+        let raw = Uuid::new_v4().simple().to_string().to_uppercase();
+        let code: String = raw.chars().take(10).collect();
+        let exp = Utc::now().timestamp() + ttl_secs;
+        self.ui_login_codes.lock().unwrap().insert(code.clone(), exp);
+        code
+    }
+
+    fn consume_login_code(&self, code: &str) -> bool {
+        let norm = code.trim().to_uppercase();
+        let now = Utc::now().timestamp();
+        let mut map = self.ui_login_codes.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.remove(&norm).map(|exp| exp > now).unwrap_or(false)
+    }
+
+    fn create_session_cookie(&self) -> (String, String) {
+        let sid = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let exp = Utc::now().timestamp() + 86_400;
+        self.ui_sessions.lock().unwrap().insert(sid.clone(), exp);
+        let header = format!(
+            "bridge_core_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400",
+            sid
+        );
+        (sid, header)
+    }
+
+    fn verify_session_cookie(&self, headers: &HeaderMap) -> bool {
+        let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let now = Utc::now().timestamp();
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim() == "bridge_core_session" {
+                    let sid = v.trim();
+                    let mut map = self.ui_sessions.lock().unwrap();
+                    if let Some(&exp) = map.get(sid) {
+                        if exp > now {
+                            return true;
+                        }
+                        map.remove(sid);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn issue_ws_ticket(&self) -> String {
+        let ticket = format!("wst_{}{}", Uuid::new_v4().simple(), &Uuid::new_v4().simple().to_string()[..16]);
+        let now = Utc::now().timestamp();
+        let mut map = self.ws_tickets.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.insert(ticket.clone(), now + 30);
+        ticket
+    }
+
+    fn consume_ws_ticket(&self, ticket: &str) -> bool {
+        let now = Utc::now().timestamp();
+        let mut map = self.ws_tickets.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.remove(ticket.trim()).map(|exp| exp > now).unwrap_or(false)
+    }
+
+    fn allow_login_attempt(&self) -> bool {
+        let now = Utc::now().timestamp();
+        let mut list = self.login_attempts.lock().unwrap();
+        list.retain(|&ts| now - ts < 60);
+        if list.len() >= 10 {
+            return false;
+        }
+        list.push(now);
+        true
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     hub: UniversalMcpHub,
@@ -42,6 +128,7 @@ struct AppState {
     admin_token: String,
     allowed_extension_ids: Vec<String>,
     ui_dir: PathBuf,
+    auth: AuthRuntime,
 }
 
 impl AppState {
@@ -216,7 +303,8 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
-fn extract_operator_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+// M2: HTTP operator tokens MUST come from headers ONLY (zero query-string tokens).
+fn extract_operator_token_header_only(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(tok) = auth
             .strip_prefix("Bearer ")
@@ -234,10 +322,11 @@ fn extract_operator_token(headers: &HeaderMap, query: Option<&str>) -> Option<St
             }
         }
     }
-    extract_query_param(query, "token")
+    None
 }
 
-fn extract_mcp_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+// M2: MCP tokens MUST come from headers ONLY (never URL query strings).
+fn extract_mcp_token_header_only(headers: &HeaderMap) -> Option<String> {
     for key in [
         "x-bridge-session-token",
         "x-uab-session-token",
@@ -249,7 +338,7 @@ fn extract_mcp_token(headers: &HeaderMap, query: Option<&str>) -> Option<String>
             }
         }
     }
-    extract_operator_token(headers, query)
+    extract_operator_token_header_only(headers)
 }
 
 fn json_err(status: StatusCode, msg: &str) -> Response {
@@ -358,9 +447,9 @@ async fn security_middleware(
         return resp;
     }
 
-    // 3. Authentication enforcement
+    // 3. Authentication enforcement (M1 HttpOnly cookies + M2 headers-only / single-use WS tickets)
     if path == "/mcp" {
-        let tok = extract_mcp_token(headers, query.as_deref());
+        let tok = extract_mcp_token_header_only(headers);
         let valid = match tok.as_deref() {
             Some(t) if constant_time_eq(t, &state.admin_token) => true,
             Some(t) => state
@@ -383,19 +472,43 @@ async fn security_middleware(
             );
             return json_err(
                 StatusCode::UNAUTHORIZED,
-                "Authentication required. Provide X-UAB-Session-Token or Authorization: Bearer <token>.",
+                "Authentication required. Provide X-UAB-Session-Token or Authorization: Bearer <token> header.",
             );
         }
-    } else if (path.starts_with("/api/") && path != "/api/health")
-        || path == "/ws"
-        || path == "/ws/extension"
-    {
-        let tok = extract_operator_token(headers, query.as_deref());
-        let ok = tok
+    } else if path == "/ws" || path == "/ws/extension" {
+        let header_ok = extract_operator_token_header_only(headers)
             .as_deref()
             .map(|t| constant_time_eq(t, &state.admin_token))
             .unwrap_or(false);
-        if !ok {
+        let cookie_ok = state.auth.verify_session_cookie(headers);
+        let ticket_ok = extract_query_param(query.as_deref(), "ticket")
+            .as_deref()
+            .map(|t| state.auth.consume_ws_ticket(t))
+            .unwrap_or(false);
+        if !header_ok && !cookie_ok && !ticket_ok {
+            let _ = state.hub.store.record_audit(
+                "auth_denied",
+                None,
+                None,
+                false,
+                &format!("Blocked unauthenticated WS upgrade {}", path),
+            );
+            return json_err(
+                StatusCode::UNAUTHORIZED,
+                "WebSocket authentication required (Authorization header, session cookie, or single-use /api/ws-ticket).",
+            );
+        }
+    } else if path.starts_with("/api/")
+        && path != "/api/health"
+        && path != "/api/auth/login"
+        && path != "/api/auth/logout"
+    {
+        let header_ok = extract_operator_token_header_only(headers)
+            .as_deref()
+            .map(|t| constant_time_eq(t, &state.admin_token))
+            .unwrap_or(false);
+        let cookie_ok = state.auth.verify_session_cookie(headers);
+        if !header_ok && !cookie_ok {
             let _ = state.hub.store.record_audit(
                 "auth_denied",
                 None,
@@ -405,7 +518,7 @@ async fn security_middleware(
             );
             return json_err(
                 StatusCode::UNAUTHORIZED,
-                "Authentication required. Provide Authorization: Bearer <admin_token>.",
+                "Authentication required. Sign in via POST /api/auth/login or pass Authorization: Bearer <admin_token>.",
             );
         }
     }
@@ -423,33 +536,13 @@ async fn security_middleware(
     resp
 }
 
-async fn index_html_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+// M1: NEVER embed admin tokens in HTML! Serve clean index.html with frame protection;
+// operator authenticates via POST /api/auth/login (HttpOnly SameSite=Strict cookie).
+async fn index_html_handler(State(state): State<AppState>) -> Response {
     let index_path = state.ui_dir.join("index.html");
-    let Ok(raw) = std::fs::read_to_string(&index_path) else {
+    let Ok(html) = std::fs::read_to_string(&index_path) else {
         return (StatusCode::NOT_FOUND, "Control Center UI not found").into_response();
     };
-    let has_origin = headers.contains_key(header::ORIGIN);
-    let cross_site = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("cross-site"))
-        .unwrap_or(false);
-
-    let html = if !has_origin && !cross_site {
-        raw.replace(
-            "</head>",
-            &format!(
-                "  <meta name=\"uab-admin-token\" content=\"{}\" />\n  </head>",
-                state.admin_token
-            ),
-        )
-    } else {
-        raw
-    };
-
     let mut resp = (StatusCode::OK, html).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -468,6 +561,68 @@ async fn index_html_handler(
         HeaderValue::from_static("frame-ancestors 'none'"),
     );
     resp
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiLoginInput {
+    code: Option<String>,
+    admin_token: Option<String>,
+}
+
+async fn auth_login_handler(
+    State(state): State<AppState>,
+    Json(body): Json<UiLoginInput>,
+) -> Response {
+    if !state.auth.allow_login_attempt() {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many login attempts.");
+    }
+    let ok = if let Some(ref c) = body.code.as_deref().filter(|s| !s.trim().is_empty()) {
+        state.auth.consume_login_code(c)
+    } else if let Some(ref t) = body.admin_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        constant_time_eq(t.trim(), &state.admin_token)
+    } else {
+        false
+    };
+    if !ok {
+        let _ = state.hub.store.record_audit(
+            "ui_login_failed",
+            None,
+            None,
+            false,
+            "Invalid operator login code or admin token",
+        );
+        return json_err(StatusCode::UNAUTHORIZED, "Invalid login code or operator token.");
+    }
+    let (_sid, cookie) = state.auth.create_session_cookie();
+    let _ = state.hub.store.record_audit(
+        "ui_login_ok",
+        None,
+        None,
+        true,
+        "Operator authenticated (HttpOnly SameSite=Strict cookie)",
+    );
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn auth_logout_handler() -> Response {
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "bridge_core_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        ),
+    );
+    resp
+}
+
+async fn ws_ticket_handler(State(state): State<AppState>) -> Json<Value> {
+    let ticket = state.auth.issue_ws_ticket();
+    Json(json!({ "ok": true, "ticket": ticket, "expiresInSeconds": 30 }))
 }
 
 fn resolve_ui_dir() -> PathBuf {
@@ -612,6 +767,8 @@ async fn main() -> Result<()> {
     });
 
     let ui_dir = resolve_ui_dir();
+    let auth_runtime = AuthRuntime::default();
+    let login_code = auth_runtime.issue_login_code(1800);
     let state = AppState {
         hub: hub.clone(),
         events: tx,
@@ -620,6 +777,7 @@ async fn main() -> Result<()> {
         admin_token: admin_token.clone(),
         allowed_extension_ids,
         ui_dir: ui_dir.clone(),
+        auth: auth_runtime,
     };
 
     let app = build_router(state.clone());
@@ -629,10 +787,9 @@ async fn main() -> Result<()> {
 
     eprintln!("\nBridge Core Daemon (Rust) listening on http://{}", addr);
     eprintln!("  Control Center UI : http://127.0.0.1:{}", port);
+    eprintln!("  One-Time UI Code  : {} (or admin token from {})", login_code, data_dir.join("admin.token").display());
     eprintln!("  Universal MCP     : http://127.0.0.1:{}/mcp", port);
     eprintln!("  Extension WS      : ws://127.0.0.1:{}/ws/extension", port);
-    eprintln!("  CDP Fallback      : {}", cdp_endpoint);
-    eprintln!("  Admin Token File  : {}", data_dir.join("admin.token").display());
     eprintln!("  SQLite DB         : {}", db_path.display());
 
     let shutdown_store = store.clone();
@@ -717,29 +874,16 @@ async fn run_mcp_stdio(hub: UniversalMcpHub) -> Result<()> {
 async fn mcp_http_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    let token = headers
-        .get("x-uab-session-token")
-        .or_else(|| headers.get("x-ua-session-token"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| {
-            headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-                .map(str::to_string)
-        })
-        .or_else(|| query.get("token").cloned());
+    let token = extract_mcp_token_header_only(&headers);
 
     let session_id = headers
-        .get("x-uab-session-id")
+        .get("x-bridge-session-id")
+        .or_else(|| headers.get("x-uab-session-id"))
         .or_else(|| headers.get("x-ua-session-id"))
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| query.get("session").cloned());
+        .map(str::to_string);
 
     match state
         .hub
@@ -859,8 +1003,11 @@ fn build_router(state: AppState) -> Router {
         // Live UI event stream & MV3 Chrome Extension RPC bridge
         .route("/ws", get(ws_events_handler))
         .route("/ws/extension", get(ws_extension_handler))
-        // Status & Kill Switch
+        // Status, Auth (M1 cookies + M2 WS tickets) & Kill Switch
         .route("/api/health", get(health_handler))
+        .route("/api/auth/login", post(auth_login_handler))
+        .route("/api/auth/logout", post(auth_logout_handler))
+        .route("/api/ws-ticket", post(ws_ticket_handler))
         .route("/api/status", get(status_handler))
         .route("/api/kill-switch/trip", post(trip_kill_switch))
         .route("/api/kill-switch/reset", post(reset_kill_switch))
@@ -1558,6 +1705,7 @@ mod tests {
             admin_token: admin_token.clone(),
             allowed_extension_ids: vec!["abcdefghijklmnopabcdefghijklmnop".into()],
             ui_dir: resolve_ui_dir(),
+            auth: AuthRuntime::default(),
         };
         let app = build_router(state);
         tokio::spawn(async move {
@@ -1675,7 +1823,71 @@ mod tests {
             .unwrap();
         assert_eq!(mcp_ok.status(), 200);
 
-        // 8. Verify every blocked attack is recorded in the SQLite audit log
+        // 8. M1 & M2 checks: GET / never leaks admin_token, ?token= query rejected, cookie login + single-use WS ticket work
+        let index_html = client
+            .get(format!("{}/", base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!index_html.contains(&admin_token));
+        assert!(!index_html.contains("uab-admin-token"));
+
+        // M2: ?token= query parameter MUST return 401
+        assert_eq!(
+            client
+                .get(format!("{}/api/status?token={}", base, admin_token))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // M1: POST /api/auth/login returns HttpOnly SameSite=Strict cookie
+        let login_resp = client
+            .post(format!("{}/api/auth/login", base))
+            .json(&json!({ "adminToken": admin_token }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), 200);
+        let cookie_hdr = login_resp
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie_hdr.contains("HttpOnly"));
+        assert!(cookie_hdr.contains("SameSite=Strict"));
+        let cookie_pair = cookie_hdr.split(';').next().unwrap();
+        assert_eq!(
+            client
+                .get(format!("{}/api/status", base))
+                .header("Cookie", cookie_pair)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // M2: POST /api/ws-ticket returns single-use 30s ticket
+        let ticket_res: Value = client
+            .post(format!("{}/api/ws-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(ticket_res["ticket"].as_str().unwrap().starts_with("wst_"));
+
+        // 9. Verify every blocked attack is recorded in the SQLite audit log
         let audit = store.list_audit(50).unwrap();
         assert!(audit.iter().any(|e| e.event_type == "host_blocked" && !e.allowed));
         assert!(audit.iter().any(|e| e.event_type == "origin_blocked" && !e.allowed));

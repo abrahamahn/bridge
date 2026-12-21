@@ -1208,4 +1208,91 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(r3Result.links).toEqual(['http://127.0.0.1:8000/r1-hidden-text.html']);
     expect(JSON.stringify(r3Result.links)).not.toContain('8787');
   });
+
+  it('M1/M2/L1-L3: never leaks admin token in HTML, authenticates via HttpOnly SameSite=Strict cookie, enforces headers-only + single-use WS tickets, pins tailnet Host, and rate-limits pairing', async () => {
+    const httpMod = await import('node:http');
+    const boundPort = Number(new URL(baseUrl).port);
+
+    // M1: GET / MUST NOT contain admin token in HTML meta tag
+    const indexHtml = await fetch(`${baseUrl}/`).then((r) => r.text());
+    expect(indexHtml).not.toContain(adminToken);
+    expect(indexHtml).not.toContain('bridge-admin-token');
+
+    // M1: One-time UI login code sets HttpOnly SameSite=Strict cookie and grants access
+    const { code } = httpServer.issueUiLoginCode(5);
+    expect(code).toMatch(/^[A-Z2-9]{10}$/);
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    expect(loginRes.status).toBe(200);
+    const setCookie = loginRes.headers.get('set-cookie') || '';
+    expect(setCookie).toContain('HttpOnly');
+    expect(setCookie).toContain('SameSite=Strict');
+    const cookiePair = setCookie.split(';')[0];
+
+    // Reusing the one-time login code MUST fail
+    const reuseRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    expect(reuseRes.status).toBe(401);
+
+    // Cookie authenticates /api/status cleanly
+    const authedStatus = await fetch(`${baseUrl}/api/status`, {
+      headers: { Cookie: cookiePair },
+    });
+    expect(authedStatus.status).toBe(200);
+
+    // M2: Query-string ?token= MUST BE REJECTED (headers/cookie only)
+    const queryTokRes = await fetch(
+      `${baseUrl}/api/status?token=${encodeURIComponent(adminToken)}`,
+    );
+    expect(queryTokRes.status).toBe(401);
+
+    // M2: POST /api/ws-ticket issues single-use ticket
+    const ticketRes = await fetch(`${baseUrl}/api/ws-ticket`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+    expect(ticketRes.ok).toBe(true);
+    expect(ticketRes.ticket).toMatch(/^wst_/);
+
+    // L1: Arbitrary foreign *.ts.net Host header MUST BE BLOCKED with 403
+    const foreignTsStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpMod.request(
+        {
+          host: '127.0.0.1',
+          port: boundPort,
+          path: '/api/health',
+          method: 'GET',
+          headers: { Host: `attacker.evil-tailnet.ts.net:${boundPort}` },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    expect(foreignTsStatus).toBe(403);
+
+    // L2: Rate limiter on /api/mobile/pair/redeem returns 429 after 10 attempts/min
+    let saw429 = false;
+    for (let i = 0; i < 12; i++) {
+      const r = await fetch(`${baseUrl}/api/mobile/pair/redeem`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: 'INVALIDCODE' }),
+      });
+      if (r.status === 429) {
+        saw429 = true;
+        break;
+      }
+    }
+    expect(saw429).toBe(true);
+  });
 });

@@ -46,9 +46,26 @@ chrome.alarms?.onAlarm?.addListener((alarm) => {
   }
 });
 
-chrome.debugger.onDetach.addListener((source) => {
+chrome.debugger.onDetach.addListener(async (source, reason) => {
   if (typeof source.tabId === 'number') {
     state.attachedTabs.delete(source.tabId);
+    // CEF/Extension memo §6: treat user clicking Cancel on Chrome debugger infobar as a HARD STOP!
+    if (reason === 'canceled_by_user') {
+      await detachAll('User canceled chrome.debugger banner (hard stop)');
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (state.adminToken) headers['Authorization'] = `Bearer ${state.adminToken}`;
+        await fetch(`${state.daemonUrl}/api/kill-switch/trip`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            reason: 'Hard stop: user canceled Chrome debugger banner (canceled_by_user)',
+          }),
+        });
+      } catch {
+        // Daemon offline; all debuggers still detached
+      }
+    }
     publishExtensionStatus();
   }
 });
@@ -212,10 +229,33 @@ function connectNative(fallbackToWs) {
   }
 }
 
-function connectWebSocket() {
+async function connectWebSocket() {
+  // M2: Obtain single-use 30-second WS ticket via authenticated POST (never put adminToken in WS URL)
+  let ticket = '';
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.adminToken) headers['Authorization'] = `Bearer ${state.adminToken}`;
+    const res = await fetch(`${state.daemonUrl}/api/ws-ticket`, {
+      method: 'POST',
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(`WS ticket HTTP ${res.status} (configure operator token or use Native Messaging)`);
+    }
+    const data = await res.json();
+    ticket = data.ticket || '';
+  } catch (err) {
+    state.connected = false;
+    state.activeTransport = null;
+    state.lastError = String(err?.message || err);
+    notifySidePanel();
+    scheduleReconnect();
+    return;
+  }
+
   const wsBase = state.daemonUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
-  const tokenParam = state.adminToken ? `&token=${encodeURIComponent(state.adminToken)}` : '';
-  const url = `${wsBase}/ws/extension?transport=websocket${tokenParam}`;
+  const ticketParam = ticket ? `&ticket=${encodeURIComponent(ticket)}` : '';
+  const url = `${wsBase}/ws/extension?transport=websocket${ticketParam}`;
 
   try {
     const socket = new WebSocket(url);

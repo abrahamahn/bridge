@@ -18,21 +18,21 @@
     <div id="pair-gate" class="modal-backdrop hidden">
       <div class="modal-card">
         <div class="modal-head">
-          <h1>Pair device</h1>
+          <h1>Sign in to Bridge</h1>
         </div>
         <form id="pair-redeem-form" class="stack">
           <label class="field">
-            <span>Code</span>
+            <span>One-time login code, operator token, or mobile pair code</span>
             <input
               id="pair-code-input"
-              type="text"
-              placeholder="A1B2C3D4"
+              type="password"
+              placeholder="Code from terminal or admin.token"
               autocomplete="off"
               required
             />
           </label>
           <label class="field">
-            <span>Name</span>
+            <span>Device name (mobile pairing only)</span>
             <input
               id="pair-label-input"
               type="text"
@@ -42,7 +42,7 @@
           </label>
           <p id="pair-error" class="error-text hidden"></p>
           <div class="row-end">
-            <button type="submit" class="btn btn-primary">Pair</button>
+            <button type="submit" class="btn btn-primary">Sign in</button>
           </div>
         </form>
       </div>

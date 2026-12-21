@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+};
 
 const MAX_NATIVE_MSG_BYTES: usize = 8 * 1024 * 1024;
 
@@ -42,13 +45,13 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(writer: &mut W, json_st
 
 /// Runs Chrome Native Messaging host mode (`uab-daemon --native-host --port 4890`).
 /// Bridges 4-byte length-prefixed JSON on stdin/stdout to `ws://127.0.0.1:{port}/ws/extension?transport=native`.
-/// Automatically authenticates using the local operator `admin.token` (`0600`).
+/// M2: Authenticates via `Authorization: Bearer` upgrade header (ZERO tokens in the URL).
 pub async fn run_native_host(host: &str, port: u16, admin_token: &str) -> Result<()> {
     let display_url = format!("ws://{}:{}/ws/extension?transport=native", host, port);
-    let ws_url = if admin_token.trim().is_empty() {
-        display_url.clone()
+    let bearer_header = if admin_token.trim().is_empty() {
+        None
     } else {
-        format!("{}&token={}", display_url, admin_token.trim())
+        Some(format!("Bearer {}", admin_token.trim()))
     };
     let (to_stdout_tx, mut to_stdout_rx) = mpsc::unbounded_channel::<String>();
     let (from_stdin_tx, mut from_stdin_rx) = mpsc::unbounded_channel::<String>();
@@ -76,9 +79,15 @@ pub async fn run_native_host(host: &str, port: u16, admin_token: &str) -> Result
         }
     });
 
-    // Task 3: maintain WebSocket connection to local uab-daemon, with standalone ping support
+    // Task 3: maintain WebSocket connection to local bridge-core daemon with header auth (M2)
     loop {
-        match tokio::time::timeout(Duration::from_secs(2), connect_async(&ws_url)).await {
+        let mut req = display_url.as_str().into_client_request()?;
+        if let Some(ref auth_val) = bearer_header {
+            if let Ok(hv) = HeaderValue::from_str(auth_val) {
+                req.headers_mut().insert("Authorization", hv);
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(2), connect_async(req)).await {
             Ok(Ok((ws_stream, _))) => {
                 let _ = to_stdout_tx.send(
                     json!({ "type": "daemon_connected", "url": display_url }).to_string(),

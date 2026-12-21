@@ -197,8 +197,10 @@ async function main() {
       const urls = listReachableNetworkAddresses(bound.port, bound.scheme);
       const tailscale = detectTailscaleHttps(bound.port);
 
-      console.log(`\nDarii (darii.dev) listening on ${bound.scheme}://${bound.host}:${bound.port}`);
+      const uiLogin = httpServer.issueUiLoginCode(30);
+      console.log(`\nBridge Relay listening on ${bound.scheme}://${bound.host}:${bound.port}`);
       console.log(`  Control Center UI : ${bound.scheme}://127.0.0.1:${bound.port}`);
+      console.log(`  One-Time UI Code  : ${uiLogin.code} (or paste admin token from ${config.dataDir}/admin.token)`);
       console.log(`  Antigravity MCP   : ${bound.scheme}://127.0.0.1:${bound.port}/mcp/antigravity`);
       console.log(`  Aside MCP         : ${bound.scheme}://127.0.0.1:${bound.port}/mcp/aside`);
       console.log(`  SQLite DB         : ${config.dbPath}`);
@@ -221,7 +223,7 @@ async function main() {
       const shutdown = async (signal: string) => {
         if (shuttingDown) return;
         shuttingDown = true;
-        console.log(`\nShutting down Darii (${signal})...`);
+        console.log(`\nShutting down Bridge (${signal})...`);
         watcher.stop();
         if (!keepBindings) {
           const closed = router.disconnectAllActiveBindings(`app_quit:${signal}`);

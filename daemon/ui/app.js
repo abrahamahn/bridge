@@ -1,15 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
-function readBootstrappedAdminToken() {
-  const meta = document.querySelector('meta[name="uab-admin-token"]');
-  const val = meta?.getAttribute('content')?.trim() || '';
-  // Remove meta tag from DOM immediately after reading into memory
-  meta?.remove();
-  return val;
-}
-
+// M1: Operator auth uses HttpOnly SameSite=Strict cookie (never embedded in HTML meta tags).
 const state = {
-  adminToken: readBootstrappedAdminToken(),
   status: null,
   tabs: [],
   selectedTabId: null,
@@ -40,14 +32,32 @@ function toast(msg) {
 
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
-  if (state.adminToken) {
-    headers['Authorization'] = `Bearer ${state.adminToken}`;
-  }
   const res = await fetch(path, {
     ...opts,
+    credentials: 'same-origin',
     headers,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    const code = window.prompt(
+      'Bridge Core Sign-In: paste your one-time UI login code (printed on daemon startup) or admin token from ~/.uab/admin.token',
+    );
+    if (code && code.trim()) {
+      const trimmed = code.trim();
+      const loginPayload = trimmed.length >= 24 ? { adminToken: trimmed } : { code: trimmed };
+      const lr = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(loginPayload),
+      });
+      if (lr.ok) {
+        location.reload();
+        return {};
+      }
+    }
+    throw new Error(data.error || 'Authentication required');
+  }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
@@ -678,12 +688,28 @@ function wireEvents() {
   });
 }
 
-function connectWs() {
+async function connectWs() {
+  let ticket = '';
+  try {
+    const r = await fetch('/api/ws-ticket', {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+    if (!r.ok) {
+      setTimeout(() => void connectWs(), 3000);
+      return;
+    }
+    const d = await r.json();
+    ticket = d.ticket || '';
+  } catch {
+    setTimeout(() => void connectWs(), 3000);
+    return;
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const query = state.adminToken ? `?token=${encodeURIComponent(state.adminToken)}` : '';
+  const query = ticket ? `?ticket=${encodeURIComponent(ticket)}` : '';
   const ws = new WebSocket(`${proto}//${location.host}/ws${query}`);
   ws.onmessage = () => refreshAll();
-  ws.onclose = () => setTimeout(connectWs, 2500);
+  ws.onclose = () => setTimeout(() => void connectWs(), 2500);
 }
 
 setupTabs();

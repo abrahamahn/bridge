@@ -3,14 +3,6 @@ import { renderSafeMarkdown } from '/markdown.js';
 const TOKEN_KEY = 'agaside_auth_token';
 const VIEW_MODE_PREFIX = 'bridge_view_mode_';
 
-function readBootstrappedAdminToken() {
-  const meta = document.querySelector('meta[name="bridge-admin-token"]');
-  const val = meta?.getAttribute('content')?.trim() || '';
-  // Remove meta tag from DOM immediately after reading into memory
-  meta?.remove();
-  return val;
-}
-
 function getChannelViewMode(bindingId) {
   const key = `${VIEW_MODE_PREFIX}${bindingId || 'all'}`;
   return localStorage.getItem(key) === 'full' ? 'full' : 'summary';
@@ -21,8 +13,9 @@ function setChannelViewMode(bindingId, mode) {
   localStorage.setItem(key, mode === 'full' ? 'full' : 'summary');
 }
 
+// M1: Operator desktop auth uses HttpOnly SameSite=Strict cookie; mobile uses paired device bearer token.
 const state = {
-  token: readBootstrappedAdminToken() || localStorage.getItem(TOKEN_KEY) || '',
+  token: localStorage.getItem(TOKEN_KEY) || '',
   status: null,
   presets: {},
   bindings: [],
@@ -91,6 +84,7 @@ async function api(path, opts = {}) {
   }
   const res = await fetch(path, {
     ...opts,
+    credentials: 'same-origin',
     headers,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
@@ -1270,13 +1264,23 @@ function setWsPill(mode) {
   }
 }
 
-function connectWs() {
+async function connectWs() {
   if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
   clearTimeout(state.wsReconnectTimer);
+  // M2: Obtain single-use 30-second WebSocket ticket via authenticated POST (zero tokens in WS URL!)
+  let ticket = '';
+  try {
+    const res = await api('/api/ws-ticket', { method: 'POST', body: {} });
+    ticket = res.ticket || '';
+  } catch {
+    setWsPill('offline');
+    state.wsReconnectTimer = setTimeout(() => void connectWs(), 3000);
+    return;
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const query = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
+  const query = ticket ? `?ticket=${encodeURIComponent(ticket)}` : '';
   const ws = new WebSocket(`${proto}//${location.host}/ws${query}`);
   state.ws = ws;
 
@@ -1540,6 +1544,24 @@ function wireEvents() {
     $('pair-error').classList.add('hidden');
     const code = $('pair-code-input').value.trim();
     const label = $('pair-label-input').value.trim() || 'Phone';
+
+    // 1. Try operator session cookie login first (one-time startup code OR admin.token)
+    const loginPayload = code.length >= 24 ? { adminToken: code } : { code };
+    const loginRes = await fetch('/api/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(loginPayload),
+    });
+    if (loginRes.ok) {
+      $('pair-code-input').value = '';
+      $('pair-gate').classList.add('hidden');
+      await Promise.all([refreshAll(), loadDashboard()]);
+      void connectWs();
+      return;
+    }
+
+    // 2. Fallback: redeem mobile device pairing code
     const res = await fetch('/api/mobile/pair/redeem', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1547,15 +1569,16 @@ function wireEvents() {
     });
     const data = await res.json();
     if (!res.ok) {
-      $('pair-error').textContent = data.error || 'Invalid code';
+      $('pair-error').textContent = data.error || 'Invalid code or operator token';
       $('pair-error').classList.remove('hidden');
       return;
     }
     state.token = data.token;
     localStorage.setItem(TOKEN_KEY, data.token);
+    $('pair-code-input').value = '';
     $('pair-gate').classList.add('hidden');
     await Promise.all([refreshAll(), loadDashboard()]);
-    connectWs();
+    void connectWs();
   });
 
   $('pair-start-form').addEventListener('submit', async (e) => {

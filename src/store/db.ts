@@ -914,7 +914,13 @@ export class BridgeStore {
     code: string;
     expiresAt: string;
   } {
-    const code = crypto.randomBytes(4).toString('hex').toUpperCase();
+    // L2: 10-char Crockford Base32 (~50 bits of entropy, easy to type on mobile)
+    const alphabet = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
+    const bytes = crypto.randomBytes(10);
+    let code = '';
+    for (let i = 0; i < 10; i++) {
+      code += alphabet[bytes[i] % alphabet.length];
+    }
     const expiresAt = new Date(Date.now() + ttlMinutes * 60_000).toISOString();
     this.db
       .prepare(

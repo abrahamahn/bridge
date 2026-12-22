@@ -13,43 +13,49 @@
       .m-wrap { max-width: 520px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
       .m-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid #27272a; }
       .m-card { background: #141417; border: 1px solid #27272a; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-      .m-card h3 { margin: 0; font-size: 15px; font-weight: 600; }
-      .m-meta { font-size: 12px; color: #a1a1aa; word-break: break-word; }
+      .m-card h3 { margin: 0; font-size: 14px; font-weight: 600; }
+      .m-meta { font-size: 12px; color: #a1a1aa; word-break: break-word; line-height: 1.45; }
+      .m-field { display: flex; flex-direction: column; gap: 5px; }
+      .m-field label { font-size: 12px; font-weight: 500; color: #b4b4bc; }
       .m-actions { display: flex; gap: 8px; justify-content: flex-end; }
-      .m-input { width: 100%; box-sizing: border-box; background: #09090b; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+      .m-input { width: 100%; box-sizing: border-box; background: #09090b; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 8px; padding: 10px 12px; font-size: 13px; }
       .m-btn { border: 1px solid #3f3f46; background: #18181b; color: #f4f4f5; border-radius: 8px; padding: 9px 14px; font-size: 13px; font-weight: 500; cursor: pointer; }
       .m-btn-primary { background: #ffffff; color: #09090b; border-color: #ffffff; font-weight: 600; }
       .m-btn-danger { background: #3f1518; color: #fecaca; border-color: #7f1d1d; }
       .m-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-      .m-pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid #27272a; color: #a1a1aa; }
+      .m-pill { font-size: 12px; padding: 3px 8px; border-radius: 999px; border: 1px solid #27272a; color: #a1a1aa; }
       .hidden { display: none !important; }
     </style>
   </head>
   <body>
     <div class="m-wrap">
       <header class="m-head">
-        <div style="display:flex;align-items:center;gap:8px;font-weight:600">
-          <span>◈</span>
+        <div style="display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px">
+          <span aria-hidden="true">◈</span>
           <span>Bridge Approvals</span>
         </div>
         <span id="m-status" class="m-pill">Not paired</span>
       </header>
 
       <section id="m-pair-panel" class="m-card">
-        <h3>Pair This Phone (ECDSA P-256 · B1)</h3>
-        <div class="m-meta">
-          Generates a non-extractable WebCrypto P-256 private key stored only on this device. Scoped strictly to <strong>approve / takeover / view</strong> (never admin).
+        <h3>Pair this phone</h3>
+        <div class="m-meta">Can approve actions and take over tabs, not change settings.</div>
+        <div class="m-field">
+          <label for="m-dev-name">Device name</label>
+          <input id="m-dev-name" class="m-input" type="text" value="My Phone" />
         </div>
-        <input id="m-dev-name" class="m-input" type="text" placeholder="Device name (e.g. Abe iPhone)" value="Mobile PWA" />
-        <input id="m-pair-code" class="m-input" type="text" placeholder="Paste 128-bit pairing code from Desktop" autocomplete="off" spellcheck="false" />
+        <div class="m-field">
+          <label for="m-pair-code">Pairing code</label>
+          <input id="m-pair-code" class="m-input" type="text" placeholder="Code from desktop" autocomplete="off" spellcheck="false" />
+        </div>
         <div class="m-actions">
-          <button id="m-pair-btn" class="m-btn m-btn-primary">Pair Device</button>
+          <button id="m-pair-btn" class="m-btn m-btn-primary">Pair phone</button>
         </div>
       </section>
 
       <section id="m-cards-panel" class="m-card hidden">
         <div style="display:flex;align-items:center;justify-content:space-between">
-          <h3>Pending Signed Approvals</h3>
+          <h3>Pending approvals</h3>
           <div style="display:flex;gap:6px">
             <button id="m-refresh-btn" class="m-btn">Refresh</button>
             <button id="m-unpair-btn" class="m-btn m-btn-danger">Unpair</button>

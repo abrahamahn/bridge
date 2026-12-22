@@ -1457,26 +1457,42 @@ textarea:focus {
   gap: 5px;
   flex-shrink: 0;
 }
-}
 
 .pick-id {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
   flex-shrink: 0;
 }
 
-.bind-bar {
+.bind-grid {
   display: grid;
-  grid-template-columns: 1.3fr 1fr 1fr 1fr 78px auto;
-  gap: 8px;
-  margin-top: 12px;
-  padding-top: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 12px;
+  margin-top: 14px;
+  padding-top: 14px;
   border-top: 1px solid var(--border);
+  align-items: end;
 }
 
-.input-sm {
-  width: 100%;
+.bind-submit {
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-end;
+}
+
+.mobile-pair-grid {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) 2fr auto;
+  gap: 10px;
+  align-items: end;
+}
+
+@media (max-width: 720px) {
+  .bind-grid,
+  .mobile-pair-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Verify Cards */
@@ -1566,12 +1582,6 @@ textarea:focus {
   background: var(--bg);
   border: 1px solid var(--border);
   font-size: 12.5px;
-}
-
-.inline-form {
-  display: grid;
-  grid-template-columns: 160px 1fr auto;
-  gap: 8px;
 }
 
 .copy-row {
@@ -1685,9 +1695,7 @@ textarea:focus {
   }
   .context-strip,
   .picker-grid,
-  .grid-2,
-  .bind-bar,
-  .inline-form {
+  .grid-2 {
     grid-template-columns: 1fr;
   }
   .nav-tabs {

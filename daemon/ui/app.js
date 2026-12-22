@@ -40,6 +40,51 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
 }
 
+function confirmAction(message, confirmLabel) {
+  return new Promise((resolve) => {
+    const backdrop = $('confirm-dialog-backdrop');
+    const msgEl = $('confirm-dialog-message');
+    const okBtn = $('confirm-ok-btn');
+    const cancelBtn = $('confirm-cancel-btn');
+    if (!backdrop || !msgEl || !okBtn || !cancelBtn) {
+      resolve(true);
+      return;
+    }
+    msgEl.textContent = message;
+    okBtn.textContent = confirmLabel;
+    backdrop.classList.remove('hidden');
+    cancelBtn.focus();
+
+    const cleanup = (val) => {
+      backdrop.classList.add('hidden');
+      okBtn.removeEventListener('click', onOk);
+      cancelBtn.removeEventListener('click', onCancel);
+      backdrop.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKey);
+      resolve(val);
+    };
+    const onOk = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+    const onBackdrop = (ev) => {
+      if (ev.target === backdrop) cleanup(false);
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') cleanup(false);
+    };
+    okBtn.addEventListener('click', onOk);
+    cancelBtn.addEventListener('click', onCancel);
+    backdrop.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey);
+  });
+}
+
+function setDrawerOpen(formEl, triggerBtn, open, focusEl) {
+  if (!formEl) return;
+  formEl.classList.toggle('hidden', !open);
+  if (triggerBtn) triggerBtn.classList.toggle('hidden', open);
+  if (open && focusEl) focusEl.focus();
+}
+
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
   const res = await fetch(path, {
@@ -286,41 +331,73 @@ function renderSessions() {
     .join('');
   $('pair-a').innerHTML = opts;
   $('pair-b').innerHTML = opts;
+  if (state.sessions.length >= 2) {
+    $('pair-a').value = state.sessions[0].id;
+    $('pair-b').value = state.sessions[1].id;
+  }
+
+  const pairBtn = $('toggle-pair-sessions-btn');
+  const pairForm = $('pair-sessions-form');
+  if (pairBtn) {
+    const canPair = state.sessions.length >= 2;
+    const pairOpen = pairForm && !pairForm.classList.contains('hidden');
+    pairBtn.classList.toggle('hidden', !canPair || pairOpen);
+    if (!canPair && pairForm) pairForm.classList.add('hidden');
+  }
 
   const list = $('session-list');
+  const newSesBtn = $('toggle-new-session-btn');
+  const sesFormOpen = !$('create-session-form')?.classList.contains('hidden');
+  if (newSesBtn) {
+    newSesBtn.classList.toggle('hidden', sesFormOpen || !state.sessions.length);
+  }
   if (!state.sessions.length) {
-    list.innerHTML = '<div class="subtle">No sessions</div>';
+    list.innerHTML = sesFormOpen
+      ? ''
+      : `<div class="empty-row"><span>No sessions yet. Create one to isolate permissions and tokens.</span><button type="button" class="btn btn-primary btn-sm" id="empty-new-session-btn">New session</button></div>`;
+    $('empty-new-session-btn')?.addEventListener('click', () => {
+      setDrawerOpen($('create-session-form'), $('toggle-new-session-btn'), true, $('ses-name'));
+      renderSessions();
+    });
     return;
   }
+  const formatCaps = (s) => {
+    const caps = [
+      s.allowBrowser ? 'Browser' : null,
+      s.allowOsFs ? 'Files' : null,
+      s.allowOsShell ? 'Shell' : null,
+      s.allowOsWindows ? 'Windows' : null,
+      s.allowBridge ? 'Bridge' : null,
+    ].filter(Boolean);
+    const sitesRaw = s.allowedSites || ['*'];
+    const sitesText = sitesRaw.length === 1 && sitesRaw[0] === '*' ? 'All sites' : sitesRaw.join(', ');
+    const parts = [caps.join(', ') || 'No tools', sitesText];
+    if (s.peerSessionIds.length > 0) {
+      parts.push(`${s.peerSessionIds.length} ${s.peerSessionIds.length === 1 ? 'peer' : 'peers'}`);
+    }
+    return parts.join(' · ');
+  };
+
   list.innerHTML = state.sessions
     .map((s) => {
       const dot = s.status === 'active' ? 'green' : s.status === 'paused' ? 'amber' : 'red';
-      const caps = [
-        s.allowBrowser ? 'browser' : null,
-        s.allowOsFs ? 'fs' : null,
-        s.allowOsShell ? 'shell' : null,
-        s.allowOsWindows ? 'win' : null,
-        s.allowBridge ? 'bridge' : null,
-      ]
-        .filter(Boolean)
-        .join(' · ');
-      const sites = (s.allowedSites || ['*']).join(',');
+      const statusLabel = s.status.charAt(0).toUpperCase() + s.status.slice(1);
       return `
         <div class="row-item" data-ses-row="${esc(s.id)}">
           <div>
-            <div><i class="dot ${dot}"></i> <strong class="ses-name-label" data-ses-name="${esc(s.id)}" title="Double-click to rename">${esc(s.name)}</strong> <span class="subtle">${esc(s.status)} · ${esc(s.permissionMode)}</span></div>
-            <div class="row-sub">${esc(caps)} · sites:${esc(sites)} · peers:${s.peerSessionIds.length}</div>
+            <div class="row-title-line"><i class="dot ${dot}"></i><strong class="ses-name-label" data-ses-name="${esc(s.id)}">${esc(s.name)}</strong><span class="subtle">${esc(statusLabel)}</span></div>
+            <div class="row-sub">${esc(formatCaps(s))}</div>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <select class="select-xs" data-mode-ses="${esc(s.id)}">
+          <div class="row-actions">
+            <select class="select-xs" aria-label="Permission mode for ${esc(s.name)}" data-mode-ses="${esc(s.id)}">
               <option value="guard" ${s.permissionMode === 'guard' ? 'selected' : ''}>Guard</option>
               <option value="ask" ${s.permissionMode === 'ask' ? 'selected' : ''}>Ask</option>
               <option value="auto" ${s.permissionMode === 'auto' ? 'selected' : ''}>Auto</option>
             </select>
-            <button class="btn btn-xs" data-rename-ses="${esc(s.id)}" title="Rename session">Rename</button>
-            <button class="btn btn-xs" data-copy-token="${esc(s.id)}">Token</button>
-            <button class="btn btn-xs" data-toggle-ses="${esc(s.id)}" data-next-status="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
-            <button class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}">×</button>
+            <button type="button" class="btn btn-xs" data-rename-ses="${esc(s.id)}">Rename</button>
+            <button type="button" class="btn btn-xs" data-copy-token="${esc(s.id)}">Token</button>
+            <button type="button" class="btn btn-xs" data-toggle-ses="${esc(s.id)}" data-next-status="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
+            <button type="button" class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}" aria-label="Delete ${esc(s.name)}">×</button>
           </div>
         </div>`;
     })
@@ -335,7 +412,6 @@ function renderSessions() {
         method: 'PATCH',
         body: JSON.stringify({ name: nextName }),
       });
-      toast(`Renamed → ${nextName}`);
       await refreshAll();
     });
   };
@@ -361,7 +437,6 @@ function renderSessions() {
         method: 'PATCH',
         body: JSON.stringify({ permissionMode: sel.value }),
       });
-      toast(`Mode → ${sel.value}`);
       refreshAll();
     });
   });
@@ -375,7 +450,7 @@ function renderSessions() {
           { method: 'POST', body: '{}' },
         );
         await navigator.clipboard.writeText(res.token || '');
-        toast('Session token copied');
+        toast('Token copied');
       } catch (e) {
         toast(e.message);
       }
@@ -394,6 +469,12 @@ function renderSessions() {
 
   list.querySelectorAll('[data-del-ses]').forEach((b) => {
     b.addEventListener('click', async () => {
+      const ses = state.sessions.find((x) => x.id === b.dataset.delSes);
+      const ok = await confirmAction(
+        `Delete "${ses?.name || 'this session'}"? Its token will stop working right away.`,
+        'Delete session',
+      );
+      if (!ok) return;
       await api(`/api/sessions/${encodeURIComponent(b.dataset.delSes)}`, { method: 'DELETE' });
       refreshAll();
     });
@@ -402,8 +483,15 @@ function renderSessions() {
 
 function renderConnectors() {
   const list = $('connector-list');
+  const addBtn = $('open-conn-dialog-btn');
+  if (addBtn) addBtn.classList.toggle('hidden', !state.connectors.length);
   if (!state.connectors.length) {
-    list.innerHTML = '<div class="subtle">No external MCP servers connected yet</div>';
+    list.innerHTML =
+      '<div class="empty-row"><span>No connectors yet. Add a remote HTTPS or local command MCP server.</span><button type="button" class="btn btn-primary btn-sm" id="empty-add-conn-btn">Add connector</button></div>';
+    $('empty-add-conn-btn')?.addEventListener('click', () => {
+      $('conn-modal-backdrop')?.classList.remove('hidden');
+      $('conn-name')?.focus();
+    });
     return;
   }
   list.innerHTML = state.connectors
@@ -412,12 +500,12 @@ function renderConnectors() {
       return `
         <div class="row-item">
           <div>
-            <div><strong>${esc(c.name)}</strong> <span class="subtle">${esc(c.transport)} · ${toolCount} tools</span></div>
+            <div class="row-title-line"><strong>${esc(c.name)}</strong><span class="subtle">${esc(c.transport)} · ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span></div>
             <div class="row-sub">${esc(target)}</div>
           </div>
-          <div style="display:flex;gap:6px">
-            <button class="btn btn-xs" data-disc="${esc(c.id)}">Discover</button>
-            <button class="btn btn-danger btn-xs" data-del-conn="${esc(c.id)}">×</button>
+          <div class="row-actions">
+            <button type="button" class="btn btn-xs" data-disc="${esc(c.id)}">Refresh</button>
+            <button type="button" class="btn btn-danger btn-xs" data-del-conn="${esc(c.id)}" aria-label="Delete ${esc(c.name)}">×</button>
           </div>
         </div>`;
     })
@@ -426,10 +514,9 @@ function renderConnectors() {
   list.querySelectorAll('[data-disc]').forEach((b) => {
     b.addEventListener('click', async () => {
       try {
-        const res = await api(`/api/connectors/${encodeURIComponent(b.dataset.disc)}/discover`, {
+        await api(`/api/connectors/${encodeURIComponent(b.dataset.disc)}/discover`, {
           method: 'POST',
         });
-        toast(`Discovered ${(res.tools || []).length} tools`);
         refreshAll();
       } catch (e) {
         toast(e.message);
@@ -439,6 +526,12 @@ function renderConnectors() {
 
   list.querySelectorAll('[data-del-conn]').forEach((b) => {
     b.addEventListener('click', async () => {
+      const item = state.connectors.find((x) => x.connector.id === b.dataset.delConn);
+      const ok = await confirmAction(
+        `Delete "${item?.connector?.name || 'this connector'}"? Its tools will be disconnected.`,
+        'Delete connector',
+      );
+      if (!ok) return;
       await api(`/api/connectors/${encodeURIComponent(b.dataset.delConn)}`, { method: 'DELETE' });
       refreshAll();
     });
@@ -486,32 +579,48 @@ function renderLeases() {
 function renderMissionControl() {
   const el = $('task-list');
   if (!el) return;
+  const newTaskBtn = $('toggle-new-task-btn');
+  const formOpen = !$('launch-task-form')?.classList.contains('hidden');
+  if (newTaskBtn) {
+    newTaskBtn.classList.toggle('hidden', formOpen || !state.tasks.length);
+  }
   if (!state.tasks.length) {
-    el.innerHTML = '<div class="subtle">No tasks yet. Start one via MCP tool <code>task_run</code>.</div>';
+    el.innerHTML = formOpen
+      ? ''
+      : `<div class="empty-row"><span>No tasks yet. Start a budgeted browser or OS task.</span><button type="button" class="btn btn-primary btn-sm" id="empty-new-task-btn">New task</button></div>`;
+    $('empty-new-task-btn')?.addEventListener('click', () => {
+      setDrawerOpen($('launch-task-form'), $('toggle-new-task-btn'), true, $('task-goal'));
+      renderMissionControl();
+    });
     return;
   }
+  const capWord = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
   el.innerHTML = state.tasks
-    .map(
-      (t) => `
+    .map((t) => {
+      const dot = t.status === 'running' ? 'green' : t.status === 'paused' ? 'amber' : '';
+      const meta = [
+        `${t.stepCount}/${t.maxSteps} steps`,
+        `$${Number(t.spentUsd || 0).toFixed(2)} / $${Number(t.costCapUsd || 1).toFixed(2)}`,
+      ];
+      if (t.recordReplay) meta.push('Recording');
+      if (t.steerNote) meta.push(t.steerNote);
+      return `
       <div class="row-item">
         <div>
-          <div>
+          <div class="row-title-line">
+            <i class="dot ${dot}"></i>
             <strong>${esc(t.goal)}</strong>
-            ${t.recordReplay ? '<span class="badge" style="margin-left:6px;background:#7f1d1d;color:#fecaca">● Recording</span>' : ''}
-            <span class="subtle">${esc(t.status)} · ${esc(t.autonomyMode)} · node:${esc(t.nodeName)}</span>
+            <span class="subtle">${esc(capWord(t.status))} · ${esc(capWord(t.autonomyMode || 'ask'))}</span>
           </div>
-          <div class="row-sub">
-            steps: ${t.stepCount}/${t.maxSteps} · spend: $${Number(t.spentUsd || 0).toFixed(4)} / cap $${Number(t.costCapUsd || 1).toFixed(2)}
-            ${t.steerNote ? ` · note: ${esc(t.steerNote)}` : ''}
-          </div>
+          <div class="row-sub">${esc(meta.join(' · '))}</div>
         </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn btn-xs" data-inspect-task="${esc(t.id)}">Replay</button>
-          <button class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="${t.status === 'paused' ? 'running' : 'paused'}">${t.status === 'paused' ? 'Resume' : 'Pause'}</button>
-          <button class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="completed">Done</button>
+        <div class="row-actions">
+          <button type="button" class="btn btn-xs" data-inspect-task="${esc(t.id)}">Steps</button>
+          <button type="button" class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="${t.status === 'paused' ? 'running' : 'paused'}">${t.status === 'paused' ? 'Resume' : 'Pause'}</button>
+          <button type="button" class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="completed">Finish</button>
         </div>
-      </div>`,
-    )
+      </div>`;
+    })
     .join('');
 
   el.querySelectorAll('[data-inspect-task]').forEach((b) => {
@@ -524,7 +633,6 @@ function renderMissionControl() {
         method: 'POST',
         body: JSON.stringify({ status: b.dataset.steerSt }),
       });
-      toast(`Task → ${b.dataset.steerSt}`);
       refreshAll();
     });
   });
@@ -532,6 +640,7 @@ function renderMissionControl() {
 
 async function loadTaskReplay(taskId) {
   state.selectedTaskId = taskId;
+  const surface = $('replay-surface');
   const el = $('replay-list');
   if (!el) return;
   try {
@@ -541,11 +650,16 @@ async function loadTaskReplay(taskId) {
     ]);
     const steps = stepsRes.steps || [];
     const frames = replayRes.frames || [];
+    const task = state.tasks.find((t) => t.id === taskId);
+    surface?.classList.remove('hidden');
     if ($('replay-title')) {
-      $('replay-title').textContent = `StepLog (${steps.length}) & Redacted Replay (${frames.length}) — ${taskId}`;
+      const count = steps.length + frames.length;
+      $('replay-title').textContent = task
+        ? `Steps · ${task.goal} (${count})`
+        : `Steps (${count})`;
     }
     if (!steps.length && !frames.length) {
-      el.innerHTML = '<div class="subtle">No recorded steps yet.</div>';
+      el.innerHTML = '<div class="empty-row"><span>No steps recorded yet.</span></div>';
       return;
     }
     el.innerHTML = [
@@ -553,8 +667,8 @@ async function loadTaskReplay(taskId) {
         (s) => `
         <div class="row-item">
           <div>
-            <div><strong>#${s.stepIndex} ${esc(s.tool)}</strong> <span class="subtle">[${esc(s.actionClass)}] rung:${esc(s.ladderRung)} · gate:${esc(s.gateDecision)}</span></div>
-            <div class="row-sub">${esc(s.origin)}${esc(s.pathShape)} · provenance:${esc(s.provenance)} · ${s.costTokens} tok ($${Number(s.costUsd || 0).toFixed(4)})</div>
+            <div class="row-title-line"><strong>#${s.stepIndex} ${esc(s.tool)}</strong><span class="subtle">${esc(s.gateDecision)}</span></div>
+            <div class="row-sub">${esc(s.origin)}${esc(s.pathShape)} · $${Number(s.costUsd || 0).toFixed(2)}</div>
           </div>
           <span class="row-sub">${esc(s.resultCode)}</span>
         </div>`,
@@ -563,8 +677,8 @@ async function loadTaskReplay(taskId) {
         (f) => `
         <div class="row-item">
           <div>
-            <div><strong>Replay #${f.stepIndex}</strong> <span class="subtle">${esc(f.origin)}${esc(f.pathShape)}</span></div>
-            <div class="row-sub">${esc(f.actionSummary)} — ${esc(f.domSummaryRedacted)}</div>
+            <div class="row-title-line"><strong>Replay #${f.stepIndex}</strong><span class="subtle">${esc(f.origin)}${esc(f.pathShape)}</span></div>
+            <div class="row-sub">${esc(f.actionSummary)}</div>
           </div>
         </div>`,
       ),
@@ -575,12 +689,16 @@ async function loadTaskReplay(taskId) {
 }
 
 function renderMeshNodes() {
+  const surface = $('devices-surface');
   const el = $('mesh-node-list');
   if (!el) return;
-  if ($('local-node-id') && state.localNodeId) {
-    $('local-node-id').textContent = state.localNodeId;
-  }
+  const nodeField = $('task-node-field');
   const nodeSelect = $('task-node');
+  const multiNode = state.nodes.length > 1;
+  if (surface) surface.classList.toggle('hidden', !multiNode);
+  if (nodeField) {
+    nodeField.classList.toggle('hidden', !multiNode);
+  }
   if (nodeSelect && state.nodes.length) {
     const prev = nodeSelect.value || 'local';
     nodeSelect.innerHTML = state.nodes
@@ -591,27 +709,51 @@ function renderMeshNodes() {
     }
   }
   if (!state.nodes.length) {
-    el.innerHTML = '<div class="subtle">No mesh nodes registered.</div>';
+    el.innerHTML = '<div class="empty-row"><span>No devices connected.</span></div>';
     return;
   }
+  const capLabel = (c) => {
+    const map = {
+      'browser.chrome': 'Chrome',
+      'browser.shell': 'Browser',
+      'os.linux': 'Linux',
+      'os.windows': 'Windows',
+      'os.macos': 'macOS',
+      vault: 'Vault',
+    };
+    return map[c] || c;
+  };
   el.innerHTML = state.nodes
-    .map(
-      (n) => `
+    .map((n) => {
+      const caps = (n.capabilities || []).map(capLabel).join(' · ');
+      const plat = n.platform ? n.platform.charAt(0).toUpperCase() + n.platform.slice(1) : '';
+      return `
       <div class="row-item">
         <div>
-          <div><i class="dot ${n.online ? 'green' : 'amber'}"></i> <strong>${esc(n.name)}</strong> <span class="subtle">${esc(n.platform)}${n.isLocal ? ' · local' : ''}</span></div>
-          <div class="row-sub">${esc(n.nodeId)} · caps: ${esc((n.capabilities || []).join(', '))}</div>
+          <div class="row-title-line"><i class="dot ${n.online ? 'green' : 'amber'}"></i><strong>${esc(n.name)}</strong><span class="subtle">${esc(plat)}${n.isLocal ? ' · This device' : ''}</span></div>
+          ${caps ? `<div class="row-sub">${esc(caps)}</div>` : ''}
         </div>
-      </div>`,
-    )
+      </div>`;
+    })
     .join('');
 }
 
 function renderVault() {
   const el = $('vault-list');
   if (!el) return;
+  const addBtn = $('toggle-add-vault-btn');
+  const formOpen = !$('vault-add-form')?.classList.contains('hidden');
+  if (addBtn) {
+    addBtn.classList.toggle('hidden', formOpen || !state.vaultCreds.length);
+  }
   if (!state.vaultCreds.length) {
-    el.innerHTML = '<div class="subtle">No credentials stored in Blind Vault yet.</div>';
+    el.innerHTML = formOpen
+      ? ''
+      : `<div class="empty-row"><span>No credentials yet.</span><button type="button" class="btn btn-sm" id="empty-add-vault-btn">Add credential</button></div>`;
+    $('empty-add-vault-btn')?.addEventListener('click', () => {
+      setDrawerOpen($('vault-add-form'), $('toggle-add-vault-btn'), true, $('vault-name'));
+      renderVault();
+    });
     return;
   }
   el.innerHTML = state.vaultCreds
@@ -619,18 +761,25 @@ function renderVault() {
       (c) => `
       <div class="row-item">
         <div>
-          <div><strong>${esc(c.name)}</strong> <span class="subtle">${esc(c.origin)}</span></div>
-          <div class="row-sub">user: ${esc(c.username)} · secret: [encrypted]</div>
+          <div class="row-title-line"><strong>${esc(c.name)}</strong><span class="subtle">${esc(c.origin)}</span></div>
+          <div class="row-sub">${esc(c.username)}</div>
         </div>
-        <button class="btn btn-danger btn-xs" data-del-vault="${esc(c.id)}">×</button>
+        <div class="row-actions">
+          <button type="button" class="btn btn-danger btn-xs" data-del-vault="${esc(c.id)}" aria-label="Delete ${esc(c.name)}">×</button>
+        </div>
       </div>`,
     )
     .join('');
   el.querySelectorAll('[data-del-vault]').forEach((b) => {
     b.addEventListener('click', async (ev) => {
       if (!ev.isTrusted) return;
+      const cred = state.vaultCreds.find((x) => x.id === b.dataset.delVault);
+      const ok = await confirmAction(
+        `Delete "${cred?.name || 'this credential'}"? Agents will stop signing in to ${cred?.origin || 'that site'} with it.`,
+        'Delete credential',
+      );
+      if (!ok) return;
       await api(`/api/vault/${encodeURIComponent(b.dataset.delVault)}`, { method: 'DELETE' });
-      toast('Credential removed');
       refreshAll();
     });
   });
@@ -638,9 +787,19 @@ function renderVault() {
 
 function renderMobileDevices() {
   const el = $('b1-device-list');
+  const pairBtn = $('b1-pair-start-btn');
   if (!el) return;
+  const codeShown = !$('b1-pair-box')?.classList.contains('hidden');
+  if (pairBtn) {
+    pairBtn.classList.toggle('hidden', !state.mobileDevices.length && !codeShown);
+  }
   if (!state.mobileDevices.length) {
-    el.innerHTML = '<div class="subtle">No paired mobile devices yet. Open <code>/mobile.html</code> on your phone to pair.</div>';
+    el.innerHTML = codeShown
+      ? ''
+      : '<div class="empty-row"><span>Phones can approve actions and take over tabs, not change settings.</span><button type="button" class="btn btn-primary btn-sm" id="empty-pair-phone-btn">Pair phone</button></div>';
+    $('empty-pair-phone-btn')?.addEventListener('click', () => {
+      $('b1-pair-start-btn')?.click();
+    });
     return;
   }
   el.innerHTML = state.mobileDevices
@@ -648,21 +807,20 @@ function renderMobileDevices() {
       (d) => `
       <div class="row-item">
         <div>
-          <div>
+          <div class="row-title-line">
             <i class="dot ${d.desktopConfirmed ? 'green' : 'amber'}"></i>
             <strong>${esc(d.deviceName)}</strong>
-            ${d.sas ? `<span class="badge" style="margin-left:6px">SAS ${esc(String(d.sas).slice(0, 3))} ${esc(String(d.sas).slice(3))}</span>` : ''}
-            <span class="subtle">${esc(d.algo)} · ${d.desktopConfirmed ? 'Confirmed' : 'Confirm ONLY if phone shows matching SAS'}</span>
+            ${d.sas ? `<span class="subtle">Code ${esc(String(d.sas).slice(0, 3))} ${esc(String(d.sas).slice(3))}</span>` : ''}
           </div>
-          <div class="row-sub">${esc(d.deviceId)} · scopes: ${esc((d.scopes || []).join(', '))}</div>
+          <div class="row-sub">${d.desktopConfirmed ? 'Confirmed' : 'Match this code on your phone before confirming.'}</div>
         </div>
-        <div style="display:flex;gap:6px">
+        <div class="row-actions">
           ${
             !d.desktopConfirmed
-              ? `<button class="btn btn-primary btn-xs" data-confirm-mob="${esc(d.deviceId)}">Confirm</button>`
+              ? `<button type="button" class="btn btn-primary btn-xs" data-confirm-mob="${esc(d.deviceId)}">Confirm</button>`
               : ''
           }
-          <button class="btn btn-danger btn-xs" data-revoke-mob="${esc(d.deviceId)}">Revoke</button>
+          <button type="button" class="btn btn-danger btn-xs" data-revoke-mob="${esc(d.deviceId)}">Revoke</button>
         </div>
       </div>`,
     )
@@ -675,7 +833,6 @@ function renderMobileDevices() {
         method: 'POST',
         body: JSON.stringify({ deviceId: b.dataset.confirmMob }),
       });
-      toast('Mobile device confirmed');
       refreshAll();
     });
   });
@@ -683,8 +840,13 @@ function renderMobileDevices() {
   el.querySelectorAll('[data-revoke-mob]').forEach((b) => {
     b.addEventListener('click', async (ev) => {
       if (!ev.isTrusted) return;
+      const dev = state.mobileDevices.find((x) => x.deviceId === b.dataset.revokeMob);
+      const ok = await confirmAction(
+        `Revoke "${dev?.deviceName || 'this phone'}"? It will no longer receive approval requests.`,
+        'Revoke phone',
+      );
+      if (!ok) return;
       await api(`/api/mobile/devices/${encodeURIComponent(b.dataset.revokeMob)}`, { method: 'DELETE' });
-      toast('Mobile device revoked');
       refreshAll();
     });
   });
@@ -693,21 +855,21 @@ function renderMobileDevices() {
 function renderApprovalsAndAudit() {
   const aprEl = $('approval-list');
   if (!state.approvals.length) {
-    aprEl.innerHTML = '<div class="subtle">No approval requests</div>';
+    aprEl.innerHTML = '<div class="empty-row"><span>Pending write, shell, and checkout approvals appear here.</span></div>';
   } else {
     aprEl.innerHTML = state.approvals
       .map(
         (a) => `
         <div class="row-item">
           <div>
-            <div><strong>${esc(a.title)}</strong> <span class="subtle">${esc(a.category)} · ${esc(a.status)}</span></div>
+            <div class="row-title-line"><strong>${esc(a.title)}</strong><span class="subtle">${esc(a.category)} · ${esc(a.status)}</span></div>
             <div class="row-sub">${esc(a.detail)}</div>
           </div>
           ${
             a.status === 'pending'
-              ? `<div style="display:flex;gap:6px">
-                  <button class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Deny</button>
-                  <button class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" disabled>Approve (1s)</button>
+              ? `<div class="row-actions">
+                  <button type="button" class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Deny</button>
+                  <button type="button" class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" disabled>Approve (1s)</button>
                 </div>`
               : ''
           }
@@ -739,14 +901,14 @@ function renderApprovalsAndAudit() {
 
   const audEl = $('audit-list');
   if (!state.audit.length) {
-    audEl.innerHTML = '<div class="subtle">No audit events</div>';
+    audEl.innerHTML = '<div class="empty-row"><span>No activity yet.</span></div>';
   } else {
     audEl.innerHTML = state.audit
       .slice(0, 50)
       .map(
         (e) => `
         <div class="row-item">
-          <div>
+          <div class="row-title-line">
             <i class="dot ${e.allowed ? 'green' : 'red'}"></i>
             <strong>${esc(e.toolName || e.eventType)}</strong>
             <span class="subtle">${esc(e.reason)}</span>
@@ -791,19 +953,67 @@ function wireEvents() {
       const p = res.pairing || {};
       const box = $('b1-pair-box');
       if (box) {
+        box.classList.remove('hidden');
         box.innerHTML = `
-          <div class="row-item" style="margin-top:8px">
+          <div class="row-item" style="margin-bottom:8px">
             <div>
-              <div><strong>128-bit Pair Code</strong> <span class="subtle">expires in 5m · 5-attempt burn</span></div>
+              <div class="row-title-line"><strong>Pairing code</strong><span class="subtle">Expires in 5 minutes</span></div>
               <div class="row-sub"><code>${esc(p.code || '')}</code></div>
-              <div class="row-sub">URI: <code>${esc(res.pairUri || '')}</code></div>
+              <div class="row-sub">${esc(res.pairUri || '')}</div>
             </div>
+            <button type="button" class="btn btn-xs" id="copy-b1-code-btn">Copy code</button>
           </div>`;
+        $('copy-b1-code-btn')?.addEventListener('click', async () => {
+          await navigator.clipboard.writeText(p.code || '').catch(() => {});
+          toast('Code copied');
+        });
       }
-      toast('Generated 128-bit B1 mobile pairing code');
+      renderMobileDevices();
     } catch (e) {
       toast(e.message);
     }
+  });
+
+  // Inline drawer toggles for Mission Control & Sessions/Vault
+  $('toggle-new-task-btn')?.addEventListener('click', () => {
+    setDrawerOpen($('launch-task-form'), $('toggle-new-task-btn'), true, $('task-goal'));
+    renderMissionControl();
+  });
+  $('cancel-new-task-btn')?.addEventListener('click', () => {
+    setDrawerOpen($('launch-task-form'), $('toggle-new-task-btn'), false);
+    renderMissionControl();
+  });
+  $('close-replay-btn')?.addEventListener('click', () => {
+    state.selectedTaskId = null;
+    $('replay-surface')?.classList.add('hidden');
+  });
+
+  $('toggle-new-session-btn')?.addEventListener('click', () => {
+    setDrawerOpen($('pair-sessions-form'), $('toggle-pair-sessions-btn'), false);
+    setDrawerOpen($('create-session-form'), $('toggle-new-session-btn'), true, $('ses-name'));
+    renderSessions();
+  });
+  $('cancel-new-session-btn')?.addEventListener('click', () => {
+    setDrawerOpen($('create-session-form'), $('toggle-new-session-btn'), false);
+    renderSessions();
+  });
+  $('toggle-pair-sessions-btn')?.addEventListener('click', () => {
+    setDrawerOpen($('create-session-form'), $('toggle-new-session-btn'), false);
+    setDrawerOpen($('pair-sessions-form'), $('toggle-pair-sessions-btn'), true, $('pair-a'));
+    renderSessions();
+  });
+  $('cancel-pair-sessions-btn')?.addEventListener('click', () => {
+    setDrawerOpen($('pair-sessions-form'), $('toggle-pair-sessions-btn'), false);
+    renderSessions();
+  });
+
+  $('toggle-add-vault-btn')?.addEventListener('click', () => {
+    setDrawerOpen($('vault-add-form'), $('toggle-add-vault-btn'), true, $('vault-name'));
+    renderVault();
+  });
+  $('cancel-add-vault-btn')?.addEventListener('click', () => {
+    setDrawerOpen($('vault-add-form'), $('toggle-add-vault-btn'), false);
+    renderVault();
   });
 
   $('vault-add-form')?.addEventListener('submit', async (ev) => {
@@ -823,7 +1033,7 @@ function wireEvents() {
       $('vault-origin').value = '';
       $('vault-user').value = '';
       $('vault-secret').value = '';
-      toast('Saved credential to Blind Vault');
+      setDrawerOpen($('vault-add-form'), $('toggle-add-vault-btn'), false);
       refreshAll();
     } catch (e) {
       toast(e.message);
@@ -1034,7 +1244,7 @@ function wireEvents() {
       $('task-goal').value = '';
       $('task-seed-url').value = '';
       $('task-replay').checked = false;
-      toast(`Started task (${mode}, cap $${costCapUsd.toFixed(2)})`);
+      setDrawerOpen($('launch-task-form'), $('toggle-new-task-btn'), false);
       refreshAll();
     } catch (e) {
       toast(e.message);
@@ -1156,12 +1366,12 @@ function wireEvents() {
           allowBridge: $('ses-bridge').checked,
         }),
       });
-      toast('Session created');
       ev.target.reset();
       $('ses-sites').value = '*';
       $('ses-mcps').value = '*';
       $('ses-browser').checked = true;
       $('ses-bridge').checked = true;
+      setDrawerOpen($('create-session-form'), $('toggle-new-session-btn'), false);
       refreshAll();
     } catch (e) {
       toast(e.message);
@@ -1173,14 +1383,14 @@ function wireEvents() {
     const a = $('pair-a').value;
     const b = $('pair-b').value;
     if (!a || !b || a === b) {
-      toast('Pick two distinct sessions');
+      toast('Choose two different sessions.');
       return;
     }
     await api('/api/sessions/pair', {
       method: 'POST',
       body: JSON.stringify({ sessionA: a, sessionB: b }),
     });
-    toast('Sessions paired');
+    setDrawerOpen($('pair-sessions-form'), $('toggle-pair-sessions-btn'), false);
     refreshAll();
   });
 }

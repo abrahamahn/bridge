@@ -38,48 +38,36 @@
 
         <div class="topbar-right">
           <span id="browser-pill" class="chip-status"><i class="dot"></i><span>Offline</span></span>
-          <button id="open-settings-btn" class="btn btn-xs" title="Settings &amp; Models (Ctrl+,)">⚙ Settings</button>
-          <button id="detach-btn" class="btn btn-xs" title="Detach all chrome.debugger tabs">Detach</button>
-          <button id="kill-btn" class="btn btn-danger btn-xs" title="Pause all sessions &amp; detach CDP">Kill Switch</button>
+          <button id="open-settings-btn" class="btn btn-xs">Settings</button>
+          <button id="detach-btn" class="btn btn-xs">Detach</button>
+          <button id="kill-btn" class="btn btn-danger btn-xs">Kill switch</button>
           <button id="refresh-btn" class="btn btn-xs">Refresh</button>
         </div>
       </header>
 
       <main class="main">
-        <!-- TAB 0: ANTIGRAVITY / ASIDE-STYLE MCP & MODEL CHAT -->
+        <!-- TAB 0: CHAT -->
         <section id="tab-chat" class="panel active">
           <div class="chat-workspace">
             <aside class="chat-sidebar">
               <div class="chat-side-head">
-                <button id="new-chat-btn" class="btn btn-primary btn-sm" style="width:100%">+ New chat</button>
+                <button id="new-chat-btn" class="btn btn-primary btn-sm" style="width:100%">New chat</button>
               </div>
               <div class="rail-head" style="padding:4px 6px">
                 <span class="label">Threads</span>
               </div>
               <div id="chat-thread-list" class="rail-list chat-threads-scroll"></div>
               <div class="chat-side-foot">
-                <button id="chat-open-models-btn" class="rail-item" style="flex-direction:row;align-items:center;justify-content:space-between">
-                  <span>Models &amp; Ollama</span>
-                  <span class="subtle">⚙</span>
-                </button>
-                <button id="chat-open-caps-btn" class="rail-item" style="flex-direction:row;align-items:center;justify-content:space-between">
-                  <span>MCP &amp; Agents</span>
-                  <span class="subtle">⬡</span>
-                </button>
+                <button id="chat-open-models-btn" class="rail-item rail-row-btn">Models</button>
+                <button id="chat-open-caps-btn" class="rail-item rail-row-btn">Capabilities</button>
               </div>
             </aside>
 
             <div class="chat-main">
               <div id="chat-stream" class="chat-stream">
                 <div class="chat-empty">
-                  <div class="chat-empty-glyph">◈</div>
-                  <h2>Ask Bridge anything</h2>
-                  <p class="subtle">Chat directly with Subscription CLIs (Claude, ChatGPT/Codex, Grok, Gemini), Local Models (Ollama, LM Studio), or connected MCP servers.</p>
-                  <div class="chat-starters">
-                    <button type="button" class="starter-pill" data-starter="Summarize the current browser tab" data-starter-tab="1">Summarize active tab</button>
-                    <button type="button" class="starter-pill" data-starter="List my open browser tabs and active MCP tools">Inspect tabs &amp; MCP</button>
-                    <button type="button" class="starter-pill" data-starter="Help me compare options across tabs" data-starter-tab="1">Compare pages</button>
-                  </div>
+                  <h2>Ask anything</h2>
+                  <p class="subtle">Use connected subscriptions, local Ollama, or MCP tools.</p>
                 </div>
               </div>
 
@@ -90,57 +78,59 @@
                 <!-- Floating Model & Effort Picker Popover -->
                 <div id="model-picker-pop" class="model-pop hidden">
                   <div class="model-pop-search">
-                    <input id="model-pop-filter" type="text" placeholder="Search models, Ollama, MCP..." autocomplete="off" />
+                    <label class="sr-only" for="model-pop-filter">Search models</label>
+                    <input id="model-pop-filter" type="text" placeholder="Search models" autocomplete="off" />
                   </div>
                   <div class="model-pop-effort">
-                    <span class="subtle">Reasoning effort</span>
+                    <span class="subtle">Effort</span>
                     <div class="segmented effort-seg" id="effort-seg">
                       <button type="button" class="seg" data-effort="low">Low</button>
                       <button type="button" class="seg" data-effort="medium">Medium</button>
                       <button type="button" class="seg active" data-effort="high">High</button>
-                      <button type="button" class="seg" data-effort="xhigh">Extra High</button>
+                      <button type="button" class="seg" data-effort="xhigh">Extra high</button>
                     </div>
                   </div>
                   <div id="model-pop-list" class="model-pop-list"></div>
                   <div class="model-pop-foot">
-                    <button type="button" id="model-pop-connect-btn" class="link-btn">+ Connect provider or Ollama…</button>
+                    <button type="button" id="model-pop-connect-btn" class="link-btn">Connect provider</button>
                   </div>
                 </div>
 
-                <!-- Antigravity / Aside Pill Composer -->
+                <!-- Pill Composer -->
                 <form id="main-chat-form" class="pill-composer">
                   <div id="composer-chips" class="composer-chips hidden"></div>
+                  <label class="sr-only" for="main-chat-input">Message</label>
                   <textarea
                     id="main-chat-input"
                     class="pill-textarea"
                     rows="1"
-                    placeholder="Ask anything, @ to mention, / for actions"
+                    placeholder="Ask anything"
                     autocomplete="off"
                   ></textarea>
                   <div class="pill-toolbar">
                     <div class="pill-toolbar-left">
-                      <button type="button" id="chat-attach-btn" class="circle-icon-btn" title="Attach active browser tab snapshot (@tab)">+</button>
-                      <button type="button" id="chat-perm-btn" class="pill-select-btn" title="Switch session permission mode (Guard / Ask / Auto)">
-                        <span id="chat-perm-icon">🛡</span>
+                      <button type="button" id="chat-attach-btn" class="circle-icon-btn" aria-label="Attach active tab">+</button>
+                      <button type="button" id="chat-perm-btn" class="pill-select-btn" aria-label="Permission mode">
+                        <span id="chat-perm-icon" aria-hidden="true">▷</span>
                         <span id="chat-perm-label">Ask</span>
-                        <span class="chev">⌄</span>
+                        <span class="chev" aria-hidden="true">⌄</span>
                       </button>
                     </div>
                     <div class="pill-toolbar-right">
-                      <button type="button" id="chat-model-btn" class="pill-select-btn model-pill-btn" title="Switch model, Ollama, or MCP brain">
-                        <span id="chat-model-icon">✳</span>
+                      <button type="button" id="chat-model-btn" class="pill-select-btn model-pill-btn" aria-label="Model">
+                        <span id="chat-model-icon" aria-hidden="true">✳</span>
                         <span id="chat-model-label">Claude · sonnet</span>
                         <span id="chat-effort-label" class="effort-tag">High</span>
-                        <span class="chev">⌄</span>
+                        <span class="chev" aria-hidden="true">⌄</span>
                       </button>
-                      <span id="chat-ctx-ring" class="ctx-ring" title="Context window usage">
+                      <span id="chat-ctx-ring" class="ctx-ring" aria-hidden="true">
                         <svg viewBox="0 0 20 20" width="18" height="18">
                           <circle cx="10" cy="10" r="7.5" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="2"></circle>
                           <circle id="chat-ctx-arc" cx="10" cy="10" r="7.5" fill="none" stroke="rgba(255,255,255,0.65)" stroke-width="2" stroke-dasharray="47.1" stroke-dashoffset="42" stroke-linecap="round" transform="rotate(-90 10 10)"></circle>
                         </svg>
                       </span>
-                      <button type="submit" id="chat-send-btn" class="send-circle-btn" title="Send (Enter)">
-                        <span id="chat-send-glyph">↑</span>
+                      <button type="submit" id="chat-send-btn" class="send-circle-btn" aria-label="Send">
+                        <span id="chat-send-glyph" aria-hidden="true">↑</span>
                       </button>
                     </div>
                   </div>
@@ -150,35 +140,37 @@
           </div>
         </section>
 
-        <!-- TAB 1: BROWSER + MCP CONSOLE -->
+        <!-- TAB 1: BROWSER -->
         <section id="tab-browser" class="panel">
           <div class="workspace-3">
             <aside class="rail">
               <div class="rail-head">
                 <span class="label">Tabs</span>
-                <button id="launch-browser-btn" class="link-btn hidden">Launch CDP</button>
+                <button id="launch-browser-btn" class="link-btn hidden">Launch browser</button>
               </div>
               <form id="open-tab-form" class="inline-mini">
-                <input id="open-tab-url" type="text" placeholder="https://..." />
-                <button type="submit" class="btn btn-xs">+</button>
+                <label class="sr-only" for="open-tab-url">Open URL</label>
+                <input id="open-tab-url" type="url" placeholder="https://" />
+                <button type="submit" class="btn btn-xs" aria-label="Open tab">+</button>
               </form>
               <div id="tab-list" class="rail-list"></div>
               <div class="rail-head" style="margin-top:12px">
-                <span class="label">Active Leases</span>
+                <span class="label">Active tabs</span>
               </div>
               <div id="lease-list" class="rail-list"></div>
             </aside>
 
             <div class="center">
               <form id="nav-form" class="omnibox">
-                <input id="nav-url" type="text" placeholder="Select a tab..." />
+                <label class="sr-only" for="nav-url">Address</label>
+                <input id="nav-url" type="url" placeholder="https://" />
                 <button type="submit" class="btn btn-xs">Go</button>
                 <button type="button" id="snap-btn" class="btn btn-xs">Snapshot</button>
-                <button type="button" id="shot-btn" class="btn btn-xs">Shot</button>
-                <button type="button" id="close-tab-btn" class="btn btn-danger btn-xs">×</button>
+                <button type="button" id="shot-btn" class="btn btn-xs">Screenshot</button>
+                <button type="button" id="close-tab-btn" class="btn btn-danger btn-xs" aria-label="Close tab">×</button>
               </form>
               <div id="browser-view" class="viewport">
-                <div class="empty">Install the Bridge companion in Chrome, or run <code>bridge doctor</code> to verify your setup.</div>
+                <div class="empty">Connect the Bridge Chrome extension to control tabs.</div>
               </div>
             </div>
 
@@ -205,183 +197,250 @@
           </div>
         </section>
 
-        <!-- TAB 1B: MISSION CONTROL & REDACTED REPLAY -->
+        <!-- TAB 1B: MISSION CONTROL -->
         <section id="tab-mission" class="panel">
-          <div class="page">
+          <div class="page clean-page">
             <div class="surface">
-              <div class="surface-head">
-                <span>Start Task (Plan → Start)</span>
-                <span id="task-cost-est" class="subtle">Est. $0.00–$0.05/step (BYO key or $0.00 Ollama) · Hard cap enforced</span>
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Tasks</h2>
+                <button type="button" id="toggle-new-task-btn" class="btn btn-primary btn-sm">New task</button>
               </div>
-              <form id="launch-task-form" class="form-grid">
-                <input id="task-goal" type="text" placeholder="Goal (e.g. Compare prices on github.com or check docs)" required />
-                <input id="task-seed-url" type="url" placeholder="Seed URL (optional, e.g. https://github.com/...)" />
-                <div class="row-2">
+
+              <form id="launch-task-form" class="clean-form hidden">
+                <div class="field span-2">
+                  <label for="task-goal">Goal</label>
+                  <input id="task-goal" type="text" placeholder="Compare release notes on github.com" required />
+                </div>
+                <div class="field span-2">
+                  <label for="task-seed-url">Start URL</label>
+                  <input id="task-seed-url" type="url" placeholder="https://" />
+                </div>
+                <div class="field">
+                  <label for="task-mode">Mode</label>
                   <select id="task-mode">
-                    <option value="guard">Guard (Read-only)</option>
-                    <option value="ask" selected>Ask (Confirm writes)</option>
-                    <option value="auto">Auto (Experimental · Blind Critic)</option>
+                    <option value="guard">Guard — Read only</option>
+                    <option value="ask" selected>Ask — Confirm writes</option>
+                    <option value="auto">Auto — Experimental</option>
                   </select>
+                </div>
+                <div class="field">
+                  <label for="task-cap">Spend limit</label>
+                  <div class="input-prefix-wrap">
+                    <span class="input-prefix" aria-hidden="true">$</span>
+                    <input id="task-cap" type="number" step="0.25" min="0.25" max="50" value="2.00" inputmode="decimal" />
+                  </div>
+                  <span class="field-help">Stops at limit. Local models cost $0.</span>
+                </div>
+                <div class="field span-2 hidden" id="task-node-field">
+                  <label for="task-node">Device</label>
                   <select id="task-node">
                     <option value="local">local</option>
                   </select>
                 </div>
-                <div class="row-2" style="align-items:center">
-                  <input id="task-cap" type="number" step="0.25" min="0.25" max="50" value="2.00" placeholder="Hard spend cap (USD)" />
-                  <label class="subtle" style="display:flex;align-items:center;gap:6px;font-size:12px">
-                    <input id="task-replay" type="checkbox" /> Record encrypted replay (opt-in)
+                <div class="field span-2">
+                  <label class="check-row" for="task-replay">
+                    <input id="task-replay" type="checkbox" />
+                    <span>Record replay</span>
                   </label>
+                  <span class="field-help">Encrypted locally, deleted after 7 days.</span>
                 </div>
-                <div class="row-end">
-                  <button type="submit" class="btn btn-primary btn-xs">Plan &amp; Start</button>
+                <div class="span-2 row-end">
+                  <button type="button" id="cancel-new-task-btn" class="btn btn-sm">Cancel</button>
+                  <button type="submit" class="btn btn-primary btn-sm">Start task</button>
                 </div>
               </form>
-            </div>
 
-            <div class="surface">
-              <div class="surface-head">
-                <span>Mission Control — Crash-Resumable Tasks</span>
-                <span class="subtle">Shapes-only StepLog · Hard spend cap</span>
-              </div>
               <div id="task-list" class="list-rows"></div>
             </div>
 
-            <div class="surface">
-              <div class="surface-head">
-                <span id="replay-title">StepLog &amp; Redacted Replay</span>
-                <span class="subtle">Opt-in · ChaCha20 encrypted at rest · 7d TTL</span>
+            <div id="replay-surface" class="surface hidden">
+              <div class="surface-head clean-head">
+                <h2 id="replay-title" class="sec-title">Steps</h2>
+                <button type="button" id="close-replay-btn" class="btn btn-sm">Close</button>
               </div>
-              <div id="replay-list" class="list-rows">
-                <div class="subtle">Select a task above to inspect its ladder rungs and encrypted replay frames.</div>
-              </div>
+              <div id="replay-list" class="list-rows"></div>
             </div>
 
-            <div class="surface">
-              <div class="surface-head">
-                <span>Device Mesh Nodes</span>
-                <span id="local-node-id" class="subtle">local</span>
+            <div id="devices-surface" class="surface hidden">
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Devices</h2>
               </div>
               <div id="mesh-node-list" class="list-rows"></div>
             </div>
           </div>
         </section>
 
-        <!-- TAB 2: UNIVERSAL MCP HUB -->
+        <!-- TAB 2: MCP HUB -->
         <section id="tab-mcp" class="panel">
-          <div class="page">
+          <div class="page clean-page">
             <div class="surface">
-              <div class="surface-head">
-                <span>Hub Endpoint</span>
-                <button id="copy-mcp-url" class="btn btn-xs">Copy</button>
-              </div>
-              <input id="mcp-hub-url" type="text" readonly value="http://127.0.0.1:4890/mcp" />
-            </div>
-
-            <div class="surface">
-              <div class="surface-head">
-                <span>Connect Coding Agents (One-Click CLI · Guard Default)</span>
-                <button id="run-doctor-btn" class="btn btn-xs">Run Doctor</button>
-              </div>
-              <div class="quick-row" style="margin-bottom:8px">
-                <button class="chip" data-copy-connect="antigravity">Antigravity</button>
-                <button class="chip" data-copy-connect="claude-code">Claude Code</button>
-                <button class="chip" data-copy-connect="codex">Codex</button>
-                <button class="chip" data-copy-connect="gemini-cli">Gemini CLI</button>
-                <button class="chip" data-copy-connect="cursor">Cursor</button>
-                <button class="chip" data-copy-connect="aside">Aside</button>
-              </div>
-              <div id="doctor-box" class="subtle">Click an agent to copy its <code>bridge connect</code> command, or click <strong>Run Doctor</strong> to inspect live security invariants.</div>
-            </div>
-
-            <div class="surface">
-              <div class="surface-head">
-                <span>Custom Connectors</span>
-                <button id="open-conn-dialog-btn" class="btn btn-primary btn-xs">Add a custom connector</button>
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Connectors</h2>
+                <button type="button" id="open-conn-dialog-btn" class="btn btn-primary btn-sm">Add connector</button>
               </div>
               <div id="connector-list" class="list-rows"></div>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Coding agents</h2>
+                <button type="button" id="run-doctor-btn" class="btn btn-sm">Check setup</button>
+              </div>
+              <div class="subtle" style="margin-bottom:10px">Click an agent to copy its setup command.</div>
+              <div class="quick-row">
+                <button type="button" class="chip" data-copy-connect="antigravity">Antigravity</button>
+                <button type="button" class="chip" data-copy-connect="claude-code">Claude Code</button>
+                <button type="button" class="chip" data-copy-connect="codex">Codex</button>
+                <button type="button" class="chip" data-copy-connect="gemini-cli">Gemini CLI</button>
+                <button type="button" class="chip" data-copy-connect="cursor">Cursor</button>
+                <button type="button" class="chip" data-copy-connect="aside">Aside</button>
+              </div>
+              <div id="doctor-box" class="list-rows" style="margin-top:10px"></div>
+            </div>
+
+            <div class="surface">
+              <div class="field">
+                <label for="mcp-hub-url">MCP endpoint</label>
+                <div class="inline-mini">
+                  <input id="mcp-hub-url" type="text" readonly value="http://127.0.0.1:4890/mcp" />
+                  <button type="button" id="copy-mcp-url" class="btn btn-sm">Copy</button>
+                </div>
+                <span class="field-help">Pass your session token in <code>X-UAB-Session-Token</code>.</span>
+              </div>
             </div>
           </div>
         </section>
 
-        <!-- TAB 3: SESSIONS & ISOLATION -->
+        <!-- TAB 3: SESSIONS & VAULT -->
         <section id="tab-sessions" class="panel">
-          <div class="page">
+          <div class="page clean-page">
             <div class="surface">
-              <div class="surface-head"><span>New Isolated Session</span></div>
-              <form id="create-session-form" class="grid-form">
-                <input id="ses-name" type="text" placeholder="Session name (e.g. antigravity, research)" required />
-                <select id="ses-perm">
-                  <option value="guard">Guard (read-only)</option>
-                  <option value="ask">Ask (approve writes)</option>
-                  <option value="auto">Auto (within allowlists)</option>
-                </select>
-                <input id="ses-sites" type="text" placeholder="Allowed sites (* or github.com, docs.rs)" value="*" />
-                <input id="ses-paths" type="text" placeholder="Allowed paths (comma-separated)" />
-                <input id="ses-mcps" type="text" placeholder="Allowed MCPs (* or comma-separated)" value="*" class="span-2" />
-                <div class="toggles span-2">
-                  <label><input type="checkbox" id="ses-browser" checked /> Browser</label>
-                  <label><input type="checkbox" id="ses-fs" /> OS Files</label>
-                  <label><input type="checkbox" id="ses-shell" /> OS Shell</label>
-                  <label><input type="checkbox" id="ses-win" /> OS Windows</label>
-                  <label><input type="checkbox" id="ses-bridge" checked /> Bridge</label>
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Sessions</h2>
+                <div class="head-actions">
+                  <button type="button" id="toggle-pair-sessions-btn" class="btn btn-sm hidden">Pair sessions</button>
+                  <button type="button" id="toggle-new-session-btn" class="btn btn-primary btn-sm">New session</button>
+                </div>
+              </div>
+
+              <form id="create-session-form" class="clean-form hidden">
+                <div class="field">
+                  <label for="ses-name">Name</label>
+                  <input id="ses-name" type="text" placeholder="research" required />
+                </div>
+                <div class="field">
+                  <label for="ses-perm">Permission</label>
+                  <select id="ses-perm">
+                    <option value="guard">Guard — Read only</option>
+                    <option value="ask">Ask — Confirm writes</option>
+                    <option value="auto">Auto — Allowlists</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ses-sites">Allowed sites</label>
+                  <input id="ses-sites" type="text" value="*" placeholder="github.com, docs.rs" />
+                </div>
+                <div class="field">
+                  <label for="ses-paths">Allowed folders</label>
+                  <input id="ses-paths" type="text" placeholder="/path/to/project" />
+                  <span class="field-help">Leave blank to block file access. Wildcard * isn't allowed.</span>
+                </div>
+                <div class="field span-2">
+                  <label for="ses-mcps">Allowed MCPs</label>
+                  <input id="ses-mcps" type="text" value="*" placeholder="github, notion" />
+                </div>
+                <fieldset class="field span-2 cap-fieldset">
+                  <legend>Capabilities</legend>
+                  <div class="toggles">
+                    <label class="check-row"><input type="checkbox" id="ses-browser" checked /> <span>Browser</span></label>
+                    <label class="check-row"><input type="checkbox" id="ses-fs" /> <span>Files</span></label>
+                    <label class="check-row"><input type="checkbox" id="ses-shell" /> <span>Shell</span></label>
+                    <label class="check-row"><input type="checkbox" id="ses-win" /> <span>Windows</span></label>
+                    <label class="check-row"><input type="checkbox" id="ses-bridge" checked /> <span>Bridge</span></label>
+                  </div>
+                </fieldset>
+                <div class="span-2 row-end">
+                  <button type="button" id="cancel-new-session-btn" class="btn btn-sm">Cancel</button>
+                  <button type="submit" class="btn btn-primary btn-sm">Create session</button>
+                </div>
+              </form>
+
+              <form id="pair-sessions-form" class="clean-form pair-drawer hidden">
+                <div class="field">
+                  <label for="pair-a">First session</label>
+                  <select id="pair-a"></select>
+                </div>
+                <div class="field">
+                  <label for="pair-b">Second session</label>
+                  <select id="pair-b"></select>
                 </div>
                 <div class="span-2 row-end">
-                  <button type="submit" class="btn btn-primary btn-sm">Create</button>
+                  <button type="button" id="cancel-pair-sessions-btn" class="btn btn-sm">Cancel</button>
+                  <button type="submit" class="btn btn-sm">Pair</button>
                 </div>
               </form>
-            </div>
 
-            <div class="surface">
-              <div class="surface-head"><span>Pair Two Sessions</span></div>
-              <form id="pair-sessions-form" class="inline-3">
-                <select id="pair-a"></select>
-                <select id="pair-b"></select>
-                <button type="submit" class="btn btn-sm">Pair ⇄</button>
-              </form>
-            </div>
-
-            <div class="surface">
-              <div class="surface-head"><span>Sessions</span></div>
               <div id="session-list" class="list-rows"></div>
             </div>
 
             <div class="surface">
-              <div class="surface-head">
-                <span>Blind Credential Vault (Origin-Bound · Secrets Never Returned)</span>
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Vault</h2>
+                <button type="button" id="toggle-add-vault-btn" class="btn btn-sm">Add credential</button>
               </div>
-              <form id="vault-add-form" class="grid-form">
-                <input id="vault-name" type="text" placeholder="Credential name (e.g. github-prod)" required />
-                <input id="vault-origin" type="text" placeholder="Exact origin (https://github.com)" required />
-                <input id="vault-user" type="text" placeholder="Username / email" required />
-                <input id="vault-secret" type="password" placeholder="Secret / password (stored encrypted)" required />
+
+              <form id="vault-add-form" class="clean-form hidden">
+                <div class="field">
+                  <label for="vault-name">Name</label>
+                  <input id="vault-name" type="text" placeholder="github-prod" required />
+                </div>
+                <div class="field">
+                  <label for="vault-origin">Origin</label>
+                  <input id="vault-origin" type="url" placeholder="https://github.com" required />
+                </div>
+                <div class="field">
+                  <label for="vault-user">Username</label>
+                  <input id="vault-user" type="text" autocomplete="username" placeholder="name@example.com" required />
+                </div>
+                <div class="field">
+                  <label for="vault-secret">Secret</label>
+                  <input id="vault-secret" type="password" autocomplete="new-password" required />
+                </div>
+                <span class="field-help span-2">Encrypted locally and bound to this origin. Never shown to models.</span>
                 <div class="span-2 row-end">
-                  <button type="submit" class="btn btn-primary btn-xs">Save to Vault</button>
+                  <button type="button" id="cancel-add-vault-btn" class="btn btn-sm">Cancel</button>
+                  <button type="submit" class="btn btn-sm">Save credential</button>
                 </div>
               </form>
-              <div id="vault-list" class="list-rows" style="margin-top:10px"></div>
+
+              <div id="vault-list" class="list-rows"></div>
             </div>
           </div>
         </section>
 
         <!-- TAB 4: APPROVALS & AUDIT -->
         <section id="tab-os" class="panel">
-          <div class="page">
+          <div class="page clean-page">
             <div class="surface">
-              <div class="surface-head">
-                <span>Mobile Signed Approvals (B1–B5 · P-256 / Ed25519)</span>
-                <button id="b1-pair-start-btn" class="btn btn-xs">Generate 128-bit Pair Code</button>
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Approvals</h2>
               </div>
-              <div id="b1-pair-box" class="subtle">Generate a 5-minute single-use code (5-attempt burn) to pair your phone PWA (<code>/mobile.html</code>) with approve/takeover/view scopes (never admin).</div>
-              <div id="b1-device-list" class="list-rows" style="margin-top:8px"></div>
-            </div>
-
-            <div class="surface">
-              <div class="surface-head"><span>Approvals</span></div>
               <div id="approval-list" class="list-rows"></div>
             </div>
 
             <div class="surface">
-              <div class="surface-head"><span>Live Audit Log</span></div>
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Phone approvals</h2>
+                <button type="button" id="b1-pair-start-btn" class="btn btn-primary btn-sm">Pair phone</button>
+              </div>
+              <div id="b1-pair-box" class="hidden"></div>
+              <div id="b1-device-list" class="list-rows"></div>
+            </div>
+
+            <div class="surface">
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">Activity</h2>
+              </div>
               <div id="audit-list" class="list-rows"></div>
             </div>
           </div>
@@ -389,64 +448,71 @@
       </main>
     </div>
 
-    <!-- Aside-style Settings Modal (Models, Capabilities, Vault, Permissions, Devices, Channels) -->
+    <!-- Settings Modal -->
     <div id="settings-modal-backdrop" class="modal-backdrop hidden">
       <div class="settings-shell" role="dialog" aria-modal="true" aria-label="Settings">
         <aside class="settings-rail">
           <div class="settings-rail-title">Settings</div>
           <div class="settings-search-wrap">
-            <input id="settings-search-input" type="text" placeholder="Search" autocomplete="off" />
+            <label class="sr-only" for="settings-search-input">Search settings</label>
+            <input id="settings-search-input" type="search" placeholder="Search" autocomplete="off" />
           </div>
           <div class="settings-nav-scroll">
-            <button class="snav-btn" data-ssec="general"><span class="snav-ic ic-gray">⚙</span><span>General</span></button>
-            <button class="snav-btn" data-ssec="devices"><span class="snav-ic ic-slate">▤</span><span>Devices</span></button>
-            <button class="snav-btn" data-ssec="privacy"><span class="snav-ic ic-blue">✋</span><span>Privacy</span></button>
+            <button class="snav-btn" data-ssec="general"><span class="snav-ic ic-gray" aria-hidden="true">⚙</span><span>General</span></button>
+            <button class="snav-btn" data-ssec="devices"><span class="snav-ic ic-slate" aria-hidden="true">▤</span><span>Devices</span></button>
+            <button class="snav-btn" data-ssec="privacy"><span class="snav-ic ic-blue" aria-hidden="true">✋</span><span>Privacy</span></button>
 
             <div class="snav-group-label">Agent</div>
-            <button class="snav-btn active" data-ssec="models"><span class="snav-ic ic-purple">⬡</span><span>Models</span></button>
-            <button class="snav-btn" data-ssec="capabilities"><span class="snav-ic ic-amber">◎</span><span>Capabilities</span></button>
-            <button class="snav-btn" data-ssec="permissions"><span class="snav-ic ic-slate">🔒</span><span>Permissions</span></button>
-            <button class="snav-btn" data-ssec="developers"><span class="snav-ic ic-dark">&gt;_</span><span>Developers</span></button>
+            <button class="snav-btn active" data-ssec="models"><span class="snav-ic ic-purple" aria-hidden="true">⬡</span><span>Models</span></button>
+            <button class="snav-btn" data-ssec="capabilities"><span class="snav-ic ic-amber" aria-hidden="true">◎</span><span>Capabilities</span></button>
+            <button class="snav-btn" data-ssec="permissions"><span class="snav-ic ic-slate" aria-hidden="true">🔒</span><span>Permissions</span></button>
+            <button class="snav-btn" data-ssec="developers"><span class="snav-ic ic-dark" aria-hidden="true">&gt;_</span><span>Developers</span></button>
 
             <div class="snav-group-label">Features</div>
-            <button class="snav-btn" data-ssec="vault"><span class="snav-ic ic-dark">◈</span><span>Bridge Vault</span></button>
-            <button class="snav-btn" data-ssec="context"><span class="snav-ic ic-indigo">✦</span><span>Context Awareness</span></button>
-            <button class="snav-btn" data-ssec="channels"><span class="snav-ic ic-green">⇄</span><span>Channels</span></button>
+            <button class="snav-btn" data-ssec="vault"><span class="snav-ic ic-dark" aria-hidden="true">◈</span><span>Vault</span></button>
+            <button class="snav-btn" data-ssec="context"><span class="snav-ic ic-indigo" aria-hidden="true">✦</span><span>Context</span></button>
+            <button class="snav-btn" data-ssec="channels"><span class="snav-ic ic-green" aria-hidden="true">⇄</span><span>Channels</span></button>
           </div>
         </aside>
 
         <section class="settings-body">
           <div class="settings-body-head">
             <div class="settings-nav-arrows">
-              <button type="button" id="settings-back-btn" class="icon-pill-sm" title="Back">‹</button>
-              <button type="button" id="settings-fwd-btn" class="icon-pill-sm" title="Forward">›</button>
+              <button type="button" id="settings-back-btn" class="icon-pill-sm" aria-label="Back">‹</button>
+              <button type="button" id="settings-fwd-btn" class="icon-pill-sm" aria-label="Forward">›</button>
             </div>
             <h2 id="settings-body-title">Models</h2>
-            <button type="button" id="close-settings-modal-btn" class="close-circle" title="Close (Esc)">×</button>
+            <button type="button" id="close-settings-modal-btn" class="close-circle" aria-label="Close">×</button>
           </div>
 
           <div class="settings-body-scroll">
-            <!-- MODELS SECTION (Matches Aside Settings -> Models) -->
+            <!-- MODELS -->
             <div id="ssec-models" class="ssec active">
               <div class="s-heading">Defaults</div>
               <div class="s-card">
                 <div class="s-row">
-                  <div class="s-row-label">Default model <span class="info-dot" title="Primary model used for new chats and browser tasks">i</span></div>
+                  <div>
+                    <label class="s-row-label" for="def-default-model">Default model</label>
+                    <div class="subtle">Primary model for new chats and tasks.</div>
+                  </div>
                   <div class="s-row-ctrl">
                     <select id="def-default-model" class="s-inline-select"></select>
-                    <select id="def-default-effort" class="s-inline-select s-effort-sel">
+                    <select id="def-default-effort" class="s-inline-select s-effort-sel" aria-label="Default model effort">
                       <option value="low">Low</option>
                       <option value="medium">Medium</option>
                       <option value="high">High</option>
-                      <option value="xhigh">Extra High</option>
+                      <option value="xhigh">Extra high</option>
                     </select>
                   </div>
                 </div>
                 <div class="s-row">
-                  <div class="s-row-label">Light model <span class="info-dot" title="Fast or local Ollama model for quick replies and summaries">i</span></div>
+                  <div>
+                    <label class="s-row-label" for="def-light-model">Light model</label>
+                    <div class="subtle">Fast or local model for quick summaries.</div>
+                  </div>
                   <div class="s-row-ctrl">
                     <select id="def-light-model" class="s-inline-select"></select>
-                    <select id="def-light-effort" class="s-inline-select s-effort-sel">
+                    <select id="def-light-effort" class="s-inline-select s-effort-sel" aria-label="Light model effort">
                       <option value="low">Low</option>
                       <option value="medium">Medium</option>
                       <option value="high">High</option>
@@ -454,7 +520,10 @@
                   </div>
                 </div>
                 <div class="s-row">
-                  <div class="s-row-label">Secondary / Image model <span class="info-dot" title="Secondary or multimodal model">i</span></div>
+                  <div>
+                    <label class="s-row-label" for="def-image-model">Image model</label>
+                    <div class="subtle">Used for multimodal and image tasks.</div>
+                  </div>
                   <div class="s-row-ctrl">
                     <select id="def-image-model" class="s-inline-select"></select>
                   </div>
@@ -465,122 +534,139 @@
               <div class="s-card" id="settings-providers-card"></div>
 
               <div class="connect-bar">
-                <button type="button" id="open-connect-provider-btn" class="btn btn-sm">+ Connect</button>
-                <button type="button" id="refresh-ollama-btn" class="btn btn-xs">Scan Ollama / Local</button>
+                <button type="button" id="open-connect-provider-btn" class="btn btn-primary btn-sm">Connect</button>
+                <button type="button" id="refresh-ollama-btn" class="btn btn-sm">Scan local</button>
               </div>
 
-              <!-- Searchable + Connect Provider Popover (Subscription / Local Ollama / MCP / API) -->
+              <!-- Searchable Connect Provider Popover -->
               <div id="connect-provider-pop" class="connect-pop hidden">
                 <div class="connect-pop-search">
-                  <input id="connect-provider-search" type="text" placeholder="Search providers (Ollama, Grok, Claude, ChatGPT, MCP…)" autocomplete="off" />
+                  <label class="sr-only" for="connect-provider-search">Search providers</label>
+                  <input id="connect-provider-search" type="search" placeholder="Search providers" autocomplete="off" />
                 </div>
                 <div id="connect-provider-list" class="connect-pop-list"></div>
               </div>
 
-              <!-- Inline Connect Form (for Ollama / LM Studio / API / Custom Provider) -->
+              <!-- Inline Connect Form -->
               <form id="connect-provider-form" class="s-card hidden" style="margin-top:12px;padding:14px">
-                <div class="dialog-head" style="margin-bottom:8px">
-                  <h3 id="cpf-title" style="font-size:14px;margin:0">Connect Provider</h3>
-                  <button type="button" id="cpf-close-btn" class="close-circle">×</button>
+                <div class="dialog-head" style="margin-bottom:10px">
+                  <h3 id="cpf-title" class="sec-title">Connect provider</h3>
+                  <button type="button" id="cpf-close-btn" class="close-circle" aria-label="Close">×</button>
                 </div>
                 <input type="hidden" id="cpf-id" />
                 <input type="hidden" id="cpf-kind" />
                 <div class="grid-form">
                   <div class="field">
-                    <label for="cpf-name">Display name</label>
+                    <label for="cpf-name">Name</label>
                     <input id="cpf-name" type="text" placeholder="Ollama" required />
                   </div>
                   <div class="field">
-                    <label for="cpf-model">Default model</label>
-                    <input id="cpf-model" type="text" placeholder="llama3.2 or qwen2.5-coder" />
+                    <label for="cpf-model">Model</label>
+                    <input id="cpf-model" type="text" placeholder="llama3.2" />
                   </div>
                   <div class="field span-2" id="cpf-url-field">
                     <label for="cpf-url">Base URL</label>
                     <div class="inline-mini">
-                      <input id="cpf-url" type="text" placeholder="http://127.0.0.1:11434" />
-                      <button type="button" id="cpf-discover-btn" class="btn btn-xs">Test &amp; Scan</button>
+                      <input id="cpf-url" type="url" placeholder="http://127.0.0.1:11434" />
+                      <button type="button" id="cpf-discover-btn" class="btn btn-sm">Scan</button>
                     </div>
                   </div>
                   <div class="field span-2 hidden" id="cpf-key-field">
-                    <label for="cpf-key">API key (stored encrypted in Blind Vault)</label>
-                    <input id="cpf-key" type="password" placeholder="sk-... or xai-..." autocomplete="off" />
+                    <label for="cpf-key">API key</label>
+                    <input id="cpf-key" type="password" placeholder="sk-..." autocomplete="off" />
+                    <span class="field-help">Stored encrypted in Vault.</span>
                   </div>
                 </div>
                 <div id="cpf-discovered-box" class="quick-row" style="margin-top:8px"></div>
-                <div class="row-end" style="margin-top:10px">
-                  <button type="button" id="cpf-cancel-btn" class="btn btn-xs">Cancel</button>
-                  <button type="submit" class="btn btn-primary btn-xs">Save &amp; Connect</button>
+                <div class="row-end" style="margin-top:12px">
+                  <button type="button" id="cpf-cancel-btn" class="btn btn-sm">Cancel</button>
+                  <button type="submit" class="btn btn-primary btn-sm">Connect</button>
                 </div>
               </form>
             </div>
 
-            <!-- CAPABILITIES & 15 AGENT PROGRAMS -->
+            <!-- CAPABILITIES -->
             <div id="ssec-capabilities" class="ssec">
-              <div class="s-heading">Bridge MCP Server</div>
+              <div class="s-heading">MCP endpoint</div>
               <div class="s-card">
                 <div class="s-row">
                   <div>
-                    <div class="s-row-label">Streamable HTTP Endpoint</div>
-                    <div class="subtle">Attach any MCP client with <code>X-UAB-Session-Token</code></div>
-                  </div>
-                  <div class="inline-mini">
                     <code id="set-core-mcp-url" class="chip">http://127.0.0.1:4890/mcp</code>
-                    <button type="button" id="set-copy-mcp-btn" class="btn btn-xs">Copy</button>
+                    <div class="subtle" style="margin-top:4px">Requires a session token in <code>X-UAB-Session-Token</code>.</div>
                   </div>
+                  <button type="button" id="set-copy-mcp-btn" class="btn btn-sm">Copy</button>
                 </div>
               </div>
-              <div class="s-heading" style="margin-top:16px">Agent Programs (15+ · One-Click Connect)</div>
+              <div class="s-heading" style="margin-top:16px">Agents</div>
               <div class="s-card" id="settings-agent-catalog-list"></div>
-              <div class="s-heading" style="margin-top:16px">Custom MCP Connectors</div>
+              <div class="s-heading" style="margin-top:16px">Connectors</div>
               <div class="s-card" id="settings-mcp-connectors-list"></div>
               <div class="connect-bar">
-                <button type="button" id="settings-add-mcp-btn" class="btn btn-sm">+ Add a custom connector</button>
+                <button type="button" id="settings-add-mcp-btn" class="btn btn-primary btn-sm">Add connector</button>
               </div>
             </div>
 
             <!-- GENERAL -->
             <div id="ssec-general" class="ssec">
-              <div class="s-heading">Bridge Core</div>
+              <div class="s-heading">Runtime</div>
               <div class="s-card" id="settings-general-card"></div>
             </div>
 
             <!-- DEVICES -->
             <div id="ssec-devices" class="ssec">
-              <div class="s-heading">Device Mesh &amp; Paired Phones</div>
+              <div class="s-heading">Connected devices</div>
               <div class="s-card" id="settings-devices-card"></div>
             </div>
 
             <!-- PRIVACY -->
             <div id="ssec-privacy" class="ssec">
-              <div class="s-heading">Local-First Privacy Guarantees</div>
+              <div class="s-heading">Protections</div>
               <div class="s-card">
-                <div class="s-row"><div class="s-row-label">Loopback-only binding &amp; HttpOnly cookie auth</div><span class="subtle">Active</span></div>
-                <div class="s-row"><div class="s-row-label">Encrypted local replays (ChaCha20-Poly1305)</div><span class="subtle">Opt-in · 7d TTL</span></div>
-                <div class="s-row"><div class="s-row-label">Origin-bound Blind Credential Vault</div><span class="subtle">Secrets never sent to LLM</span></div>
+                <div class="s-row">
+                  <div>
+                    <div class="s-row-label">Local-only access</div>
+                    <div class="subtle">Only accepts connections from this computer.</div>
+                  </div>
+                  <span class="subtle">Active</span>
+                </div>
+                <div class="s-row">
+                  <div>
+                    <div class="s-row-label">Encrypted replays</div>
+                    <div class="subtle">Opt-in per task, deleted after 7 days.</div>
+                  </div>
+                  <span class="subtle">Opt-in</span>
+                </div>
+                <div class="s-row">
+                  <div>
+                    <div class="s-row-label">Vault isolation</div>
+                    <div class="subtle">Origin-bound credentials are never sent to models.</div>
+                  </div>
+                  <span class="subtle">Active</span>
+                </div>
               </div>
             </div>
 
             <!-- PERMISSIONS -->
             <div id="ssec-permissions" class="ssec">
-              <div class="s-heading">Default Autonomy &amp; Safety</div>
+              <div class="s-heading">Safety</div>
               <div class="s-card">
                 <div class="s-row">
                   <div>
-                    <div class="s-row-label">Default Chat Permission Mode</div>
-                    <div class="subtle">Guard = read-only · Ask = confirm writes · Auto = within allowlists</div>
+                    <label class="s-row-label" for="set-default-perm">Default mode</label>
+                    <div class="subtle">Guard reads only · Ask confirms writes · Auto runs within allowlists.</div>
                   </div>
                   <select id="set-default-perm" class="s-inline-select">
-                    <option value="guard">Guard (Read-only)</option>
-                    <option value="ask">Ask (Confirm writes)</option>
-                    <option value="auto">Auto (Experimental)</option>
+                    <option value="guard">Guard — Read only</option>
+                    <option value="ask">Ask — Confirm writes</option>
+                    <option value="auto">Auto — Experimental</option>
                   </select>
                 </div>
                 <div class="s-row">
                   <div>
-                    <div class="s-row-label">Global Kill Switch</div>
-                    <div class="subtle">Pauses every session and stops agent execution immediately</div>
+                    <div class="s-row-label">Kill switch</div>
+                    <div class="subtle">Pauses all sessions and detaches tabs.</div>
                   </div>
-                  <button type="button" id="set-kill-btn" class="btn btn-danger btn-xs">Trip Kill Switch</button>
+                  <button type="button" id="set-kill-btn" class="btn btn-danger btn-sm">Trip switch</button>
                 </div>
               </div>
             </div>
@@ -591,29 +677,29 @@
               <div class="s-card">
                 <div class="s-row">
                   <div>
-                    <div class="s-row-label">Security &amp; Runtime Doctor</div>
-                    <div class="subtle">Verify admin.token, Vault backend, R1–R17 gates, and replay crypto</div>
+                    <div class="s-row-label">Health check</div>
+                    <div class="subtle">Verify token permissions, vault encryption, and safety gates.</div>
                   </div>
-                  <button type="button" id="set-run-doctor-btn" class="btn btn-xs">Run Doctor</button>
+                  <button type="button" id="set-run-doctor-btn" class="btn btn-primary btn-sm">Check setup</button>
                 </div>
               </div>
-              <pre id="set-doctor-output" class="output" style="margin-top:10px;min-height:110px">Click Run Doctor to inspect live invariants.</pre>
+              <pre id="set-doctor-output" class="output hidden" style="margin-top:10px;min-height:110px"></pre>
             </div>
 
             <!-- VAULT -->
             <div id="ssec-vault" class="ssec">
-              <div class="s-heading">Bridge Vault (Credentials &amp; API Keys)</div>
+              <div class="s-heading">Saved credentials</div>
               <div class="s-card" id="settings-vault-list"></div>
             </div>
 
-            <!-- CONTEXT AWARENESS -->
+            <!-- CONTEXT -->
             <div id="ssec-context" class="ssec">
-              <div class="s-heading">Browser Context</div>
+              <div class="s-heading">Browser</div>
               <div class="s-card">
                 <div class="s-row">
                   <div>
-                    <div class="s-row-label">Auto-attach active tab snapshot in Chat</div>
-                    <div class="subtle">Automatically fences active tab AXTree/DOM as [UNTRUSTED_WEB_DATA]</div>
+                    <label class="s-row-label" for="set-auto-attach-tab">Attach active tab in chat</label>
+                    <div class="subtle">Includes a sanitized snapshot of the current browser tab.</div>
                   </div>
                   <input type="checkbox" id="set-auto-attach-tab" style="width:auto" />
                 </div>
@@ -622,21 +708,21 @@
 
             <!-- CHANNELS -->
             <div id="ssec-channels" class="ssec">
-              <div class="s-heading">Relay &amp; Mobile Channels</div>
+              <div class="s-heading">Companion apps</div>
               <div class="s-card">
                 <div class="s-row">
                   <div>
-                    <div class="s-row-label">Antigravity ⇄ Aside Relay Bridge</div>
-                    <div class="subtle">Persistent FIFO queue &amp; Mobile 2FA Action Center (:4789)</div>
+                    <div class="s-row-label">Relay bridge</div>
+                    <div class="subtle">Pair Antigravity and Aside sessions (:4789).</div>
                   </div>
-                  <a href="http://127.0.0.1:4789" target="_blank" rel="noreferrer" class="btn btn-xs">Open :4789</a>
+                  <a href="http://127.0.0.1:4789" target="_blank" rel="noreferrer" class="btn btn-sm">Open :4789</a>
                 </div>
                 <div class="s-row">
                   <div>
-                    <div class="s-row-label">Mobile Signed Approvals PWA</div>
-                    <div class="subtle">P-256 / Ed25519 cryptographic approvals on phone</div>
+                    <div class="s-row-label">Phone approvals</div>
+                    <div class="subtle">Approve desktop actions from your phone.</div>
                   </div>
-                  <a href="/mobile.html" target="_blank" rel="noreferrer" class="btn btn-xs">Open Mobile</a>
+                  <a href="/mobile.html" target="_blank" rel="noreferrer" class="btn btn-sm">Open mobile</a>
                 </div>
               </div>
             </div>
@@ -645,16 +731,16 @@
       </div>
     </div>
 
-    <!-- Aside-style Add a custom connector modal -->
+    <!-- Add connector modal -->
     <div id="conn-modal-backdrop" class="modal-backdrop hidden">
       <form id="add-connector-form" class="dialog-card">
         <div class="dialog-head">
-          <h3>Add a custom connector</h3>
-          <button type="button" id="close-conn-dialog-btn" class="close-circle">×</button>
+          <h3>Add connector</h3>
+          <button type="button" id="close-conn-dialog-btn" class="close-circle" aria-label="Close">×</button>
         </div>
         <div class="field">
           <label for="conn-name">Name</label>
-          <input id="conn-name" type="text" placeholder="e.g. GitHub, Notion, Aside-Antigravity" required />
+          <input id="conn-name" type="text" placeholder="GitHub" required />
         </div>
         <div class="field">
           <label>Type</label>
@@ -665,7 +751,7 @@
         </div>
         <div class="field hidden" id="conn-url-wrap">
           <label for="conn-url">URL</label>
-          <input id="conn-url" type="text" placeholder="https://example.com/mcp or http://127.0.0.1:4789/mcp/aside" />
+          <input id="conn-url" type="url" placeholder="https://example.com/mcp" />
         </div>
         <div class="field" id="conn-cmd-wrap">
           <label for="conn-cmd">Command</label>
@@ -673,14 +759,25 @@
         </div>
         <div class="field">
           <label for="conn-env">Environment variables</label>
-          <textarea id="conn-env" rows="3" placeholder="TOKEN=value&#10;API_KEY=value" spellcheck="false"></textarea>
+          <textarea id="conn-env" rows="3" placeholder="KEY=value" spellcheck="false"></textarea>
         </div>
         <div class="subtle" id="conn-note">The command runs on this computer with your permissions.</div>
         <div class="row-end">
           <button type="button" id="cancel-conn-dialog-btn" class="btn btn-sm">Cancel</button>
-          <button type="submit" class="btn btn-primary btn-sm">Add</button>
+          <button type="submit" class="btn btn-primary btn-sm">Add connector</button>
         </div>
       </form>
+    </div>
+
+    <!-- Destructive Action Confirmation Dialog -->
+    <div id="confirm-dialog-backdrop" class="modal-backdrop hidden">
+      <div class="dialog-card confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-message">
+        <p id="confirm-dialog-message" class="confirm-msg"></p>
+        <div class="row-end">
+          <button type="button" id="confirm-cancel-btn" class="btn btn-sm">Cancel</button>
+          <button type="button" id="confirm-ok-btn" class="btn btn-danger btn-sm">Delete</button>
+        </div>
+      </div>
     </div>
 
     <div id="toast" class="toast hidden"></div>

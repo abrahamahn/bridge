@@ -27,27 +27,24 @@
           <section id="sec-general" class="sec active">
             <div class="group">
               <div class="row">
-                <div>
-                  <div class="title">Daemon Endpoint</div>
-                  <div class="desc">Rust MCP hub &amp; OS agent address.</div>
-                </div>
-                <input id="opt-daemon-url" class="w-240" type="text" placeholder="http://127.0.0.1:4890" />
+                <label class="title" for="opt-daemon-url">Daemon URL</label>
+                <input id="opt-daemon-url" class="w-240" type="url" placeholder="http://127.0.0.1:4890" />
               </div>
               <div class="row">
                 <div>
-                  <div class="title">Operator Token</div>
-                  <div class="desc">From <code>~/.uab/admin.token</code> (required for WebSocket/API auth; automatic with Native Messaging).</div>
+                  <label class="title" for="opt-admin-token">Operator token</label>
+                  <div class="desc">From <code>~/.uab/admin.token</code>. Automatic with Native Messaging.</div>
                 </div>
                 <input id="opt-admin-token" class="w-240" type="password" placeholder="adm_..." autocomplete="off" />
               </div>
               <div class="row">
                 <div>
-                  <div class="title">Extension Transport</div>
-                  <div class="desc">Auto tries Native Messaging (<code>dev.uab.host</code>) and falls back to WebSocket.</div>
+                  <label class="title" for="opt-transport">Transport</label>
+                  <div class="desc">Auto prefers Native Messaging and falls back to WebSocket.</div>
                 </div>
                 <div class="row-gap">
                   <select id="opt-transport" class="w-180">
-                    <option value="auto">Auto (Native → WS)</option>
+                    <option value="auto">Auto</option>
                     <option value="websocket">WebSocket</option>
                     <option value="native">Native Messaging</option>
                   </select>
@@ -57,13 +54,13 @@
             </div>
           </section>
 
-          <!-- CAPABILITIES & CONNECTORS (Aside Style) -->
+          <!-- CAPABILITIES & CONNECTORS -->
           <section id="sec-connectors" class="sec">
             <div class="group">
               <div class="row">
                 <div>
-                  <div class="title">Bridge MCP Endpoint</div>
-                  <div class="desc">Connect Antigravity, Claude Code, Codex, or Gemini CLI with <code>X-UAB-Session-Token</code>.</div>
+                  <div class="title">MCP endpoint</div>
+                  <div class="desc">Pass a session token in <code>X-UAB-Session-Token</code>.</div>
                 </div>
                 <div class="row-gap">
                   <code id="mcp-endpoint" class="code-pill">http://127.0.0.1:4890/mcp</code>
@@ -74,11 +71,8 @@
 
             <div class="group">
               <div class="group-head">
-                <div>
-                  <div class="title">Custom Connectors</div>
-                  <div class="desc">Add Remote HTTPS or local Command MCP servers into the unified hub.</div>
-                </div>
-                <button id="open-conn-modal" class="btn btn-primary btn-sm">Add a custom connector</button>
+                <div class="title">Connectors</div>
+                <button id="open-conn-modal" class="btn btn-primary btn-sm">Add connector</button>
               </div>
               <div id="connectors-list" class="stack"></div>
             </div>
@@ -88,7 +82,7 @@
           <section id="sec-sessions" class="sec">
             <div class="group">
               <div class="group-head">
-                <div class="title">Isolated Sessions</div>
+                <div class="title">Sessions</div>
                 <button id="refresh-all-btn" class="btn btn-xs">Refresh</button>
               </div>
               <div id="sessions-list" class="stack"></div>
@@ -100,17 +94,17 @@
             <div class="group">
               <div class="row">
                 <div>
-                  <div class="title">Global Kill Switch</div>
-                  <div class="desc">Pauses every session and detaches all <code>chrome.debugger</code> tabs. Shortcut: <code>Alt+Shift+K</code>.</div>
+                  <div class="title">Kill switch</div>
+                  <div class="desc">Pauses all sessions and detaches tabs. Shortcut: <code>Alt+Shift+K</code>.</div>
                 </div>
-                <button id="kill-btn" class="btn btn-danger btn-sm">Trip Kill Switch</button>
+                <button id="kill-btn" class="btn btn-danger btn-sm">Trip switch</button>
               </div>
               <div class="row">
                 <div>
-                  <div class="title">Detach Active Debuggers</div>
+                  <div class="title">Attached tabs</div>
                   <div class="desc" id="attached-desc">0 tabs attached</div>
                 </div>
-                <button id="detach-btn" class="btn btn-sm">Detach All</button>
+                <button id="detach-btn" class="btn btn-sm">Detach all</button>
               </div>
             </div>
           </section>
@@ -122,8 +116,8 @@
     <div id="conn-backdrop" class="backdrop hidden">
       <form id="conn-form" class="dialog">
         <div class="dialog-head">
-          <h2>Add a custom connector</h2>
-          <button type="button" id="close-conn-modal" class="close-circle">×</button>
+          <h2>Add connector</h2>
+          <button type="button" id="close-conn-modal" class="close-circle" aria-label="Close">×</button>
         </div>
 
         <div class="field">

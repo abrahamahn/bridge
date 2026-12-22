@@ -95,15 +95,16 @@
               </div>
 
               <form id="newtab-search-form" class="newtab-search">
-                <input id="newtab-search-input" type="text" placeholder="Search the web or open any URL..." autocomplete="off" />
+                <label class="sr-only" for="newtab-search-input">Search or URL</label>
+                <input id="newtab-search-input" type="text" placeholder="Search or enter URL" autocomplete="off" />
                 <button type="submit" class="btn btn-primary btn-sm">Go</button>
               </form>
 
               <div id="newtab-pins" class="newtab-pins"></div>
 
               <div class="newtab-footer-meta">
-                <span id="newtab-status-line">Connecting to Rust MCP daemon...</span>
-                <button id="newtab-open-settings" class="link-btn">Settings &amp; Connectors</button>
+                <span id="newtab-status-line"></span>
+                <button id="newtab-open-settings" class="link-btn">Settings</button>
               </div>
             </div>
           </div>
@@ -135,24 +136,25 @@
             </div>
 
             <div id="agent-chat-feed" class="chat-feed">
-              <div class="empty-sm">Chat using Subscription CLIs (Claude, ChatGPT/Codex, Grok, Gemini), Local Ollama, or MCP models.</div>
+              <div class="empty-sm">Ask anything using connected subscriptions, Ollama, or MCP.</div>
             </div>
 
             <form id="agent-chat-form" class="pill-composer-sm">
-              <textarea id="agent-chat-input" rows="2" placeholder="Ask anything, @tab for context..." spellcheck="true"></textarea>
+              <label class="sr-only" for="agent-chat-input">Message</label>
+              <textarea id="agent-chat-input" rows="2" placeholder="Ask anything" spellcheck="true"></textarea>
               <div class="pill-bar-sm">
                 <div class="row-gap">
-                  <button type="button" id="agent-tab-toggle-btn" class="circle-btn-sm" title="Attach active tab snapshot (@tab)">+</button>
-                  <select id="agent-provider-select" class="pill-mini-select" aria-label="Select model or subscription agent"></select>
+                  <button type="button" id="agent-tab-toggle-btn" class="circle-btn-sm" aria-label="Attach active tab">+</button>
+                  <select id="agent-provider-select" class="pill-mini-select" aria-label="Model"></select>
                 </div>
                 <div class="row-gap">
-                  <select id="agent-effort-select" class="pill-mini-select" style="width:68px" title="Reasoning effort">
+                  <select id="agent-effort-select" class="pill-mini-select" style="width:68px" aria-label="Effort">
                     <option value="low">Low</option>
                     <option value="medium">Med</option>
                     <option value="high" selected>High</option>
                     <option value="xhigh">XHigh</option>
                   </select>
-                  <button id="agent-send-btn" type="submit" class="send-circle-sm" title="Send (Enter)">↑</button>
+                  <button id="agent-send-btn" type="submit" class="send-circle-sm" aria-label="Send">↑</button>
                 </div>
               </div>
             </form>
@@ -162,20 +164,20 @@
           <div id="panel-activity" class="panel-body">
             <div class="panel-card">
               <div class="panel-card-head">
-                <span>Page Inspector</span>
+                <span>Page inspector</span>
                 <div class="row-gap">
                   <button id="panel-snap-btn" class="btn btn-xs">Snapshot</button>
                   <button id="panel-detach-btn" class="btn btn-xs hidden">Detach</button>
                 </div>
               </div>
               <div id="inspector-box" class="inspector-box">
-                <div class="empty-sm">Open a webpage and click Snapshot to inspect its AXTree &amp; clickable refs.</div>
+                <div class="empty-sm">No snapshot yet.</div>
               </div>
             </div>
 
             <div class="panel-card grow-card">
               <div class="panel-card-head">
-                <span>Live Audit</span>
+                <span>Activity</span>
                 <span id="audit-count" class="muted">0</span>
               </div>
               <div id="live-audit-list" class="feed-list"></div>
@@ -241,10 +243,7 @@
             <div id="sec-general" class="ssec active">
               <div class="setting-group">
                 <div class="setting-row">
-                  <div>
-                    <div class="setting-title">Default Search Engine</div>
-                    <div class="setting-desc">Used when typing non-URL queries in the omnibox.</div>
-                  </div>
+                  <label class="setting-title" for="set-search-engine">Search engine</label>
                   <select id="set-search-engine" class="w-180">
                     <option value="google">Google</option>
                     <option value="duckduckgo">DuckDuckGo</option>
@@ -255,113 +254,101 @@
 
                 <div class="setting-row">
                   <div>
-                    <div class="setting-title">Rust Daemon URL</div>
-                    <div class="setting-desc">Local MCP hub &amp; OS agent endpoint.</div>
+                    <label class="setting-title" for="set-daemon-url">Daemon URL</label>
+                    <div class="setting-desc">Local Bridge daemon address.</div>
                   </div>
                   <div class="row-gap">
-                    <input id="set-daemon-url" class="w-220" type="text" placeholder="http://127.0.0.1:4890" />
+                    <input id="set-daemon-url" class="w-220" type="url" placeholder="http://127.0.0.1:4890" />
                     <button id="save-general-btn" class="btn btn-primary btn-xs">Save</button>
                   </div>
                 </div>
 
                 <div class="setting-row">
                   <div>
-                    <div class="setting-title">Auto-disconnect Sessions on Quit</div>
-                    <div class="setting-desc">Revokes &amp; rotates tokens whenever the daemon shuts down.</div>
+                    <div class="setting-title">Disconnect sessions on quit</div>
+                    <div class="setting-desc">Revokes tokens when the daemon stops.</div>
                   </div>
                   <label class="switch">
-                    <input type="checkbox" id="set-auto-disconnect" checked />
+                    <input type="checkbox" id="set-auto-disconnect" checked aria-label="Disconnect sessions on quit" />
                     <span class="slider"></span>
                   </label>
                 </div>
               </div>
 
               <div class="setting-group">
-                <div class="group-label">Connection Health</div>
+                <div class="group-label">Status</div>
                 <div id="health-grid" class="health-grid"></div>
               </div>
             </div>
 
-            <!-- 1B. MODELS & OLLAMA (Aside Style) -->
+            <!-- 1B. MODELS & OLLAMA -->
             <div id="sec-models" class="ssec">
               <div class="setting-group">
                 <div class="group-head">
                   <div>
-                    <div class="group-label" style="margin:0">Local Models (Ollama / LM Studio)</div>
-                    <div class="setting-desc">Connect local Ollama or OpenAI-compatible servers with live model discovery &amp; MCP tool calling.</div>
+                    <div class="group-label" style="margin:0">Local models</div>
+                    <div class="setting-desc">Connect Ollama or any OpenAI-compatible local server.</div>
                   </div>
                   <button id="shell-scan-ollama-btn" class="btn btn-xs">Scan Ollama</button>
                 </div>
                 <form id="shell-connect-local-form" class="inline-3">
-                  <select id="shell-local-kind">
-                    <option value="ollama">Ollama (Local $0)</option>
-                    <option value="lmstudio">LM Studio (Local $0)</option>
-                    <option value="openai_compatible">Custom OpenAI-Compatible</option>
+                  <select id="shell-local-kind" aria-label="Provider">
+                    <option value="ollama">Ollama</option>
+                    <option value="lmstudio">LM Studio</option>
+                    <option value="openai_compatible">OpenAI-compatible</option>
                   </select>
-                  <input id="shell-local-url" type="text" value="http://127.0.0.1:11434" placeholder="http://127.0.0.1:11434" />
+                  <input id="shell-local-url" type="url" value="http://127.0.0.1:11434" aria-label="Base URL" />
                   <button type="submit" class="btn btn-primary btn-sm">Connect</button>
                 </form>
                 <div id="shell-models-providers-list" class="card-list"></div>
               </div>
             </div>
 
-            <!-- 2. CAPABILITIES & CONNECTORS (Aside Style) -->
+            <!-- 2. CAPABILITIES & CONNECTORS -->
             <div id="sec-connectors" class="ssec">
               <div class="setting-group">
-                <div class="group-label">Bridge MCP Server</div>
+                <div class="group-label">Bridge MCP server</div>
                 <div class="setting-row">
-                  <div>
-                    <div class="setting-title">Streamable HTTP Endpoint</div>
-                    <div class="setting-desc">Connect Claude Code, Codex/ChatGPT, Grok, Gemini CLI, Antigravity, Cursor, Windsurf, VS Code, or any MCP client with <code>X-UAB-Session-Token</code>.</div>
-                  </div>
+                  <div class="setting-title">HTTP endpoint</div>
                   <div class="row-gap">
                     <code id="set-mcp-url" class="code-pill">http://127.0.0.1:4890/mcp</code>
                     <button id="copy-mcp-endpoint-btn" class="btn btn-xs">Copy</button>
                   </div>
                 </div>
                 <div class="setting-row">
-                  <div>
-                    <div class="setting-title">Stdio Config JSON</div>
-                    <div class="setting-desc">Copy MCP client JSON snippet for direct stdio clients.</div>
-                  </div>
+                  <div class="setting-title">Stdio config</div>
                   <button id="copy-stdio-json-btn" class="btn btn-xs">Copy JSON</button>
                 </div>
               </div>
 
               <div class="setting-group">
                 <div class="group-head">
-                  <div>
-                    <div class="group-label" style="margin:0">Agent Programs (One-Click Connect)</div>
-                    <div class="setting-desc">Auto-wire Bridge MCP into Claude, ChatGPT/Codex, Grok, Gemini, Antigravity, Cursor, Windsurf, Copilot, OpenCode, and more.</div>
-                  </div>
+                  <div class="group-label" style="margin:0">Agents</div>
                   <button id="refresh-agents-btn" class="btn btn-xs">Refresh</button>
                 </div>
                 <div id="settings-agents-list" class="card-list"></div>
               </div>
 
               <div class="setting-group">
-                <div class="group-label">BYO API Key (Optional · Blind Vault)</div>
-                <div class="setting-desc">Subscription CLIs need no API key. Add an API key only if you want direct BYO API calls (origin-bound in encrypted Vault).</div>
+                <div class="group-label">API keys</div>
+                <div class="setting-desc">Optional. Subscription CLIs don't need an API key.</div>
                 <form id="vault-llm-form" class="inline-3">
-                  <select id="vault-llm-provider">
-                    <option value="grok">xAI Grok (api.x.ai)</option>
-                    <option value="openai">OpenAI (api.openai.com)</option>
-                    <option value="anthropic">Anthropic (api.anthropic.com)</option>
+                  <select id="vault-llm-provider" aria-label="Provider">
+                    <option value="grok">xAI Grok</option>
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Anthropic</option>
                     <option value="gemini">Google Gemini</option>
                     <option value="openrouter">OpenRouter</option>
                   </select>
-                  <input id="vault-llm-key" type="password" placeholder="Paste API key..." autocomplete="off" />
+                  <input id="vault-llm-key" type="password" placeholder="API key" aria-label="API key" autocomplete="off" />
                   <button type="submit" class="btn btn-sm">Save</button>
                 </form>
               </div>
 
               <div class="setting-group">
                 <div class="group-head">
-                  <div>
-                    <div class="group-label" style="margin:0">Custom Connectors</div>
-                    <div class="setting-desc">Connect external Remote HTTPS or Command MCP servers into the unified hub.</div>
-                  </div>
-                  <button id="open-add-connector-btn" class="btn btn-primary btn-sm">Add a custom connector</button>
+                  <div class="group-label" style="margin:0">Connectors</div>
+                  <button id="open-add-connector-btn" class="btn btn-primary btn-sm">Add connector</button>
                 </div>
                 <div id="settings-connectors-list" class="card-list"></div>
               </div>
@@ -371,18 +358,18 @@
             <div id="sec-sessions" class="ssec">
               <div class="setting-group">
                 <div class="group-head">
-                  <div class="group-label" style="margin:0">Isolated Agent Sessions</div>
+                  <div class="group-label" style="margin:0">Sessions</div>
                   <button id="open-new-session-btn" class="btn btn-primary btn-sm">New session</button>
                 </div>
                 <div id="settings-sessions-list" class="card-list"></div>
               </div>
 
               <div class="setting-group">
-                <div class="group-label">Pair Two Sessions</div>
+                <div class="group-label">Pair sessions</div>
                 <form id="settings-pair-form" class="inline-3">
-                  <select id="pair-a"></select>
-                  <select id="pair-b"></select>
-                  <button type="submit" class="btn btn-sm">Pair ⇄</button>
+                  <select id="pair-a" aria-label="First session"></select>
+                  <select id="pair-b" aria-label="Second session"></select>
+                  <button type="submit" class="btn btn-sm">Pair</button>
                 </form>
               </div>
             </div>
@@ -392,33 +379,27 @@
               <div class="setting-group">
                 <div class="setting-row">
                   <div>
-                    <div class="setting-title">Global Kill Switch</div>
-                    <div class="setting-desc">Immediately pauses all active sessions and detaches every CDP debugger. Shortcut: <code>Alt+Shift+K</code>.</div>
+                    <div class="setting-title">Kill switch</div>
+                    <div class="setting-desc">Pauses all sessions and detaches tabs. Shortcut: <code>Alt+Shift+K</code>.</div>
                   </div>
-                  <button id="settings-kill-btn" class="btn btn-danger btn-sm">Trip Kill Switch</button>
+                  <button id="settings-kill-btn" class="btn btn-danger btn-sm">Trip switch</button>
                 </div>
 
                 <div class="setting-row">
                   <div>
-                    <div class="setting-title">Active Debugger Targets</div>
+                    <div class="setting-title">Attached tabs</div>
                     <div class="setting-desc" id="settings-attached-desc">0 tabs attached</div>
                   </div>
-                  <button id="settings-detach-btn" class="btn btn-sm">Detach All</button>
+                  <button id="settings-detach-btn" class="btn btn-sm">Detach all</button>
                 </div>
               </div>
 
               <div class="setting-group">
-                <div class="group-label">Policy Architecture</div>
+                <div class="group-label">Protections</div>
                 <div class="setting-row">
                   <div>
-                    <div class="setting-title">Guard / Ask / Auto Modes</div>
-                    <div class="setting-desc"><strong>Guard</strong> allows read-only inspection. <strong>Ask</strong> enqueues write actions into Approvals. <strong>Auto</strong> runs within allowlists.</div>
-                  </div>
-                </div>
-                <div class="setting-row">
-                  <div>
-                    <div class="setting-title">Destructive Shell Guard</div>
-                    <div class="setting-desc">Unconditionally blocks catastrophic system commands (<code>rm -rf /</code>, <code>format c:</code>, <code>bcdedit</code>, <code>reg delete</code>).</div>
+                    <div class="setting-title">Destructive shell guard</div>
+                    <div class="setting-desc">Blocks system-wiping commands.</div>
                   </div>
                   <span class="pill-ok">Active</span>
                 </div>
@@ -429,10 +410,7 @@
             <div id="sec-os" class="ssec">
               <div class="setting-group">
                 <div class="setting-row">
-                  <div>
-                    <div class="setting-title">Default Shell Target</div>
-                    <div class="setting-desc">Preferred runtime for <code>os_shell_run</code> calls.</div>
-                  </div>
+                  <div class="setting-title">Default shell</div>
                   <div class="segmented w-220" id="shell-target-seg">
                     <button type="button" class="seg active" data-val="wsl">WSL2 Bash</button>
                     <button type="button" class="seg" data-val="powershell">PowerShell</button>
@@ -440,12 +418,9 @@
                 </div>
 
                 <div class="setting-row">
-                  <div>
-                    <div class="setting-title">Live OS Diagnostics</div>
-                    <div class="setting-desc">Verify WSL2 shell &amp; Windows desktop automation from the active session.</div>
-                  </div>
+                  <div class="setting-title">Diagnostics</div>
                   <div class="row-gap">
-                    <button id="test-win-list-btn" class="btn btn-xs">List Windows</button>
+                    <button id="test-win-list-btn" class="btn btn-xs">List windows</button>
                     <button id="test-wsl-btn" class="btn btn-xs">Test WSL</button>
                   </div>
                 </div>
@@ -458,12 +433,12 @@
               <div class="setting-group">
                 <div class="setting-row">
                   <div>
-                    <div class="setting-title">Antigravity ⇄ Aside Relay Bridge</div>
-                    <div class="setting-desc">Companion relay &amp; Mobile Verification Action Center (<code>:4789</code>).</div>
+                    <div class="setting-title">Relay bridge (:4789)</div>
+                    <div class="setting-desc">Pair Antigravity and Aside sessions.</div>
                   </div>
                   <div class="row-gap">
                     <span id="relay-status-pill" class="code-pill">Checking...</span>
-                    <button id="open-relay-tab-btn" class="btn btn-primary btn-xs">Open in Tab</button>
+                    <button id="open-relay-tab-btn" class="btn btn-primary btn-xs">Open tab</button>
                   </div>
                 </div>
               </div>
@@ -485,8 +460,8 @@
     <div id="connector-backdrop" class="modal-backdrop hidden nested-modal">
       <form id="add-connector-modal" class="dialog-card" role="dialog" aria-modal="true" aria-label="Add a custom connector">
         <div class="dialog-head">
-          <h3>Add a custom connector</h3>
-          <button type="button" id="close-connector-btn" class="close-circle">×</button>
+          <h3>Add connector</h3>
+          <button type="button" id="close-connector-btn" class="close-circle" aria-label="Close">×</button>
         </div>
 
         <div class="field">

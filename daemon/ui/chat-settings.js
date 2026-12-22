@@ -359,16 +359,9 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
     if (!cs.messages.length) {
       stream.innerHTML = `
         <div class="chat-empty">
-          <div class="chat-empty-glyph">◈</div>
-          <h2>Ask Bridge anything</h2>
-          <p class="subtle">Chat directly with Subscription CLIs (Claude, ChatGPT/Codex, Grok, Gemini), Local Models (Ollama, LM Studio), or connected MCP servers.</p>
-          <div class="chat-starters">
-            <button type="button" class="starter-pill" data-starter="Summarize the current browser tab" data-starter-tab="1">Summarize active tab</button>
-            <button type="button" class="starter-pill" data-starter="List my open browser tabs and active MCP tools">Inspect tabs &amp; MCP</button>
-            <button type="button" class="starter-pill" data-starter="Help me compare options across tabs" data-starter-tab="1">Compare pages</button>
-          </div>
+          <h2>Ask anything</h2>
+          <p class="subtle">Use connected subscriptions, local Ollama, or MCP tools.</p>
         </div>`;
-      wireStarterPills();
       return;
     }
 
@@ -405,18 +398,6 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
       })
       .join('');
     stream.scrollTop = stream.scrollHeight;
-  }
-
-  function wireStarterPills() {
-    document.querySelectorAll('[data-starter]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        if (btn.dataset.starterTab === '1') cs.attachTab = true;
-        const ta = $('main-chat-input');
-        if (ta) ta.value = btn.dataset.starter;
-        renderComposerState();
-        void submitChat();
-      });
-    });
   }
 
   async function submitChat() {
@@ -557,8 +538,8 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
     capabilities: 'Capabilities',
     permissions: 'Permissions',
     developers: 'Developers',
-    vault: 'Bridge Vault',
-    context: 'Context Awareness',
+    vault: 'Vault',
+    context: 'Context',
     channels: 'Channels',
   };
 
@@ -617,13 +598,13 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
         (p) => p.connected || p.available || p.backendKind === 'local',
       );
       if (!visibleProviders.length) {
-        card.innerHTML = '<div class="prov-row"><span class="subtle">No providers connected yet. Click + Connect below to add Claude, ChatGPT, Grok, Ollama, or an MCP server.</span></div>';
+        card.innerHTML = '<div class="prov-row"><span class="subtle">No providers connected.</span></div>';
       } else {
         card.innerHTML = visibleProviders
           .map((p) => {
             const badge = p.available
-              ? `<span class="subtle" style="color:var(--green)">● Active</span>`
-              : `<span class="subtle">○ Offline</span>`;
+              ? `<span class="subtle" style="color:var(--green)">Active</span>`
+              : `<span class="subtle">Offline</span>`;
             const delBtn = p.savedId
               ? `<button type="button" class="btn btn-danger btn-xs" data-del-mprov="${esc(p.savedId)}">Remove</button>`
               : '';
@@ -631,13 +612,22 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
               p.backendKind === 'local'
                 ? `<button type="button" class="btn btn-xs" data-edit-mprov="${esc(p.id)}">Configure</button>`
                 : '';
+            const subLine =
+              p.accountLabel ||
+              (p.backendKind === 'local'
+                ? p.baseUrl || 'Local server'
+                : p.backendKind === 'subscription_cli'
+                  ? 'Subscription · MCP attached'
+                  : p.backendKind === 'byo_api'
+                    ? 'API key'
+                    : 'MCP');
             return `
               <div class="prov-row">
                 <div class="prov-left">
-                  <div class="prov-icon-box">${esc(p.icon || '◈')}</div>
+                  <div class="prov-icon-box" aria-hidden="true">${esc(p.icon || '◈')}</div>
                   <div>
                     <div class="prov-name">${esc(p.name)}</div>
-                    <div class="prov-sub">${esc(p.accountLabel || p.detail)}</div>
+                    ${subLine ? `<div class="prov-sub">${esc(subLine)}</div>` : ''}
                   </div>
                 </div>
                 <div class="prov-right">
@@ -656,7 +646,6 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
             cs.selectedModel = b.dataset.useModel;
             renderComposerState();
             closeSettingsModal();
-            toast(`Switched chat model → ${cs.selectedModel}`);
           });
         });
 
@@ -832,7 +821,6 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
         cs.permissionMode = res.defaults.permissionMode;
         cs.attachTab = Boolean(res.defaults.autoAttachTab);
         renderComposerState();
-        toast('Defaults saved');
       }
     } catch (e) {
       toast(e.message);
@@ -851,10 +839,7 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
           <div class="prov-row">
             <div class="prov-left">
               <i class="dot ${a.connected ? 'green' : a.installed ? 'amber' : ''}"></i>
-              <div>
-                <div class="prov-name">${esc(a.name)} <span class="subtle">· ${esc(a.vendor)}</span></div>
-                <div class="prov-sub">${esc(a.setupHint)}</div>
-              </div>
+              <div class="prov-name">${esc(a.name)} <span class="subtle">· ${esc(a.vendor)}</span></div>
             </div>
             <div class="prov-right">
               <button type="button" class="btn btn-xs" data-s-connect-agent="${esc(a.id)}">${a.connected ? 'Reconnect' : 'Connect'}</button>
@@ -877,18 +862,18 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
     const connEl = $('settings-mcp-connectors-list');
     if (connEl) {
       if (!state.connectors?.length) {
-        connEl.innerHTML = '<div class="prov-row"><span class="subtle">No external MCP servers connected yet.</span></div>';
+        connEl.innerHTML = '<div class="prov-row"><span class="subtle">No connectors yet.</span></div>';
       } else {
         connEl.innerHTML = state.connectors
           .map(
             ({ connector: c, toolCount }) => `
             <div class="prov-row">
               <div>
-                <div class="prov-name">${esc(c.name)} <span class="subtle">· ${esc(c.transport)} · ${toolCount} tool(s)</span></div>
+                <div class="prov-name">${esc(c.name)} <span class="subtle">· ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span></div>
                 <div class="prov-sub">${esc(c.transport === 'http' ? c.url : `${c.command} ${(c.args || []).join(' ')}`)}</div>
               </div>
               <div class="prov-right">
-                <button type="button" class="btn btn-xs" data-s-disc="${esc(c.id)}">Discover</button>
+                <button type="button" class="btn btn-xs" data-s-disc="${esc(c.id)}">Refresh</button>
                 <button type="button" class="btn btn-danger btn-xs" data-s-del="${esc(c.id)}">Remove</button>
               </div>
             </div>`,
@@ -923,27 +908,26 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
     const dev = $('settings-devices-card');
     if (dev) {
       const rows = [
-        ...(state.nodes || []).map((n) => `<div class="s-row"><div class="s-row-label">Node: ${esc(n.name)}</div><span class="subtle">${esc(n.status)}</span></div>`),
-        ...(state.mobileDevices || []).map((d) => `<div class="s-row"><div class="s-row-label">Phone: ${esc(d.deviceName)}</div><span class="subtle">${d.desktopConfirmed ? 'Verified' : 'Pending'}</span></div>`),
+        ...(state.nodes || []).map((n) => `<div class="s-row"><div class="s-row-label">${esc(n.name)}</div><span class="subtle">${esc(n.platform || 'Local')}</span></div>`),
+        ...(state.mobileDevices || []).map((d) => `<div class="s-row"><div class="s-row-label">${esc(d.deviceName)}</div><span class="subtle">${d.desktopConfirmed ? 'Confirmed' : 'Pending'}</span></div>`),
       ];
-      dev.innerHTML = rows.join('') || '<div class="s-row"><span class="subtle">Local node active. Pair a phone in Approvals &amp; Audit.</span></div>';
+      dev.innerHTML = rows.join('') || '<div class="s-row"><span class="subtle">This device only.</span></div>';
     }
     const vEl = $('settings-vault-list');
     if (vEl) {
       vEl.innerHTML = (state.vaultCreds || []).length
         ? state.vaultCreds
             .map(
-              (c) => `<div class="s-row"><div><div class="s-row-label">${esc(c.name)}</div><div class="subtle">${esc(c.origin)} · ${esc(c.username)}</div></div><span class="subtle">Encrypted</span></div>`,
+              (c) => `<div class="s-row"><div><div class="s-row-label">${esc(c.name)}</div><div class="subtle">${esc(c.origin)} · ${esc(c.username)}</div></div></div>`,
             )
             .join('')
-        : '<div class="s-row"><span class="subtle">No secrets stored yet. API keys saved in Models appear here (encrypted, origin-bound).</span></div>';
+        : '<div class="s-row"><span class="subtle">No saved credentials.</span></div>';
     }
   }
 
   // ---------- Event Wiring ----------
 
   function wireChatAndSettings() {
-    wireStarterPills();
     $('new-chat-btn')?.addEventListener('click', () => {
       cs.activeThreadId = null;
       cs.messages = [];
@@ -996,7 +980,6 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
           body: JSON.stringify({ permissionMode: cs.permissionMode }),
         }).catch(() => {});
       }
-      toast(`Mode → ${PERM_META[cs.permissionMode].label}`);
     });
     $('chat-model-btn')?.addEventListener('click', () => {
       const pop = $('model-picker-pop');
@@ -1149,10 +1132,15 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
       const out = $('set-doctor-output');
       try {
         const doc = await api('/api/doctor');
-        if (out) out.textContent = JSON.stringify(doc, null, 2);
-        toast(doc.ok ? 'Doctor: all checks green' : 'Doctor: warnings found');
+        if (out) {
+          out.classList.remove('hidden');
+          out.textContent = JSON.stringify(doc, null, 2);
+        }
       } catch (e) {
-        if (out) out.textContent = e.message;
+        if (out) {
+          out.classList.remove('hidden');
+          out.textContent = e.message;
+        }
       }
     });
 

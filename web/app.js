@@ -680,7 +680,9 @@ function renderStream() {
   const rawList = isGlobal ? state.globalFeed : state.relayMessages;
 
   if (!isGlobal && !state.activeRelayBindingId) {
-    el.innerHTML = '<div class="empty-state">Bind two sessions to start.</div>';
+    el.innerHTML =
+      '<div class="empty-state"><div>Bind two sessions to start.</div><button type="button" class="btn btn-primary btn-sm" id="empty-go-bindings" style="margin-top:10px">New binding</button></div>';
+    $('empty-go-bindings')?.addEventListener('click', () => switchTab('bindings'));
     return;
   }
   if (rawList.length === 0) {

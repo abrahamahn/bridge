@@ -39,49 +39,51 @@
       </nav>
 
       <main class="main">
-        <!-- TAB 0: SUBSCRIPTION / MCP AGENT CHAT -->
+        <!-- TAB 0: AGENT CHAT -->
         <section id="tab-agent" class="panel active">
           <div class="card">
             <div class="card-head">
-              <span>Model / Subscription</span>
-              <button id="ext-agent-new-btn" class="btn btn-xs">New</button>
+              <label for="ext-provider-select">Model</label>
+              <button id="ext-agent-new-btn" class="btn btn-xs">New chat</button>
             </div>
             <div class="stack" style="margin-top:6px">
               <select id="ext-provider-select"></select>
               <div class="row-gap">
-                <input id="ext-model-input" type="text" placeholder="Model (default)" style="flex:1" />
-                <label class="subtle" style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="ext-attach-tab" /> Tab</label>
+                <label class="sr-only" for="ext-model-input">Model name</label>
+                <input id="ext-model-input" type="text" placeholder="Default model" style="flex:1" />
+                <label class="subtle" style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="ext-attach-tab" style="width:auto" /> Tab</label>
               </div>
             </div>
           </div>
           <div id="ext-chat-list" class="list">
-            <div class="subtle">Run Claude, Codex (ChatGPT), Grok, Gemini, MCP brains, or BYO API with Bridge MCP attached.</div>
+            <div class="subtle">Ask anything with connected subscriptions, Ollama, or MCP.</div>
           </div>
           <form id="ext-chat-form" class="card stack">
-            <textarea id="ext-chat-input" rows="2" placeholder="Ask agent or run browser task..."></textarea>
+            <label class="sr-only" for="ext-chat-input">Message</label>
+            <textarea id="ext-chat-input" rows="2" placeholder="Ask anything"></textarea>
             <div class="row-end">
               <button id="ext-chat-send" type="submit" class="btn btn-primary btn-xs">Send</button>
             </div>
           </form>
         </section>
 
-        <!-- TAB 1: LIVE ACTION LOG & ACTIVE TAB SNAPSHOT -->
+        <!-- TAB 1: LOG & SNAPSHOT -->
         <section id="tab-log" class="panel">
           <div id="takeover-list" class="list"></div>
           <div class="card">
             <div class="card-head">
-              <span>Active Tab</span>
+              <span>Active tab</span>
               <div class="row-gap">
                 <button id="snap-active-btn" class="btn btn-primary btn-xs">Snapshot</button>
-                <button id="refresh-btn" class="btn btn-xs">↻</button>
+                <button id="refresh-btn" class="btn btn-xs" aria-label="Refresh">↻</button>
               </div>
             </div>
-            <div id="snap-preview" class="snap-box subtle">Click Snapshot to inspect AXTree &amp; refs on current tab.</div>
+            <div id="snap-preview" class="snap-box subtle">Capture a snapshot to inspect elements on this tab.</div>
           </div>
 
           <div class="card">
             <div class="card-head">
-              <span>Live Action Log</span>
+              <span>Activity</span>
               <span id="log-count" class="subtle">0</span>
             </div>
             <div id="audit-list" class="list"></div>
@@ -89,19 +91,22 @@
 
           <details class="card">
             <summary class="card-head clickable">
-              <span>Daemon Connection</span>
+              <span>Connection</span>
               <span id="conn-mode-label" class="subtle">auto</span>
             </summary>
             <form id="cfg-form" class="stack" style="margin-top:8px">
-              <input id="cfg-url" type="text" placeholder="http://127.0.0.1:4890" />
-              <input id="cfg-token" type="password" placeholder="Operator token (~/.uab/admin.token)" autocomplete="off" />
+              <label class="field-lbl" for="cfg-url">Daemon URL</label>
+              <input id="cfg-url" type="url" placeholder="http://127.0.0.1:4890" />
+              <label class="field-lbl" for="cfg-token">Operator token</label>
+              <input id="cfg-token" type="password" placeholder="~/.uab/admin.token" autocomplete="off" />
+              <label class="field-lbl" for="cfg-transport">Transport</label>
               <select id="cfg-transport">
-                <option value="auto">Auto (Native → WS)</option>
-                <option value="websocket">WebSocket (Dev)</option>
+                <option value="auto">Auto</option>
+                <option value="websocket">WebSocket</option>
                 <option value="native">Native Messaging</option>
               </select>
               <div class="row-end">
-                <button type="submit" class="btn btn-xs">Save &amp; Reconnect</button>
+                <button type="submit" class="btn btn-xs">Save</button>
               </div>
             </form>
           </details>
@@ -111,27 +116,31 @@
         <section id="tab-sessions" class="panel">
           <details class="card">
             <summary class="card-head clickable">
-              <span>New Session</span>
+              <span>New session</span>
               <span class="subtle">+</span>
             </summary>
             <form id="new-ses-form" class="stack" style="margin-top:8px">
-              <input id="ses-name" type="text" placeholder="Name (e.g. antigravity, claude)" required />
+              <label class="field-lbl" for="ses-name">Name</label>
+              <input id="ses-name" type="text" placeholder="research" required />
+              <label class="field-lbl" for="ses-mode">Permission</label>
               <select id="ses-mode">
-                <option value="guard">Guard (read-only)</option>
-                <option value="ask">Ask (approve writes)</option>
-                <option value="auto">Auto (within allowlists)</option>
+                <option value="guard">Guard — Read only</option>
+                <option value="ask">Ask — Confirm writes</option>
+                <option value="auto">Auto — Allowlists</option>
               </select>
-              <input id="ses-sites" type="text" placeholder="Allowed sites (* or github.com)" value="*" />
-              <input id="ses-paths" type="text" placeholder="Allowed paths (optional)" />
+              <label class="field-lbl" for="ses-sites">Allowed sites</label>
+              <input id="ses-sites" type="text" value="*" />
+              <label class="field-lbl" for="ses-paths">Allowed folders</label>
+              <input id="ses-paths" type="text" placeholder="/path/to/project" />
               <div class="checks">
                 <label><input type="checkbox" id="ses-browser" checked /> Browser</label>
-                <label><input type="checkbox" id="ses-fs" /> FS</label>
+                <label><input type="checkbox" id="ses-fs" /> Files</label>
                 <label><input type="checkbox" id="ses-shell" /> Shell</label>
-                <label><input type="checkbox" id="ses-win" /> Win</label>
+                <label><input type="checkbox" id="ses-win" /> Windows</label>
                 <label><input type="checkbox" id="ses-bridge" checked /> Bridge</label>
               </div>
               <div class="row-end">
-                <button type="submit" class="btn btn-primary btn-xs">Create</button>
+                <button type="submit" class="btn btn-primary btn-xs">Create session</button>
               </div>
             </form>
           </details>
@@ -148,7 +157,7 @@
         <section id="tab-mcp" class="panel">
           <div class="card">
             <div class="card-head">
-              <span>MCP Endpoint</span>
+              <label for="mcp-url">MCP endpoint</label>
               <button id="copy-mcp-btn" class="btn btn-xs">Copy</button>
             </div>
             <input id="mcp-url" type="text" readonly value="http://127.0.0.1:4890/mcp" />
@@ -156,7 +165,7 @@
 
           <details class="card">
             <summary class="card-head clickable">
-              <span>Connect Agent Program (15+)</span>
+              <span>Agents</span>
               <span class="subtle" id="ext-agent-count">0</span>
             </summary>
             <div id="ext-agent-catalog" class="list" style="margin-top:8px"></div>
@@ -164,20 +173,22 @@
 
           <details class="card">
             <summary class="card-head clickable">
-              <span>Add External MCP</span>
+              <span>Add connector</span>
               <span class="subtle">+</span>
             </summary>
             <form id="add-mcp-form" class="stack" style="margin-top:8px">
-              <input id="mcp-name" type="text" placeholder="Name (e.g. github, notion)" required />
+              <label class="field-lbl" for="mcp-name">Name</label>
+              <input id="mcp-name" type="text" placeholder="GitHub" required />
+              <label class="field-lbl" for="mcp-transport">Transport</label>
               <select id="mcp-transport">
-                <option value="http">Streamable HTTP</option>
-                <option value="stdio">Stdio Command</option>
+                <option value="http">Remote HTTPS</option>
+                <option value="stdio">Command</option>
               </select>
-              <input id="mcp-target-url" type="text" placeholder="https://... or http://127.0.0.1:4789/mcp/aside" />
-              <input id="mcp-cmd" type="text" placeholder="Command (e.g. npx)" class="hidden" />
-              <input id="mcp-args" type="text" placeholder='Args JSON (e.g. ["-y","..."])' class="hidden" />
+              <input id="mcp-target-url" type="url" placeholder="https://example.com/mcp" aria-label="URL" />
+              <input id="mcp-cmd" type="text" placeholder="npx" aria-label="Command" class="hidden" />
+              <input id="mcp-args" type="text" placeholder='["-y","..."]' aria-label="Arguments JSON" class="hidden" />
               <div class="row-end">
-                <button type="submit" class="btn btn-primary btn-xs">Connect</button>
+                <button type="submit" class="btn btn-primary btn-xs">Add connector</button>
               </div>
             </form>
           </details>

@@ -138,8 +138,8 @@ async function loadState() {
     $('m-pair-panel').classList.add('hidden');
     $('m-cards-panel').classList.remove('hidden');
     $('m-status').textContent = dev.deviceName || 'Paired';
-    const sasLabel = dev.sas ? ` · SAS ${formatSas(dev.sas)}` : '';
-    $('m-device-meta').textContent = `Device ${dev.deviceId}${sasLabel} · ECDSA P-256 · scopes: approve, takeover, view`;
+    const sasLabel = dev.sas ? `Verification code ${formatSas(dev.sas)}` : 'Paired';
+    $('m-device-meta').textContent = sasLabel;
     await refreshCards(dev);
   } else {
     $('m-pair-panel').classList.remove('hidden');
@@ -159,10 +159,10 @@ async function pairDevice(ev) {
   const code = $('m-pair-code').value.trim().toUpperCase();
   const deviceName = $('m-dev-name').value.trim() || 'Mobile PWA';
   if (!code) {
-    setMsg('Paste the 128-bit pairing code from Desktop.');
+    setMsg('Enter the pairing code from desktop.');
     return;
   }
-  setMsg('Generating P-256 key & pairing...');
+  setMsg('Pairing...');
   try {
     const { pubB64 } = await getOrCreateP256KeyPair();
     const res = await fetch('/api/mobile/pair/b1/redeem', {

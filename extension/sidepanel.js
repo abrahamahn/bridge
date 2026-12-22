@@ -211,7 +211,7 @@ function renderExtChat() {
   const el = $('ext-chat-list');
   if (!el) return;
   if (!ui.chatMessages.length) {
-    el.innerHTML = '<div class="subtle">Run Claude, Codex (ChatGPT), Grok, Gemini, MCP brains, or BYO API with Bridge MCP attached.</div>';
+    el.innerHTML = '<div class="subtle">Ask anything with connected subscriptions, Ollama, or MCP.</div>';
     return;
   }
   el.innerHTML = ui.chatMessages

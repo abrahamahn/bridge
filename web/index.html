@@ -258,7 +258,10 @@
                     <span id="agy-live-status" class="muted"></span>
                   </div>
                   <div id="agy-session-list" class="picker-list"></div>
-                  <input id="bind-agy-manual" type="text" placeholder="Conversation ID" />
+                  <label class="field">
+                    <span>Conversation ID</span>
+                    <input id="bind-agy-manual" type="text" placeholder="Paste or pick above" />
+                  </label>
                 </div>
                 <div class="picker-col">
                   <div class="picker-head">
@@ -266,30 +269,50 @@
                     <span id="aside-live-status" class="muted"></span>
                   </div>
                   <div id="aside-session-list" class="picker-list"></div>
-                  <input id="bind-aside-manual" type="text" placeholder="Session ID" />
+                  <label class="field">
+                    <span>Session ID</span>
+                    <input id="bind-aside-manual" type="text" placeholder="Paste or pick above" />
+                  </label>
                 </div>
               </div>
 
-              <form id="create-binding-form" class="bind-bar">
-                <input id="bind-name" type="text" placeholder="Channel name" />
-                <select id="bind-direction" aria-label="Direction">
-                  <option value="bidirectional">⇄ Bidirectional</option>
-                  <option value="agy_to_aside">→ Agy to Aside</option>
-                  <option value="aside_to_agy">← Aside to Agy</option>
-                </select>
-                <select id="bind-agy-mode" aria-label="Antigravity delivery">
-                  <option value="hybrid">Agy: Push / Inbox</option>
-                  <option value="push">Agy: Push</option>
-                  <option value="inbox">Agy: Inbox</option>
-                </select>
-                <select id="bind-aside-mode" aria-label="Aside delivery">
-                  <option value="push_resume">Aside: Resume</option>
-                  <option value="push_queue">Aside: Queue</option>
-                  <option value="push_steer">Aside: Steer</option>
-                  <option value="inbox">Aside: Inbox</option>
-                </select>
-                <input id="bind-ttl" type="number" min="1" placeholder="Permanent (opt. min)" class="input-sm" />
-                <button type="submit" class="btn btn-primary btn-sm">Bind</button>
+              <form id="create-binding-form" class="bind-grid">
+                <label class="field">
+                  <span>Channel name</span>
+                  <input id="bind-name" type="text" placeholder="Optional" />
+                </label>
+                <label class="field">
+                  <span>Direction</span>
+                  <select id="bind-direction">
+                    <option value="bidirectional">⇄ Bidirectional</option>
+                    <option value="agy_to_aside">→ Antigravity to Aside</option>
+                    <option value="aside_to_agy">← Aside to Antigravity</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Antigravity delivery</span>
+                  <select id="bind-agy-mode">
+                    <option value="hybrid">Push / Inbox</option>
+                    <option value="push">Push</option>
+                    <option value="inbox">Inbox</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Aside delivery</span>
+                  <select id="bind-aside-mode">
+                    <option value="push_resume">Resume</option>
+                    <option value="push_queue">Queue</option>
+                    <option value="push_steer">Steer</option>
+                    <option value="inbox">Inbox</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Expires (minutes)</span>
+                  <input id="bind-ttl" type="number" min="1" placeholder="Never" />
+                </label>
+                <div class="bind-submit">
+                  <button type="submit" class="btn btn-primary btn-sm">Bind sessions</button>
+                </div>
               </form>
             </div>
 
@@ -315,10 +338,18 @@
 
             <div class="surface">
               <div class="surface-head"><span>Mobile</span></div>
-              <form id="pair-start-form" class="inline-form">
-                <input id="qr-device-label" type="text" value="My Phone" placeholder="Device" />
-                <input id="qr-base-url" type="text" placeholder="https://... or http://ip:4789" />
-                <button type="submit" class="btn btn-primary btn-sm">QR Code</button>
+              <form id="pair-start-form" class="mobile-pair-grid">
+                <label class="field">
+                  <span>Device name</span>
+                  <input id="qr-device-label" type="text" value="My Phone" />
+                </label>
+                <label class="field">
+                  <span>Bridge URL</span>
+                  <input id="qr-base-url" type="url" placeholder="https://... or http://ip:4789" />
+                </label>
+                <div class="bind-submit">
+                  <button type="submit" class="btn btn-primary btn-sm">Generate QR</button>
+                </div>
               </form>
               <div id="qr-result" class="qr-box hidden"></div>
               <div id="mobile-devices-list" class="list-rows" style="margin-top: 10px"></div>

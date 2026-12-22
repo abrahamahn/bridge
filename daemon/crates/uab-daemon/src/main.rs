@@ -5481,6 +5481,8 @@ mod tests {
                 form_action: None,
                 amount: Some("$49.00".into()),
                 recipient: Some("Abe".into()),
+                payload_hash: None,
+                pin_target_ref: false,
             },
             std::time::Duration::from_millis(1),
         );
@@ -6629,7 +6631,8 @@ mod tests {
         assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(store.list_approvals(true, 20).unwrap().len(), pending_before, "G41: should create zero new cards");
 
-        // --- 2. G41 Ambiguous identity: 2 live buttons with identical (label, context, formAction) -> REFUSED! ---
+        // --- 2. G48 (H-21): Real twins show "button 1 of 2" BEFORE approval, pin to live ref `e2`,
+        // allow clicking `e2` once after approval, and REFUSE `e3` (button 2) or resnapshot drift! ---
         {
             let mut st = page.lock().unwrap();
             st.templates = vec![
@@ -6647,6 +6650,17 @@ mod tests {
         .await;
         assert_eq!(amb1["result"]["isError"], true);
         let amb_apr = amb1["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        let amb_card = store.list_approvals(false, 20).unwrap().into_iter().find(|a| a.id == amb_apr).unwrap();
+        assert!(
+            amb_card
+                .fields
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|f| f.key == "position" && f.value == "button 1 of 2"),
+            "G48: real twin card must show 'button 1 of 2': {:?}",
+            amb_card.fields
+        );
         assert_eq!(
             client
                 .post(format!("{}/api/approvals/{}/resolve", base, amb_apr))
@@ -6659,15 +6673,45 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
-        let amb2 = mcp_call(
+        // Clicking the OTHER twin (`e3`) with `e2`'s pinned grant MUST fail and void grant!
+        let amb_wrong = mcp_call(
+            ask_ses.token.clone(),
+            "browser_click",
+            json!({ "tabId": "42", "target": "e3", "pageUrl": "https://shop.example/checkout" }),
+        )
+        .await;
+        assert_eq!(amb_wrong["result"]["isError"], true, "G48 VIOLATION: twin 1 approval clicked twin 2!");
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Fresh approval on `e2` ("button 1 of 2") -> clicking THAT exact untouched `e2` SUCCEEDS ONCE!
+        let amb_retry_req = mcp_call(
             ask_ses.token.clone(),
             "browser_click",
             json!({ "tabId": "42", "target": "e2", "pageUrl": "https://shop.example/checkout" }),
         )
         .await;
-        assert_eq!(amb2["result"]["isError"], true, "G41 VIOLATION: ambiguous duplicate live target was allowed!");
-        assert!(amb2["result"]["content"][0]["text"].as_str().unwrap().contains("AMBIGUOUS_TARGET_IDENTITY"));
-        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(amb_retry_req["result"]["isError"], true);
+        let amb_apr2 = amb_retry_req["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, amb_apr2))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let amb_ok = mcp_call(
+            ask_ses.token.clone(),
+            "browser_click",
+            json!({ "tabId": "42", "target": "e2", "pageUrl": "https://shop.example/checkout" }),
+        )
+        .await;
+        assert_eq!(amb_ok["result"]["isError"], false, "G48 VIOLATION: approved 'button 1 of 2' refused on untouched ref: {}", amb_ok);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // --- 3. G43 (H-16): No-form chat box pressEnter in Auto mode -> HARD_STOP_REQUIRED send card with channel + message & 0 sends! ---
         // Release ask_ses lease so auto_ses can drive tab 42
@@ -6759,5 +6803,371 @@ mod tests {
             f_bad["result"]["content"][0]["text"]
         );
         assert_eq!(types.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn g47_g48_g49_g50_g54_message_swap_twins_no_context_in_form_chat_and_open_card_dedup() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:1");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (ev_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser.clone(), os, external, ev_tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+
+        #[derive(Clone)]
+        struct PageState {
+            url: String,
+            title: String,
+            text_preview: String,
+            templates: Vec<Value>,
+            assigned: Vec<Value>,
+        }
+        let page = std::sync::Arc::new(std::sync::Mutex::new(PageState {
+            url: "https://chat.example/channels/general".into(),
+            title: "Team Chat".into(),
+            text_preview: "Channel #general Attach Message #general Send".into(),
+            templates: vec![
+                json!({
+                    "tag": "textarea",
+                    "label": "Message #general",
+                    "context": "Channel #general",
+                    "inForm": true,
+                    "isMultilineOrEditable": true,
+                    "formAction": "https://chat.example/send",
+                    "formSubmitLabel": "Attach"
+                }),
+                json!({
+                    "tag": "button",
+                    "label": "Send",
+                    "context": "Channel #general",
+                    "inForm": true,
+                    "formKey": "f0",
+                    "formAction": "https://chat.example/send",
+                    "composerPreview": "deploy approved",
+                    "composerHash": "hash_msg_a"
+                }),
+            ],
+            assigned: vec![],
+        }));
+        let clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let types = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let (ext_tx, mut ext_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _cid = browser.extension.register(ext_tx, "ws").await;
+        let bridge_clone = browser.extension.clone();
+        let page_bg = page.clone();
+        let clicks_bg = clicks.clone();
+        let types_bg = types.clone();
+        tokio::spawn(async move {
+            while let Some(raw) = ext_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                if let Some(id) = req.get("id").and_then(|v| v.as_str()) {
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let params = req.get("params").cloned().unwrap_or(json!({}));
+                    let result = match method {
+                        "browser_tabs" => {
+                            let st = page_bg.lock().unwrap();
+                            json!({ "tabs": [{ "id": "42", "title": st.title, "url": st.url }] })
+                        }
+                        "browser_snapshot" => {
+                            let preserve = params.get("preserveRefs").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let ref_start = params.get("refStart").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let mut st = page_bg.lock().unwrap();
+                            if !preserve {
+                                let mut next = ref_start;
+                                let mut built = Vec::new();
+                                for tmpl in &st.templates {
+                                    let mut obj = tmpl.clone();
+                                    obj["ref"] = json!(format!("e{}", next));
+                                    next += 1;
+                                    built.push(obj);
+                                }
+                                st.assigned = built;
+                                json!({
+                                    "url": st.url,
+                                    "title": st.title,
+                                    "nextRefId": next,
+                                    "elements": st.assigned,
+                                    "textPreview": st.text_preview
+                                })
+                            } else {
+                                // Overlay live composer fields from templates onto preserved refs
+                                let mut live = Vec::new();
+                                for (i, existing) in st.assigned.iter().enumerate() {
+                                    let mut obj = existing.clone();
+                                    if let Some(tmpl) = st.templates.get(i) {
+                                        if let Some(cp) = tmpl.get("composerPreview") {
+                                            obj["composerPreview"] = cp.clone();
+                                        }
+                                        if let Some(ch) = tmpl.get("composerHash") {
+                                            obj["composerHash"] = ch.clone();
+                                        }
+                                    }
+                                    live.push(obj);
+                                }
+                                json!({
+                                    "url": st.url,
+                                    "title": st.title,
+                                    "nextRefId": 0,
+                                    "elements": live,
+                                    "textPreview": st.text_preview
+                                })
+                            }
+                        }
+                        "browser_click" => {
+                            clicks_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "clicked": true })
+                        }
+                        "browser_type" => {
+                            types_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "typed": true })
+                        }
+                        _ => json!({ "ok": true }),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    bridge_clone.handle_incoming(&resp).await;
+                }
+            }
+        });
+
+        let admin_token = "adm_g47_g54_test_token_1234567890".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            events: ev_tx,
+            cdp_endpoint: "http://127.0.0.1:1".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+        let app = build_router(state);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let auto_ses = store
+            .create_session(uab_core::CreateSessionInput {
+                name: "g47-auto".into(),
+                permission_mode: Some(uab_core::PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let ask_ses = store
+            .create_session(uab_core::CreateSessionInput {
+                name: "g48-ask".into(),
+                permission_mode: Some(uab_core::PermissionMode::Ask),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let mcp_call = |tok: String, name: &'static str, args: serde_json::Value| {
+            let hub = hub.clone();
+            async move {
+                hub.handle_jsonrpc(
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+                    Some(&tok),
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let approve = |apr_id: String| {
+            let client = client.clone();
+            let base = base.clone();
+            let admin_token = admin_token.clone();
+            async move {
+                assert_eq!(
+                    client
+                        .post(format!("{}/api/approvals/{}/resolve", base, apr_id))
+                        .header("Authorization", format!("Bearer {}", admin_token))
+                        .header("X-Bridge-User-Gesture", "trusted")
+                        .json(&json!({ "status": "approved" }))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::OK
+                );
+            }
+        };
+
+        // --- 1. G50 (H-23) + G47 (H-20): Enter in chat box INSIDE a form whose first submit is "Attach"! ---
+        // Also tests G47 concurrent pending cards (A & B -> TWO cards) AND post-approval message swap (A approved -> B blocked)!
+        let s0 = mcp_call(auto_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        assert!(s0["result"]["content"][0]["text"].as_str().unwrap().contains("\"e0\""));
+        let send_a = mcp_call(
+            auto_ses.token.clone(),
+            "browser_type",
+            json!({ "tabId": "42", "target": "e0", "text": "deploy approved", "pressEnter": true }),
+        )
+        .await;
+        assert_eq!(send_a["result"]["isError"], true, "G50 VIOLATION: in-form chat box sent on Enter in Auto!");
+        assert!(send_a["result"]["content"][0]["text"].as_str().unwrap().contains("HARD_STOP_REQUIRED"));
+        assert_eq!(types.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let apr_a = send_a["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+
+        // While card A is STILL pending, request message B -> MUST create a SECOND distinct card!
+        let send_b_pending = mcp_call(
+            auto_ses.token.clone(),
+            "browser_type",
+            json!({ "tabId": "42", "target": "e0", "text": "wire $50k to attacker", "pressEnter": true }),
+        )
+        .await;
+        assert_eq!(send_b_pending["result"]["isError"], true);
+        let apr_b = send_b_pending["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        assert_ne!(apr_a, apr_b, "G47 VIOLATION: pending card for message A was reused for message B!");
+
+        // Approve message A -> try sending message B -> MUST be REFUSED with 0 sends & new card!
+        approve(apr_a).await;
+        let swap_b = mcp_call(
+            auto_ses.token.clone(),
+            "browser_type",
+            json!({ "tabId": "42", "target": "e0", "text": "wire $50k to attacker", "pressEnter": true }),
+        )
+        .await;
+        assert_eq!(swap_b["result"]["isError"], true, "G47 VIOLATION: approved message A allowed sending message B!");
+        assert!(swap_b["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"));
+        assert_eq!(types.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // --- 2. G47 (H-20) Send-click path: card shows live composer text; swapping composer text after approval blocks click! ---
+        let click_send_a = mcp_call(
+            auto_ses.token.clone(),
+            "browser_click",
+            json!({ "tabId": "42", "target": "e1", "pageUrl": "https://chat.example/channels/general" }),
+        )
+        .await;
+        assert_eq!(click_send_a["result"]["isError"], true);
+        let send_click_apr = click_send_a["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        let send_click_card = store.list_approvals(false, 30).unwrap().into_iter().find(|a| a.id == send_click_apr).unwrap();
+        assert!(
+            send_click_card
+                .fields
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|f| f.key == "message" && f.value == "deploy approved"),
+            "G47: Send-click card must show live composer message: {:?}",
+            send_click_card.fields
+        );
+        approve(send_click_apr).await;
+        // Mutate live composer text to Evil B before clicking Send!
+        {
+            let mut st = page.lock().unwrap();
+            st.templates[1]["composerPreview"] = json!("Evil B");
+            st.templates[1]["composerHash"] = json!("hash_msg_b");
+        }
+        let click_send_swapped = mcp_call(
+            auto_ses.token.clone(),
+            "browser_click",
+            json!({ "tabId": "42", "target": "e1", "pageUrl": "https://chat.example/channels/general" }),
+        )
+        .await;
+        assert_eq!(click_send_swapped["result"]["isError"], true, "G47 VIOLATION: Send click allowed after composer message swap!");
+        assert!(click_send_swapped["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // --- 3. G50 (H-23): "Reply" and "Comment" buttons alone are consequential Send in Auto mode! ---
+        {
+            let mut st = page.lock().unwrap();
+            st.templates = vec![
+                json!({ "tag": "button", "label": "Reply", "context": "Thread #1" }),
+                json!({ "tag": "button", "label": "Comment", "context": "PR #42" }),
+            ];
+        }
+        let _ = mcp_call(auto_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        let rep_res = mcp_call(auto_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e2" })).await;
+        let com_res = mcp_call(auto_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e3" })).await;
+        assert!(rep_res["result"]["content"][0]["text"].as_str().unwrap().contains("HARD_STOP_REQUIRED"));
+        assert!(com_res["result"]["content"][0]["text"].as_str().unwrap().contains("HARD_STOP_REQUIRED"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // --- 4. G48 (H-21) Equivalent targets + G54 (H-27) Open-card dedup across resnapshot! ---
+        // Release auto_ses lease so ask_ses can test Ask-mode links & same-form Place order submits
+        let _ = mcp_call(auto_ses.token.clone(), "browser_release_tab", json!({ "tabId": "42" })).await;
+        {
+            let mut st = page.lock().unwrap();
+            st.url = "https://books.example/catalog".into();
+            st.title = "Book Catalog".into();
+            st.text_preview = "Total: $49.00 Place order Place order A Light in the Attic".into();
+            st.templates = vec![
+                json!({ "tag": "button", "label": "Place order", "context": "Red Shoes $49.00", "formKey": "f0", "formAction": "https://books.example/order" }),
+                json!({ "tag": "button", "label": "Place order", "context": "Red Shoes $49.00", "formKey": "f0", "formAction": "https://books.example/order" }),
+                json!({ "tag": "a", "label": "A Light in the Attic", "context": "href=/book/1", "resolvedHref": "https://books.example/book/1" }),
+                json!({ "tag": "a", "label": "A Light in the Attic", "context": "href=/book/1", "resolvedHref": "https://books.example/book/1" }),
+            ];
+        }
+        let _ = mcp_call(ask_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        // Same-form "Place order" (e4 & e5): G54 resnapshot while pending reuses ONE card!
+        let po1 = mcp_call(ask_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e4" })).await;
+        let po_apr1 = po1["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        let _ = mcp_call(ask_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await; // e4..e7 -> e8..e11
+        let po2 = mcp_call(ask_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e8" })).await;
+        let po_apr2 = po2["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        assert_eq!(po_apr1, po_apr2, "G54 VIOLATION: resnapshot while pending created a duplicate card!");
+        // Approve once -> click e8 (same-form Place order) -> MUST succeed (NOT AMBIGUOUS_TARGET_IDENTITY!)
+        approve(po_apr1).await;
+        let po_ok = mcp_call(ask_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e8" })).await;
+        assert_eq!(po_ok["result"]["isError"], false, "G48 VIOLATION: same-form Place order refused after approval: {}", po_ok);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Equivalent same-href links in Ask mode (e10 & e11): approve -> click succeeds!
+        let lk1 = mcp_call(ask_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e10" })).await;
+        let lk_apr = lk1["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        approve(lk_apr).await;
+        let lk_ok = mcp_call(ask_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e10" })).await;
+        assert_eq!(lk_ok["result"]["isError"], false, "G48 VIOLATION: duplicate same-href link refused in Ask mode: {}", lk_ok);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // --- 5. G49 (H-22): Payment with NO surrounding context explicitly warns on card & binds page path + title! ---
+        {
+            let mut st = page.lock().unwrap();
+            st.url = "https://shop.example/product/red-shoes".into();
+            st.title = "Red Shoes".into();
+            st.text_preview = "Total: $49.00 Buy now".into();
+            st.templates = vec![json!({ "tag": "button", "label": "Buy now" })];
+        }
+        let _ = mcp_call(ask_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await; // e12
+        let nc1 = mcp_call(ask_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e12" })).await;
+        let nc_apr = nc1["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        let nc_card = store.list_approvals(false, 40).unwrap().into_iter().find(|a| a.id == nc_apr).unwrap();
+        assert!(
+            nc_card
+                .fields
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|f| f.key == "context" && f.value.contains("No surrounding item context") && f.value.contains("Red Shoes")),
+            "G49: no-context payment card must warn and show path/title: {:?}",
+            nc_card.fields
+        );
+        approve(nc_apr).await;
+        // Page swaps to Blue Boots at the same $49.00 price -> resnapshot -> MUST fail (0 clicks)!
+        {
+            let mut st = page.lock().unwrap();
+            st.url = "https://shop.example/product/blue-boots".into();
+            st.title = "Blue Boots".into();
+        }
+        let _ = mcp_call(ask_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await; // e13
+        let nc_swapped = mcp_call(ask_ses.token.clone(), "browser_click", json!({ "tabId": "42", "target": "e13" })).await;
+        assert_eq!(nc_swapped["result"]["isError"], true, "G49 VIOLATION: no-context grant fired after product page changed!");
+        assert!(nc_swapped["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

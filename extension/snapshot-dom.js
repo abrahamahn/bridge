@@ -252,11 +252,11 @@
     return filteredText(el);
   };
 
-  // G36 (H-9) + G40 (H-13) + G42 (H-15): Visible text walk excluding interactive button/input/select
-  // subtrees, capped at `maxChars` and memoized per ancestor in `nonBtnTextCache` so large lists
-  // (1,000-3,000 links) never run O(N^2) layout walks!
+  // G36 (H-9) + G40 (H-13) + G42 (H-15) + G53 (H-26): Visible text walk excluding interactive button/input/select
+  // subtrees, capped at `maxChars` (default 1200 so long rows keep tail prices/times!) and memoized per
+  // ancestor in `nonBtnTextCache` so large lists (1,000-3,000 links) never run O(N^2) layout walks!
   const nonBtnTextCache = new WeakMap();
-  const filteredNonButtonText = (rootEl, maxChars = 320) => {
+  const filteredNonButtonText = (rootEl, maxChars = 1200) => {
     const cached = nonBtnTextCache.get(rootEl);
     if (cached !== undefined) return cached;
     let out = '';
@@ -304,22 +304,80 @@
     return clean;
   };
 
-  // G40 (H-13) + G45 (H-17): Strip volatile countdown timers ONLY when adjacent to explicit countdown
-  // words ("ends in", "time left", "remaining", "countdown", "... left"), plus relative timestamps
-  // and fluctuating stock/viewer counts. NEVER strip bare 24-hour times like "10:30" or "14:00"
-  // (appointment/booking slots must stay distinct!).
+  // G47 (H-20) + G53 (H-26): Fast deterministic 64-bit FNV-1a hex digest (two 32-bit lanes)
+  // for hashing full row text and form/composer payloads without SubtleCrypto async overhead.
+  const hashText = (str) => {
+    const s = String(str || '');
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= (c + i) & 0xffff;
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+    return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+  };
+
+  // G53 (H-26): Extract visible prices and HH:MM times so long truncated cards ALWAYS retain them.
+  const extractPricesAndTimes = (raw) => {
+    const s = String(raw || '');
+    const found = [];
+    const seen = new Set();
+    const push = (m) => {
+      const t = m.replace(/\s+/g, ' ').trim();
+      const k = t.toLowerCase();
+      if (t && !seen.has(k)) {
+        seen.add(k);
+        found.push(t);
+      }
+    };
+    const priceRe = /(?:[$€£¥₩]\s?\d[\d,]*(?:\.\d{1,2})?|\b\d[\d,]*(?:\.\d{1,2})?\s?(?:USD|EUR|GBP|KRW|JPY|원)\b)/gi;
+    let m;
+    while ((m = priceRe.exec(s)) !== null) push(m[0]);
+    const timeRe = /\b\d{1,2}:\d{2}(?:\s?(?:AM|PM))?\b/gi;
+    while ((m = timeRe.exec(s)) !== null) {
+      // Skip the HH:MM prefix of a ticking HH:MM:SS timer
+      const after = s.slice(m.index + m[0].length, m.index + m[0].length + 3);
+      if (/^:\d{2}/.test(after)) continue;
+      push(m[0]);
+    }
+    return found;
+  };
+
+  // G40 (H-13) + G45 (H-17) + G52 (H-25): Strip volatile countdown timers:
+  //  - ANY ticking time with seconds (`HH:MM:SS`) — booking slots are `HH:MM`, never `HH:MM:SS`
+  //  - ANY multi-unit countdown durations (`2d 4h 10m`, `02h 31m 10s`, `15m 20s`)
+  //  - Countdown words ("ends in", "sale ends", "offer ends", "time left", "remaining", "countdown", "... left")
+  //  - Relative timestamps and fluctuating stock/viewer counts.
+  // NEVER strip bare 24-hour times like "10:30" or "14:00" (appointment/booking slots stay distinct!).
   const normalizeVolatileText = (raw) => {
     let s = String(raw || '').replace(/\s+/g, ' ').trim();
     if (!s) return '';
     s = s
       .replace(
-        /\b(?:ends?|expires?|closes?|starts?|renews?|drops?|closing|ending)\s+in\s+(?:\d{1,2}:\d{2}(?::\d{2})?|(?:\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?)\b[\s,:]*)+)/gi,
+        /\b(?:(?:sale|offer|deal|flash\s+sale|auction|promo(?:tion)?|discount)\s+)?(?:ends?|expires?|closes?|starts?|renews?|drops?|closing|ending)\s+in\s+(?:\d{1,2}:\d{2}(?::\d{2})?|(?:\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?)\b[\s,:]*)+)/gi,
+        ' '
+      )
+      .replace(
+        /\b(?:sale|offer|deal|flash\s+sale|auction|promo(?:tion)?|discount)\s+(?:ends?|expires?|closes?|ending|closing)\s*:?\s*(?:\d{1,2}:\d{2}(?::\d{2})?|(?:\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?)\b[\s,:]*)+)/gi,
         ' '
       )
       .replace(
         /\b(?:time\s+left|remaining|countdown)\s*:?\s*(?:\d{1,2}:\d{2}(?::\d{2})?|(?:\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?)\b[\s,:]*)+)/gi,
         ' '
       )
+      .replace(/\b\d{1,2}:\d{2}:\d{2}\b/g, ' ')
+      .replace(
+        /\b\d+\s*d(?:ays?)?\s+\d+\s*h(?:rs?|ours?)?(?:\s+\d+\s*m(?:ins?|inutes?)?)?(?:\s+\d+\s*s(?:ecs?|econds?)?)?\b/gi,
+        ' '
+      )
+      .replace(
+        /\b\d+\s*h(?:rs?|ours?)?\s+\d+\s*m(?:ins?|inutes?)?(?:\s+\d+\s*s(?:ecs?|econds?)?)?\b/gi,
+        ' '
+      )
+      .replace(/\b\d+\s*m(?:ins?|inutes?)?\s+\d+\s*s(?:ecs?|econds?)?\b/gi, ' ')
       .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:left|remaining)\b/gi, ' ')
       .replace(/\b\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?)\s*(?:left|remaining|ago)\b/gi, ' ')
       .replace(
@@ -330,13 +388,14 @@
         /\b(?:updated|refreshed|live)\s+(?:just\s+now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\s+ago)\b/gi,
         ' '
       )
+      .replace(/\b(?:sale|offer|deal|flash\s+sale|auction)\s+(?:ends?|expires?|ending)\b/gi, ' ')
       .replace(/(?:^|\s)[•|·—–:-]+(?=\s|$)/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     return s;
   };
 
-  const sel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
+  const sel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable]:not([contenteditable="false"])';
   const urlish = /(https?:|www\.|[a-z0-9-]+\.(com|net|org|io|dev|app|example|ai|co|kr|xyz|me|info)\b|\d+\.\d+\.\d+\.\d+)/i;
 
   const resolveOwningForm = (el) => {
@@ -421,6 +480,21 @@
   };
 
   const normLow = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const noSpaceLow = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+
+  // G48 (H-21): Ephemeral per-snapshot form identity keys so Core can recognize two submit buttons
+  // belonging to the exact same DOM `<form>` (equivalent target, not ambiguous twins).
+  const formKeyMap = new WeakMap();
+  let formKeyCounter = 0;
+  const getFormKey = (form) => {
+    if (!form) return undefined;
+    let k = formKeyMap.get(form);
+    if (!k) {
+      k = 'f' + formKeyCounter++;
+      formKeyMap.set(form, k);
+    }
+    return k;
+  };
 
   const PEER_SEL =
     'button, a[href], input[type="submit"], input[type="button"], input[type="image"], [role="button"], [role="link"]';
@@ -434,8 +508,13 @@
     const complexPeers = [];
     const peers = container.querySelectorAll(PEER_SEL);
     const totalPeers = peers.length;
-    if (totalPeers <= 16) {
+    let linkPeers = 0;
+    // G42 + G49 (H-22): Index up to 200 peers ONCE per container (pure string ops, < 0.5ms)
+    // so product containers with 20-80 size/color buttons retain full product identity while
+    // 1,000-3,000 link lists still skip indexing in O(1)!
+    if (totalPeers <= 200) {
       for (const p of peers) {
+        if (p.tagName === 'A') linkPeers++;
         if (p.childElementCount === 0 && !p.getAttribute('aria-label')) {
           const raw =
             p.tagName === 'INPUT'
@@ -452,8 +531,12 @@
           complexPeers.push(p);
         }
       }
+    } else {
+      for (let i = 0; i < Math.min(peers.length, 32); i++) {
+        if (peers[i].tagName === 'A') linkPeers++;
+      }
     }
-    idx = { totalPeers, simpleBuckets, complexPeers };
+    idx = { totalPeers, linkPeers, simpleBuckets, complexPeers };
     containerPeerIndexCache.set(container, idx);
     return idx;
   };
@@ -464,56 +547,231 @@
     return r.width >= 2 && r.height >= 2;
   };
 
-  const sameLabelCountIn = (container, ownLabelNorm) => {
+  // G48 (H-21): True when `p` is an equivalent submit button of the same `<form>` (same action + name/value)
+  // or an `<a>` pointing to the exact same resolved URL as `el`.
+  const isEquivalentPeer = (el, p) => {
+    if (el === p) return true;
+    if (el.tagName === 'A' && p.tagName === 'A') {
+      const h1 = el.getAttribute('href');
+      const h2 = p.getAttribute('href');
+      if (h1 && h2) {
+        try {
+          const u1 = new URL(h1, location.href).href;
+          const u2 = new URL(h2, location.href).href;
+          if (/^https?:\/\//i.test(u1) && u1 === u2) return true;
+        } catch {}
+      }
+    }
+    const f1 = resolveOwningForm(el);
+    if (f1 && f1 === resolveOwningForm(p)) {
+      const isSub = (c) =>
+        (c.tagName === 'BUTTON' && (c.getAttribute('type') || 'submit').toLowerCase() === 'submit') ||
+        (c.tagName === 'INPUT' && /^(submit|image)$/i.test(c.type || ''));
+      if (isSub(el) && isSub(p)) {
+        const a1 = el.getAttribute('formaction') || f1.getAttribute('action') || '';
+        const a2 = p.getAttribute('formaction') || f1.getAttribute('action') || '';
+        const n1 = (el.getAttribute('name') || '') + '=' + (el.getAttribute('value') || '');
+        const n2 = (p.getAttribute('name') || '') + '=' + (p.getAttribute('value') || '');
+        if (a1 === a2 && n1 === n2) return true;
+      }
+    }
+    return false;
+  };
+
+  const sameLabelCountIn = (container, ownLabelNorm, refEl = null) => {
     if (!container || !container.querySelectorAll) return 1;
+    // Only use cache when no `refEl` equivalence exemption applies, or when container has <= 200 peers
+    const idx = getContainerPeerIndex(container);
+    if (idx.totalPeers > 200) {
+      // Fast bounded scan ONLY when checking whether a giant container holds a second peer with the same label
+      if (!ownLabelNorm) return 2;
+      const ownNoSpace = noSpaceLow(ownLabelNorm);
+      let count = 0;
+      const peers = container.querySelectorAll(PEER_SEL);
+      for (const p of peers) {
+        const cheap =
+          (p.textContent || '') +
+          ' ' +
+          (p.getAttribute('aria-label') || '') +
+          ' ' +
+          (p.getAttribute('title') || '') +
+          ' ' +
+          (p.getAttribute('alt') || '') +
+          ' ' +
+          (p.tagName === 'INPUT' ? p.value || '' : '');
+        if (!noSpaceLow(cheap).includes(ownNoSpace) && !p.querySelector('img[alt]')) continue;
+        if (!isVisiblePeer(p)) continue;
+        if (normLow(computeOwnLabel(p).labelOut) === ownLabelNorm) {
+          if (refEl && isEquivalentPeer(refEl, p)) continue;
+          count++;
+          if (count > 1 || (refEl && count >= 1)) return 2;
+        }
+      }
+      return refEl ? 1 : count;
+    }
+
     let cmap = containerLabelCountCache.get(container);
     if (!cmap) {
       cmap = new Map();
       containerLabelCountCache.set(container, cmap);
     }
-    const cachedCount = cmap.get(ownLabelNorm);
-    if (cachedCount !== undefined) return cachedCount;
-
-    const { simpleBuckets, complexPeers } = getContainerPeerIndex(container);
-    let count = 0;
-    const simpleCand = simpleBuckets.get(ownLabelNorm);
-    if (simpleCand) {
-      for (const p of simpleCand) {
-        if (!isVisiblePeer(p)) continue;
-        if (normLow(computeOwnLabel(p).labelOut) === ownLabelNorm) {
-          count++;
-          if (count > 1) {
-            cmap.set(ownLabelNorm, count);
-            return count;
+    let matchingPeers = cmap.get(ownLabelNorm);
+    if (!matchingPeers) {
+      matchingPeers = [];
+      const { simpleBuckets, complexPeers } = idx;
+      const simpleCand = simpleBuckets.get(ownLabelNorm);
+      if (simpleCand) {
+        for (const p of simpleCand) {
+          if (!isVisiblePeer(p)) continue;
+          if (normLow(computeOwnLabel(p).labelOut) === ownLabelNorm) {
+            matchingPeers.push(p);
+            if (matchingPeers.length >= 6) break;
           }
         }
       }
-    }
-    for (const p of complexPeers) {
-      // Cheap pre-filter before layout/CSS calls when searching for a non-empty label
-      if (ownLabelNorm) {
-        const cheap = normLow(
-          (p.textContent || '') +
-            ' ' +
-            (p.getAttribute('aria-label') || '') +
-            ' ' +
-            (p.getAttribute('title') || '') +
-            ' ' +
-            (p.getAttribute('alt') || '')
-        );
-        if (!cheap.includes(ownLabelNorm) && !p.querySelector('img[alt]')) continue;
-      }
-      if (!isVisiblePeer(p)) continue;
-      if (normLow(computeOwnLabel(p).labelOut) === ownLabelNorm) {
-        count++;
-        if (count > 1) {
-          cmap.set(ownLabelNorm, count);
-          return count;
+      if (matchingPeers.length < 6) {
+        // G51 (H-24): Compare with whitespace stripped on BOTH sides so `<div>Buy</div><div>now</div>`
+        // (`textContent === "Buynow"`) still matches visible label `"buy now"`!
+        const ownLabelNoSpace = noSpaceLow(ownLabelNorm);
+        for (const p of complexPeers) {
+          if (ownLabelNoSpace) {
+            const cheap =
+              (p.textContent || '') +
+              ' ' +
+              (p.getAttribute('aria-label') || '') +
+              ' ' +
+              (p.getAttribute('title') || '') +
+              ' ' +
+              (p.getAttribute('alt') || '');
+            if (!noSpaceLow(cheap).includes(ownLabelNoSpace) && !p.querySelector('img[alt]')) continue;
+          }
+          if (!isVisiblePeer(p)) continue;
+          if (normLow(computeOwnLabel(p).labelOut) === ownLabelNorm) {
+            matchingPeers.push(p);
+            if (matchingPeers.length >= 6) break;
+          }
         }
       }
+      cmap.set(ownLabelNorm, matchingPeers);
     }
-    cmap.set(ownLabelNorm, count);
-    return count;
+    if (!refEl) return matchingPeers.length;
+    let nonEquiv = 0;
+    for (const p of matchingPeers) {
+      if (p === refEl || isEquivalentPeer(refEl, p)) continue;
+      nonEquiv++;
+      if (nonEquiv >= 1) return 2;
+    }
+    return 1;
+  };
+
+  // G49 (H-22): Cached nearest-heading + price fallback for dense product/checkout containers
+  // that hit the peer cap so product identity ("Red Shoes $49.00") is NEVER lost!
+  const headingFallbackCache = new WeakMap();
+  const extractHeadingAndPriceFrom = (container) => {
+    if (!container || !container.querySelectorAll) return '';
+    const cached = headingFallbackCache.get(container);
+    if (cached !== undefined) return cached;
+    let headingText = '';
+    for (const h of container.querySelectorAll('h1, h2, h3, [role="heading"]')) {
+      if (isElementHidden(h)) continue;
+      const t = filteredText(h).replace(/\s+/g, ' ').trim();
+      if (t.length >= 2) {
+        headingText = t.slice(0, 100);
+        break;
+      }
+    }
+    const nonBtn = filteredNonButtonText(container, 400);
+    const prices = extractPricesAndTimes(nonBtn).slice(0, 3);
+    const parts = [];
+    if (headingText) parts.push(headingText);
+    for (const pt of prices) {
+      if (!headingText.toLowerCase().includes(pt.toLowerCase())) parts.push(pt);
+    }
+    const res = parts.join(' ').trim();
+    headingFallbackCache.set(container, res);
+    return res;
+  };
+
+  // G47 (H-20): Collect current non-password field values from an owning `<form>` or nearest
+  // enclosing composer container so clicking "Send" binds the exact message text in `CheckoutState`
+  // AND displays it on the approval card (never reading password inputs!).
+  const COMPOSER_FIELD_SEL =
+    'textarea, input, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]';
+  const collectComposerPayload = (el, ownerForm, excludeEl = null) => {
+    let scope = ownerForm;
+    if (!scope) {
+      const isBtnLike =
+        el.tagName === 'BUTTON' ||
+        (el.tagName === 'INPUT' && /^(submit|button|image)$/i.test(el.type || '')) ||
+        (el.getAttribute('role') || '').toLowerCase() === 'button';
+      if (!isBtnLike) return { preview: undefined, hash: undefined };
+      const ownNorm = normLow(computeOwnLabel(el).labelOut);
+      let anc = el.parentElement;
+      for (let depth = 0; depth < 4 && anc && anc !== document.body && anc !== document.documentElement; depth++) {
+        if (getContainerPeerIndex(anc).totalPeers > 32) break;
+        if (sameLabelCountIn(anc, ownNorm, el) > 1) break;
+        if (anc.querySelector('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], input[type="text"], input:not([type])')) {
+          scope = anc;
+          break;
+        }
+        anc = anc.parentElement;
+      }
+    }
+    if (!scope) return { preview: undefined, hash: undefined };
+    const rawFields =
+      scope.tagName === 'FORM'
+        ? Array.from(scope.elements || [])
+        : Array.from(scope.querySelectorAll(COMPOSER_FIELD_SEL));
+    const pairs = [];
+    const nonEmptyPreview = [];
+    for (const f of rawFields) {
+      if (f === excludeEl) continue;
+      if (!f || f.nodeType !== 1 || f.disabled) continue;
+      const tag = f.tagName;
+      if (tag === 'BUTTON' || tag === 'FIELDSET' || tag === 'OUTPUT') continue;
+      if (tag === 'INPUT') {
+        const itype = (f.getAttribute('type') || 'text').toLowerCase();
+        if (/^(password|hidden|submit|button|image|reset|file)$/.test(itype)) continue;
+      }
+      if (isElementHidden(f)) continue;
+      let val = '';
+      if (tag === 'INPUT' && /^(checkbox|radio)$/i.test(f.type || '')) {
+        if (!f.checked) continue;
+        val = f.value || 'on';
+      } else if (tag === 'SELECT') {
+        const opt = f.selectedOptions && f.selectedOptions[0];
+        val = (opt ? opt.textContent || opt.value : f.value) || '';
+      } else if ('value' in f) {
+        val = String(f.value ?? '');
+      } else if (f.isContentEditable || (f.getAttribute('role') || '').toLowerCase() === 'textbox') {
+        val = String(f.textContent ?? '');
+      }
+      const key = normLow(
+        f.getAttribute('name') ||
+          f.getAttribute('aria-label') ||
+          f.getAttribute('placeholder') ||
+          f.id ||
+          tag.toLowerCase()
+      ).slice(0, 40);
+      pairs.push([key, val]);
+      const trimmed = val.replace(/\s+/g, ' ').trim();
+      if (trimmed) {
+        nonEmptyPreview.push(key && pairs.length > 1 ? key + ': ' + trimmed : trimmed);
+      }
+    }
+    if (pairs.length === 0) return { preview: undefined, hash: undefined };
+    const canonical = pairs.map(([k, v]) => k + '=' + v).join('\u001f');
+    const preview =
+      nonEmptyPreview.length > 0
+        ? (nonEmptyPreview.length === 1
+            ? nonEmptyPreview[0].replace(/^[^:]{1,40}:\s*/, '')
+            : nonEmptyPreview.join(' | ')
+          ).slice(0, 300)
+        : undefined;
+    return {
+      preview,
+      hash: hashText(canonical),
+    };
   };
 
   const actionsOnlyCache = new WeakMap();
@@ -569,43 +827,74 @@
     return null;
   };
 
+  const formatStableAndDisplayText = (stableText, nonBtnRaw) => {
+    // G53 (H-26): Preserve full-row distinctiveness via a 64-bit hash when rows exceed 100 chars,
+    // AND always keep any extracted prices & HH:MM times visible on both stable context and approval cards!
+    let stableOut = stableText;
+    if (stableText.length > 100) {
+      const head = stableText.slice(0, 96).trimEnd();
+      const tailTokens = extractPricesAndTimes(stableText).filter(
+        (t) => !head.toLowerCase().includes(t.toLowerCase())
+      );
+      const tokenStr = tailTokens.length ? ' ' + tailTokens.slice(0, 4).join(' ') : '';
+      stableOut = head + tokenStr + ' ~' + hashText(stableText.toLowerCase());
+    }
+    let displayOut = nonBtnRaw;
+    if (nonBtnRaw.length > 200) {
+      const head = nonBtnRaw.slice(0, 155).trimEnd();
+      const tailTokens = extractPricesAndTimes(nonBtnRaw).filter(
+        (t) => !head.toLowerCase().includes(t.toLowerCase())
+      );
+      displayOut = head + '…' + (tailTokens.length ? ' ' + tailTokens.slice(0, 5).join(' ') : '');
+    }
+    return { stableOut, displayOut };
+  };
+
   const computeStableContext = (el, labelOut, formAction, resolvedHref) => {
     const ownLabelNorm = normLow(labelOut);
-    let bestText = '';
-    let bestFullText = '';
+    let bestStableFull = '';
+    let bestRawFull = '';
     let bestRowHref = null;
+    let stoppedByPeerCapAnc = null;
     let anc = el.parentElement;
     for (let depth = 0; depth < 6 && anc && anc !== document.body && anc !== document.documentElement; depth++) {
-      // G42 (H-15): Never climb into a page/list container holding > 16 interactive peers!
-      if (getContainerPeerIndex(anc).totalPeers > 16) {
+      const pIdx = getContainerPeerIndex(anc);
+      const ancTag = anc.tagName;
+      // G42 + G49 (H-22): Stop climbing at giant page/link lists (> 200 peers, OR a link/nav/list
+      // container with > 16 links), while ALLOWING product cards with 20+ size/color `<button>`s!
+      const isLargeLinkList =
+        pIdx.totalPeers > 200 ||
+        (pIdx.linkPeers > 16 && (el.tagName === 'A' || ancTag === 'UL' || ancTag === 'OL' || ancTag === 'NAV' || ancTag === 'TBODY'));
+      if (isLargeLinkList) {
+        stoppedByPeerCapAnc = anc;
         break;
       }
-      // G36 (H-9) + G39 (H-12): Never climb into a list/grid container that holds another visible
-      // button/link with the same label (including unlabeled buttons with `ownLabelNorm === ""`)!
-      if (sameLabelCountIn(anc, ownLabelNorm) > 1) {
+      // G36 (H-9) + G39 (H-12) + G48 (H-21): Never climb into a list/grid container that holds another
+      // non-equivalent visible button/link with the same label (equivalent same-form submits or same-href
+      // links do NOT block climbing!).
+      if (sameLabelCountIn(anc, ownLabelNorm, el) > 1) {
         break;
       }
       if (!isActionsOnlyContainer(anc)) {
-        const nonBtnRaw = filteredNonButtonText(anc, 320);
+        const nonBtnRaw = filteredNonButtonText(anc, 1200);
         const stableText = normalizeVolatileText(nonBtnRaw);
         const rowHref = !resolvedHref ? firstStableRowHref(anc, el) : null;
         if (stableText.length >= 2) {
-          if (!bestText) {
-            bestText = stableText.slice(0, 120);
-            bestFullText = nonBtnRaw.slice(0, 140);
+          if (!bestStableFull) {
+            bestStableFull = stableText;
+            bestRawFull = nonBtnRaw;
             bestRowHref = rowHref;
-          } else if (nonBtnRaw.length <= 260) {
-            bestText = stableText.slice(0, 120);
-            bestFullText = nonBtnRaw.slice(0, 140);
+          } else if (nonBtnRaw.length <= 420) {
+            bestStableFull = stableText;
+            bestRawFull = nonBtnRaw;
             if (rowHref && !bestRowHref) bestRowHref = rowHref;
           }
-          const tag = anc.tagName;
           const role = (anc.getAttribute('role') || '').toLowerCase();
           if (
-            tag === 'TR' ||
-            tag === 'LI' ||
-            tag === 'ARTICLE' ||
-            tag === 'SECTION' ||
+            ancTag === 'TR' ||
+            ancTag === 'LI' ||
+            ancTag === 'ARTICLE' ||
+            ancTag === 'SECTION' ||
             role === 'row' ||
             role === 'listitem' ||
             role === 'article'
@@ -618,30 +907,45 @@
       }
       anc = anc.parentElement;
     }
+    // G49 (H-22): If a dense product/checkout container hit the peer cap and yielded no text,
+    // recover the nearest heading + price when this control is unique in that container!
+    if (!bestStableFull && stoppedByPeerCapAnc && el.tagName !== 'A') {
+      if (sameLabelCountIn(stoppedByPeerCapAnc, ownLabelNorm, el) <= 1) {
+        const fallbackRaw = extractHeadingAndPriceFrom(stoppedByPeerCapAnc);
+        const fallbackStable = normalizeVolatileText(fallbackRaw);
+        if (fallbackStable.length >= 2) {
+          bestStableFull = fallbackStable;
+          bestRawFull = fallbackRaw;
+        }
+      }
+    }
+    const { stableOut, displayOut } = bestStableFull
+      ? formatStableAndDisplayText(bestStableFull, bestRawFull)
+      : { stableOut: '', displayOut: '' };
     const anchorParts = [];
     if (formAction) {
       try {
         const u = new URL(formAction);
-        anchorParts.push('action=' + u.pathname + u.search);
+        anchorParts.push(('action=' + u.pathname + u.search).slice(0, 90));
       } catch {}
     } else if (resolvedHref) {
       try {
         const u = new URL(resolvedHref);
-        anchorParts.push('href=' + u.pathname + u.search);
+        anchorParts.push(('href=' + u.pathname + u.search).slice(0, 90));
       } catch {}
     } else if (bestRowHref) {
-      anchorParts.push('item=' + bestRowHref);
+      anchorParts.push(('item=' + bestRowHref).slice(0, 90));
     }
-    const stableParts = bestText ? [bestText, ...anchorParts] : anchorParts;
-    const fullParts = bestFullText ? [bestFullText, ...anchorParts] : anchorParts;
+    const stableParts = stableOut ? [stableOut, ...anchorParts] : anchorParts;
+    const fullParts = displayOut ? [displayOut, ...anchorParts] : anchorParts;
     return {
-      context: stableParts.join(' | ').slice(0, 180) || undefined,
-      displayContext: fullParts.join(' | ').slice(0, 180) || undefined,
+      context: stableParts.join(' | ').slice(0, 280) || undefined,
+      displayContext: fullParts.join(' | ').slice(0, 320) || undefined,
     };
   };
 
-  // G33 (H-6) + G36 (H-9) + G38 (H-11) + G40 (H-13) + G43 (H-16) + G44 (H-18) + G45 (H-17):
-  // Single shared label, stable/display surrounding-context, and owning-form submit extractor!
+  // G33 (H-6) + G36 (H-9) + G38 (H-11) + G40 (H-13) + G43 (H-16) + G44 (H-18) + G45 (H-17) + G47-G53:
+  // Single shared label, stable/display surrounding-context, composer payload, and owning-form submit extractor!
   const computeElementMeta = (el) => {
     const { labelOut, attrMismatch } = computeOwnLabel(el);
     let resolvedHref;
@@ -655,9 +959,11 @@
       } catch {}
     }
     const ownerForm = resolveOwningForm(el);
+    const formKey = ownerForm ? getFormKey(ownerForm) : undefined;
     const submitBtn = ownerForm ? resolveDefaultSubmitControl(ownerForm) : null;
     let formAction;
     let formOwnAction;
+    let submitParam;
     if (ownerForm) {
       const rawFormOwn = ownerForm.getAttribute('action');
       if (rawFormOwn) {
@@ -667,6 +973,11 @@
       }
       const isSubmitControl =
         el.tagName === 'BUTTON' || (el.tagName === 'INPUT' && /^(submit|image)$/i.test(el.type));
+      if (isSubmitControl) {
+        const sn = el.getAttribute('name') || '';
+        const sv = el.getAttribute('value') || '';
+        if (sn || sv) submitParam = sn + '=' + sv;
+      }
       const rawAction =
         (isSubmitControl && el.getAttribute('formaction')) ||
         (!isSubmitControl && submitBtn && submitBtn.getAttribute('formaction')) ||
@@ -703,11 +1014,30 @@
         el.isContentEditable ||
         (el.getAttribute('role') || '').toLowerCase() === 'textbox'
     );
+    // G47 (H-20): Capture live composer/form field values on button clicks (to bind & display message text
+    // on "Send" clicks) AND other form fields on text inputs (so Enter binds the whole form!).
+    let composerPreview;
+    let composerHash;
+    let otherFormFieldsHash;
+    const isButtonOrSubmit =
+      el.tagName === 'BUTTON' ||
+      (el.tagName === 'INPUT' && /^(submit|button|image)$/i.test(el.type || '')) ||
+      (el.getAttribute('role') || '').toLowerCase() === 'button';
+    if (isButtonOrSubmit) {
+      const payload = collectComposerPayload(el, ownerForm, null);
+      composerPreview = payload.preview;
+      composerHash = payload.hash;
+    } else if (ownerForm && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
+      const other = collectComposerPayload(el, ownerForm, el);
+      otherFormFieldsHash = other.hash;
+    }
     return {
       label: labelOut,
       attrMismatch: attrMismatch || undefined,
       href: resolvedHref || rawHref || undefined,
       resolvedHref,
+      formKey,
+      submitParam,
       formAction: formAction || undefined,
       formOwnAction: formOwnAction && formOwnAction !== formAction ? formOwnAction : undefined,
       inForm: Boolean(ownerForm) || undefined,
@@ -715,6 +1045,9 @@
       formSubmitLabel,
       formSubmitContext,
       formSubmitDisplayContext,
+      composerPreview,
+      composerHash,
+      otherFormFieldsHash,
       context: contextOut,
       displayContext: displayContext && displayContext !== contextOut ? displayContext : undefined,
     };
@@ -819,10 +1152,27 @@
       }
     }
     if (op === 'click') {
-      // R11 pre-click check: reject cross-origin form submissions before clicking
-      if (el.form) {
-        const rawAction = el.getAttribute('formaction') || el.form.getAttribute('action');
-        if (rawAction) {
+      // G47 (H-20): Verify composer/form payload hash right before clicking "Send" so message swaps
+      // between approval and click are refused in the live DOM too!
+      if (__uabAction.expectedPayloadHash) {
+        const obsHash = meta.composerHash || '';
+        if (obsHash !== String(__uabAction.expectedPayloadHash)) {
+          range.detach && range.detach();
+          return {
+            clicked: false,
+            blocked: true,
+            code: 'CLICK_PAYLOAD_MISMATCH',
+            expectedPayloadHash: __uabAction.expectedPayloadHash,
+            observedPayloadHash: obsHash,
+            error: 'CLICK_PAYLOAD_MISMATCH: composer/form message text changed before click',
+          };
+        }
+      }
+      // R11 + G44 pre-click check: reject cross-origin form submissions (both formaction AND form.action)
+      const clickForm = resolveOwningForm(el);
+      if (clickForm) {
+        for (const rawAction of [el.getAttribute('formaction'), clickForm.getAttribute('action')]) {
+          if (!rawAction) continue;
           try {
             const abs = new URL(rawAction, location.href);
             if (abs.origin !== location.origin) {
@@ -993,6 +1343,9 @@
         displayContext: meta.displayContext,
         attrMismatch: meta.attrMismatch,
         href: meta.href,
+        resolvedHref: meta.resolvedHref,
+        formKey: meta.formKey,
+        submitParam: meta.submitParam,
         formAction: meta.formAction,
         formOwnAction: meta.formOwnAction,
         inForm: meta.inForm,
@@ -1000,6 +1353,9 @@
         formSubmitLabel: meta.formSubmitLabel,
         formSubmitContext: meta.formSubmitContext,
         formSubmitDisplayContext: meta.formSubmitDisplayContext,
+        composerPreview: meta.composerPreview,
+        composerHash: meta.composerHash,
+        otherFormFieldsHash: meta.otherFormFieldsHash,
         x: Math.round(rect.x + rect.width / 2),
         y: Math.round(rect.y + rect.height / 2),
       });
@@ -1029,6 +1385,9 @@
         displayContext: meta.displayContext,
         attrMismatch: meta.attrMismatch,
         href: meta.href,
+        resolvedHref: meta.resolvedHref,
+        formKey: meta.formKey,
+        submitParam: meta.submitParam,
         formAction: meta.formAction,
         formOwnAction: meta.formOwnAction,
         inForm: meta.inForm,
@@ -1036,6 +1395,9 @@
         formSubmitLabel: meta.formSubmitLabel,
         formSubmitContext: meta.formSubmitContext,
         formSubmitDisplayContext: meta.formSubmitDisplayContext,
+        composerPreview: meta.composerPreview,
+        composerHash: meta.composerHash,
+        otherFormFieldsHash: meta.otherFormFieldsHash,
         x: Math.round(rect.x + rect.width / 2),
         y: Math.round(rect.y + rect.height / 2),
       });

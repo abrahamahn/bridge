@@ -839,7 +839,7 @@ fn extract_recipient_line(text: &str) -> Option<String> {
     None
 }
 
-/// R8 Consequential Action & Price/Recipient Change Hard-Stop Guard (MASTER_PROMPT §4 / §5.7 / F07-F09).
+/// R8 + G41 + G47 + G48 Consequential Action & Price/Recipient/Payload Hard-Stop Guard (MASTER_PROMPT §4 / §5.7 / F07-F09).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckoutState {
@@ -854,9 +854,19 @@ pub struct CheckoutState {
     pub form_action: Option<String>,
     pub amount: Option<String>,
     pub recipient: Option<String>,
+    /// G47 (H-20): Cryptographic/deterministic hash of the exact message or form/composer payload
+    /// so an approved send can NEVER be swapped for a different message within the 120 s window!
+    #[serde(default)]
+    pub payload_hash: Option<String>,
+    /// G48 (H-21): True ONLY when non-equivalent real twin controls share identical semantic
+    /// identity — pins the grant strictly to the live `target` ref (`button 1 of 2`) while unique
+    /// targets and equivalent same-href/same-form controls survive fresh snapshots!
+    #[serde(default)]
+    pub pin_target_ref: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum HardStopOutcome {
     /// Not a consequential action; proceed normally.
     NotConsequential,
@@ -982,11 +992,15 @@ impl ConsequentialActionGuard {
         self.grants.lock().unwrap().clear();
     }
 
-    fn states_match(prev: &CheckoutState, current: &CheckoutState) -> bool {
-        // G41 (H-14): Bind consequential grants to semantic element identity (origin, action_kind,
-        // action_label, stable row context, form_action, amount, recipient) rather than the
-        // ephemeral monotonic snapshot ref (`target`), so taking a fresh snapshot after approval
-        // keeps the approval valid while rejecting changed rows/forms/prices/ambiguous peers!
+    /// G41 (H-14) + G47 (H-20) + G48 (H-21) + G54 (H-27): Single canonical matcher shared by BOTH
+    /// single-use grant verification AND open-card deduplication!
+    /// - Unique/equivalent elements (`pin_target_ref == false`) match semantically across fresh
+    ///   snapshots (`e0` -> `e4`) without relying on ephemeral ref IDs.
+    /// - Real twins (`pin_target_ref == true`) pin strictly to `target` ref (`button 1 of 2`).
+    /// - If a twin appears AFTER an unpinned approval (`prev.pin_target_ref != current.pin_target_ref`),
+    ///   the mismatch fails closed!
+    /// - Message/composer sends bind `payload_hash` so message A's approval NEVER sends message B.
+    pub fn states_match(prev: &CheckoutState, current: &CheckoutState) -> bool {
         let same_origin = prev.origin.eq_ignore_ascii_case(&current.origin);
         let same_kind = prev.action_kind.eq_ignore_ascii_case(&current.action_kind);
         let same_label = prev
@@ -1007,6 +1021,13 @@ impl ConsequentialActionGuard {
             .eq_ignore_ascii_case(current.form_action.as_deref().unwrap_or("").trim());
         let same_amount = prev.amount == current.amount;
         let same_recipient = prev.recipient == current.recipient;
+        let same_payload = prev.payload_hash == current.payload_hash;
+        let same_pin_mode = prev.pin_target_ref == current.pin_target_ref;
+        let same_target_if_pinned = !prev.pin_target_ref
+            || prev
+                .target
+                .trim()
+                .eq_ignore_ascii_case(current.target.trim());
         same_origin
             && same_kind
             && same_label
@@ -1014,6 +1035,9 @@ impl ConsequentialActionGuard {
             && same_form_action
             && same_amount
             && same_recipient
+            && same_payload
+            && same_pin_mode
+            && same_target_if_pinned
     }
 
     /// G26 + H-4: Checks whether a consequential click is covered by a valid, UNEXPIRED, unchanged

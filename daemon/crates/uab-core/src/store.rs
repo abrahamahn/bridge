@@ -1292,32 +1292,43 @@ impl Store {
         Ok(rec)
     }
 
+    /// G47 (H-20) + G48 (H-21) + G54 (H-27): Reuses an open pending consequential card iff its
+    /// semantic `CheckoutState` matches via `ConsequentialActionGuard::states_match`:
+    /// - ignores ephemeral `target` ref across resnapshots when `!pin_target_ref` (no duplicate cards!)
+    /// - distinguishes different message payloads (`payload_hash`) so message B gets its own card
+    /// - distinguishes different real twins (`pin_target_ref == true`) so twin 2 gets its own card.
     pub fn find_open_pending_consequential_grant(
         &self,
         session_id: &str,
         tab_id: &str,
-        state_json: &str,
+        current_state: &crate::CheckoutState,
         max_age_secs: i64,
     ) -> Result<Option<String>> {
         let cutoff = (Utc::now() - chrono::Duration::seconds(max_age_secs)).to_rfc3339();
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT p.approval_id
-                 FROM pending_consequential_grants p
-                 JOIN approvals a ON a.id = p.approval_id
-                 WHERE a.status = 'pending'
-                   AND p.session_id = ?1
-                   AND p.tab_id = ?2
-                   AND p.state_json = ?3
-                   AND a.created_at >= ?4
-                 ORDER BY a.created_at DESC
-                 LIMIT 1",
-                params![session_id, tab_id, state_json, cutoff],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(id)
+        let mut stmt = conn.prepare(
+            "SELECT p.approval_id, p.state_json
+             FROM pending_consequential_grants p
+             JOIN approvals a ON a.id = p.approval_id
+             WHERE a.status = 'pending'
+               AND p.session_id = ?1
+               AND p.tab_id = ?2
+               AND a.created_at >= ?3
+             ORDER BY a.created_at DESC
+             LIMIT 32",
+        )?;
+        let rows = stmt.query_map(params![session_id, tab_id, cutoff], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (approval_id, raw_json) = row?;
+            if let Ok(pending_state) = serde_json::from_str::<crate::CheckoutState>(&raw_json)
+                && crate::ConsequentialActionGuard::states_match(&pending_state, current_state)
+            {
+                return Ok(Some(approval_id));
+            }
+        }
+        Ok(None)
     }
 
     pub fn save_pending_takeover_handoff(

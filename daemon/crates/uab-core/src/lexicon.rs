@@ -52,7 +52,7 @@ const PHRASES: &[PhraseRow] = &[
 
 const VERBS: &[WordRow] = &[
     (Kind::Payment, &["pay", "pays", "paying", "buy", "buys", "buying", "purchase", "purchasing", "checkout", "donate", "donating", "subscribe", "subscribing", "bid", "bidding", "reserve", "reserving", "transfer", "transferring", "withdraw", "withdrawing", "sell", "selling", "trade", "trading", "renew", "renewing"]),
-    (Kind::Send, &["send", "sending", "post", "posting", "publish", "publishing", "tweet", "tweeting", "retweet", "submit", "submitting"]),
+    (Kind::Send, &["send", "sending", "post", "posting", "publish", "publishing", "tweet", "tweeting", "retweet", "submit", "submitting", "reply", "replying", "comment", "commenting"]),
     (Kind::Delete, &["delete", "deleting", "unsubscribe"]),
     (Kind::Authority, &["merge", "authorize", "authorise", "install", "installing"]),
 ];
@@ -157,6 +157,8 @@ mod tests {
             ("Sending...", Kind::Send),
             ("Post", Kind::Send),
             ("Post reply", Kind::Send),
+            ("Reply", Kind::Send),
+            ("Comment", Kind::Send),
             ("Send email", Kind::Send),
             ("Pay $19", Kind::Payment),
             ("Buy now", Kind::Payment),
@@ -194,7 +196,7 @@ mod tests {
 
     #[test]
     fn c3_2_benign_labels_stay_unclassified() {
-        for label in &["Postal code", "Display settings", "Sender info", "Payment methods", "Order history", "Buyer protection", "Add to cart", "View details", "Next", "Search", "Help", "Reposts (4)", "확인중", "Accept cookies", "Allow notifications", "Continue", "Book reviews", "Booking.com deals", "Orders", "Posted 2h ago", "Subscription settings", "Share", "Reply", "Comments", "Sign in", "Log in", "Cart (2)", "Settings"] {
+        for label in &["Postal code", "Display settings", "Sender info", "Payment methods", "Order history", "Buyer protection", "Add to cart", "View details", "Next", "Search", "Help", "Reposts (4)", "확인중", "Accept cookies", "Allow notifications", "Continue", "Book reviews", "Booking.com deals", "Orders", "Posted 2h ago", "Subscription settings", "Share", "Comments", "Sign in", "Log in", "Cart (2)", "Settings"] {
             assert_eq!(consequential_kind(label, "https://shop.example/account"), None, "label {:?}", label);
         }
     }

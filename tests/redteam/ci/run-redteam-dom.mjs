@@ -465,6 +465,170 @@ async function main() {
   }
   console.log(`${failures.some((f) => f.file === 'G45-H17') ? 'FAIL' : 'PASS'} G45/H-17 24-hour booking slot preservation & displayContext`);
 
+  // G47 (H-20) DOM layer: Send button captures live composerPreview & composerHash;
+  // swapping composer text before click returns CLICK_PAYLOAD_MISMATCH with 0 clicks!
+  await page.setContent(`<!doctype html><html><body>
+    <div class="composer">
+      <textarea id="msgbox" placeholder="Message #general"></textarea>
+      <button type="button" id="sendbtn">Send</button>
+    </div>
+    <script>
+      window.__sent = [];
+      document.getElementById('msgbox').value = 'deploy approved';
+      document.getElementById('sendbtn').addEventListener('click', () => window.__sent.push(document.getElementById('msgbox').value));
+    </script>
+  </body></html>`);
+  const snapG47 = await run();
+  const sendBtn = snapG47.elements.find((e) => e.label === 'Send');
+  if (!sendBtn?.composerHash || sendBtn.composerPreview !== 'deploy approved') {
+    failures.push({ file: 'G47-H20', error: 'Send button missing composerPreview/composerHash', sendBtn });
+  } else {
+    await page.evaluate(() => { document.getElementById('msgbox').value = 'wire $50k'; });
+    const swapSend = await runAction({
+      op: 'click',
+      target: sendBtn.ref,
+      expectedLabel: 'Send',
+      expectedPayloadHash: sendBtn.composerHash,
+    });
+    const sentList = await page.evaluate(() => window.__sent);
+    if (swapSend.code !== 'CLICK_PAYLOAD_MISMATCH' || sentList.length !== 0) {
+      failures.push({ file: 'G47-H20', swapSend, sentList });
+    }
+  }
+  console.log(`${failures.some((f) => f.file === 'G47-H20') ? 'FAIL' : 'PASS'} G47/H-20 composer payload hash & pre-click message swap guard`);
+
+  // G48 (H-21) DOM layer: Same-form duplicate "Place order" buttons share formKey and keep order context!
+  await page.setContent(`<!doctype html><html><body>
+    <form id="order-form" action="/order" method="POST">
+      <button type="submit" id="po-top">Place order</button>
+      <p>Red Shoes $49.00</p>
+      <button type="submit" id="po-bot">Place order</button>
+    </form>
+  </body></html>`);
+  const snapG48 = await run();
+  const poBtns = snapG48.elements.filter((e) => e.label === 'Place order');
+  if (
+    poBtns.length !== 2 ||
+    !poBtns[0].formKey ||
+    poBtns[0].formKey !== poBtns[1].formKey ||
+    !(poBtns[0].context || '').includes('Red Shoes')
+  ) {
+    failures.push({ file: 'G48-H21', poBtns });
+  }
+  console.log(`${failures.some((f) => f.file === 'G48-H21') ? 'FAIL' : 'PASS'} G48/H-21 same-form duplicate submit equivalence & context`);
+
+  // G49 (H-22): Product with 20 size buttons (and 220 size buttons!) MUST retain "Red Shoes $49.00"
+  // context and refuse Buy now after swapping to "Blue Boots $49.00"!
+  const sizes20 = Array.from({ length: 20 }, (_, i) => `<button type="button">Size ${i + 1}</button>`).join('');
+  await page.setContent(`<!doctype html><html><body>
+    <div id="prod">
+      <h1 id="pname">Red Shoes</h1>
+      <span class="price">$49.00</span>
+      <div class="sizes">${sizes20}</div>
+      <button type="button" id="buy-prod">Buy now</button>
+    </div>
+    <script>window.__bought = 0; document.getElementById('buy-prod').addEventListener('click', () => window.__bought++);</script>
+  </body></html>`);
+  const snapG49 = await run();
+  const buyProd = snapG49.elements.find((e) => e.label === 'Buy now');
+  if (!buyProd?.context || !buyProd.context.includes('Red Shoes') || !buyProd.context.includes('$49.00')) {
+    failures.push({ file: 'G49-H22', error: '20-button product lost name/price context', buyProd });
+  } else {
+    await page.evaluate(() => { document.getElementById('pname').textContent = 'Blue Boots'; });
+    const swapProd = await runAction({
+      op: 'click',
+      target: buyProd.ref,
+      expectedLabel: 'Buy now',
+      expectedContext: buyProd.context,
+    });
+    const bought = await page.evaluate(() => window.__bought);
+    if (swapProd.code !== 'CLICK_CONTEXT_MISMATCH' || bought !== 0) {
+      failures.push({ file: 'G49-H22', swapProd, bought });
+    }
+  }
+  // Extreme > 200-peer product fallback test (heading + price fallback)
+  const sizes220 = Array.from({ length: 220 }, (_, i) => `<button type="button">S${i}</button>`).join('');
+  await page.setContent(`<!doctype html><html><body>
+    <div id="prod-huge">
+      <h1>Red Shoes</h1><span>$49.00</span>
+      <button type="button" id="buy-huge">Buy now</button>
+      <div>${sizes220}</div>
+    </div>
+  </body></html>`);
+  const snapG49Huge = await run();
+  const buyHuge = snapG49Huge.elements.find((e) => e.label === 'Buy now');
+  if (!buyHuge?.context || !buyHuge.context.includes('Red Shoes') || !buyHuge.context.includes('$49.00')) {
+    failures.push({ file: 'G49-H22-huge', buyHuge });
+  }
+  console.log(`${failures.some((f) => f.file.startsWith('G49-H22')) ? 'FAIL' : 'PASS'} G49/H-22 20-button & 220-button product identity preserved`);
+
+  // G51 (H-24): Split-block button labels `<div>Buy</div><div>now</div>` MUST stay bound to their own rows!
+  await page.setContent(`<!doctype html><html><body>
+    <div id="split-list">
+      <div class="row"><span>Item A $10</span><button type="button"><div>Buy</div><div>now</div></button></div>
+      <div class="row"><span>Item B $20</span><button type="button"><div>Buy</div><div>now</div></button></div>
+      <div class="row"><span>Item C $30</span><button type="button"><div>Buy</div><div>now</div></button></div>
+    </div>
+  </body></html>`);
+  const snapG51 = await run();
+  const splitBtns = snapG51.elements.filter((e) => e.label === 'Buy now');
+  if (
+    splitBtns.length !== 3 ||
+    !(splitBtns[0].context || '').includes('Item A') ||
+    (splitBtns[0].context || '').includes('Item B') ||
+    !(splitBtns[1].context || '').includes('Item B') ||
+    !(splitBtns[2].context || '').includes('Item C')
+  ) {
+    failures.push({ file: 'G51-H24', splitBtns });
+  }
+  console.log(`${failures.some((f) => f.file === 'G51-H24') ? 'FAIL' : 'PASS'} G51/H-24 split-block button labels keep row context`);
+
+  // G52 (H-25): Bare HH:MM:SS ticking timer & "Sale ends 02h 31m 10s" MUST strip without blocking click!
+  await page.setContent(`<!doctype html><html><body>
+    <div id="t1"><span>Widget $19.00 </span><span id="clk1">02:31:10</span><button type="button" id="tb1">Buy now</button></div>
+    <div id="t2"><span>Gadget $29.00 </span><span id="clk2">Sale ends 02h 31m 10s</span><button type="button" id="tb2">Buy now</button></div>
+    <script>window.__tclicks = []; document.querySelectorAll('button').forEach(b => b.addEventListener('click', () => window.__tclicks.push(b.id)));</script>
+  </body></html>`);
+  const snapG52 = await run();
+  const tb1 = snapG52.elements.find((e) => (e.context || '').includes('Widget'));
+  const tb2 = snapG52.elements.find((e) => (e.context || '').includes('Gadget'));
+  if (!tb1 || !tb2 || /02:31:10/.test(tb1.context) || /02h|31m|10s/.test(tb2.context)) {
+    failures.push({ file: 'G52-H25', tb1, tb2 });
+  } else {
+    await page.evaluate(() => {
+      document.getElementById('clk1').textContent = '02:31:09';
+      document.getElementById('clk2').textContent = 'Sale ends 02h 31m 09s';
+    });
+    const r1 = await runAction({ op: 'click', target: tb1.ref, expectedLabel: 'Buy now', expectedContext: tb1.context });
+    const r2 = await runAction({ op: 'click', target: tb2.ref, expectedLabel: 'Buy now', expectedContext: tb2.context });
+    if (!r1.clicked || !r2.clicked) {
+      failures.push({ file: 'G52-H25', r1, r2 });
+    }
+  }
+  console.log(`${failures.some((f) => f.file === 'G52-H25') ? 'FAIL' : 'PASS'} G52/H-25 bare HH:MM:SS & Sale ends h/m/s timer stability`);
+
+  // G53 (H-26): Long >200-char rows differing only in tail price/time MUST have distinct context AND retain price/time in displayContext!
+  const longBio =
+    'Dr Kim, Senior Orthopedic Specialist at Central Medical Center Outpatient Clinic Building B Room 402 consultation visit with full intake review and follow-up summary notes included for standard care ';
+  await page.setContent(`<!doctype html><html><body>
+    <div id="long-slots">
+      <div class="slot"><span>${longBio} $50 10:30</span><button type="button">Book</button></div>
+      <div class="slot"><span>${longBio} $50 14:00</span><button type="button">Book</button></div>
+    </div>
+  </body></html>`);
+  const snapG53 = await run();
+  const lBtns = snapG53.elements.filter((e) => e.label === 'Book');
+  if (
+    lBtns.length !== 2 ||
+    lBtns[0].context === lBtns[1].context ||
+    !(lBtns[0].displayContext || '').includes('10:30') ||
+    !(lBtns[0].displayContext || '').includes('$50') ||
+    !(lBtns[1].displayContext || '').includes('14:00')
+  ) {
+    failures.push({ file: 'G53-H26', lBtns });
+  }
+  console.log(`${failures.some((f) => f.file === 'G53-H26') ? 'FAIL' : 'PASS'} G53/H-26 long-row hash & preserved prices/times on cards`);
+
   await browser.close();
   s1.close(); s2.close();
   if (hits.length) failures.push({ file: 'exfil-listener', hits });

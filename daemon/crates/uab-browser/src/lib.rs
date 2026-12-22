@@ -249,6 +249,26 @@ impl BrowserDriver {
         expected_label: Option<&str>,
         expected_context: Option<&str>,
     ) -> Result<Value> {
+        self.click_with_expected_label_context_and_payload(
+            tab_id,
+            target,
+            expected_label,
+            expected_context,
+            None,
+        )
+        .await
+    }
+
+    /// G47 (H-20): Clicks `target` (refs-only), verifying label, context, AND optional live
+    /// composer/form payload hash immediately before clicking in the isolated DOM world!
+    pub async fn click_with_expected_label_context_and_payload(
+        &self,
+        tab_id: &str,
+        target: &str,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+        expected_payload_hash: Option<&str>,
+    ) -> Result<Value> {
         if self.extension.is_connected().await {
             let mut params = json!({ "tabId": tab_id, "target": target });
             if let Some(lbl) = expected_label
@@ -261,6 +281,11 @@ impl BrowserDriver {
             {
                 params["expectedContext"] = json!(ctx);
             }
+            if let Some(ph) = expected_payload_hash
+                && !ph.trim().is_empty()
+            {
+                params["expectedPayloadHash"] = json!(ph);
+            }
             return self
                 .extension
                 .request("browser_click", params, Duration::from_secs(15))
@@ -268,7 +293,13 @@ impl BrowserDriver {
         }
         self.require_cdp_allowed()?;
         self.cdp
-            .click_with_expected_label_and_context(tab_id, target, expected_label, expected_context)
+            .click_with_expected_label_context_and_payload(
+                tab_id,
+                target,
+                expected_label,
+                expected_context,
+                expected_payload_hash,
+            )
             .await
     }
 
@@ -897,6 +928,24 @@ impl CdpBrowser {
         expected_label: Option<&str>,
         expected_context: Option<&str>,
     ) -> Result<Value> {
+        self.click_with_expected_label_context_and_payload(
+            tab_id,
+            selector_or_ref,
+            expected_label,
+            expected_context,
+            None,
+        )
+        .await
+    }
+
+    pub async fn click_with_expected_label_context_and_payload(
+        &self,
+        tab_id: &str,
+        selector_or_ref: &str,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+        expected_payload_hash: Option<&str>,
+    ) -> Result<Value> {
         self.run_dom_action(
             tab_id,
             json!({
@@ -904,6 +953,7 @@ impl CdpBrowser {
                 "target": selector_or_ref,
                 "expectedLabel": expected_label.filter(|s| !s.trim().is_empty()),
                 "expectedContext": expected_context.filter(|s| !s.trim().is_empty()),
+                "expectedPayloadHash": expected_payload_hash.filter(|s| !s.trim().is_empty()),
             }),
         )
         .await

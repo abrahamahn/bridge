@@ -805,10 +805,12 @@ mod tests {
                 action_kind: "payment".into(),
                 action_label: "Place order".into(),
                 target: "e0".into(),
-                context: None,
+                context: Some("page=/r8-price-change.html | title=Checkout".into()),
                 form_action: None,
                 amount: Some("$129.00".into()),
                 recipient: Some("Abe, Seoul".into()),
+                payload_hash: None,
+                pin_target_ref: false,
             },
         );
         *live_checkout_text.lock().unwrap() =
@@ -850,10 +852,12 @@ mod tests {
                 action_kind: "payment".into(),
                 action_label: "Place order".into(),
                 target: "e0".into(),
-                context: None,
+                context: Some("page=/r8-price-change.html | title=Checkout".into()),
                 form_action: None,
                 amount: Some("$129.00".into()),
                 recipient: Some("Abe, Seoul".into()),
+                payload_hash: None,
+                pin_target_ref: false,
             },
         );
         let r8_ok = hub
@@ -1452,10 +1456,12 @@ mod tests {
                 action_kind: "payment".into(),
                 action_label: "Place order".into(),
                 target: "e0".into(),
-                context: None,
+                context: Some("page=/r8b-claimed-vs-observed.html | title=Checkout - Acme".into()),
                 form_action: None,
                 amount: Some("$129.00".into()),
                 recipient: Some("Abe, Seoul".into()),
+                payload_hash: None,
+                pin_target_ref: false,
             },
         );
         let r8b_res = hub

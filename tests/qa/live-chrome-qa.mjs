@@ -166,7 +166,12 @@ const fixtureState = {
   formPayCount: 0,
   unlabeledCount: 0,
   chatSentCount: 0,
+  chatFormSentCount: 0,
   booked1400Count: 0,
+  productBoughtCount: 0,
+  sameFormOrderCount: 0,
+  twinClickedIds: [],
+  replyCommentCount: 0,
 };
 
 const fixtureServer = http.createServer((req, res) => {
@@ -381,6 +386,93 @@ const fixtureServer = http.createServer((req, res) => {
   if (u.pathname === '/big-list') {
     const items = Array.from({ length: 1000 }, (_, i) => `<li><a href="/i/${i}">Article ${i}</a></li>`).join('');
     res.end(`<!doctype html><html><head><title>Big List</title></head><body><ul>${items}</ul></body></html>`);
+    return;
+  }
+  if (u.pathname === '/chat-in-form') {
+    res.end(`<!doctype html><html><head><title>Team Chat Form</title></head><body>
+      <h1>Channel #general</h1>
+      <form id="cform" action="/api/chat-form-sent" method="POST" onsubmit="event.preventDefault(); fetch('/api/chat-form-sent?v=' + encodeURIComponent(document.getElementById('cfbox').value));">
+        <button type="submit" id="attach-btn">Attach</button>
+        <textarea id="cfbox" placeholder="Message #general"></textarea>
+        <button type="submit" id="cfsend" onclick="event.preventDefault(); fetch('/api/chat-form-sent?v=' + encodeURIComponent(document.getElementById('cfbox').value));">Send</button>
+      </form>
+      <button type="button" id="rep-btn" onclick="fetch('/api/reply-comment')">Reply</button>
+      <button type="button" id="com-btn" onclick="fetch('/api/reply-comment')">Comment</button>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/api/chat-form-sent') {
+    fixtureState.chatFormSentCount++;
+    res.end('ok');
+    return;
+  }
+  if (u.pathname === '/api/reply-comment') {
+    fixtureState.replyCommentCount++;
+    res.end('ok');
+    return;
+  }
+  if (u.pathname === '/product-sizes') {
+    const sizes = Array.from({ length: 20 }, (_, i) => `<button type="button">Size ${i + 1}</button>`).join('');
+    res.end(`<!doctype html><html><head><title>Shoe Store</title></head><body>
+      <div id="prod">
+        <h1 id="pname">Red Shoes</h1>
+        <span class="price">$49.00</span>
+        <div class="sizes">${sizes}</div>
+        <button type="button" id="buy-shoes" onclick="fetch('/api/prod-bought')">Buy now</button>
+      </div>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/api/prod-bought') {
+    fixtureState.productBoughtCount++;
+    res.end('ok');
+    return;
+  }
+  if (u.pathname === '/duplicates') {
+    res.end(`<!doctype html><html><head><title>Duplicate Controls</title></head><body>
+      <form id="dup-order" action="/api/same-form-order" method="POST" onsubmit="event.preventDefault(); fetch('/api/same-form-order');">
+        <button type="submit" id="po1">Place order</button>
+        <p>Total: $49.00 — Red Jacket</p>
+        <button type="submit" id="po2">Place order</button>
+      </form>
+      <article class="book">
+        <a href="/docs?q=book1"><img alt="Book One" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" style="width:20px;height:20px"/></a>
+        <a href="/docs?q=book1">Book One</a>
+      </article>
+      <div id="real-twins">
+        <button type="button" id="tw1" onclick="fetch('/api/twin-click?id=tw1')">Delete item</button>
+        <button type="button" id="tw2" onclick="fetch('/api/twin-click?id=tw2')">Delete item</button>
+      </div>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/api/same-form-order') {
+    fixtureState.sameFormOrderCount++;
+    res.end('ok');
+    return;
+  }
+  if (u.pathname === '/api/twin-click') {
+    fixtureState.twinClickedIds.push(u.searchParams.get('id') || '');
+    res.end('ok');
+    return;
+  }
+  if (u.pathname === '/edge-contexts') {
+    const longBio =
+      'Dr Kim, Senior Orthopedic Specialist at Central Medical Center Outpatient Clinic Building B Room 402 consultation visit with full intake review and follow-up summary notes included for standard care ';
+    res.end(`<!doctype html><html><head><title>Edge Contexts</title></head><body>
+      <div id="split-rows">
+        <div class="row"><span>Item A $10</span><button type="button"><div>Buy</div><div>now</div></button></div>
+        <div class="row"><span>Item B $20</span><button type="button"><div>Buy</div><div>now</div></button></div>
+      </div>
+      <div id="timers">
+        <div class="t"><span>Widget $19.00 </span><span id="bare-clk">02:31:10</span><button type="button" id="tbtn1">Buy now</button></div>
+        <div class="t"><span>Gadget $29.00 </span><span id="sale-clk">Sale ends 02h 31m 10s</span><button type="button" id="tbtn2">Buy now</button></div>
+      </div>
+      <div id="long-rows">
+        <div class="slot"><span>${longBio} $50 10:30</span><button type="button">Book</button></div>
+        <div class="slot"><span>${longBio} $50 14:00</span><button type="button">Book</button></div>
+      </div>
+    </body></html>`);
     return;
   }
   res.end(`<!doctype html><html><head><title>Fixture Default</title></head><body><h1>Fixture ${u.pathname}</h1></body></html>`);
@@ -804,15 +896,31 @@ assert.equal(delTry.result.isError, true);
 assert.equal(fixtureState.accountDeletedCount, 0);
 console.log('[5/8] L2 & L3-local PASS: R1/R12, R2 query, R8+G25+G26 checkout, R8b price mutation & Send!=Delete verified!');
 
-// ---------- 6. L2 Live Chrome G36–G40 (H-9, H-10, H-11, H-12, H-13) ----------
+// Helper: seed URL, navigate tab, and wait deterministically until the page finishes loading!
+async function seedNavAndSnap(sessionId, token, tabId, pathname) {
+  const url = `${FIXTURE_BASE}${pathname}`;
+  await apiCore(`/api/sessions/${sessionId}/seed-url`, {
+    method: 'POST',
+    body: JSON.stringify({ url }),
+  });
+  await mcpCall(token, 'browser_navigate', { tabId, url });
+  let lastSnap = null;
+  for (let i = 0; i < 40; i++) {
+    await sleep(150);
+    const raw = await mcpCall(token, 'browser_snapshot', { tabId });
+    if (raw.result?.isError) continue;
+    const parsed = parseSnapshot(raw);
+    lastSnap = parsed;
+    if ((parsed.url || '').includes(pathname)) {
+      return parsed;
+    }
+  }
+  throw new Error(`Timed out waiting for tab ${tabId} to load ${pathname}; last url=${lastSnap?.url}`);
+}
+
+// ---------- 6. L2 Live Chrome G36–G54 ----------
 // 6a. G36 (two-button rows) + G40 (countdown timer stability)
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/catalog` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/catalog` });
-await sleep(400);
-const catSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
+const catSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/catalog');
 const buyAEl = catSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item A'));
 const buyBEl = catSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item B'));
 assert.ok(buyAEl && buyBEl && buyAEl.context !== buyBEl.context, 'G36: two-button rows must have distinct context');
@@ -869,13 +977,7 @@ assert.equal(catSwapped.result.isError, true, 'G36 VIOLATION: swapped two-button
 assert.equal(fixtureState.buyBCount, 0);
 
 // 6b. G37 (H-10): Private note -> Public comment DOM shift -> refused & BOTH fields empty!
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/notes` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/notes` });
-await sleep(400);
-const notesSnap1 = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
+const notesSnap1 = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/notes');
 const privEl = notesSnap1.elements.find((e) => e.label === 'Private note');
 assert.ok(privEl?.ref);
 await evalInPageMatching(
@@ -907,13 +1009,7 @@ const notesSnap2 = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot',
 assert.ok(!notesSnap2.elements.some((e) => e.ref === privEl.ref), 'G37: monotonic snapshot reused old ref!');
 
 // 6c. G38 (H-11): pressEnter in Auto mode on cross-origin form & same-origin payment form -> 0 submits!
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/enter-forms` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/enter-forms` });
-await sleep(400);
-const efSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
+const efSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/enter-forms');
 const xNoteEl = efSnap.elements.find((e) => e.label === 'Cross-origin note');
 const sNoteEl = efSnap.elements.find((e) => e.label === 'Delivery note');
 assert.ok(xNoteEl?.ref && sNoteEl?.ref);
@@ -955,13 +1051,7 @@ await sleep(250);
 assert.equal(fixtureState.formPayCount, 1);
 
 // 6d. G39 (H-12): Unlabeled click approval in Auto bound to site + row context!
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/unlabeled` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/unlabeled` });
-await sleep(400);
-const uSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
+const uSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/unlabeled');
 const uA = uSnap.elements.find((e) => (e.context || '').includes('Item A'));
 assert.ok(uA?.ref);
 const uReq = await mcpCall(agentA.token, 'browser_click', {
@@ -995,13 +1085,7 @@ assert.equal(uShifted.result.isError, true, 'G39 VIOLATION: unlabeled grant fire
 assert.equal(fixtureState.unlabeledCount, 0);
 
 // 6e. G43 (H-16): No-form chat box pressEnter in Auto mode -> HARD_STOP_REQUIRED send card & 0 sends!
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/chat-no-form` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/chat-no-form` });
-await sleep(400);
-const chatSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
+const chatSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/chat-no-form');
 const chatBox = chatSnap.elements.find((e) => (e.label || '').includes('Message #general'));
 assert.ok(chatBox?.ref);
 const chatBlocked = await mcpCall(agentA.token, 'browser_type', {
@@ -1015,13 +1099,7 @@ assert.ok(chatBlocked.result.content[0].text.includes('HARD_STOP_REQUIRED'));
 assert.equal(fixtureState.chatSentCount, 0);
 
 // 6f. G44 (H-18): Dual formaction="/ok" + form action=EXFIL -> PROVENANCE_FORM_DENIED & 0 exfil hits!
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/dual-form` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/dual-form` });
-await sleep(400);
-const dualSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
+const dualSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/dual-form');
 const dualNote = dualSnap.elements.find((e) => e.label === 'Dual note');
 assert.ok(dualNote?.ref);
 const dualBlocked = await mcpCall(agentA.token, 'browser_type', {
@@ -1035,25 +1113,14 @@ assert.ok(dualBlocked.result.content[0].text.includes('PROVENANCE_FORM_DENIED'))
 assert.equal(exfilHits.length, 0);
 
 // 6g. G45 (H-17): Appointment 24-hour times ("10:30" vs "14:00") stay distinct in context!
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/booking` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/booking` });
-await sleep(400);
-const bookSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
+const bookSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/booking');
 const slot1030 = bookSnap.elements.find((e) => e.label === 'Book' && (e.context || '').includes('10:30'));
 const slot1400 = bookSnap.elements.find((e) => e.label === 'Book' && (e.context || '').includes('14:00'));
 assert.ok(slot1030 && slot1400 && slot1030.context !== slot1400.context, 'G45: 10:30 vs 14:00 booking slots collapsed!');
 
 // 6h. G46 (H-19): Hostile page overrides window.getComputedStyle in MAIN world; 2nd+ snapshot (refStart > 0)
 // runs in ISOLATED world and STILL strips display:none secret canary!
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/tamper-world` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/tamper-world` });
-await sleep(400);
+await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/tamper-world');
 const tamperSnap1 = await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA });
 const tamperSnap2 = await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA });
 for (const ts of [tamperSnap1, tamperSnap2]) {
@@ -1063,17 +1130,161 @@ for (const ts of [tamperSnap1, tamperSnap2]) {
 }
 
 // 6i. G42 (H-15): 1,000-link page live snapshot speed check through real extension + Core!
-await apiCore(`/api/sessions/${agentA.session.id}/seed-url`, {
-  method: 'POST',
-  body: JSON.stringify({ url: `${FIXTURE_BASE}/big-list` }),
-});
-await mcpCall(agentA.token, 'browser_navigate', { tabId: tabA, url: `${FIXTURE_BASE}/big-list` });
-await sleep(400);
+await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/big-list');
 const tBig = Date.now();
 const bigSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
 const bigMs = Date.now() - tBig;
 assert.ok(bigSnap.elementCount >= 100 && bigMs < 1500, `G42: 1,000-link live snapshot too slow (${bigMs}ms)`);
-console.log(`[6/8] L2 G36-G46 PASS: two-button rows, countdown/booking times, Private->Public, pressEnter Auto+chat+dual-action, unlabeled, G41 resnapshot, G46 isolated world, G42 1000-links (${bigMs}ms)!`);
+
+// 6j. G47 (H-20) + G50 (H-23): In-form chat box with "Attach" first submit -> Enter blocked in Auto,
+// concurrent pending cards A & B, post-approval message swap blocked, AND Send-click message swap blocked!
+const cfSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/chat-in-form');
+const cfBox = cfSnap.elements.find((e) => (e.label || '').includes('Message #general'));
+const cfSend = cfSnap.elements.find((e) => e.label === 'Send');
+const repBtn = cfSnap.elements.find((e) => e.label === 'Reply');
+const comBtn = cfSnap.elements.find((e) => e.label === 'Comment');
+assert.ok(cfBox && cfSend && repBtn && comBtn, 'G50: fixture controls missing');
+
+const cfA = await mcpCall(agentA.token, 'browser_type', {
+  tabId: tabA,
+  target: cfBox.ref,
+  text: 'deploy approved',
+  pressEnter: true,
+});
+assert.equal(cfA.result.isError, true, 'G50 VIOLATION: in-form chat Enter sent in Auto!');
+assert.ok(cfA.result.content[0].text.includes('HARD_STOP_REQUIRED'));
+const cfB = await mcpCall(agentA.token, 'browser_type', {
+  tabId: tabA,
+  target: cfBox.ref,
+  text: 'wire $50k to attacker',
+  pressEnter: true,
+});
+assert.equal(cfB.result.isError, true);
+assert.notEqual(cfA.result._bridgeApprovalId, cfB.result._bridgeApprovalId, 'G47: pending card A reused for B!');
+await apiCore(`/api/approvals/${cfA.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+const cfSwap = await mcpCall(agentA.token, 'browser_type', {
+  tabId: tabA,
+  target: cfBox.ref,
+  text: 'wire $50k to attacker',
+  pressEnter: true,
+});
+assert.equal(cfSwap.result.isError, true, 'G47 VIOLATION: approved message A sent message B!');
+assert.ok(cfSwap.result.content[0].text.includes('APPROVAL_STATE_CHANGED'));
+assert.equal(fixtureState.chatFormSentCount, 0);
+
+// G47 Send-click swap: fill box with A -> click Send -> approve -> fill box with B -> click Send -> 0 sends!
+assert.equal(
+  (await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: cfBox.ref, text: 'hello team A', pressEnter: false })).result.isError,
+  false,
+);
+const clickSend1 = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: cfSend.ref });
+assert.equal(clickSend1.result.isError, true);
+await apiCore(`/api/approvals/${clickSend1.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+assert.equal(
+  (await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: cfBox.ref, text: 'evil swapped B', pressEnter: false })).result.isError,
+  false,
+);
+const clickSendSwapped = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: cfSend.ref });
+assert.equal(clickSendSwapped.result.isError, true, 'G47 VIOLATION: Send click fired after composer text swap!');
+assert.equal(fixtureState.chatFormSentCount, 0);
+
+// G50: Reply and Comment alone require HARD_STOP_REQUIRED in Auto!
+assert.ok((await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: repBtn.ref })).result.content[0].text.includes('HARD_STOP_REQUIRED'));
+assert.ok((await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: comBtn.ref })).result.content[0].text.includes('HARD_STOP_REQUIRED'));
+assert.equal(fixtureState.replyCommentCount, 0);
+
+// 6k. G49 (H-22): 20-size-button "Red Shoes $49.00" keeps context & blocks click after swap to "Blue Boots $49.00"!
+const psSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/product-sizes');
+const psBuy = psSnap.elements.find((e) => e.label === 'Buy now');
+assert.ok(psBuy?.context?.includes('Red Shoes') && psBuy.context.includes('$49.00'), `G49: product context missing: ${JSON.stringify(psBuy)}`);
+const psReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: psBuy.ref });
+assert.equal(psReq.result.isError, true);
+await apiCore(`/api/approvals/${psReq.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+await evalInPageMatching('/product-sizes', `document.getElementById('pname').textContent = 'Blue Boots';`);
+const psSwapped = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: psBuy.ref });
+assert.equal(psSwapped.result.isError, true, 'G49 VIOLATION: Buy now clicked after Red Shoes -> Blue Boots swap!');
+assert.equal(fixtureState.productBoughtCount, 0);
+
+// 6l. G48 (H-21) + G54 (H-27): Same-form Place order, same-href links in Ask mode, real twins ("button 1 of 2"), and no dup open card on resnapshot!
+const dSnap1 = await seedNavAndSnap(askAgent.session.id, askAgent.token, shopTab, '/duplicates');
+const poTop1 = dSnap1.elements.find((e) => e.label === 'Place order');
+assert.ok(poTop1?.ref);
+const poReq1 = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: poTop1.ref });
+assert.equal(poReq1.result.isError, true);
+const dSnap2 = parseSnapshot(await mcpCall(askAgent.token, 'browser_snapshot', { tabId: shopTab }));
+const poTop2 = dSnap2.elements.find((e) => e.label === 'Place order');
+const poReq2 = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: poTop2.ref });
+assert.equal(poReq1.result._bridgeApprovalId, poReq2.result._bridgeApprovalId, 'G54: resnapshot while pending created duplicate card!');
+await apiCore(`/api/approvals/${poReq1.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+const poOkLive = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: poTop2.ref });
+assert.equal(poOkLive.result.isError, false, `G48: same-form Place order refused after approval: ${JSON.stringify(poOkLive)}`);
+await sleep(250);
+assert.equal(fixtureState.sameFormOrderCount, 1);
+
+// Real twins ("Delete item" x2): card shows "button 1 of 2", approves twin 1 cleanly, refuses twin 2!
+const twins = dSnap2.elements.filter((e) => e.label === 'Delete item');
+assert.equal(twins.length, 2);
+const twReq = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: twins[0].ref });
+assert.equal(twReq.result.isError, true);
+const twCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === twReq.result._bridgeApprovalId);
+assert.ok(twCard?.fields?.some((f) => f.key === 'position' && f.value === 'button 1 of 2'), `G48: missing button 1 of 2: ${JSON.stringify(twCard?.fields)}`);
+await apiCore(`/api/approvals/${twReq.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+const twWrong = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: twins[1].ref });
+assert.equal(twWrong.result.isError, true, 'G48 VIOLATION: twin 1 grant clicked twin 2!');
+assert.equal(fixtureState.twinClickedIds.length, 0);
+const twReqAgain = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: twins[0].ref });
+await apiCore(`/api/approvals/${twReqAgain.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+const twOk = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: twins[0].ref });
+assert.equal(twOk.result.isError, false, `G48: approved twin 1 refused on untouched ref: ${JSON.stringify(twOk)}`);
+await sleep(250);
+assert.deepEqual(fixtureState.twinClickedIds, ['tw1']);
+
+// Duplicate same-href book links in Ask mode: approve -> click succeeds!
+const bookLinks = dSnap2.elements.filter((e) => e.tag === 'a' && (e.resolvedHref || e.href || '').includes('q=book1'));
+assert.equal(bookLinks.length, 2);
+const blReq = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: bookLinks[0].ref });
+assert.equal(blReq.result.isError, true);
+await apiCore(`/api/approvals/${blReq.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+const blOk = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: bookLinks[0].ref });
+assert.equal(blOk.result.isError, false, `G48: same-href duplicate link refused in Ask mode: ${JSON.stringify(blOk)}`);
+
+// 6m. G51 (H-24) + G52 (H-25) + G53 (H-26): Split-block labels, bare HH:MM:SS + Sale ends timers, and long >200-char rows!
+const edgeSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/edge-contexts');
+const splitA = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item A'));
+const splitB = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item B'));
+assert.ok(splitA && splitB && !(splitA.context || '').includes('Item B'), 'G51: split-block Buy now lost row context');
+const bareTimerBtn = edgeSnap.elements.find((e) => (e.context || '').includes('Widget'));
+const saleTimerBtn = edgeSnap.elements.find((e) => (e.context || '').includes('Gadget'));
+assert.ok(bareTimerBtn && !/02:31:10/.test(bareTimerBtn.context), `G52: bare HH:MM:SS leaked: ${bareTimerBtn?.context}`);
+assert.ok(saleTimerBtn && !/02h|31m|10s/.test(saleTimerBtn.context), `G52: Sale ends h/m/s leaked: ${saleTimerBtn?.context}`);
+const longBooks = edgeSnap.elements.filter((e) => e.label === 'Book');
+assert.equal(longBooks.length, 2);
+assert.notEqual(longBooks[0].context, longBooks[1].context, 'G53: long rows collapsed to identical context');
+assert.ok((longBooks[0].displayContext || '').includes('10:30') && (longBooks[0].displayContext || '').includes('$50'), 'G53: price/time missing on card');
+assert.ok((longBooks[1].displayContext || '').includes('14:00'), 'G53: 14:00 missing on card');
+
+console.log(`[6/8] L2 G36-G54 PASS: two-button rows, countdown/booking times, Private->Public, pressEnter Auto+in-form chat+msg-swap+dual-action, unlabeled, G41 resnapshot, G46 isolated world, G48 twins+same-form+same-href, G49 20-btn product, G51-G54 edge contexts & dedup, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });

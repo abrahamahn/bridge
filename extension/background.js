@@ -427,7 +427,8 @@ async function dispatchRpc(method, params) {
           parseTabId(params.tabId),
           params.target,
           params.expectedLabel ?? null,
-          params.expectedContext ?? null
+          params.expectedContext ?? null,
+          params.expectedPayloadHash ?? null
         )
       );
     case 'browser_type':
@@ -990,7 +991,13 @@ async function runVerifiedDomAction(tabId, action) {
   return await evalInIsolatedWorld(tabId, expr);
 }
 
-async function clickInTab(tabId, target, expectedLabel = null, expectedContext = null) {
+async function clickInTab(
+  tabId,
+  target,
+  expectedLabel = null,
+  expectedContext = null,
+  expectedPayloadHash = null
+) {
   // E2: Mark tab leased for full duration (gate stays armed until human Take Over)
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
@@ -999,6 +1006,7 @@ async function clickInTab(tabId, target, expectedLabel = null, expectedContext =
     target: String(target ?? ''),
     expectedLabel: expectedLabel || null,
     expectedContext: expectedContext || null,
+    expectedPayloadHash: expectedPayloadHash || null,
   });
 }
 

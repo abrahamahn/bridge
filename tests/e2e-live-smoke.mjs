@@ -460,7 +460,44 @@ try {
   assert.ok(provData.providers.some((p) => p.id === 'codex' && p.backendKind === 'subscription_cli'));
   assert.ok(provData.providers.some((p) => p.id === 'grok' && p.backendKind === 'subscription_cli'));
   assert.ok(provData.providers.some((p) => p.id === 'gemini-cli' && p.backendKind === 'subscription_cli'));
+  assert.ok(provData.providers.some((p) => p.id === 'ollama' && p.backendKind === 'local'));
   assert.ok(provData.providers.some((p) => p.id === 'api:grok' && p.backendKind === 'byo_api'));
+  assert.ok(provData.connectCatalog.some((c) => c.id === 'ollama' && c.group === 'Local Models'));
+  assert.ok(provData.defaults && provData.defaults.defaultModel);
+
+  // Verify Settings -> Models defaults persistence + Chat thread CRUD
+  const saveDefRes = await fetch(`${CORE_BASE}/api/models/defaults`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({
+      defaultModel: { providerId: 'ollama', model: 'llama3.2', effort: 'high' },
+      lightModel: { providerId: 'ollama', model: 'llama3.2', effort: 'low' },
+      imageModel: { providerId: 'codex', model: 'gpt-5.4', effort: 'medium' },
+      permissionMode: 'ask',
+      autoAttachTab: true,
+    }),
+  });
+  assert.equal(saveDefRes.status, 200);
+  const savedDef = await saveDefRes.json();
+  assert.equal(savedDef.defaults.defaultModel.providerId, 'ollama');
+  assert.equal(savedDef.defaults.autoAttachTab, true);
+
+  const mkThreadRes = await fetch(`${CORE_BASE}/api/chat/threads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ title: 'Ollama test thread', providerId: 'ollama', model: 'llama3.2', effort: 'high' }),
+  });
+  assert.equal(mkThreadRes.status, 200);
+  const threadId = (await mkThreadRes.json()).thread.id;
+  const getThreadRes = await fetch(`${CORE_BASE}/api/chat/threads/${encodeURIComponent(threadId)}`, {
+    headers: { Cookie: cookiePair },
+  });
+  assert.equal(getThreadRes.status, 200);
+  const delThreadRes = await fetch(`${CORE_BASE}/api/chat/threads/${encodeURIComponent(threadId)}`, {
+    method: 'DELETE',
+    headers: { Cookie: cookiePair },
+  });
+  assert.equal(delThreadRes.status, 200);
 
   const mcpProv = await mcpCall('bridge_list_model_providers', {});
   assert.equal(mcpProv.isError, false);

@@ -123,35 +123,37 @@
             </div>
           </div>
 
-          <!-- AGENT CHAT TAB (Subscription CLIs + MCP Brains + BYO API) -->
+          <!-- AGENT CHAT TAB (Antigravity / Aside Pill Composer · Subscription + Ollama + MCP) -->
           <div id="panel-agent" class="panel-body active">
-            <div class="panel-card">
-              <div class="panel-card-head">
-                <span>Model / Agent</span>
-                <div class="row-gap">
-                  <span id="agent-mcp-badge" class="pill-ok" title="Bridge MCP server attached to subscription CLI">MCP</span>
-                  <button id="agent-reset-btn" class="btn btn-xs" title="Start new thread">New</button>
-                </div>
-              </div>
-              <div class="stack-sm">
-                <select id="agent-provider-select" aria-label="Select model or subscription agent"></select>
-                <div class="agent-opts-row">
-                  <input id="agent-model-input" type="text" placeholder="Model (default)" autocomplete="off" spellcheck="false" />
-                  <label class="agent-tab-check" title="Include fenced active-tab AXTree &amp; DOM snapshot">
-                    <input type="checkbox" id="agent-attach-tab" /> Tab
-                  </label>
-                </div>
+            <div class="chat-panel-head">
+              <span class="muted" id="agent-active-label">Claude · sonnet</span>
+              <div class="row-gap">
+                <span id="agent-mcp-badge" class="pill-ok" title="Bridge MCP tools attached">MCP</span>
+                <button id="agent-models-btn" class="btn btn-xs" title="Models &amp; Ollama">Models</button>
+                <button id="agent-reset-btn" class="btn btn-xs" title="Start new thread">New</button>
               </div>
             </div>
 
             <div id="agent-chat-feed" class="chat-feed">
-              <div class="empty-sm">Pick a subscription CLI (Claude, Codex/ChatGPT, Grok, Gemini), an MCP brain, or BYO API and ask anything.</div>
+              <div class="empty-sm">Chat using Subscription CLIs (Claude, ChatGPT/Codex, Grok, Gemini), Local Ollama, or MCP models.</div>
             </div>
 
-            <form id="agent-chat-form" class="chat-composer">
-              <textarea id="agent-chat-input" rows="2" placeholder="Ask agent or give browser task... (Enter to send)" spellcheck="true"></textarea>
-              <div class="row-end">
-                <button id="agent-send-btn" type="submit" class="btn btn-primary btn-xs">Send</button>
+            <form id="agent-chat-form" class="pill-composer-sm">
+              <textarea id="agent-chat-input" rows="2" placeholder="Ask anything, @tab for context..." spellcheck="true"></textarea>
+              <div class="pill-bar-sm">
+                <div class="row-gap">
+                  <button type="button" id="agent-tab-toggle-btn" class="circle-btn-sm" title="Attach active tab snapshot (@tab)">+</button>
+                  <select id="agent-provider-select" class="pill-mini-select" aria-label="Select model or subscription agent"></select>
+                </div>
+                <div class="row-gap">
+                  <select id="agent-effort-select" class="pill-mini-select" style="width:68px" title="Reasoning effort">
+                    <option value="low">Low</option>
+                    <option value="medium">Med</option>
+                    <option value="high" selected>High</option>
+                    <option value="xhigh">XHigh</option>
+                  </select>
+                  <button id="agent-send-btn" type="submit" class="send-circle-sm" title="Send (Enter)">↑</button>
+                </div>
               </div>
             </form>
           </div>
@@ -219,6 +221,7 @@
         <aside class="settings-nav">
           <div class="settings-nav-title">Settings</div>
           <button class="snav-item active" data-sec="general">General</button>
+          <button class="snav-item" data-sec="models">Models &amp; Ollama</button>
           <button class="snav-item" data-sec="connectors">Capabilities &amp; Connectors</button>
           <button class="snav-item" data-sec="sessions">Sessions &amp; Pairing</button>
           <button class="snav-item" data-sec="safety">Permissions &amp; Safety</button>
@@ -276,6 +279,29 @@
               <div class="setting-group">
                 <div class="group-label">Connection Health</div>
                 <div id="health-grid" class="health-grid"></div>
+              </div>
+            </div>
+
+            <!-- 1B. MODELS & OLLAMA (Aside Style) -->
+            <div id="sec-models" class="ssec">
+              <div class="setting-group">
+                <div class="group-head">
+                  <div>
+                    <div class="group-label" style="margin:0">Local Models (Ollama / LM Studio)</div>
+                    <div class="setting-desc">Connect local Ollama or OpenAI-compatible servers with live model discovery &amp; MCP tool calling.</div>
+                  </div>
+                  <button id="shell-scan-ollama-btn" class="btn btn-xs">Scan Ollama</button>
+                </div>
+                <form id="shell-connect-local-form" class="inline-3">
+                  <select id="shell-local-kind">
+                    <option value="ollama">Ollama (Local $0)</option>
+                    <option value="lmstudio">LM Studio (Local $0)</option>
+                    <option value="openai_compatible">Custom OpenAI-Compatible</option>
+                  </select>
+                  <input id="shell-local-url" type="text" value="http://127.0.0.1:11434" placeholder="http://127.0.0.1:11434" />
+                  <button type="submit" class="btn btn-primary btn-sm">Connect</button>
+                </form>
+                <div id="shell-models-providers-list" class="card-list"></div>
               </div>
             </div>
 

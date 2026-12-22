@@ -24,6 +24,7 @@ const state = {
   modelProviders: [],
   chatMessages: [],
   chatThreadId: null,
+  chatAttachTab: false,
   chatBusy: false,
   tools: [],
   approvals: [],
@@ -510,45 +511,92 @@ function renderModelProviders() {
   }
   const groups = [
     ['subscription_cli', 'Subscription CLIs (via MCP)'],
+    ['local', 'Local Models (Ollama / LM Studio)'],
     ['mcp_connector', 'External MCP Brains'],
-    ['byo_api', 'BYO API / Local'],
+    ['byo_api', 'BYO API'],
   ];
   sel.innerHTML = groups
     .map(([kind, label]) => {
       const items = state.modelProviders.filter((p) => p.backendKind === kind);
       if (!items.length) return '';
       const opts = items
-        .map((p) => {
-          const mark = p.available ? '● ' : '○ ';
-          return `<option value="${esc(p.id)}" data-kind="${esc(p.backendKind)}" data-default-model="${esc(p.defaultModel || '')}" data-mcp="${p.mcpAttached ? '1' : '0'}">${mark}${esc(p.name)}</option>`;
+        .flatMap((p) => {
+          const models = p.suggestedModels?.length ? p.suggestedModels : [p.defaultModel || 'default'];
+          return models.map((m) => {
+            const mark = p.available ? '● ' : '○ ';
+            const val = `${p.id}||${m}`;
+            const txt = p.backendKind === 'mcp_connector' ? p.name : `${p.name} · ${m}`;
+            return `<option value="${esc(val)}">${mark}${esc(txt)}</option>`;
+          });
         })
         .join('');
       return `<optgroup label="${esc(label)}">${opts}</optgroup>`;
     })
     .join('');
 
-  if (prev && state.modelProviders.some((p) => p.id === prev)) {
+  if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
     sel.value = prev;
   } else {
-    const firstAvail = state.modelProviders.find((p) => p.backendKind === 'subscription_cli' && p.available)
-      || state.modelProviders.find((p) => p.available)
-      || state.modelProviders[0];
-    if (firstAvail) sel.value = firstAvail.id;
+    const firstAvail =
+      state.modelProviders.find((p) => p.backendKind === 'subscription_cli' && p.available) ||
+      state.modelProviders.find((p) => p.backendKind === 'local' && p.available) ||
+      state.modelProviders[0];
+    if (firstAvail) {
+      sel.value = `${firstAvail.id}||${firstAvail.defaultModel || 'default'}`;
+    }
   }
   syncAgentProviderMeta();
+  renderShellModelsSettings();
+}
+
+function renderShellModelsSettings() {
+  const el = $('shell-models-providers-list');
+  if (!el) return;
+  el.innerHTML = state.modelProviders
+    .filter((p) => p.connected || p.available || p.backendKind === 'local')
+    .map(
+      (p) => `
+      <div class="item-card">
+        <div class="item-card-top">
+          <div>
+            <i class="dot ${p.available ? 'green' : ''}"></i> <strong>${esc(p.icon || '◈')} ${esc(p.name)}</strong>
+            <span class="muted"> · ${esc(p.vendor)}</span>
+            <div class="feed-sub">${esc(p.accountLabel || p.detail)}</div>
+          </div>
+          <div class="row-gap">
+            <button class="btn btn-xs" data-shell-pick="${esc(p.id)}||${esc(p.defaultModel || 'default')}">Use</button>
+            ${p.savedId ? `<button class="btn btn-danger btn-xs" data-shell-del-mp="${esc(p.savedId)}">Remove</button>` : ''}
+          </div>
+        </div>
+      </div>`,
+    )
+    .join('');
+  el.querySelectorAll('[data-shell-pick]').forEach((b) => {
+    b.addEventListener('click', () => {
+      if ($('agent-provider-select')) $('agent-provider-select').value = b.dataset.shellPick;
+      syncAgentProviderMeta();
+      closeSettings();
+      toast('Model selected');
+    });
+  });
+  el.querySelectorAll('[data-shell-del-mp]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await daemonApi(`/api/models/providers/${encodeURIComponent(b.dataset.shellDelMp)}`, { method: 'DELETE' });
+      toast('Provider removed');
+      refreshDaemon();
+    });
+  });
 }
 
 function syncAgentProviderMeta() {
   const sel = $('agent-provider-select');
   if (!sel) return;
-  const p = state.modelProviders.find((x) => x.id === sel.value);
+  const [pid, mod] = (sel.value || '').split('||');
+  const p = state.modelProviders.find((x) => x.id === pid);
   const badge = $('agent-mcp-badge');
-  const modelIn = $('agent-model-input');
-  if (badge) {
-    badge.classList.toggle('hidden', !p?.mcpAttached);
-  }
-  if (modelIn && p) {
-    modelIn.placeholder = `Model (${p.defaultModel || 'default'})`;
+  if (badge) badge.classList.toggle('hidden', !p?.mcpAttached);
+  if ($('agent-active-label')) {
+    $('agent-active-label').textContent = p ? `${p.icon || '◈'} ${p.name} · ${mod || p.defaultModel}` : 'Model';
   }
 }
 
@@ -583,16 +631,17 @@ async function sendAgentChat() {
   if (!prompt) return;
 
   const sel = $('agent-provider-select');
-  const providerId = sel?.value || 'claude-code';
+  const [providerId, pickedModel] = (sel?.value || 'claude-code||sonnet').split('||');
   const provider = state.modelProviders.find((p) => p.id === providerId);
-  const model = ($('agent-model-input')?.value || '').trim() || undefined;
-  const attachActiveTab = Boolean($('agent-attach-tab')?.checked);
+  const model = pickedModel || undefined;
+  const effort = $('agent-effort-select')?.value || 'high';
+  const attachActiveTab = state.chatAttachTab || /@tab\b/i.test(prompt);
 
   state.chatMessages.push({ role: 'user', label: 'You', content: prompt, meta: attachActiveTab ? '+tab' : '' });
   input.value = '';
   state.chatBusy = true;
   $('agent-send-btn').disabled = true;
-  $('agent-send-btn').textContent = '...';
+  $('agent-send-btn').textContent = '■';
   renderChatFeed();
 
   try {
@@ -605,11 +654,13 @@ async function sendAgentChat() {
         providerId,
         backendKind: provider?.backendKind,
         model,
+        effort,
         prompt,
         history,
         sessionId: state.activeSessionId || undefined,
         threadId: state.chatThreadId || undefined,
         attachActiveTab,
+        enableMcpTools: true,
         mcpConnector: provider?.connectorName || undefined,
         mcpTool: provider?.toolName || undefined,
       }),
@@ -617,11 +668,12 @@ async function sendAgentChat() {
     if (res.threadId) state.chatThreadId = res.threadId;
     const costStr = res.usage?.estimatedUsd ? ` · $${res.usage.estimatedUsd.toFixed(4)}` : '';
     const mcpStr = res.mcpAttached ? ' · MCP' : '';
+    const toolsStr = res.toolTrace?.length ? ` · ${res.toolTrace.map((t) => t.tool).join(', ')}` : '';
     state.chatMessages.push({
       role: 'assistant',
       label: `${provider?.name || res.providerId} (${res.model})`,
       content: res.reply || '(empty reply)',
-      meta: `${Math.round((res.latencyMs || 0) / 100) / 10}s${mcpStr}${costStr}`,
+      meta: `${Math.round((res.latencyMs || 0) / 100) / 10}s${mcpStr}${toolsStr}${costStr}`,
     });
     refreshDaemon();
   } catch (e) {
@@ -634,7 +686,7 @@ async function sendAgentChat() {
   } finally {
     state.chatBusy = false;
     $('agent-send-btn').disabled = false;
-    $('agent-send-btn').textContent = 'Send';
+    $('agent-send-btn').textContent = '↑';
     renderChatFeed();
   }
 }
@@ -889,6 +941,7 @@ function closeSettings() {
 function selectSettingsSection(sec) {
   const titles = {
     general: 'General',
+    models: 'Models & Ollama',
     connectors: 'Capabilities & Connectors',
     sessions: 'Sessions & Pairing',
     safety: 'Permissions & Safety',
@@ -1067,6 +1120,41 @@ function wireEvents() {
     });
 
   // Console Runner
+  $('agent-models-btn')?.addEventListener('click', () => openSettings('models'));
+  $('agent-tab-toggle-btn')?.addEventListener('click', () => {
+    state.chatAttachTab = !state.chatAttachTab;
+    $('agent-tab-toggle-btn')?.classList.toggle('active', state.chatAttachTab);
+    toast(state.chatAttachTab ? 'Active tab context attached' : 'Tab context detached');
+  });
+  $('shell-local-kind')?.addEventListener('change', (ev) => {
+    if (ev.target.value === 'ollama') $('shell-local-url').value = 'http://127.0.0.1:11434';
+    else if (ev.target.value === 'lmstudio') $('shell-local-url').value = 'http://127.0.0.1:1234/v1';
+  });
+  $('shell-scan-ollama-btn')?.addEventListener('click', async () => {
+    try {
+      const res = await daemonApi('/api/models/local/discover?kind=ollama');
+      toast(res.reachable ? `Ollama live: ${res.models.length} model(s)` : 'Ollama offline at 127.0.0.1:11434');
+      refreshDaemon();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+  $('shell-connect-local-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const kind = $('shell-local-kind').value;
+    const baseUrl = $('shell-local-url').value.trim();
+    const label = kind === 'ollama' ? 'Ollama' : kind === 'lmstudio' ? 'LM Studio' : 'Custom Local';
+    try {
+      const res = await daemonApi('/api/models/providers/connect', {
+        method: 'POST',
+        body: JSON.stringify({ id: kind === 'openai_compatible' ? undefined : kind, name: label, kind, baseUrl }),
+      });
+      toast(`Connected ${res.provider?.name || label}`);
+      refreshDaemon();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
   $('agent-provider-select')?.addEventListener('change', () => {
     state.chatThreadId = null;
     syncAgentProviderMeta();

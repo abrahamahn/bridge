@@ -1,3 +1,5 @@
+import { initChatAndSettings } from '/chat-settings.js';
+
 const $ = (id) => document.getElementById(id);
 
 // M1: Operator auth uses HttpOnly SameSite=Strict cookie (never embedded in HTML meta tags).
@@ -132,6 +134,7 @@ async function refreshAll() {
     renderMobileDevices();
     renderApprovalsAndAudit();
     await refreshTools();
+    chatSettingsCtrl?.refreshChatAndSettings();
   } catch (err) {
     toast(err.message);
   }
@@ -1126,7 +1129,10 @@ async function connectWs() {
   ws.onclose = () => setTimeout(() => void connectWs(), 2500);
 }
 
+let chatSettingsCtrl = null;
+
 setupTabs();
 wireEvents();
+chatSettingsCtrl = initChatAndSettings({ $, api, esc, toast, state, refreshAll });
 connectWs();
-refreshAll();
+refreshAll().then(() => chatSettingsCtrl?.refreshChatAndSettings());

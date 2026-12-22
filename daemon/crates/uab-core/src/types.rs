@@ -250,3 +250,99 @@ pub struct McpToolPin {
     pub approved: bool,
     pub updated_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedModelProvider {
+    pub id: String,
+    pub name: String,
+    pub kind: String, // "ollama" | "lmstudio" | "openai_compatible" | "openai" | "anthropic" | "gemini" | "grok" | "openrouter" | "subscription_cli" | "mcp_connector"
+    pub base_url: Option<String>,
+    pub default_model: Option<String>,
+    pub account_label: Option<String>,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertModelProviderInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub base_url: Option<String>,
+    pub default_model: Option<String>,
+    pub account_label: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSelection {
+    pub provider_id: String,
+    pub model: String,
+    pub effort: String, // "low" | "medium" | "high" | "xhigh"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDefaults {
+    pub default_model: ModelSelection,
+    pub light_model: ModelSelection,
+    pub image_model: ModelSelection,
+    pub permission_mode: String,
+    pub auto_attach_tab: bool,
+}
+
+impl Default for ModelDefaults {
+    fn default() -> Self {
+        Self {
+            default_model: ModelSelection {
+                provider_id: "claude-code".into(),
+                model: "sonnet".into(),
+                effort: "high".into(),
+            },
+            light_model: ModelSelection {
+                provider_id: "ollama".into(),
+                model: "llama3.2".into(),
+                effort: "medium".into(),
+            },
+            image_model: ModelSelection {
+                provider_id: "codex".into(),
+                model: "gpt-5.4".into(),
+                effort: "medium".into(),
+            },
+            permission_mode: "ask".into(),
+            auto_attach_tab: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatThread {
+    pub id: String,
+    pub title: String,
+    pub provider_id: String,
+    pub model: String,
+    pub effort: String,
+    pub remote_thread_id: Option<String>,
+    pub message_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredChatMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub role: String,
+    pub content: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub tool_trace: Vec<serde_json::Value>,
+    pub meta: serde_json::Value,
+    pub created_at: String,
+}

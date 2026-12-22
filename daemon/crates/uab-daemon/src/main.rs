@@ -1231,12 +1231,178 @@ async fn connect_agent_api(
 }
 
 async fn list_model_providers_api(State(state): State<AppState>) -> Response {
-    match agents_runtime::list_model_providers(&state.hub).await {
-        Ok(providers) => Json(json!({
-            "ok": true,
-            "providers": providers
-        }))
-        .into_response(),
+    match agents_runtime::list_models_overview(&state.hub).await {
+        Ok(overview) => Json(serde_json::to_value(overview).unwrap_or_else(|_| json!({ "ok": true })))
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn connect_model_provider_api(
+    State(state): State<AppState>,
+    Json(body): Json<agents_runtime::ConnectModelProviderRequest>,
+) -> Response {
+    match agents_runtime::connect_model_provider(&state.hub, body).await {
+        Ok(val) => {
+            state.emit("models:updated", val.clone());
+            Json(val).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_model_provider_api(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let _ = state.hub.vault.delete_credential(&format!("llm:{}", id));
+    match state.hub.store.delete_model_provider(&id) {
+        Ok(deleted) => {
+            state.emit("models:updated", json!({ "deletedId": id }));
+            Json(json!({ "ok": true, "deleted": deleted })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalDiscoverQuery {
+    #[serde(default = "default_ollama_kind")]
+    kind: String,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+fn default_ollama_kind() -> String {
+    "ollama".to_string()
+}
+
+async fn discover_local_models_api(Query(q): Query<LocalDiscoverQuery>) -> Response {
+    let res = agents_runtime::discover_local_models(&q.kind, q.base_url.as_deref()).await;
+    Json(serde_json::to_value(res).unwrap_or_else(|_| json!({ "ok": false }))).into_response()
+}
+
+async fn get_model_defaults_api(State(state): State<AppState>) -> Response {
+    match state.hub.store.get_model_defaults() {
+        Ok(defaults) => Json(json!({ "ok": true, "defaults": defaults })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_model_defaults_api(
+    State(state): State<AppState>,
+    Json(body): Json<uab_core::ModelDefaults>,
+) -> Response {
+    match state.hub.store.save_model_defaults(&body) {
+        Ok(saved) => {
+            state.emit("models:updated", json!({ "defaults": saved }));
+            Json(json!({ "ok": true, "defaults": saved })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateChatThreadBody {
+    #[serde(default)]
+    title: String,
+    #[serde(default = "default_provider_id")]
+    provider_id: String,
+    #[serde(default = "default_model_str")]
+    model: String,
+    #[serde(default = "default_effort_str")]
+    effort: String,
+}
+
+fn default_provider_id() -> String {
+    "claude-code".into()
+}
+fn default_model_str() -> String {
+    "sonnet".into()
+}
+fn default_effort_str() -> String {
+    "high".into()
+}
+
+async fn list_chat_threads_api(State(state): State<AppState>) -> Response {
+    match state.hub.store.list_chat_threads(80) {
+        Ok(threads) => Json(json!({ "ok": true, "threads": threads })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_chat_thread_api(
+    State(state): State<AppState>,
+    Json(body): Json<CreateChatThreadBody>,
+) -> Response {
+    match state
+        .hub
+        .store
+        .create_chat_thread(&body.title, &body.provider_id, &body.model, &body.effort)
+    {
+        Ok(thread) => Json(json!({ "ok": true, "thread": thread })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_chat_thread_api(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.hub.store.get_chat_thread(&id) {
+        Ok(Some(thread)) => {
+            let messages = state.hub.store.list_chat_messages(&id, 200).unwrap_or_default();
+            Json(json!({ "ok": true, "thread": thread, "messages": messages })).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Thread not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_chat_thread_api(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.hub.store.delete_chat_thread(&id) {
+        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -1306,10 +1472,25 @@ fn build_router(state: AppState) -> Router {
         .route("/api/connectors/{id}/discover", post(discover_connector))
         .route("/api/connectors/{id}/pins", get(list_connector_pins))
         .route("/api/connectors/{id}/pins/{tool}/approve", post(approve_connector_pin))
-        // Universal Agent Compatibility Catalog, One-Click Connect & In-Browser Subscription/MCP Chat
+        // Universal Agent Compatibility Catalog, One-Click Connect, Local/Custom Models & Persisted Chat
         .route("/api/agents/catalog", get(list_agents_catalog_api))
         .route("/api/agents/connect", post(connect_agent_api))
         .route("/api/models/providers", get(list_model_providers_api))
+        .route("/api/models/providers/connect", post(connect_model_provider_api))
+        .route("/api/models/providers/{id}", delete(delete_model_provider_api))
+        .route("/api/models/local/discover", get(discover_local_models_api))
+        .route(
+            "/api/models/defaults",
+            get(get_model_defaults_api).patch(save_model_defaults_api),
+        )
+        .route(
+            "/api/chat/threads",
+            get(list_chat_threads_api).post(create_chat_thread_api),
+        )
+        .route(
+            "/api/chat/threads/{id}",
+            get(get_chat_thread_api).delete(delete_chat_thread_api),
+        )
         .route("/api/agent/chat", post(agent_chat_api))
         // Blind Credential Vault (metadata only; secrets never returned)
         .route("/api/vault", get(list_vault_creds).post(put_vault_cred))

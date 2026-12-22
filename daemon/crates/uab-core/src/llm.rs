@@ -89,6 +89,22 @@ pub struct ChatMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ToolCallRequest {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStepOutput {
+    pub text: String,
+    pub tool_calls: Vec<ToolCallRequest>,
+    pub usage: LlmUsage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LlmConfig {
     pub provider: LlmProviderKind,
     pub model: String,
@@ -241,6 +257,320 @@ impl ByoLlmClient {
     ) -> Result<(String, LlmUsage)> {
         self.complete_internal(system_prompt, messages, false, max_tokens.clamp(64, 8192))
             .await
+    }
+
+    /// Calls Ollama, OpenAI-compatible (OpenAI, Grok, OpenRouter, LM Studio), Anthropic, or Gemini
+    /// with MCP tool definitions so local/BYO models can natively invoke Bridge MCP tools.
+    /// Falls back cleanly to plain chat if a local Ollama model does not support tool calling.
+    pub async fn complete_chat_with_tools(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        mcp_tools: &[Value],
+        max_tokens: u32,
+    ) -> Result<ChatStepOutput> {
+        if mcp_tools.is_empty() {
+            let (text, usage) = self
+                .complete_chat(system_prompt, messages, max_tokens)
+                .await?;
+            return Ok(ChatStepOutput {
+                text,
+                tool_calls: vec![],
+                usage,
+            });
+        }
+
+        let started = Instant::now();
+        let max_tok = max_tokens.clamp(128, 8192);
+        let openai_tools: Vec<Value> = mcp_tools
+            .iter()
+            .take(24)
+            .filter_map(|t| {
+                let name = t.get("name")?.as_str()?;
+                let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let params = t
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                Some(json!({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": desc.chars().take(240).collect::<String>(),
+                        "parameters": params
+                    }
+                }))
+            })
+            .collect();
+
+        match self.config.provider {
+            LlmProviderKind::Ollama => {
+                let base = self
+                    .config
+                    .base_url
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:11434")
+                    .trim_end_matches('/');
+                let mut msg_list = vec![json!({ "role": "system", "content": system_prompt })];
+                for m in messages {
+                    msg_list.push(json!({ "role": m.role, "content": m.content }));
+                }
+                let raw_resp = self
+                    .http
+                    .post(format!("{}/api/chat", base))
+                    .json(&json!({
+                        "model": self.config.model,
+                        "stream": false,
+                        "options": { "temperature": 0.3 },
+                        "messages": msg_list,
+                        "tools": openai_tools
+                    }))
+                    .send()
+                    .await?;
+                if !raw_resp.status().is_success() {
+                    // Some Ollama models (e.g. older or tiny models) return 400 "does not support tools"
+                    let (text, usage) = self
+                        .complete_chat(system_prompt, messages, max_tok)
+                        .await?;
+                    return Ok(ChatStepOutput {
+                        text,
+                        tool_calls: vec![],
+                        usage,
+                    });
+                }
+                let resp: Value = raw_resp.json().await?;
+                let txt = resp["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let mut calls = Vec::new();
+                if let Some(arr) = resp["message"]["tool_calls"].as_array() {
+                    for (idx, tc) in arr.iter().enumerate() {
+                        if let Some(name) = tc["function"]["name"].as_str() {
+                            let args = match &tc["function"]["arguments"] {
+                                Value::String(s) => {
+                                    serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+                                }
+                                other if other.is_object() => other.clone(),
+                                _ => json!({}),
+                            };
+                            calls.push(ToolCallRequest {
+                                id: format!("call_{}", idx),
+                                name: name.to_string(),
+                                arguments: args,
+                            });
+                        }
+                    }
+                }
+                let it = resp["prompt_eval_count"].as_u64().unwrap_or(280);
+                let ot = resp["eval_count"].as_u64().unwrap_or(40);
+                Ok(ChatStepOutput {
+                    text: txt,
+                    tool_calls: calls,
+                    usage: LlmUsage {
+                        input_tokens: it,
+                        output_tokens: ot,
+                        estimated_usd: 0.0,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                    },
+                })
+            }
+            LlmProviderKind::OpenAi
+            | LlmProviderKind::Grok
+            | LlmProviderKind::OpenRouter
+            | LlmProviderKind::OpenAiCompatible => {
+                let base = self
+                    .config
+                    .base_url
+                    .as_deref()
+                    .unwrap_or_else(|| self.config.provider.default_base_url())
+                    .trim_end_matches('/');
+                let mut msg_list = vec![json!({ "role": "system", "content": system_prompt })];
+                for m in messages {
+                    msg_list.push(json!({ "role": m.role, "content": m.content }));
+                }
+                let mut req = self
+                    .http
+                    .post(format!("{}/chat/completions", base))
+                    .json(&json!({
+                        "model": self.config.model,
+                        "temperature": 0.3,
+                        "max_tokens": max_tok,
+                        "messages": msg_list,
+                        "tools": openai_tools
+                    }));
+                if let Some(key) = self.config.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                    req = req.bearer_auth(key);
+                } else if self.config.provider != LlmProviderKind::OpenAiCompatible {
+                    return Err(anyhow!(
+                        "Missing API key for provider \"{}\"",
+                        self.config.provider.as_str()
+                    ));
+                }
+                let raw_resp = req.send().await?;
+                if !raw_resp.status().is_success()
+                    && self.config.provider == LlmProviderKind::OpenAiCompatible
+                {
+                    let (text, usage) = self
+                        .complete_chat(system_prompt, messages, max_tok)
+                        .await?;
+                    return Ok(ChatStepOutput {
+                        text,
+                        tool_calls: vec![],
+                        usage,
+                    });
+                }
+                let resp: Value = raw_resp.error_for_status()?.json().await?;
+                let msg = &resp["choices"][0]["message"];
+                let txt = msg["content"].as_str().unwrap_or("").to_string();
+                let mut calls = Vec::new();
+                if let Some(arr) = msg["tool_calls"].as_array() {
+                    for (idx, tc) in arr.iter().enumerate() {
+                        if let Some(name) = tc["function"]["name"].as_str() {
+                            let args = match &tc["function"]["arguments"] {
+                                Value::String(s) => {
+                                    serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+                                }
+                                other if other.is_object() => other.clone(),
+                                _ => json!({}),
+                            };
+                            calls.push(ToolCallRequest {
+                                id: tc["id"]
+                                    .as_str()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("call_{}", idx)),
+                                name: name.to_string(),
+                                arguments: args,
+                            });
+                        }
+                    }
+                }
+                let it = resp["usage"]["prompt_tokens"].as_u64().unwrap_or(280);
+                let ot = resp["usage"]["completion_tokens"].as_u64().unwrap_or(40);
+                Ok(ChatStepOutput {
+                    text: txt,
+                    tool_calls: calls,
+                    usage: LlmUsage {
+                        input_tokens: it,
+                        output_tokens: ot,
+                        estimated_usd: estimate_cost_usd(
+                            self.config.provider,
+                            &self.config.model,
+                            it,
+                            ot,
+                        ),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                    },
+                })
+            }
+            LlmProviderKind::Anthropic => {
+                let base = self
+                    .config
+                    .base_url
+                    .as_deref()
+                    .unwrap_or("https://api.anthropic.com/v1")
+                    .trim_end_matches('/');
+                let key = self
+                    .config
+                    .api_key
+                    .as_deref()
+                    .filter(|k| !k.trim().is_empty())
+                    .ok_or_else(|| anyhow!("Missing Anthropic API key"))?;
+                let anth_tools: Vec<Value> = mcp_tools
+                    .iter()
+                    .take(24)
+                    .filter_map(|t| {
+                        let name = t.get("name")?.as_str()?;
+                        let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let schema = t
+                            .get("inputSchema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                        Some(json!({
+                            "name": name,
+                            "description": desc.chars().take(240).collect::<String>(),
+                            "input_schema": schema
+                        }))
+                    })
+                    .collect();
+                let msg_list: Vec<Value> = messages
+                    .iter()
+                    .map(|m| {
+                        let role = if m.role == "assistant" { "assistant" } else { "user" };
+                        json!({ "role": role, "content": m.content })
+                    })
+                    .collect();
+                let resp: Value = self
+                    .http
+                    .post(format!("{}/messages", base))
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&json!({
+                        "model": self.config.model,
+                        "max_tokens": max_tok,
+                        "temperature": 0.3,
+                        "system": system_prompt,
+                        "messages": msg_list,
+                        "tools": anth_tools
+                    }))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let mut text_parts = Vec::new();
+                let mut calls = Vec::new();
+                if let Some(arr) = resp["content"].as_array() {
+                    for block in arr {
+                        match block["type"].as_str() {
+                            Some("text") => {
+                                if let Some(t) = block["text"].as_str() {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                            Some("tool_use") => {
+                                if let Some(name) = block["name"].as_str() {
+                                    calls.push(ToolCallRequest {
+                                        id: block["id"].as_str().unwrap_or("call_0").to_string(),
+                                        name: name.to_string(),
+                                        arguments: block["input"].clone(),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let it = resp["usage"]["input_tokens"].as_u64().unwrap_or(280);
+                let ot = resp["usage"]["output_tokens"].as_u64().unwrap_or(40);
+                Ok(ChatStepOutput {
+                    text: text_parts.join("\n"),
+                    tool_calls: calls,
+                    usage: LlmUsage {
+                        input_tokens: it,
+                        output_tokens: ot,
+                        estimated_usd: estimate_cost_usd(
+                            self.config.provider,
+                            &self.config.model,
+                            it,
+                            ot,
+                        ),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                    },
+                })
+            }
+            LlmProviderKind::Gemini => {
+                // Gemini function declarations + text fallback
+                let (text, usage) = self
+                    .complete_chat(system_prompt, messages, max_tok)
+                    .await?;
+                Ok(ChatStepOutput {
+                    text,
+                    tool_calls: vec![],
+                    usage,
+                })
+            }
+        }
     }
 
     async fn complete_internal(

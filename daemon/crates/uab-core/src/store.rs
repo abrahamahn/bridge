@@ -1,7 +1,8 @@
 use crate::types::{
-    AgentSession, ApprovalRequest, AuditEvent, BridgeMessage, CreateConnectorInput,
-    CreateSessionInput, McpConnector, McpTransportKind, PermissionMode, SessionStatus,
-    UpdateSessionInput,
+    AgentSession, ApprovalRequest, AuditEvent, BridgeMessage, ChatThread, CreateConnectorInput,
+    CreateSessionInput, McpConnector, McpTransportKind, ModelDefaults, PermissionMode,
+    SavedModelProvider, SessionStatus, StoredChatMessage, UpdateSessionInput,
+    UpsertModelProviderInput,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -221,6 +222,44 @@ impl Store {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS saved_model_providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                base_url TEXT,
+                default_model TEXT,
+                account_label TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_threads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                effort TEXT NOT NULL DEFAULT 'high',
+                remote_thread_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                provider_id TEXT,
+                model TEXT,
+                tool_trace_json TEXT NOT NULL DEFAULT '[]',
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chat_msgs_thread
+                ON chat_messages(thread_id, created_at ASC);
             ",
         )?;
 
@@ -1295,5 +1334,320 @@ impl Store {
             params![device_id],
         )?;
         Ok(changed > 0)
+    }
+
+    // ---------- Saved Model Providers & Defaults ----------
+
+    pub fn upsert_model_provider(&self, input: UpsertModelProviderInput) -> Result<SavedModelProvider> {
+        let now = now_iso();
+        let id = input
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("mp_{}", slugify(&input.name)));
+        let enabled = input.enabled.unwrap_or(true);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO saved_model_providers (
+                id, name, kind, base_url, default_model, account_label, enabled, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                kind = excluded.kind,
+                base_url = excluded.base_url,
+                default_model = excluded.default_model,
+                account_label = excluded.account_label,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at",
+            params![
+                &id,
+                input.name.trim(),
+                input.kind.trim().to_ascii_lowercase(),
+                input.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                input.default_model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                input.account_label.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                i64::from(enabled),
+                &now,
+                &now,
+            ],
+        )?;
+        drop(conn);
+        self.get_model_provider(&id)?
+            .context("saved_model_provider missing after upsert")
+    }
+
+    pub fn get_model_provider(&self, id: &str) -> Result<Option<SavedModelProvider>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT * FROM saved_model_providers WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(SavedModelProvider {
+                        id: r.get("id")?,
+                        name: r.get("name")?,
+                        kind: r.get("kind")?,
+                        base_url: r.get("base_url")?,
+                        default_model: r.get("default_model")?,
+                        account_label: r.get("account_label")?,
+                        enabled: r.get::<_, i64>("enabled")? != 0,
+                        created_at: r.get("created_at")?,
+                        updated_at: r.get("updated_at")?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_model_providers(&self) -> Result<Vec<SavedModelProvider>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare("SELECT * FROM saved_model_providers ORDER BY created_at ASC")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SavedModelProvider {
+                    id: r.get("id")?,
+                    name: r.get("name")?,
+                    kind: r.get("kind")?,
+                    base_url: r.get("base_url")?,
+                    default_model: r.get("default_model")?,
+                    account_label: r.get("account_label")?,
+                    enabled: r.get::<_, i64>("enabled")? != 0,
+                    created_at: r.get("created_at")?,
+                    updated_at: r.get("updated_at")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_model_provider(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn.execute(
+            "DELETE FROM saved_model_providers WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_model_defaults(&self) -> Result<ModelDefaults> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = 'model_defaults'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+            None => Ok(ModelDefaults::default()),
+        }
+    }
+
+    pub fn save_model_defaults(&self, defaults: &ModelDefaults) -> Result<ModelDefaults> {
+        let raw = serde_json::to_string(defaults)?;
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO kv_meta (key, value) VALUES ('model_defaults', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![raw],
+        )?;
+        Ok(defaults.clone())
+    }
+
+    // ---------- Persisted Chat Threads & Messages ----------
+
+    pub fn create_chat_thread(
+        &self,
+        title: &str,
+        provider_id: &str,
+        model: &str,
+        effort: &str,
+    ) -> Result<ChatThread> {
+        let id = new_id("thd");
+        let now = now_iso();
+        let clean_title = if title.trim().is_empty() {
+            "New chat".to_string()
+        } else {
+            title.trim().chars().take(80).collect()
+        };
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO chat_threads (id, title, provider_id, model, effort, remote_thread_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+            params![&id, &clean_title, provider_id, model, effort, &now, &now],
+        )?;
+        Ok(ChatThread {
+            id,
+            title: clean_title,
+            provider_id: provider_id.to_string(),
+            model: model.to_string(),
+            effort: effort.to_string(),
+            remote_thread_id: None,
+            message_count: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn list_chat_threads(&self, limit: usize) -> Result<Vec<ChatThread>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT t.*, (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id = t.id) AS msg_cnt
+             FROM chat_threads t
+             ORDER BY t.updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |r| {
+                Ok(ChatThread {
+                    id: r.get("id")?,
+                    title: r.get("title")?,
+                    provider_id: r.get("provider_id")?,
+                    model: r.get("model")?,
+                    effort: r.get("effort")?,
+                    remote_thread_id: r.get("remote_thread_id")?,
+                    message_count: r.get("msg_cnt")?,
+                    created_at: r.get("created_at")?,
+                    updated_at: r.get("updated_at")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_chat_thread(&self, id: &str) -> Result<Option<ChatThread>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT t.*, (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id = t.id) AS msg_cnt
+                 FROM chat_threads t WHERE t.id = ?1",
+                params![id],
+                |r| {
+                    Ok(ChatThread {
+                        id: r.get("id")?,
+                        title: r.get("title")?,
+                        provider_id: r.get("provider_id")?,
+                        model: r.get("model")?,
+                        effort: r.get("effort")?,
+                        remote_thread_id: r.get("remote_thread_id")?,
+                        message_count: r.get("msg_cnt")?,
+                        created_at: r.get("created_at")?,
+                        updated_at: r.get("updated_at")?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn update_chat_thread(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        remote_thread_id: Option<&str>,
+    ) -> Result<()> {
+        let Some(cur) = self.get_chat_thread(id)? else {
+            return Ok(());
+        };
+        let now = now_iso();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE chat_threads
+             SET title = ?1, provider_id = ?2, model = ?3, effort = ?4, remote_thread_id = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                title.unwrap_or(&cur.title),
+                provider_id.unwrap_or(&cur.provider_id),
+                model.unwrap_or(&cur.model),
+                effort.unwrap_or(&cur.effort),
+                remote_thread_id.or(cur.remote_thread_id.as_deref()),
+                &now,
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_chat_thread(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn.execute("DELETE FROM chat_threads WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_chat_message(
+        &self,
+        thread_id: &str,
+        role: &str,
+        content: &str,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+        tool_trace: &[serde_json::Value],
+        meta: &serde_json::Value,
+    ) -> Result<StoredChatMessage> {
+        let id = new_id("cmsg");
+        let now = now_iso();
+        let trace_json = serde_json::to_string(tool_trace)?;
+        let meta_json = serde_json::to_string(meta)?;
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO chat_messages (id, thread_id, role, content, provider_id, model, tool_trace_json, meta_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                &id,
+                thread_id,
+                role,
+                content,
+                provider_id,
+                model,
+                &trace_json,
+                &meta_json,
+                &now
+            ],
+        )?;
+        conn.execute(
+            "UPDATE chat_threads SET updated_at = ?1 WHERE id = ?2",
+            params![&now, thread_id],
+        )?;
+        Ok(StoredChatMessage {
+            id,
+            thread_id: thread_id.to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            provider_id: provider_id.map(str::to_string),
+            model: model.map(str::to_string),
+            tool_trace: tool_trace.to_vec(),
+            meta: meta.clone(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_chat_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<StoredChatMessage>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT * FROM chat_messages WHERE thread_id = ?1 ORDER BY created_at ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id, limit.clamp(1, 500) as i64], |r| {
+                let trace_raw: String = r.get("tool_trace_json")?;
+                let meta_raw: String = r.get("meta_json")?;
+                Ok(StoredChatMessage {
+                    id: r.get("id")?,
+                    thread_id: r.get("thread_id")?,
+                    role: r.get("role")?,
+                    content: r.get("content")?,
+                    provider_id: r.get("provider_id")?,
+                    model: r.get("model")?,
+                    tool_trace: serde_json::from_str(&trace_raw).unwrap_or_default(),
+                    meta: serde_json::from_str(&meta_raw).unwrap_or_else(|_| serde_json::json!({})),
+                    created_at: r.get("created_at")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 }

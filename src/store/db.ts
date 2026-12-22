@@ -6,6 +6,8 @@ import { getVerificationPreset } from '../core/verifiers.js';
 import type {
   AttachmentRef,
   AuditEvent,
+  BindingDirection,
+  BindingSide,
   BridgeMessage,
   CreateBindingInput,
   CreateHandoffInput,
@@ -17,10 +19,17 @@ import type {
   MessageRecipient,
   MessageSender,
   MobileDevice,
+  SessionApp,
   SessionBinding,
   UpdateBindingInput,
   VerificationHandoff,
 } from '../types.js';
+import {
+  flipDirection,
+  getEndpointsForApp,
+  messageTargetsSession,
+  resolveMessageTargetSides,
+} from '../core/endpoints.js';
 
 export const MIGRATION_RECENT_WINDOW_MS = 60 * 60_000;
 
@@ -208,11 +217,36 @@ export class BridgeStore {
       );
     `);
 
+    this.migrateEndpointAppColumns();
     this.deduplicatePairBindings();
+    this.db.exec('DROP INDEX IF EXISTS idx_bindings_unique_pair;');
     this.db.exec(
-      'CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_unique_pair ON bindings(antigravity_conversation_id, aside_session_id);',
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_unique_endpoints ON bindings(left_app, antigravity_conversation_id, right_app, aside_session_id);',
+    );
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_bindings_left_app ON bindings(left_app, antigravity_conversation_id);',
+    );
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_bindings_right_app ON bindings(right_app, aside_session_id);',
     );
     this.migrateDeliveryQueueColumns();
+  }
+
+  private migrateEndpointAppColumns(): void {
+    const cols = this.db
+      .prepare('PRAGMA table_info(bindings)')
+      .all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has('left_app')) {
+      this.db.exec(
+        "ALTER TABLE bindings ADD COLUMN left_app TEXT NOT NULL DEFAULT 'antigravity'",
+      );
+    }
+    if (!existing.has('right_app')) {
+      this.db.exec(
+        "ALTER TABLE bindings ADD COLUMN right_app TEXT NOT NULL DEFAULT 'aside'",
+      );
+    }
   }
 
   /**
@@ -335,13 +369,15 @@ export class BridgeStore {
   private deduplicatePairBindings(): void {
     const dupPairs = this.db
       .prepare(
-        `SELECT antigravity_conversation_id, aside_session_id
+        `SELECT left_app, antigravity_conversation_id, right_app, aside_session_id
          FROM bindings
-         GROUP BY antigravity_conversation_id, aside_session_id
+         GROUP BY left_app, antigravity_conversation_id, right_app, aside_session_id
          HAVING COUNT(*) > 1`,
       )
       .all() as Array<{
+      left_app: string;
       antigravity_conversation_id: string;
+      right_app: string;
       aside_session_id: string;
     }>;
 
@@ -355,14 +391,17 @@ export class BridgeStore {
             `SELECT b.*,
                     (SELECT COUNT(*) FROM messages m WHERE m.binding_id = b.id) AS msg_count
              FROM bindings b
-             WHERE b.antigravity_conversation_id = ? AND b.aside_session_id = ?
+             WHERE b.left_app = ? AND b.antigravity_conversation_id = ?
+               AND b.right_app = ? AND b.aside_session_id = ?
              ORDER BY
                CASE b.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END ASC,
                msg_count DESC,
                b.created_at ASC`,
           )
           .all(
+            pair.left_app,
             pair.antigravity_conversation_id,
+            pair.right_app,
             pair.aside_session_id,
           ) as Array<Record<string, unknown>>;
 
@@ -406,13 +445,27 @@ export class BridgeStore {
   // ---------- Bindings ----------
 
   private mapBinding(row: Record<string, unknown>): SessionBinding {
+    const leftApp: SessionApp =
+      row.left_app === 'aside' ? 'aside' : 'antigravity';
+    const rightApp: SessionApp =
+      row.right_app === 'antigravity' ? 'antigravity' : 'aside';
+    const leftSessionId = String(row.antigravity_conversation_id);
+    const leftTitle = String(row.antigravity_title ?? '');
+    const rightSessionId = String(row.aside_session_id);
+    const rightTitle = String(row.aside_title ?? '');
     return {
       id: String(row.id),
       name: String(row.name),
-      antigravityConversationId: String(row.antigravity_conversation_id),
-      antigravityTitle: String(row.antigravity_title ?? ''),
-      asideSessionId: String(row.aside_session_id),
-      asideTitle: String(row.aside_title ?? ''),
+      leftApp,
+      leftSessionId,
+      leftTitle,
+      rightApp,
+      rightSessionId,
+      rightTitle,
+      antigravityConversationId: leftSessionId,
+      antigravityTitle: leftTitle,
+      asideSessionId: rightSessionId,
+      asideTitle: rightTitle,
       direction: row.direction as SessionBinding['direction'],
       agyDeliveryMode: row.agy_delivery_mode as SessionBinding['agyDeliveryMode'],
       asideDeliveryMode: row.aside_delivery_mode as SessionBinding['asideDeliveryMode'],
@@ -424,28 +477,141 @@ export class BridgeStore {
     };
   }
 
+  private normalizePairInput(input: {
+    leftApp?: SessionApp;
+    leftSessionId?: string;
+    leftTitle?: string;
+    rightApp?: SessionApp;
+    rightSessionId?: string;
+    rightTitle?: string;
+    antigravityConversationId?: string;
+    antigravityTitle?: string;
+    asideSessionId?: string;
+    asideTitle?: string;
+    direction?: BindingDirection;
+  }): {
+    leftApp: SessionApp;
+    leftSessionId: string;
+    leftTitle: string;
+    rightApp: SessionApp;
+    rightSessionId: string;
+    rightTitle: string;
+    direction?: BindingDirection;
+  } {
+    let leftApp: SessionApp =
+      input.leftApp === 'aside' ? 'aside' : 'antigravity';
+    let rightApp: SessionApp =
+      input.rightApp === 'antigravity' ? 'antigravity' : 'aside';
+    let leftSessionId = (
+      input.leftSessionId ??
+      input.antigravityConversationId ??
+      ''
+    ).trim();
+    let rightSessionId = (
+      input.rightSessionId ??
+      input.asideSessionId ??
+      ''
+    ).trim();
+    let leftTitle = input.leftTitle ?? input.antigravityTitle ?? '';
+    let rightTitle = input.rightTitle ?? input.asideTitle ?? '';
+    let direction = input.direction;
+
+    // Canonicalize cross-app pairs so Antigravity is always on left and Aside on right.
+    if (leftApp === 'aside' && rightApp === 'antigravity') {
+      [leftApp, rightApp] = ['antigravity', 'aside'];
+      [leftSessionId, rightSessionId] = [rightSessionId, leftSessionId];
+      [leftTitle, rightTitle] = [rightTitle, leftTitle];
+      if (direction) {
+        direction = flipDirection(direction);
+      }
+    }
+
+    return {
+      leftApp,
+      leftSessionId,
+      leftTitle,
+      rightApp,
+      rightSessionId,
+      rightTitle,
+      direction,
+    };
+  }
+
   getBindingBySessionPair(
-    antigravityConversationId: string,
-    asideSessionId: string,
+    leftId: string,
+    rightId: string,
+    leftApp: SessionApp = 'antigravity',
+    rightApp: SessionApp = 'aside',
   ): SessionBinding | null {
-    const row = this.db
+    const norm = this.normalizePairInput({
+      leftApp,
+      leftSessionId: leftId,
+      rightApp,
+      rightSessionId: rightId,
+    });
+    const direct = this.db
       .prepare(
-        'SELECT * FROM bindings WHERE antigravity_conversation_id = ? AND aside_session_id = ?',
+        `SELECT * FROM bindings
+         WHERE left_app = ? AND antigravity_conversation_id = ?
+           AND right_app = ? AND aside_session_id = ?`,
       )
-      .get(antigravityConversationId.trim(), asideSessionId.trim()) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapBinding(row) : null;
+      .get(
+        norm.leftApp,
+        norm.leftSessionId,
+        norm.rightApp,
+        norm.rightSessionId,
+      ) as Record<string, unknown> | undefined;
+    if (direct) return this.mapBinding(direct);
+
+    // For same-app pairs, treat (A, B) and (B, A) as the same channel
+    if (norm.leftApp === norm.rightApp) {
+      const swapped = this.db
+        .prepare(
+          `SELECT * FROM bindings
+           WHERE left_app = ? AND antigravity_conversation_id = ?
+             AND right_app = ? AND aside_session_id = ?`,
+        )
+        .get(
+          norm.leftApp,
+          norm.rightSessionId,
+          norm.rightApp,
+          norm.leftSessionId,
+        ) as Record<string, unknown> | undefined;
+      if (swapped) return this.mapBinding(swapped);
+    }
+    return null;
   }
 
   createBinding(input: CreateBindingInput): SessionBinding {
-    const agyId = input.antigravityConversationId.trim();
-    const asideId = input.asideSessionId.trim();
+    const norm = this.normalizePairInput(input);
+    const { leftApp, leftSessionId, rightApp, rightSessionId } = norm;
+    if (!leftSessionId || !rightSessionId) {
+      throw new Error('Both session IDs are required to create a binding.');
+    }
+    if (leftApp === rightApp && leftSessionId === rightSessionId) {
+      throw new Error('Cannot bind a session to itself.');
+    }
 
-    // Enforce one binding per (Antigravity conversation, Aside session) pair:
+    // Enforce one binding per session pair:
     // if this pair already exists, update & activate it in place instead of spawning duplicates.
-    const existing = this.getBindingBySessionPair(agyId, asideId);
+    const existing = this.getBindingBySessionPair(
+      leftSessionId,
+      rightSessionId,
+      leftApp,
+      rightApp,
+    );
     if (existing) {
+      const isSwapped =
+        leftApp === rightApp &&
+        existing.leftSessionId === rightSessionId &&
+        existing.rightSessionId === leftSessionId;
+      const incomingLeftTitle = isSwapped ? norm.rightTitle : norm.leftTitle;
+      const incomingRightTitle = isSwapped ? norm.leftTitle : norm.rightTitle;
+      const incomingDirection =
+        norm.direction && isSwapped
+          ? flipDirection(norm.direction)
+          : norm.direction;
+
       // Preserve original expiresAt when expiresInMinutes is omitted; require explicit null/0 to switch to permanent.
       const expiresAt =
         input.expiresInMinutes !== undefined
@@ -488,11 +654,11 @@ export class BridgeStore {
         )
         .run(
           nextName,
-          sanitizeSessionTitle(input.antigravityTitle) ||
-            sanitizeSessionTitle(existing.antigravityTitle),
-          sanitizeSessionTitle(input.asideTitle) ||
-            sanitizeSessionTitle(existing.asideTitle),
-          input.direction ?? existing.direction,
+          sanitizeSessionTitle(incomingLeftTitle) ||
+            sanitizeSessionTitle(existing.leftTitle),
+          sanitizeSessionTitle(incomingRightTitle) ||
+            sanitizeSessionTitle(existing.rightTitle),
+          incomingDirection ?? existing.direction,
           input.agyDeliveryMode ?? existing.agyDeliveryMode,
           input.asideDeliveryMode ?? existing.asideDeliveryMode,
           nextStatus,
@@ -506,11 +672,11 @@ export class BridgeStore {
     }
 
     const id = `bnd_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const cleanAgyTitle = sanitizeSessionTitle(input.antigravityTitle);
-    const cleanAsideTitle = sanitizeSessionTitle(input.asideTitle);
+    const cleanLeftTitle = sanitizeSessionTitle(norm.leftTitle);
+    const cleanRightTitle = sanitizeSessionTitle(norm.rightTitle);
     const baseName = slugifyName(
       input.name?.trim() ||
-        `${cleanAgyTitle || agyId.slice(0, 6)}-${cleanAsideTitle || asideId.slice(0, 6)}`,
+        `${cleanLeftTitle || leftSessionId.slice(0, 6)}-${cleanRightTitle || rightSessionId.slice(0, 6)}`,
     );
     let name = baseName;
     let suffix = 2;
@@ -528,19 +694,21 @@ export class BridgeStore {
     this.db
       .prepare(
         `INSERT INTO bindings (
-          id, name, antigravity_conversation_id, antigravity_title,
-          aside_session_id, aside_title, direction, agy_delivery_mode,
+          id, name, left_app, antigravity_conversation_id, antigravity_title,
+          right_app, aside_session_id, aside_title, direction, agy_delivery_mode,
           aside_delivery_mode, status, channel_token, expires_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
       )
       .run(
         id,
         name,
-        agyId,
-        cleanAgyTitle,
-        asideId,
-        cleanAsideTitle,
-        input.direction ?? 'bidirectional',
+        leftApp,
+        leftSessionId,
+        cleanLeftTitle,
+        rightApp,
+        rightSessionId,
+        cleanRightTitle,
+        norm.direction ?? 'bidirectional',
         input.agyDeliveryMode ?? 'hybrid',
         input.asideDeliveryMode ?? 'push_resume',
         channelToken,
@@ -592,12 +760,19 @@ export class BridgeStore {
       params.push(filter.status);
     }
     if (filter?.antigravityConversationId) {
-      clauses.push('antigravity_conversation_id = ?');
-      params.push(filter.antigravityConversationId);
+      clauses.push(
+        "((left_app = 'antigravity' AND antigravity_conversation_id = ?) OR (right_app = 'antigravity' AND aside_session_id = ?))",
+      );
+      params.push(
+        filter.antigravityConversationId,
+        filter.antigravityConversationId,
+      );
     }
     if (filter?.asideSessionId) {
-      clauses.push('aside_session_id = ?');
-      params.push(filter.asideSessionId);
+      clauses.push(
+        "((left_app = 'aside' AND antigravity_conversation_id = ?) OR (right_app = 'aside' AND aside_session_id = ?))",
+      );
+      params.push(filter.asideSessionId, filter.asideSessionId);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
@@ -642,12 +817,12 @@ export class BridgeStore {
       )
       .run(
         nextName,
-        patch.antigravityTitle !== undefined
-          ? sanitizeSessionTitle(patch.antigravityTitle)
-          : current.antigravityTitle,
-        patch.asideTitle !== undefined
-          ? sanitizeSessionTitle(patch.asideTitle)
-          : current.asideTitle,
+        (patch.leftTitle ?? patch.antigravityTitle) !== undefined
+          ? sanitizeSessionTitle(patch.leftTitle ?? patch.antigravityTitle)
+          : current.leftTitle,
+        (patch.rightTitle ?? patch.asideTitle) !== undefined
+          ? sanitizeSessionTitle(patch.rightTitle ?? patch.asideTitle)
+          : current.rightTitle,
         patch.direction ?? current.direction,
         patch.agyDeliveryMode ?? current.agyDeliveryMode,
         patch.asideDeliveryMode ?? current.asideDeliveryMode,
@@ -1041,7 +1216,85 @@ export class BridgeStore {
       .run(...messageIds);
   }
 
-  countUnreadForBinding(bindingId: string, recipient: 'antigravity' | 'aside'): number {
+  listMessagesForSession(opts: {
+    binding: SessionBinding;
+    side: BindingSide;
+    unreadOnly?: boolean;
+    limit?: number;
+  }): BridgeMessage[] {
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    const all = this.listMessages({
+      bindingId: opts.binding.id,
+      limit: Math.min(limit * 4, 200),
+    });
+    return all
+      .filter((m) =>
+        messageTargetsSession(
+          opts.binding,
+          m,
+          opts.side,
+          opts.unreadOnly ?? false,
+        ),
+      )
+      .slice(-limit);
+  }
+
+  markMessagesReadForSession(
+    messages: BridgeMessage[],
+    binding: SessionBinding,
+    sessionId: string,
+  ): number {
+    if (messages.length === 0) return 0;
+    const singleTargetIds: string[] = [];
+    let updated = 0;
+
+    for (const m of messages) {
+      const sides = resolveMessageTargetSides(binding, m);
+      if (sides.length <= 1 && m.recipient !== 'both') {
+        singleTargetIds.push(m.id);
+        continue;
+      }
+      // Multi-target (`both`) message: track per-session read receipts so the peer still receives it
+      const existingReadBy = Array.isArray(m.metadata.readBySessions)
+        ? (m.metadata.readBySessions as unknown[]).map(String)
+        : [];
+      if (!existingReadBy.includes(sessionId)) {
+        existingReadBy.push(sessionId);
+      }
+      const nextMeta = { ...m.metadata, readBySessions: existingReadBy };
+      this.updateMessageMetadata(m.id, nextMeta);
+      const bothRead =
+        existingReadBy.includes(binding.leftSessionId) &&
+        existingReadBy.includes(binding.rightSessionId);
+      if (bothRead) {
+        this.db
+          .prepare('UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?')
+          .run(nowIso(), m.id);
+      }
+      updated += 1;
+    }
+
+    if (singleTargetIds.length > 0) {
+      updated += this.markMessagesRead(singleTargetIds);
+    }
+    return updated;
+  }
+
+  countUnreadForBinding(
+    bindingId: string,
+    recipient: 'antigravity' | 'aside',
+    side?: BindingSide,
+  ): number {
+    if (side) {
+      const binding = this.getBindingById(bindingId);
+      if (!binding) return 0;
+      return this.listMessagesForSession({
+        binding,
+        side,
+        unreadOnly: true,
+        limit: 200,
+      }).length;
+    }
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS count FROM messages WHERE binding_id = ? AND (recipient = ? OR recipient = 'both') AND read_at IS NULL`,
@@ -1392,16 +1645,27 @@ export class BridgeStore {
         ts,
       );
 
-    // Backfill real titles onto any bindings whose antigravity_title is empty or a placeholder
+    // Backfill real titles onto any bindings whose matching Antigravity endpoint title is empty or a placeholder
     if (cleanTitle) {
+      const now = nowIso();
       this.db
         .prepare(
           `UPDATE bindings
            SET antigravity_title = ?, updated_at = ?
-           WHERE antigravity_conversation_id = ?
+           WHERE left_app = 'antigravity'
+             AND antigravity_conversation_id = ?
              AND (antigravity_title = '' OR LOWER(antigravity_title) = 'untitled')`,
         )
-        .run(cleanTitle, nowIso(), session.conversationId);
+        .run(cleanTitle, now, session.conversationId);
+      this.db
+        .prepare(
+          `UPDATE bindings
+           SET aside_title = ?, updated_at = ?
+           WHERE right_app = 'antigravity'
+             AND aside_session_id = ?
+             AND (aside_title = '' OR LOWER(aside_title) = 'untitled')`,
+        )
+        .run(cleanTitle, now, session.conversationId);
     }
   }
 
@@ -1428,9 +1692,12 @@ export class BridgeStore {
     const rows = this.db
       .prepare('SELECT conversation_id, title, summary FROM observed_agy_sessions')
       .all() as Array<{ conversation_id: string; title: string; summary: string }>;
-    const boundIds = new Set(
-      this.listBindings().map((b) => b.antigravityConversationId),
-    );
+    const boundIds = new Set<string>();
+    for (const b of this.listBindings()) {
+      for (const ep of getEndpointsForApp(b, 'antigravity')) {
+        boundIds.add(ep.sessionId);
+      }
+    }
     const delStmt = this.db.prepare(
       'DELETE FROM observed_agy_sessions WHERE conversation_id = ?',
     );
@@ -1454,9 +1721,11 @@ export class BridgeStore {
     // Map known non-placeholder titles from existing bindings as fallback
     const bindingTitles = new Map<string, string>();
     for (const b of this.listBindings()) {
-      const clean = sanitizeSessionTitle(b.antigravityTitle);
-      if (clean && !bindingTitles.has(b.antigravityConversationId)) {
-        bindingTitles.set(b.antigravityConversationId, clean);
+      for (const ep of getEndpointsForApp(b, 'antigravity')) {
+        const clean = sanitizeSessionTitle(ep.title);
+        if (clean && !bindingTitles.has(ep.sessionId)) {
+          bindingTitles.set(ep.sessionId, clean);
+        }
       }
     }
 
@@ -1537,33 +1806,31 @@ export class BridgeStore {
              title = excluded.title`,
         )
         .run(cleanId, cleanTitle, now);
-      this.db
-        .prepare(
-          `UPDATE bindings
-           SET antigravity_title = ?, updated_at = ?
-           WHERE antigravity_conversation_id = ?`,
-        )
-        .run(cleanTitle, now, cleanId);
-      return {
-        app,
-        sessionId: cleanId,
-        title: cleanTitle,
-        updatedBindings: this.listBindings({ antigravityConversationId: cleanId }),
-      };
     }
 
     this.db
       .prepare(
         `UPDATE bindings
-         SET aside_title = ?, updated_at = ?
-         WHERE aside_session_id = ?`,
+         SET antigravity_title = ?, updated_at = ?
+         WHERE left_app = ? AND antigravity_conversation_id = ?`,
       )
-      .run(cleanTitle, now, cleanId);
+      .run(cleanTitle, now, app, cleanId);
+    this.db
+      .prepare(
+        `UPDATE bindings
+         SET aside_title = ?, updated_at = ?
+         WHERE right_app = ? AND aside_session_id = ?`,
+      )
+      .run(cleanTitle, now, app, cleanId);
+
     return {
       app,
       sessionId: cleanId,
       title: cleanTitle,
-      updatedBindings: this.listBindings({ asideSessionId: cleanId }),
+      updatedBindings:
+        app === 'antigravity'
+          ? this.listBindings({ antigravityConversationId: cleanId })
+          : this.listBindings({ asideSessionId: cleanId }),
     };
   }
 

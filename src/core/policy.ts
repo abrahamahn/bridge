@@ -1,5 +1,18 @@
 import type { BridgeStore } from '../store/db.js';
-import type { SessionBinding } from '../types.js';
+import type {
+  BindingEndpoint,
+  BindingSide,
+  SessionBinding,
+} from '../types.js';
+import {
+  directionAllowsSendFromSide,
+  findSessionSide,
+  formatEndpointLabel,
+  getEndpoint,
+  getEndpointsForApp,
+  getPeerEndpoint,
+  isSameAppBinding,
+} from './endpoints.js';
 
 export type PolicyAction = 'send' | 'receive' | 'inspect';
 
@@ -17,6 +30,9 @@ export interface PolicyDecision {
     | 'AMBIGUOUS_BINDING';
   reason: string;
   binding?: SessionBinding;
+  callerSide?: BindingSide;
+  caller?: BindingEndpoint;
+  peer?: BindingEndpoint;
 }
 
 export class SessionPolicyEngine {
@@ -29,6 +45,7 @@ export class SessionPolicyEngine {
 
   private checkBindingState(
     binding: SessionBinding,
+    callerSide: BindingSide,
     actor: 'antigravity' | 'aside',
     sessionId: string,
     action: PolicyAction,
@@ -61,25 +78,17 @@ export class SessionPolicyEngine {
       );
     }
 
-    if (action === 'send') {
-      if (actor === 'antigravity' && binding.direction === 'aside_to_agy') {
-        return this.deny(
-          actor,
-          sessionId,
-          binding.id,
-          'DIRECTION_FORBIDDEN',
-          `Binding "${binding.name}" only allows Aside → Antigravity traffic.`,
-        );
-      }
-      if (actor === 'aside' && binding.direction === 'agy_to_aside') {
-        return this.deny(
-          actor,
-          sessionId,
-          binding.id,
-          'DIRECTION_FORBIDDEN',
-          `Binding "${binding.name}" only allows Antigravity → Aside traffic.`,
-        );
-      }
+    const caller = getEndpoint(binding, callerSide);
+    const peer = getPeerEndpoint(binding, callerSide);
+
+    if (action === 'send' && !directionAllowsSendFromSide(binding.direction, callerSide)) {
+      return this.deny(
+        actor,
+        sessionId,
+        binding.id,
+        'DIRECTION_FORBIDDEN',
+        `Binding "${binding.name}" only allows ${formatEndpointLabel(peer)} → ${formatEndpointLabel(caller)} traffic.`,
+      );
     }
 
     return {
@@ -87,6 +96,9 @@ export class SessionPolicyEngine {
       code: 'ALLOWED',
       reason: 'Authorized by active session binding.',
       binding,
+      callerSide,
+      caller,
+      peer,
     };
   }
 
@@ -111,7 +123,8 @@ export class SessionPolicyEngine {
   }
 
   /**
-   * Lists ONLY active/non-revoked bindings owned by this Antigravity conversationId.
+   * Lists ONLY active/non-revoked bindings owned by this Antigravity conversationId
+   * (whether on the left side or right side of a same-app channel).
    */
   getBindingsForAntigravity(conversationId: string): SessionBinding[] {
     if (!conversationId.trim()) return [];
@@ -121,7 +134,8 @@ export class SessionPolicyEngine {
   }
 
   /**
-   * Lists ONLY bindings matching this Aside sessionId or channelToken.
+   * Lists ONLY bindings matching this Aside sessionId or channelToken
+   * (supporting both cross-app and Aside <-> Aside same-app bindings).
    */
   getBindingsForAside(identity: {
     asideSessionId?: string;
@@ -132,9 +146,11 @@ export class SessionPolicyEngine {
         identity.channelToken.trim(),
       );
       if (!byToken || byToken.status === 'revoked') return [];
+      const asideEndpoints = getEndpointsForApp(byToken, 'aside');
+      if (asideEndpoints.length === 0) return [];
       if (
         identity.asideSessionId?.trim() &&
-        byToken.asideSessionId !== identity.asideSessionId.trim()
+        !findSessionSide(byToken, 'aside', identity.asideSessionId.trim())
       ) {
         return [];
       }
@@ -180,7 +196,8 @@ export class SessionPolicyEngine {
           `No authorized binding found matching "${bindingRef}".`,
         );
       }
-      if (found.antigravityConversationId !== convId) {
+      const side = findSessionSide(found, 'antigravity', convId);
+      if (!side) {
         return this.deny(
           'antigravity',
           convId,
@@ -201,7 +218,7 @@ export class SessionPolicyEngine {
           convId,
           null,
           'UNBOUND_SESSION',
-          `Antigravity conversation "${convId}" has no active Aside session binding. Pair it in the AgAside Bridge Control Center first.`,
+          `Antigravity conversation "${convId}" has no active session binding. Pair it in the Bridge Control Center first.`,
         );
       }
       if (activeOwned.length > 1) {
@@ -216,7 +233,8 @@ export class SessionPolicyEngine {
       target = activeOwned[0];
     }
 
-    return this.checkBindingState(target, 'antigravity', convId, action);
+    const callerSide = findSessionSide(target, 'antigravity', convId)!;
+    return this.checkBindingState(target, callerSide, 'antigravity', convId, action);
   }
 
   authorizeAside(
@@ -238,6 +256,7 @@ export class SessionPolicyEngine {
     }
 
     let target: SessionBinding | null = null;
+    let callerSide: BindingSide | null = null;
 
     if (token) {
       const byToken = this.store.getBindingByChannelToken(token);
@@ -250,23 +269,48 @@ export class SessionPolicyEngine {
           'Invalid or revoked channel token.',
         );
       }
-      if (sessionId && byToken.asideSessionId !== sessionId) {
+      const asideEndpoints = getEndpointsForApp(byToken, 'aside');
+      if (asideEndpoints.length === 0) {
         return this.deny(
           'aside',
-          sessionId,
+          sessionId ?? null,
           byToken.id,
           'UNBOUND_SESSION',
-          `Aside session "${sessionId}" does not match the session bound to this channel token.`,
+          `Binding "${byToken.name}" does not include an Aside session.`,
         );
       }
+      if (sessionId) {
+        callerSide = findSessionSide(byToken, 'aside', sessionId);
+        if (!callerSide) {
+          return this.deny(
+            'aside',
+            sessionId,
+            byToken.id,
+            'UNBOUND_SESSION',
+            `Aside session "${sessionId}" does not match a session bound to this channel token.`,
+          );
+        }
+      } else if (isSameAppBinding(byToken)) {
+        return this.deny(
+          'aside',
+          null,
+          byToken.id,
+          'MISSING_IDENTITY',
+          `Same-app Aside channel "${byToken.name}" requires asideSessionId so Bridge knows which Aside session is calling.`,
+        );
+      } else {
+        callerSide = asideEndpoints[0].side;
+      }
+
       if (
         bindingRef?.trim() &&
         byToken.id !== bindingRef.trim() &&
         byToken.name !== bindingRef.trim()
       ) {
+        const effectiveId = sessionId ?? getEndpoint(byToken, callerSide).sessionId;
         return this.deny(
           'aside',
-          sessionId ?? byToken.asideSessionId,
+          effectiveId,
           byToken.id,
           'UNBOUND_SESSION',
           `Channel token is scoped to binding "${byToken.name}", not "${bindingRef}".`,
@@ -285,7 +329,8 @@ export class SessionPolicyEngine {
             `No authorized binding found matching "${bindingRef}".`,
           );
         }
-        if (found.asideSessionId !== sessionId) {
+        callerSide = findSessionSide(found, 'aside', sessionId);
+        if (!callerSide) {
           return this.deny(
             'aside',
             sessionId,
@@ -305,7 +350,7 @@ export class SessionPolicyEngine {
             sessionId,
             null,
             'UNBOUND_SESSION',
-            `Aside session "${sessionId}" has no active Antigravity binding.`,
+            `Aside session "${sessionId}" has no active session binding.`,
           );
         }
         if (owned.length > 1) {
@@ -318,13 +363,17 @@ export class SessionPolicyEngine {
           );
         }
         target = owned[0];
+        callerSide = findSessionSide(target, 'aside', sessionId)!;
       }
     }
 
+    const effectiveSessionId =
+      sessionId ?? getEndpoint(target!, callerSide!).sessionId;
     return this.checkBindingState(
       target!,
+      callerSide!,
       'aside',
-      sessionId ?? target!.asideSessionId,
+      effectiveSessionId,
       action,
     );
   }

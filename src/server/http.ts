@@ -21,6 +21,11 @@ import {
   PROJECT_ROOT,
 } from '../core/installer.js';
 import type { BridgeRouter } from '../core/router.js';
+import {
+  findSessionSide,
+  getEndpoint,
+  getPeerEndpoint,
+} from '../core/endpoints.js';
 import { VERIFICATION_PRESETS } from '../core/verifiers.js';
 import { createBridgeMcpServer, type McpRole } from '../mcp/server.js';
 import { computeThreadDigest, summarizeMessage } from '../core/summary.js';
@@ -1084,8 +1089,26 @@ export function createBridgeHttpServer(
         const bridges = bindings.map((b) => {
           const msgs = router.store.listMessages({ bindingId: b.id, limit: 1 });
           const lastMessage = msgs.at(-1) ?? null;
-          const agyLive = agyById.get(b.antigravityConversationId) ?? null;
-          const asideLive = asideById.get(b.asideSessionId) ?? null;
+          const leftLive =
+            b.leftApp === 'antigravity'
+              ? (agyById.get(b.leftSessionId) ?? null)
+              : (asideById.get(b.leftSessionId) ?? null);
+          const rightLive =
+            b.rightApp === 'antigravity'
+              ? (agyById.get(b.rightSessionId) ?? null)
+              : (asideById.get(b.rightSessionId) ?? null);
+          const agyLive =
+            b.leftApp === 'antigravity'
+              ? (agyById.get(b.leftSessionId) ?? null)
+              : b.rightApp === 'antigravity'
+                ? (agyById.get(b.rightSessionId) ?? null)
+                : null;
+          const asideLive =
+            b.rightApp === 'aside'
+              ? (asideById.get(b.rightSessionId) ?? null)
+              : b.leftApp === 'aside'
+                ? (asideById.get(b.leftSessionId) ?? null)
+                : null;
           return {
             ...b,
             // Never return raw channelToken from list/dashboard endpoints
@@ -1097,6 +1120,8 @@ export function createBridgeHttpServer(
             unreadForAside: router.store.countUnreadForBinding(b.id, 'aside'),
             hops: router.getAutoHopStatus(b.id),
             lastMessage,
+            leftLive,
+            rightLive,
             antigravityLive: agyLive,
             asideLive: asideLive,
             pendingHandoffs: pendingHandoffs.filter((h) => h.bindingId === b.id)
@@ -1126,9 +1151,57 @@ export function createBridgeHttpServer(
           sendJson(res, 404, { ok: false, error: 'Binding not found.' });
           return;
         }
-        const [agyConv, asideInspected] = await Promise.all([
-          router.antigravity.getConversation(binding.antigravityConversationId),
-          router.aside.inspectSession(binding.asideSessionId),
+        const inspectSide = async (side: 'left' | 'right') => {
+          const ep = getEndpoint(binding, side);
+          if (ep.app === 'antigravity') {
+            const conv = await router.antigravity.getConversation(ep.sessionId);
+            return {
+              side,
+              app: 'antigravity' as const,
+              sessionId: ep.sessionId,
+              title: conv?.title || ep.title || ep.sessionId.slice(0, 8),
+              runState: conv?.runState || 'RUN_STATE_IDLE',
+              summary: conv?.summary || ep.sessionId,
+              conversation: conv,
+            };
+          }
+          const inspected = await router.aside.inspectSession(ep.sessionId);
+          const sessionWithAlias =
+            inspected.ok && inspected.session
+              ? {
+                  ...inspected.session,
+                  title:
+                    router.store.getSessionAlias(
+                      'aside',
+                      String(inspected.session.id ?? ''),
+                    ) || inspected.session.title,
+                }
+              : inspected.session;
+          return {
+            side,
+            app: 'aside' as const,
+            sessionId: ep.sessionId,
+            title:
+              String(sessionWithAlias?.title || ep.title || ep.sessionId),
+            status: inspected.ok
+              ? String(sessionWithAlias?.status || 'idle')
+              : 'unavailable',
+            summary: inspected.ok
+              ? inspected.answer ?? ep.sessionId
+              : inspected.error ?? 'unavailable',
+            aside: inspected.ok
+              ? {
+                  ok: true,
+                  session: sessionWithAlias,
+                  latestAnswer: inspected.answer ?? null,
+                }
+              : { ok: false, error: inspected.error },
+          };
+        };
+
+        const [leftCtx, rightCtx] = await Promise.all([
+          inspectSide('left'),
+          inspectSide('right'),
         ]);
         const messages = router.store.listMessages({
           bindingId: binding.id,
@@ -1144,23 +1217,20 @@ export function createBridgeHttpServer(
           },
           hops: router.getAutoHopStatus(binding.id),
           digest,
-          antigravity: agyConv,
-          aside: asideInspected.ok
-            ? {
-                ok: true,
-                session: asideInspected.session
-                  ? {
-                      ...asideInspected.session,
-                      title:
-                        router.store.getSessionAlias(
-                          'aside',
-                          String(asideInspected.session.id ?? ''),
-                        ) || asideInspected.session.title,
-                    }
-                  : asideInspected.session,
-                latestAnswer: asideInspected.answer ?? null,
-              }
-            : { ok: false, error: asideInspected.error },
+          left: leftCtx,
+          right: rightCtx,
+          antigravity:
+            leftCtx.app === 'antigravity'
+              ? leftCtx.conversation
+              : rightCtx.app === 'antigravity'
+                ? rightCtx.conversation
+                : null,
+          aside:
+            rightCtx.app === 'aside'
+              ? rightCtx.aside
+              : leftCtx.app === 'aside'
+                ? leftCtx.aside
+                : null,
           messages: messages.map((m) => ({
             ...m,
             summaryInfo: summarizeMessage(m),
@@ -1302,13 +1372,24 @@ export function createBridgeHttpServer(
           .filter((b) => b.status === 'active' && !router.policy.isExpired(b));
 
         const unreadBatches: Array<{
-          binding: { id: string; name: string; asideSessionId: string; asideTitle: string };
+          binding: {
+            id: string;
+            name: string;
+            peerApp: 'antigravity' | 'aside';
+            peerSessionId: string;
+            peerTitle: string;
+            asideSessionId: string;
+            asideTitle: string;
+          };
           messages: unknown[];
         }> = [];
         for (const b of bindings) {
-          const msgs = router.store.listMessages({
-            bindingId: b.id,
-            recipient: 'antigravity',
+          const mySide = findSessionSide(b, 'antigravity', conversationId);
+          if (!mySide) continue;
+          const peer = getPeerEndpoint(b, mySide);
+          const msgs = router.store.listMessagesForSession({
+            binding: b,
+            side: mySide,
             unreadOnly: true,
             limit: 15,
           });
@@ -1317,13 +1398,16 @@ export function createBridgeHttpServer(
               binding: {
                 id: b.id,
                 name: b.name,
-                asideSessionId: b.asideSessionId,
-                asideTitle: b.asideTitle,
+                peerApp: peer.app,
+                peerSessionId: peer.sessionId,
+                peerTitle: peer.title,
+                asideSessionId: peer.sessionId,
+                asideTitle: peer.title,
               },
               messages: msgs,
             });
             if (markRead) {
-              router.store.markMessagesRead(msgs.map((m) => m.id));
+              router.store.markMessagesReadForSession(msgs, b, conversationId);
               const sensitiveIds = msgs
                 .filter(
                   (m) =>
@@ -1425,19 +1509,33 @@ export function createBridgeHttpServer(
 
       if (method === 'POST' && pathname === '/api/bindings') {
         const body = (await readJsonBody(req)) as unknown as CreateBindingInput;
-        if (
-          !body.antigravityConversationId?.trim() ||
-          !body.asideSessionId?.trim()
-        ) {
+        const leftId = (
+          body.leftSessionId ??
+          body.antigravityConversationId ??
+          ''
+        ).trim();
+        const rightId = (
+          body.rightSessionId ??
+          body.asideSessionId ??
+          ''
+        ).trim();
+        if (!leftId || !rightId) {
           sendJson(res, 400, {
             ok: false,
             error:
-              'Both antigravityConversationId and asideSessionId are required.',
+              'Both session IDs (leftSessionId/antigravityConversationId and rightSessionId/asideSessionId) are required.',
           });
           return;
         }
-        const binding = router.createBinding(body, auth.actor);
-        sendJson(res, 201, { ok: true, binding });
+        try {
+          const binding = router.createBinding(body, auth.actor);
+          sendJson(res, 201, { ok: true, binding });
+        } catch (err) {
+          sendJson(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         return;
       }
 
@@ -1551,11 +1649,16 @@ export function createBridgeHttpServer(
           body.recipient === 'both'
             ? body.recipient
             : 'both';
+        const targetSide =
+          body.targetSide === 'left' || body.targetSide === 'right'
+            ? body.targetSide
+            : undefined;
         const sender = auth.actor.startsWith('mobile:') ? 'mobile' : 'operator';
         const result = await router.sendFromOperator({
           bindingRef: id,
           sender,
           recipient,
+          targetSide,
           body: text,
           push: body.push !== false,
         });

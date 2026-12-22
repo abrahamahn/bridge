@@ -1,5 +1,9 @@
 import type { BridgeRouter } from './router.js';
-import type { HandoffCategory, SessionBinding } from '../types.js';
+import type { BindingSide, HandoffCategory, SessionBinding } from '../types.js';
+import {
+  directionAllowsSendFromSide,
+  getEndpointsForApp,
+} from './endpoints.js';
 
 export interface DetectedVerification {
   category: HandoffCategory;
@@ -178,16 +182,22 @@ export class VerificationAutoWatcher {
     let verificationsCreated = 0;
     let repliesRelayed = 0;
     try {
-      // Group active bindings by asideSessionId so we inspect each session once per tick
-      const byAside = new Map<string, SessionBinding[]>();
+      // Group active bindings by every Aside endpoint so we inspect each session once per tick
+      // (supports both cross-app Antigravity <-> Aside and same-app Aside <-> Aside channels)
+      const byAside = new Map<
+        string,
+        Array<{ binding: SessionBinding; side: BindingSide; title: string }>
+      >();
       for (const b of activeBindings) {
-        const list = byAside.get(b.asideSessionId) ?? [];
-        list.push(b);
-        byAside.set(b.asideSessionId, list);
+        for (const ep of getEndpointsForApp(b, 'aside')) {
+          const list = byAside.get(ep.sessionId) ?? [];
+          list.push({ binding: b, side: ep.side, title: ep.title });
+          byAside.set(ep.sessionId, list);
+        }
       }
 
-      for (const [asideSessionId, bindings] of byAside.entries()) {
-        const res = await this.inspectAsideSession(asideSessionId, bindings);
+      for (const [asideSessionId, entries] of byAside.entries()) {
+        const res = await this.inspectAsideSession(asideSessionId, entries);
         verificationsCreated += res.verificationsCreated;
         repliesRelayed += res.repliesRelayed;
       }
@@ -199,7 +209,7 @@ export class VerificationAutoWatcher {
 
   private async inspectAsideSession(
     asideSessionId: string,
-    bindings: SessionBinding[],
+    entries: Array<{ binding: SessionBinding; side: BindingSide; title: string }>,
   ): Promise<{ verificationsCreated: number; repliesRelayed: number }> {
     const inspected = await this.router.aside.inspectSession(asideSessionId);
     if (!inspected.ok) {
@@ -238,20 +248,20 @@ export class VerificationAutoWatcher {
       if (detected) {
         const prevFp = this.seenVerificationFp.get(asideSessionId);
         if (prevFp !== detected.fingerprint) {
-          const primaryBinding = bindings[0];
+          const primary = entries[0];
           const existingPending = this.router.store.listHandoffs({
             status: 'pending',
-            bindingId: primaryBinding.id,
+            bindingId: primary.binding.id,
             limit: 5,
           });
           if (existingPending.length === 0) {
             this.seenVerificationFp.set(asideSessionId, detected.fingerprint);
             this.router.createVerificationHandoff({
-              bindingId: primaryBinding.id,
+              bindingId: primary.binding.id,
               requester: 'aside',
               requesterSessionId: asideSessionId,
               category: detected.category,
-              title: `${detected.title} (${primaryBinding.asideTitle || primaryBinding.name})`,
+              title: `${detected.title} (${primary.title || primary.binding.name})`,
               instructions: detected.instructions,
               accountHint: detected.accountHint,
               challengeCode: detected.challengeCode,
@@ -292,10 +302,12 @@ export class VerificationAutoWatcher {
       this.baselines.set(asideSessionId, { revision, answer });
       this.router.markAsideAnswerSeen(asideSessionId, answer);
 
-      for (const binding of bindings) {
-        if (binding.direction === 'agy_to_aside') continue;
+      for (const { binding, side } of entries) {
+        if (!directionAllowsSendFromSide(binding.direction, side)) continue;
         const sent = await this.router.sendFromAside({
+          asideSessionId,
           channelToken: binding.channelToken,
+          bindingRef: binding.id,
           body: answer,
           kind: 'task_result',
         });

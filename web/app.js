@@ -30,10 +30,13 @@ const state = {
   devices: [],
   liveAgy: [],
   liveAside: [],
-  selectedAgyId: '',
-  selectedAgyTitle: '',
-  selectedAsideId: '',
-  selectedAsideTitle: '',
+  liveAgyCached: false,
+  leftApp: 'antigravity',
+  rightApp: 'aside',
+  selectedLeftId: '',
+  selectedLeftTitle: '',
+  selectedRightId: '',
+  selectedRightTitle: '',
   activeRelayBindingId: '',
   relayMessages: [],
   activeDigest: null,
@@ -268,6 +271,40 @@ async function deleteBindingById(bindingId) {
   }
 }
 
+function bindingEndpoints(b) {
+  const leftApp = b.leftApp || 'antigravity';
+  const rightApp = b.rightApp || 'aside';
+  const leftSessionId = b.leftSessionId || b.antigravityConversationId || '';
+  const rightSessionId = b.rightSessionId || b.asideSessionId || '';
+  const leftTitle =
+    b.leftTitle ||
+    b.antigravityTitle ||
+    b.leftLive?.title ||
+    (leftApp === 'antigravity' ? b.antigravityLive?.title : b.asideLive?.title) ||
+    leftSessionId.slice(0, 8);
+  const rightTitle =
+    b.rightTitle ||
+    b.asideTitle ||
+    b.rightLive?.title ||
+    (rightApp === 'aside' ? b.asideLive?.title : b.antigravityLive?.title) ||
+    rightSessionId.slice(0, 8);
+  return {
+    leftApp,
+    leftSessionId,
+    leftTitle,
+    rightApp,
+    rightSessionId,
+    rightTitle,
+    sameApp: leftApp === rightApp,
+    hasAside: leftApp === 'aside' || rightApp === 'aside',
+    hasAgy: leftApp === 'antigravity' || rightApp === 'antigravity',
+  };
+}
+
+function appShortLabel(app) {
+  return app === 'antigravity' ? 'Antigravity' : 'Aside';
+}
+
 async function renameLiveSession(app, sessionId, nextTitle) {
   const res = await api(
     `/api/sessions/${encodeURIComponent(app)}/${encodeURIComponent(sessionId)}`,
@@ -276,11 +313,11 @@ async function renameLiveSession(app, sessionId, nextTitle) {
       body: { title: nextTitle },
     },
   );
-  if (app === 'antigravity' && state.selectedAgyId === sessionId) {
-    state.selectedAgyTitle = res.title || nextTitle;
+  if (state.leftApp === app && state.selectedLeftId === sessionId) {
+    state.selectedLeftTitle = res.title || nextTitle;
   }
-  if (app === 'aside' && state.selectedAsideId === sessionId) {
-    state.selectedAsideTitle = res.title || nextTitle;
+  if (state.rightApp === app && state.selectedRightId === sessionId) {
+    state.selectedRightTitle = res.title || nextTitle;
   }
   showToast(`Renamed → ${res.title || nextTitle}`);
   await Promise.all([refreshAll(), loadDashboard()]);
@@ -318,12 +355,10 @@ function renderMonitor() {
           : b.status === 'paused'
             ? 'amber'
             : '';
-      const agyName =
-        b.antigravityTitle ||
-        b.antigravityLive?.title ||
-        b.antigravityConversationId.slice(0, 6);
-      const asideName =
-        b.asideTitle || b.asideLive?.title || b.asideSessionId.slice(0, 6);
+      const ep = bindingEndpoints(b);
+      const subLine = ep.sameApp
+        ? `${appShortLabel(ep.leftApp)}: ${ep.leftTitle} ⇄ ${ep.rightTitle}`
+        : `${ep.leftTitle} ⇄ ${ep.rightTitle}`;
 
       return `
         <div role="button" tabindex="0" class="rail-item ${selected ? 'selected' : ''}" data-select-bridge="${escapeHtml(b.id)}">
@@ -335,7 +370,7 @@ function renderMonitor() {
               ${b.pendingHandoffs ? `<span class="count-dot">${b.pendingHandoffs}</span>` : `<span class="muted">${b.lastMessage ? formatTime(b.lastMessage.createdAt) : ''}</span>`}
             </span>
           </div>
-          <div class="rail-item-sub">${escapeHtml(agyName)} ⇄ ${escapeHtml(asideName)}</div>
+          <div class="rail-item-sub">${escapeHtml(subLine)}</div>
         </div>`;
     })
     .join('');
@@ -430,15 +465,20 @@ function renderCanvasHeader() {
     state.activeContext && state.activeContext.binding?.id === bridge.id
       ? state.activeContext
       : null;
-  const agy = ctx?.antigravity || bridge.antigravityLive;
-  const aside = ctx?.aside?.session || bridge.asideLive;
+  const ep = bindingEndpoints(bridge);
   const hops = ctx?.hops || bridge.hops || { used: 0, max: 6 };
 
+  const leftTitle = ctx?.left?.title || ep.leftTitle;
+  const rightTitle = ctx?.right?.title || ep.rightTitle;
+
   $('canvas-title').textContent = bridge.name;
-  $('canvas-meta').textContent = `${agy?.title || bridge.antigravityTitle || bridge.antigravityConversationId.slice(0, 8)} ⇄ ${aside?.title || bridge.asideTitle || bridge.asideSessionId.slice(0, 8)}`;
+  $('canvas-meta').textContent = ep.sameApp
+    ? `${appShortLabel(ep.leftApp)}: ${leftTitle} ⇄ ${rightTitle}`
+    : `${leftTitle} ⇄ ${rightTitle}`;
   actionsEl.classList.remove('hidden');
 
   $('ctx-hops-pill').textContent = `${hops.used}/${hops.max}`;
+  $('ctx-stop-btn')?.classList.toggle('hidden', !ep.hasAside);
   $('ctx-pause-btn').textContent =
     bridge.status === 'active'
       ? 'Pause'
@@ -446,26 +486,63 @@ function renderCanvasHeader() {
         ? 'Reconnect'
         : 'Resume';
 
+  // Sync composer target select & Aside-only quick chips to the selected channel's endpoints
+  const recSel = $('relay-recipient');
+  if (recSel) {
+    const prevVal = recSel.value;
+    const opts = ep.sameApp
+      ? [
+          { value: 'send_left', label: leftTitle },
+          { value: 'send_right', label: rightTitle },
+          { value: 'send_both', label: 'Both' },
+          ...(ep.hasAside
+            ? [
+                { value: 'steer', label: 'Steer' },
+                { value: 'queue', label: 'Queue' },
+              ]
+            : []),
+        ]
+      : [
+          { value: 'send_aside', label: 'Aside' },
+          { value: 'send_agy', label: 'Antigravity' },
+          { value: 'send_both', label: 'Both' },
+          { value: 'steer', label: 'Steer' },
+          { value: 'queue', label: 'Queue' },
+        ];
+    recSel.innerHTML = opts
+      .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+      .join('');
+    recSel.value = opts.some((o) => o.value === prevVal) ? prevVal : opts[0].value;
+  }
+  document.querySelectorAll('[data-fill-cmd="/steer "], [data-fill-cmd="/queue "]').forEach((chip) => {
+    chip.classList.toggle('hidden', !ep.hasAside);
+  });
+
   stripEl.classList.toggle('hidden', !state.showContextStrip);
   if (state.showContextStrip) {
-    const agyState = (agy?.runState || 'idle')
-      .replace('RUN_STATE_', '')
-      .toLowerCase();
-    const asideState = String(aside?.status || 'idle').toLowerCase();
-
-    $('ctx-agy-dot').className = `dot ${agyState === 'running' ? 'green' : ''}`;
-    $('ctx-agy-title').textContent =
-      agy?.title || bridge.antigravityTitle || 'Antigravity';
-    $('ctx-agy-state').textContent = agyState;
-    $('ctx-agy-summary').textContent =
-      agy?.summary || bridge.antigravityConversationId;
-
-    $('ctx-aside-dot').className = `dot ${asideState === 'running' ? 'green' : ''}`;
-    $('ctx-aside-title').textContent =
-      aside?.title || bridge.asideTitle || 'Aside';
-    $('ctx-aside-state').textContent = asideState;
-    $('ctx-aside-answer').textContent =
-      ctx?.aside?.latestAnswer || bridge.asideSessionId;
+    const renderCell = (side, dotId, titleId, stateId, bodyId) => {
+      const sideCtx = side === 'left' ? ctx?.left : ctx?.right;
+      const sideApp = side === 'left' ? ep.leftApp : ep.rightApp;
+      const sideId = side === 'left' ? ep.leftSessionId : ep.rightSessionId;
+      const sideLive = side === 'left' ? bridge.leftLive : bridge.rightLive;
+      const rawState =
+        sideApp === 'antigravity'
+          ? sideCtx?.runState || sideCtx?.state || sideLive?.runState || 'idle'
+          : sideCtx?.status || sideCtx?.state || sideLive?.status || 'idle';
+      const normState = String(rawState).replace('RUN_STATE_', '').toLowerCase();
+      const label = sideCtx?.title || (side === 'left' ? leftTitle : rightTitle) || appShortLabel(sideApp);
+      const summary =
+        sideCtx?.summary ||
+        (sideApp === 'antigravity'
+          ? sideLive?.summary || sideId
+          : sideId);
+      $(dotId).className = `dot ${normState === 'running' ? 'green' : ''}`;
+      $(titleId).textContent = `${appShortLabel(sideApp)} · ${label}`;
+      $(stateId).textContent = normState;
+      $(bodyId).textContent = summary;
+    };
+    renderCell('left', 'ctx-agy-dot', 'ctx-agy-title', 'ctx-agy-state', 'ctx-agy-summary');
+    renderCell('right', 'ctx-aside-dot', 'ctx-aside-title', 'ctx-aside-state', 'ctx-aside-answer');
   }
 }
 
@@ -800,12 +877,43 @@ function renderStream() {
             ? 'Abe'
             : 'System';
 
+  const activeBinding = !isGlobal
+    ? state.dashboardBridges.find((b) => b.id === state.activeRelayBindingId) ||
+      state.bindings.find((b) => b.id === state.activeRelayBindingId)
+    : null;
+
+  const endpointNameForSide = (b, side) => {
+    if (!b) return null;
+    const ep = bindingEndpoints(b);
+    if (side === 'left') return `${appShortLabel(ep.leftApp)} (${ep.leftTitle})`;
+    if (side === 'right') return `${appShortLabel(ep.rightApp)} (${ep.rightTitle})`;
+    return null;
+  };
+
+  const senderLabelFor = (m) => {
+    const b = activeBinding || state.bindings.find((x) => x.id === m.bindingId);
+    if (b && bindingEndpoints(b).sameApp && (m.metadata?.senderSide === 'left' || m.metadata?.senderSide === 'right')) {
+      return endpointNameForSide(b, m.metadata.senderSide) || labelFor(m.sender);
+    }
+    return labelFor(m.sender);
+  };
+
   const recipientLabelFor = (m) => {
+    const b = activeBinding || state.bindings.find((x) => x.id === m.bindingId);
     if (
       (m.sender === 'operator' || m.sender === 'mobile') &&
       (!m.recipient || m.recipient === 'system' || m.recipient === 'both')
     ) {
+      if (b) {
+        const ep = bindingEndpoints(b);
+        return ep.sameApp
+          ? `${ep.leftTitle} + ${ep.rightTitle}`
+          : 'Aside + Antigravity';
+      }
       return 'Aside + Antigravity';
+    }
+    if (b && bindingEndpoints(b).sameApp && (m.metadata?.targetSide === 'left' || m.metadata?.targetSide === 'right')) {
+      return endpointNameForSide(b, m.metadata.targetSide) || labelFor(m.recipient);
     }
     return labelFor(m.recipient);
   };
@@ -938,7 +1046,7 @@ function renderStream() {
           <div class="msg-head">
             <span class="msg-head-left">
               ${isGlobal && m.bindingName ? `<span class="mono-tag">${escapeHtml(m.bindingName)}</span>` : ''}
-              <span class="msg-sender">${escapeHtml(labelFor(m.sender))}</span>
+              <span class="msg-sender">${escapeHtml(senderLabelFor(m))}</span>
               <span>→ ${escapeHtml(recipientLabelFor(m))}</span>
               <span class="type-chip type-${escapeHtml(effectiveType)}">${escapeHtml(effectiveType)}</span>
             </span>
@@ -1168,132 +1276,162 @@ function renderHandoffs() {
 
 // ---------- Bindings ----------
 
+function syncBindFormMetadata() {
+  const leftIsAgy = state.leftApp === 'antigravity';
+  const rightIsAgy = state.rightApp === 'antigravity';
+  const sameApp = state.leftApp === state.rightApp;
+
+  if ($('pick-left-app')) $('pick-left-app').value = state.leftApp;
+  if ($('pick-right-app')) $('pick-right-app').value = state.rightApp;
+  if ($('bind-left-label')) {
+    $('bind-left-label').textContent = leftIsAgy ? 'Conversation ID' : 'Session ID';
+  }
+  if ($('bind-right-label')) {
+    $('bind-right-label').textContent = rightIsAgy ? 'Conversation ID' : 'Session ID';
+  }
+
+  const leftStatus = $('left-live-status');
+  const rightStatus = $('right-live-status');
+  const agyCountText = state.liveAgyCached
+    ? `${state.liveAgy.length} · cached`
+    : String(state.liveAgy.length);
+  const asideCountText = String(state.liveAside.length);
+  if (leftStatus) leftStatus.textContent = leftIsAgy ? agyCountText : asideCountText;
+  if (rightStatus) rightStatus.textContent = rightIsAgy ? agyCountText : asideCountText;
+
+  const dirSel = $('bind-direction');
+  if (dirSel) {
+    const prev = dirSel.value || 'bidirectional';
+    const leftName = sameApp ? 'First' : appShortLabel(state.leftApp);
+    const rightName = sameApp ? 'Second' : appShortLabel(state.rightApp);
+    dirSel.innerHTML = `
+      <option value="bidirectional">⇄ Bidirectional</option>
+      <option value="left_to_right">→ ${escapeHtml(leftName)} to ${escapeHtml(rightName)}</option>
+      <option value="right_to_left">← ${escapeHtml(rightName)} to ${escapeHtml(leftName)}</option>
+    `;
+    if (prev === 'agy_to_aside') dirSel.value = 'left_to_right';
+    else if (prev === 'aside_to_agy') dirSel.value = 'right_to_left';
+    else if (['bidirectional', 'left_to_right', 'right_to_left'].includes(prev)) {
+      dirSel.value = prev;
+    }
+  }
+
+  $('bind-agy-mode-field')?.classList.toggle('hidden', !leftIsAgy && !rightIsAgy);
+  $('bind-aside-mode-field')?.classList.toggle('hidden', leftIsAgy && rightIsAgy);
+}
+
+function renderPickerColumn(side) {
+  const isLeft = side === 'left';
+  const app = isLeft ? state.leftApp : state.rightApp;
+  const listEl = $(isLeft ? 'left-session-list' : 'right-session-list');
+  const manualInput = $(isLeft ? 'bind-left-manual' : 'bind-right-manual');
+  if (!listEl) return;
+
+  const selectedId = isLeft ? state.selectedLeftId : state.selectedRightId;
+  const oppositeApp = isLeft ? state.rightApp : state.leftApp;
+  const oppositeSelectedId = isLeft ? state.selectedRightId : state.selectedLeftId;
+  const sameApp = app === oppositeApp;
+
+  const items =
+    app === 'antigravity'
+      ? state.liveAgy.map((c) => {
+          const realTitle = (c.title || '').trim();
+          const fallbackSummary = (c.summary || '').trim().slice(0, 40);
+          return {
+            id: c.id,
+            running: c.runState === 'RUN_STATE_RUNNING',
+            displayTitle: realTitle || fallbackSummary || `Conversation ${c.id.slice(0, 8)}`,
+            persistTitle: realTitle || fallbackSummary || '',
+            tooltip: c.summary || c.id,
+          };
+        })
+      : state.liveAside.map((s) => {
+          const title = s.title || 'untitled';
+          return {
+            id: s.id,
+            running: s.status === 'running',
+            displayTitle: title,
+            persistTitle: title,
+            tooltip: s.id,
+          };
+        });
+
+  if (items.length === 0) {
+    listEl.innerHTML = '<div class="muted">None</div>';
+    return;
+  }
+
+  listEl.innerHTML = items
+    .map((it) => {
+      const blockedSelf = sameApp && oppositeSelectedId === it.id;
+      const isSelected = selectedId === it.id;
+      return `
+        <div role="button" tabindex="${blockedSelf ? '-1' : '0'}" class="pick-btn ${isSelected ? 'selected' : ''} ${blockedSelf ? 'disabled' : ''}" data-pick-side="${side}" data-pick-id="${escapeHtml(it.id)}" data-pick-title="${escapeHtml(it.persistTitle)}" data-pick-blocked="${blockedSelf ? '1' : '0'}" title="${escapeHtml(blockedSelf ? 'Already picked on the other side' : it.tooltip)}">
+          <span class="pick-title"><i class="dot ${it.running ? 'green' : ''}" style="flex-shrink:0"></i><span class="pick-title-text renameable-text" data-pick-name="${escapeHtml(it.id)}" title="Double-click to rename">${escapeHtml(it.displayTitle)}</span></span>
+          <span class="pick-right">
+            <button type="button" class="icon-rename-btn" data-rename-pick="${escapeHtml(it.id)}" title="Rename session" aria-label="Rename ${escapeHtml(it.displayTitle)}">✎</button>
+            <span class="pick-id">${escapeHtml(it.id.slice(0, 8))}</span>
+          </span>
+        </div>`;
+    })
+    .join('');
+
+  const selectItem = (row) => {
+    if (row.dataset.pickBlocked === '1') {
+      showToast('Pick two different sessions');
+      return;
+    }
+    if (isLeft) {
+      state.selectedLeftId = row.dataset.pickId;
+      state.selectedLeftTitle = row.dataset.pickTitle;
+    } else {
+      state.selectedRightId = row.dataset.pickId;
+      state.selectedRightTitle = row.dataset.pickTitle;
+    }
+    if (manualInput) manualInput.value = row.dataset.pickId;
+    renderLiveSessions();
+  };
+
+  const triggerRename = (id) => {
+    const it = items.find((x) => x.id === id);
+    const labelEl = listEl.querySelector(`[data-pick-name="${CSS.escape(id)}"]`);
+    if (!it || !labelEl) return;
+    startInlineRename(labelEl, it.persistTitle, (next) => renameLiveSession(app, id, next), 80);
+  };
+
+  listEl.querySelectorAll('[data-pick-id]').forEach((row) => {
+    row.addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-rename-pick]') || ev.target.closest('.inline-rename-input')) return;
+      selectItem(row);
+    });
+    row.addEventListener('keydown', (ev) => {
+      if (ev.target.closest('.inline-rename-input')) return;
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        selectItem(row);
+      }
+    });
+  });
+
+  listEl.querySelectorAll('[data-rename-pick]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      triggerRename(btn.dataset.renamePick);
+    });
+  });
+
+  listEl.querySelectorAll('[data-pick-name]').forEach((span) => {
+    span.addEventListener('dblclick', (ev) => {
+      ev.stopPropagation();
+      triggerRename(span.dataset.pickName);
+    });
+  });
+}
+
 function renderLiveSessions() {
-  const agyEl = $('agy-session-list');
-  const asideEl = $('aside-session-list');
-
-  agyEl.innerHTML =
-    state.liveAgy.length === 0
-      ? '<div class="muted">None</div>'
-      : state.liveAgy
-          .map((c) => {
-            const running = c.runState === 'RUN_STATE_RUNNING';
-            const realTitle = (c.title || '').trim();
-            const fallbackSummary = (c.summary || '').trim().slice(0, 40);
-            const displayTitle =
-              realTitle || fallbackSummary || `Conversation ${c.id.slice(0, 8)}`;
-            const persistTitle = realTitle || fallbackSummary || '';
-            return `
-              <div role="button" tabindex="0" class="pick-btn ${state.selectedAgyId === c.id ? 'selected' : ''}" data-agy-id="${escapeHtml(c.id)}" data-agy-title="${escapeHtml(persistTitle)}" title="${escapeHtml(c.summary || c.id)}">
-                <span class="pick-title"><i class="dot ${running ? 'green' : ''}" style="flex-shrink:0"></i><span class="pick-title-text renameable-text" data-agy-name="${escapeHtml(c.id)}" title="Double-click to rename">${escapeHtml(displayTitle)}</span></span>
-                <span class="pick-right">
-                  <button type="button" class="icon-rename-btn" data-rename-agy="${escapeHtml(c.id)}" title="Rename Antigravity session">✎</button>
-                  <span class="pick-id">${escapeHtml(c.id.slice(0, 8))}</span>
-                </span>
-              </div>`;
-          })
-          .join('');
-
-  const triggerAgyRename = (id) => {
-    const conv = state.liveAgy.find((c) => c.id === id);
-    const labelEl = agyEl.querySelector(`[data-agy-name="${CSS.escape(id)}"]`);
-    if (!conv || !labelEl) return;
-    const current = (conv.title || '').trim() || (conv.summary || '').trim().slice(0, 40);
-    startInlineRename(labelEl, current, (next) => renameLiveSession('antigravity', id, next), 80);
-  };
-
-  agyEl.querySelectorAll('[data-agy-id]').forEach((row) => {
-    row.addEventListener('click', (ev) => {
-      if (ev.target.closest('[data-rename-agy]') || ev.target.closest('.inline-rename-input')) return;
-      state.selectedAgyId = row.dataset.agyId;
-      state.selectedAgyTitle = row.dataset.agyTitle;
-      $('bind-agy-manual').value = state.selectedAgyId;
-      renderLiveSessions();
-    });
-    row.addEventListener('keydown', (ev) => {
-      if (ev.target.closest('.inline-rename-input')) return;
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        state.selectedAgyId = row.dataset.agyId;
-        state.selectedAgyTitle = row.dataset.agyTitle;
-        $('bind-agy-manual').value = state.selectedAgyId;
-        renderLiveSessions();
-      }
-    });
-  });
-
-  agyEl.querySelectorAll('[data-rename-agy]').forEach((btn) => {
-    btn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      triggerAgyRename(btn.dataset.renameAgy);
-    });
-  });
-
-  agyEl.querySelectorAll('[data-agy-name]').forEach((span) => {
-    span.addEventListener('dblclick', (ev) => {
-      ev.stopPropagation();
-      triggerAgyRename(span.dataset.agyName);
-    });
-  });
-
-  asideEl.innerHTML =
-    state.liveAside.length === 0
-      ? '<div class="muted">None</div>'
-      : state.liveAside
-          .map((s) => {
-            const running = s.status === 'running';
-            const title = s.title || 'untitled';
-            return `
-              <div role="button" tabindex="0" class="pick-btn ${state.selectedAsideId === s.id ? 'selected' : ''}" data-aside-id="${escapeHtml(s.id)}" data-aside-title="${escapeHtml(title)}">
-                <span class="pick-title"><i class="dot ${running ? 'green' : ''}" style="flex-shrink:0"></i><span class="pick-title-text renameable-text" data-aside-name="${escapeHtml(s.id)}" title="Double-click to rename">${escapeHtml(title)}</span></span>
-                <span class="pick-right">
-                  <button type="button" class="icon-rename-btn" data-rename-aside="${escapeHtml(s.id)}" title="Rename Aside session">✎</button>
-                  <span class="pick-id">${escapeHtml(s.id.slice(0, 8))}</span>
-                </span>
-              </div>`;
-          })
-          .join('');
-
-  const triggerAsideRename = (id) => {
-    const ses = state.liveAside.find((s) => s.id === id);
-    const labelEl = asideEl.querySelector(`[data-aside-name="${CSS.escape(id)}"]`);
-    if (!ses || !labelEl) return;
-    startInlineRename(labelEl, ses.title || '', (next) => renameLiveSession('aside', id, next), 80);
-  };
-
-  asideEl.querySelectorAll('[data-aside-id]').forEach((row) => {
-    row.addEventListener('click', (ev) => {
-      if (ev.target.closest('[data-rename-aside]') || ev.target.closest('.inline-rename-input')) return;
-      state.selectedAsideId = row.dataset.asideId;
-      state.selectedAsideTitle = row.dataset.asideTitle;
-      $('bind-aside-manual').value = state.selectedAsideId;
-      renderLiveSessions();
-    });
-    row.addEventListener('keydown', (ev) => {
-      if (ev.target.closest('.inline-rename-input')) return;
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        state.selectedAsideId = row.dataset.asideId;
-        state.selectedAsideTitle = row.dataset.asideTitle;
-        $('bind-aside-manual').value = state.selectedAsideId;
-        renderLiveSessions();
-      }
-    });
-  });
-
-  asideEl.querySelectorAll('[data-rename-aside]').forEach((btn) => {
-    btn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      triggerAsideRename(btn.dataset.renameAside);
-    });
-  });
-
-  asideEl.querySelectorAll('[data-aside-name]').forEach((span) => {
-    span.addEventListener('dblclick', (ev) => {
-      ev.stopPropagation();
-      triggerAsideRename(span.dataset.asideName);
-    });
-  });
+  syncBindFormMetadata();
+  renderPickerColumn('left');
+  renderPickerColumn('right');
 }
 
 function renderBindings() {
@@ -1341,15 +1479,17 @@ function renderBindings() {
           : b.status === 'paused'
             ? 'amber'
             : '';
-      const agy = b.antigravityTitle || b.antigravityConversationId.slice(0, 8);
-      const aside = b.asideTitle || b.asideSessionId.slice(0, 8);
+      const ep = bindingEndpoints(b);
+      const pairMeta = ep.sameApp
+        ? `${appShortLabel(ep.leftApp)}: ${ep.leftTitle} ⇄ ${ep.rightTitle}`
+        : `${ep.leftTitle} ⇄ ${ep.rightTitle}`;
       return `
         <div class="row-item">
           <div class="row-main">
             <i class="dot ${dot}"></i>
             <div>
               <div class="row-title"><span class="renameable-text" data-binding-name="${escapeHtml(b.id)}" title="Double-click to rename">${escapeHtml(b.name)}</span> <span class="muted">· ${escapeHtml(b.status)}</span></div>
-              <div class="row-sub">${escapeHtml(agy)} ⇄ ${escapeHtml(aside)}</div>
+              <div class="row-sub">${escapeHtml(pairMeta)}</div>
             </div>
           </div>
           <div class="row-actions">
@@ -1635,11 +1775,7 @@ async function loadLiveSessions() {
     const data = await api('/api/sessions/live');
     state.liveAgy = data.antigravity?.conversations || [];
     state.liveAside = data.aside?.sessions || [];
-    const agyCount = String(state.liveAgy.length);
-    $('agy-live-status').textContent = data.antigravity?.error
-      ? `${agyCount} · cached`
-      : agyCount;
-    $('aside-live-status').textContent = String(state.liveAside.length);
+    state.liveAgyCached = Boolean(data.antigravity?.error);
     renderLiveSessions();
   } catch (err) {
     showToast(err.message);
@@ -1708,6 +1844,8 @@ async function runBridgeCommand(bindingId, payload) {
     if (res.action === 'inspect' && res.data) {
       state.activeContext = {
         binding: state.bindings.find((b) => b.id === bindingId),
+        left: res.data.left,
+        right: res.data.right,
         antigravity: res.data.antigravity,
         aside: res.data.aside,
         hops: res.data.hops,
@@ -2052,13 +2190,33 @@ function wireEvents() {
     await runBridgeCommand(state.activeRelayBindingId, payload);
   });
 
+  $('pick-left-app')?.addEventListener('change', (ev) => {
+    state.leftApp = ev.target.value === 'aside' ? 'aside' : 'antigravity';
+    state.selectedLeftId = '';
+    state.selectedLeftTitle = '';
+    if ($('bind-left-manual')) $('bind-left-manual').value = '';
+    renderLiveSessions();
+  });
+
+  $('pick-right-app')?.addEventListener('change', (ev) => {
+    state.rightApp = ev.target.value === 'antigravity' ? 'antigravity' : 'aside';
+    state.selectedRightId = '';
+    state.selectedRightTitle = '';
+    if ($('bind-right-manual')) $('bind-right-manual').value = '';
+    renderLiveSessions();
+  });
+
   $('create-binding-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const submitBtn = $('create-binding-form').querySelector('button[type="submit"]');
-    const agyId = $('bind-agy-manual').value.trim() || state.selectedAgyId;
-    const asideId = $('bind-aside-manual').value.trim() || state.selectedAsideId;
-    if (!agyId || !asideId) {
+    const leftId = $('bind-left-manual').value.trim() || state.selectedLeftId;
+    const rightId = $('bind-right-manual').value.trim() || state.selectedRightId;
+    if (!leftId || !rightId) {
       showToast('Pick both sessions');
+      return;
+    }
+    if (state.leftApp === state.rightApp && leftId === rightId) {
+      showToast('Pick two different sessions');
       return;
     }
     if (submitBtn) submitBtn.disabled = true;
@@ -2067,10 +2225,12 @@ function wireEvents() {
         method: 'POST',
         body: {
           name: $('bind-name').value.trim() || undefined,
-          antigravityConversationId: agyId,
-          antigravityTitle: state.selectedAgyTitle || undefined,
-          asideSessionId: asideId,
-          asideTitle: state.selectedAsideTitle || undefined,
+          leftApp: state.leftApp,
+          leftSessionId: leftId,
+          leftTitle: state.selectedLeftTitle || undefined,
+          rightApp: state.rightApp,
+          rightSessionId: rightId,
+          rightTitle: state.selectedRightTitle || undefined,
           direction: $('bind-direction').value,
           agyDeliveryMode: $('bind-agy-mode').value,
           asideDeliveryMode: $('bind-aside-mode').value,

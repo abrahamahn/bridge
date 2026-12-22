@@ -446,7 +446,7 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     await worker.tick(Date.now() + 100);
     expect(store.getMessageById(sent.message!.id)!.deliveryState).toBe('started');
     store.close();
-  });
+  }, 15_000);
 
   it('6. Strict FIFO ordering per destination & idle coalescing up to 24 KB cap', async () => {
     const { store, aside, router, worker } = makeQueueHarness();

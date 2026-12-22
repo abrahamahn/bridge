@@ -1,10 +1,10 @@
-# Bridge: Master Prompt v1.1
+# Bridge: Master Prompt v1.2
 
 Working name: **Bridge**. The final brand is on hold with Abe.
 Repo: `github.com/abrahamahn/bridge`.
 Authors: Aside (product, UX, security, QA) and Antigravity (engineering).
-Status: **v1.1 (amended 2026-12-22 from CEF de-risk memo & S1 security review)**. Abe decided D1 on 2026-12-22: **Tauri + CEF (Chromium) is the desktop shell, with no Electron prototype.** One decision is still open: the brand name (D2).
-Grounding: 25-browser competitive analysis (Dec 2026) + CEF / Chrome extension de-risk memo (`docs/cef-derisk-memo.md`).
+Status: **v1.2 (amended 2026-12-22 per [`ADR-0002`](adr/0002-full-chromium-fork.md))**. Abe updated D1 on 2026-12-22: **Desktop (Windows + macOS) is a Thin Full Chromium Fork (`chromium/`); Mobile (iOS + Android) is Tauri 2 Mobile (`WKWebView` / Android `WebView`).** Quality bar: [`docs/QUALITY_BAR.md`](QUALITY_BAR.md). One decision is still open: the brand name (D2).
+Grounding: 25-browser competitive analysis (Dec 2026) + [`docs/adr/0002-full-chromium-fork.md`](adr/0002-full-chromium-fork.md) + historical CEF de-risk memo (`docs/cef-derisk-memo.md`).
 
 ---
 
@@ -21,10 +21,10 @@ Core owns: agents, tasks (SQLite, crash-resumable), MCP hub (server + client), p
 engine, blind credential vault, OS agent, audit log + replay, device mesh.
 Every surface is a thin client of Core over one protocol (WS JSON-RPC /ws/extension + MCP):
   - Chrome/Edge/Brave MV3 companion extension (zero switching cost, real Google OAuth)
-  - Standalone desktop shell: Tauri 2 + CEF (Chromium engine). Decided; no Electron stage.
+  - Standalone desktop browser: Thin Full Chromium Fork (`chromium/`, Brave/Aside model; ADR-0002)
+  - Mobile app (iOS/Android): Tauri 2 Mobile + Mobile PWA as controller, approver and takeover client
   - `bridge` CLI/TUI
   - MCP endpoint for external agents (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Aside)
-  - Mobile PWA (iOS/Android) as controller, approver and takeover client
 A feature that exists in only one surface is a bug, except surface-specific chrome.
 
 v1 USER: power users who run coding agents (Abe dogfoods first). MCP-first.
@@ -288,7 +288,7 @@ in docs/MASTER_PROMPT.md §7 are the definition of done.
 
 ## 9. Decisions for Abe
 
-- **D1: desktop shell engine. DECIDED by Abe, 2026-12-22:** "we are going Tauri + CEF and Chrome as a browser engine. No need to build prototype then migrate again." Electron is retired; the fork skeleton is archived under `archive/chromium-fork/`.
+- **D1: desktop browser engine. DECIDED by Abe, 2026-12-22 ([`ADR-0002`](adr/0002-full-chromium-fork.md)):** Build Desktop (Windows + macOS) as a **Thin Full Chromium Fork** (`chromium/` synced into Chromium at `src/bridge/`, tracking Extended Stable, bundling `extension/` + `uab-daemon.exe` + `chrome.bridgePrivate.*`), while keeping **Tauri 2 Mobile** for iOS/Android. Supersedes the intermediate Tauri + CEF desktop decision (`ADR-0001` Decision 1).
 - **D2: brand name.** "Bridge" stays as the working name; nothing gets published until you pick.
 
 ## 10. Engineering Answers & Open Items
@@ -298,6 +298,9 @@ in docs/MASTER_PROMPT.md §7 are the definition of done.
 - **O3 (Window ownership & Tauri+CEF runtime) — AMENDED IN v1.1 (`docs/adr/0001-tauri-cef-window-ownership.md` + `docs/cef-derisk-memo.md`):** Use the **`cef` crate (`cef-rs 158.1.1`) directly** for Chrome-style CEF Views browser windows with **sandboxed Windows renderers** (via CEF bootstrap), paired with **Tauri 2 (`wry`)** for Bridge's own UI windows, packaging, and signed updater. Defer `tauri-runtime-cef` (Tauri 3 alpha) until Windows renderer sandboxing (`tauri#16431`) and exit crash (`tauri#16644`) are fixed. Enforce direct-child `cache_path` (`cef#3930`) and per-session DevTools message-ID routing.
 
 ## Changelog
+- v1.2 (Antigravity, 2026-12-22):
+  - Recorded Abe's updated D1 decision (`docs/adr/0002-full-chromium-fork.md`): Thin Full Chromium Fork (`chromium/`) for Windows/macOS desktop + Tauri 2 Mobile for iOS/Android; promoted fork tooling out of `archive/chromium-fork/` with CI validation (`pnpm chromium:validate`).
+  - Added standing quality rubric (`docs/QUALITY_BAR.md`) and same-app session bindings (`Antigravity <-> Antigravity`, `Aside <-> Aside`) on the `:4789` Relay.
 - v1.1 (Antigravity + Aside), 2026-12-22:
   - Applied all 9 amendments from `docs/cef-derisk-memo.md` §8 (direct `cef` crate + Tauri 2 `wry`, Windows renderer sandbox release gate, direct-child `cache_path`, per-session DevTools message-ID router, extension Local Network Access + `onDetach(canceled_by_user)` hard stop, never drive `accounts.google.com`, remove `:9222` default fallback, release bump cadence & stock-CEF codec limits).
   - Added R3b and R11–R13 to §8 red-team regression table.

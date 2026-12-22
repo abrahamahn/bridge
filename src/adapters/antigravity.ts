@@ -8,6 +8,7 @@ import {
   type RuntimeAntigravityCredentials,
 } from '../config.js';
 import type { BridgeStore } from '../store/db.js';
+import { getEndpointsForApp } from '../core/endpoints.js';
 import type { LiveAntigravityConversation } from '../types.js';
 
 export interface AntigravityPushResult {
@@ -233,9 +234,12 @@ export class AntigravityAdapter {
       }
 
       // Keep any actively bound conversations visible even if archived/outside pageSize
-      const boundIds = new Set(
-        this.store.listBindings({ status: 'active' }).map((b) => b.antigravityConversationId),
-      );
+      const boundIds = new Set<string>();
+      for (const b of this.store.listBindings({ status: 'active' })) {
+        for (const ep of getEndpointsForApp(b, 'antigravity')) {
+          boundIds.add(ep.sessionId);
+        }
+      }
       for (const obs of observedById.values()) {
         if (boundIds.has(obs.id) && !byId.has(obs.id)) {
           byId.set(obs.id, obs);
@@ -249,9 +253,12 @@ export class AntigravityAdapter {
     }
 
     // Offline fallback: use cached SQLite titles + local brain transcripts, filtering out subagents
-    const boundIds = new Set(
-      this.store.listBindings().map((b) => b.antigravityConversationId),
-    );
+    const boundIds = new Set<string>();
+    for (const b of this.store.listBindings()) {
+      for (const ep of getEndpointsForApp(b, 'antigravity')) {
+        boundIds.add(ep.sessionId);
+      }
+    }
     for (const obs of this.store.listObservedAntigravitySessions(40)) {
       let enriched = obs;
       if (!obs.title && !obs.summary) {

@@ -45,7 +45,7 @@ export function buildPeerInjection(batches) {
   let total = 0;
   const parts = [];
   for (const batch of batches) {
-    const peer = scrub(batch.binding?.asideTitle || batch.binding?.name || 'unknown peer');
+    const peer = scrub(batch.binding?.peerTitle || batch.binding?.asideTitle || batch.binding?.name || 'unknown peer');
     const channel = scrub(batch.binding?.name || 'unknown');
     for (const m of batch.messages || []) {
       const body = capUtf8(scrub(m.body), MAX_MSG_BYTES);

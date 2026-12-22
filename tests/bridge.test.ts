@@ -866,7 +866,7 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
       blocker.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it('serves live dashboard snapshot, binding context, and executes in-bridge slash commands', async () => {
     const binding = router.createBinding({

@@ -124,7 +124,7 @@
                   <span id="ctx-hops-pill" class="mono-tag">0/6</span>
                   <button type="button" class="btn btn-xs" id="rename-canvas-btn" title="Rename channel">Rename</button>
                   <button type="button" class="btn btn-xs" id="inspect-context-btn">Inspect</button>
-                  <button type="button" class="btn btn-xs" data-quick-cmd="stop_aside">Stop</button>
+                  <button type="button" class="btn btn-xs" data-quick-cmd="stop_aside" id="ctx-stop-btn">Stop</button>
                   <button type="button" class="btn btn-xs" data-quick-cmd="toggle_pause" id="ctx-pause-btn">Pause</button>
                   <button type="button" class="btn btn-xs btn-danger" id="delete-canvas-btn">Delete</button>
                 </div>
@@ -268,24 +268,30 @@
               <div class="picker-grid">
                 <div class="picker-col">
                   <div class="picker-head">
-                    <span>Antigravity</span>
-                    <span id="agy-live-status" class="muted"></span>
+                    <select id="pick-left-app" class="picker-app-select" aria-label="First session app">
+                      <option value="antigravity" selected>Antigravity</option>
+                      <option value="aside">Aside</option>
+                    </select>
+                    <span id="left-live-status" class="muted"></span>
                   </div>
-                  <div id="agy-session-list" class="picker-list"></div>
+                  <div id="left-session-list" class="picker-list"></div>
                   <label class="field">
-                    <span>Conversation ID</span>
-                    <input id="bind-agy-manual" type="text" placeholder="Paste or pick above" />
+                    <span id="bind-left-label">Conversation ID</span>
+                    <input id="bind-left-manual" type="text" placeholder="Paste or pick above" />
                   </label>
                 </div>
                 <div class="picker-col">
                   <div class="picker-head">
-                    <span>Aside</span>
-                    <span id="aside-live-status" class="muted"></span>
+                    <select id="pick-right-app" class="picker-app-select" aria-label="Second session app">
+                      <option value="aside" selected>Aside</option>
+                      <option value="antigravity">Antigravity</option>
+                    </select>
+                    <span id="right-live-status" class="muted"></span>
                   </div>
-                  <div id="aside-session-list" class="picker-list"></div>
+                  <div id="right-session-list" class="picker-list"></div>
                   <label class="field">
-                    <span>Session ID</span>
-                    <input id="bind-aside-manual" type="text" placeholder="Paste or pick above" />
+                    <span id="bind-right-label">Session ID</span>
+                    <input id="bind-right-manual" type="text" placeholder="Paste or pick above" />
                   </label>
                 </div>
               </div>
@@ -299,11 +305,11 @@
                   <span>Direction</span>
                   <select id="bind-direction">
                     <option value="bidirectional">⇄ Bidirectional</option>
-                    <option value="agy_to_aside">→ Antigravity to Aside</option>
-                    <option value="aside_to_agy">← Aside to Antigravity</option>
+                    <option value="left_to_right">→ Antigravity to Aside</option>
+                    <option value="right_to_left">← Aside to Antigravity</option>
                   </select>
                 </label>
-                <label class="field">
+                <label class="field" id="bind-agy-mode-field">
                   <span>Antigravity delivery</span>
                   <select id="bind-agy-mode">
                     <option value="hybrid">Push / Inbox</option>
@@ -311,7 +317,7 @@
                     <option value="inbox">Inbox</option>
                   </select>
                 </label>
-                <label class="field">
+                <label class="field" id="bind-aside-mode-field">
                   <span>Aside delivery</span>
                   <select id="bind-aside-mode">
                     <option value="push_resume">Resume</option>

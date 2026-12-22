@@ -47,7 +47,8 @@ Usage:
   bridge doctor
   bridge sessions
   bridge bind --agy <conv-id> --aside <session-id> [--name <slug>]
-             [--direction bidirectional|agy_to_aside|aside_to_agy]
+             [--left-app antigravity|aside --left <id> --right-app antigravity|aside --right <id>]
+             [--direction bidirectional|agy_to_aside|aside_to_agy|left_to_right|right_to_left]
              [--agy-mode hybrid|push|inbox]
              [--aside-mode push_resume|push_queue|push_steer|inbox]
              [--ttl <minutes>]
@@ -322,24 +323,43 @@ async function main() {
     }
 
     if (cmd === 'bind') {
-      const agyId = getFlag(rest, 'agy');
-      const asideId = getFlag(rest, 'aside');
-      if (!agyId || !asideId) {
-        console.error('Error: --agy <conversationId> and --aside <sessionId> are required.');
+      const leftApp = (
+        getFlag(rest, 'left-app') === 'aside' ? 'aside' : 'antigravity'
+      ) as 'antigravity' | 'aside';
+      const rightApp = (
+        getFlag(rest, 'right-app') === 'antigravity' ? 'antigravity' : 'aside'
+      ) as 'antigravity' | 'aside';
+      const leftId = getFlag(rest, 'left') ?? getFlag(rest, 'agy');
+      const rightId = getFlag(rest, 'right') ?? getFlag(rest, 'aside');
+      if (!leftId || !rightId) {
+        console.error(
+          'Error: pass --agy <id> --aside <id> or --left-app <app> --left <id> --right-app <app> --right <id>.',
+        );
         process.exitCode = 2;
         store.close();
         return;
       }
-      const agyConv = await antigravity.getConversation(agyId);
-      const asideList = await aside.listSessions();
-      const asideSess = asideList.sessions.find((s) => s.id === asideId);
+      const needsAsideList = leftApp === 'aside' || rightApp === 'aside';
+      const asideList = needsAsideList ? await aside.listSessions() : { sessions: [] };
+      const resolveTitle = async (app: 'antigravity' | 'aside', id: string) => {
+        if (app === 'antigravity') {
+          return (await antigravity.getConversation(id))?.title || '';
+        }
+        return asideList.sessions.find((s) => s.id === id)?.title || '';
+      };
+      const [leftTitle, rightTitle] = await Promise.all([
+        resolveTitle(leftApp, leftId),
+        resolveTitle(rightApp, rightId),
+      ]);
 
       const binding = router.createBinding({
         name: getFlag(rest, 'name'),
-        antigravityConversationId: agyId,
-        antigravityTitle: agyConv?.title || '',
-        asideSessionId: asideId,
-        asideTitle: asideSess?.title || '',
+        leftApp,
+        leftSessionId: leftId,
+        leftTitle,
+        rightApp,
+        rightSessionId: rightId,
+        rightTitle,
         direction: (getFlag(rest, 'direction') as BindingDirection) ?? 'bidirectional',
         agyDeliveryMode: (getFlag(rest, 'agy-mode') as AntigravityDeliveryMode) ?? 'hybrid',
         asideDeliveryMode: (getFlag(rest, 'aside-mode') as AsideDeliveryMode) ?? 'push_resume',

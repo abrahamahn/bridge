@@ -4,6 +4,7 @@ import type { AsideAdapter } from '../adapters/aside.js';
 import type { BridgeStore } from '../store/db.js';
 import type {
   AttachmentRef,
+  BindingSide,
   BridgeMessage,
   BridgeWsEvent,
   CreateBindingInput,
@@ -15,6 +16,16 @@ import type {
   VerificationHandoff,
 } from '../types.js';
 import type { DeliveryWorker } from './delivery.js';
+import {
+  appDisplayName,
+  formatEndpointLabel,
+  getEndpoint,
+  getEndpoints,
+  getEndpointsForApp,
+  isSameAppBinding,
+  isSidePushEnabled,
+  resolveMessageTargetSides,
+} from './endpoints.js';
 import { SessionPolicyEngine } from './policy.js';
 
 export interface SendResult {
@@ -153,23 +164,29 @@ export class BridgeRouter extends EventEmitter {
   // ---------- Bindings Management ----------
 
   createBinding(input: CreateBindingInput, actor = 'operator'): SessionBinding {
+    const leftApp = input.leftApp === 'aside' ? 'aside' : 'antigravity';
+    const rightApp = input.rightApp === 'antigravity' ? 'antigravity' : 'aside';
+    const leftId = (input.leftSessionId ?? input.antigravityConversationId ?? '').trim();
+    const rightId = (input.rightSessionId ?? input.asideSessionId ?? '').trim();
     const existed = Boolean(
-      this.store.getBindingBySessionPair(
-        input.antigravityConversationId,
-        input.asideSessionId,
-      ),
+      leftId &&
+        rightId &&
+        this.store.getBindingBySessionPair(leftId, rightId, leftApp, rightApp),
     );
     const binding = this.store.createBinding(input);
+    const [leftEp, rightEp] = getEndpoints(binding);
     const audit = this.store.recordAudit({
       eventType: existed ? 'binding_reused' : 'binding_created',
       actor,
       bindingId: binding.id,
       allowed: true,
       reason: existed
-        ? `Updated & activated existing pair "${binding.name}" (Antigravity "${binding.antigravityConversationId}" <-> Aside "${binding.asideSessionId}")`
-        : `Paired Antigravity "${binding.antigravityConversationId}" <-> Aside "${binding.asideSessionId}" (${binding.direction})`,
+        ? `Updated & activated existing pair "${binding.name}" (${appDisplayName(leftEp.app)} "${leftEp.sessionId}" <-> ${appDisplayName(rightEp.app)} "${rightEp.sessionId}")`
+        : `Paired ${appDisplayName(leftEp.app)} "${leftEp.sessionId}" <-> ${appDisplayName(rightEp.app)} "${rightEp.sessionId}" (${binding.direction})`,
       details: {
         name: binding.name,
+        leftApp: binding.leftApp,
+        rightApp: binding.rightApp,
         deduplicated: existed,
         agyDeliveryMode: binding.agyDeliveryMode,
         asideDeliveryMode: binding.asideDeliveryMode,
@@ -309,36 +326,45 @@ export class BridgeRouter extends EventEmitter {
       ) {
         continue;
       }
-      // Security (Q1 #9): NEVER include the raw channelToken in chat transcripts;
-      // Aside resolves its binding by asideSessionId on MCP tool calls.
-      const noticeBody = [
-        `Channel token for "${b.name}" was rotated in-place (channel stayed active; previous token invalidated).`,
-        `Continue calling \`bridge_send_to_antigravity\` using asideSessionId="${b.asideSessionId}" (no channelToken needed in chat). No reply is needed unless you have pending work.`,
-      ].join('\n');
-      const msg = this.store.createMessage({
-        bindingId: b.id,
-        sender: 'system',
-        recipient: 'aside',
-        kind: 'context_handoff',
-        body: noticeBody,
-        metadata: {
-          asideSessionId: b.asideSessionId,
-          noticeType: 'token_rotated',
-        },
-        deliveryStatus: 'queued',
-        deliveryState: 'queued',
-        nextAttemptAt: Date.now(),
-        deliveryDetail: 'Queued for Aside delivery.',
-      });
-      this.emitEvent('message:created', msg);
-      notified.push({
-        bindingId: b.id,
-        name: b.name,
-        delivered: false,
-        queued: true,
-        messageId: msg.id,
-        detail: 'Queued for Aside delivery.',
-      });
+      const asideEndpoints = getEndpointsForApp(b, 'aside');
+      for (const ep of asideEndpoints) {
+        const toolName = isSameAppBinding(b)
+          ? 'bridge_send_to_peer'
+          : 'bridge_send_to_antigravity';
+        // Security (Q1 #9): NEVER include the raw channelToken in chat transcripts;
+        // Aside resolves its binding by asideSessionId on MCP tool calls.
+        const noticeBody = [
+          `Channel token for "${b.name}" was rotated in-place (channel stayed active; previous token invalidated).`,
+          `Continue calling \`${toolName}\` using asideSessionId="${ep.sessionId}" (no channelToken needed in chat). No reply is needed unless you have pending work.`,
+        ].join('\n');
+        const msg = this.store.createMessage({
+          bindingId: b.id,
+          sender: 'system',
+          recipient: 'aside',
+          kind: 'context_handoff',
+          body: noticeBody,
+          metadata: {
+            asideSessionId: ep.sessionId,
+            targetSide: ep.side,
+            targetSessionId: ep.sessionId,
+            targetApp: 'aside',
+            noticeType: 'token_rotated',
+          },
+          deliveryStatus: 'queued',
+          deliveryState: 'queued',
+          nextAttemptAt: Date.now(),
+          deliveryDetail: 'Queued for Aside delivery.',
+        });
+        this.emitEvent('message:created', msg);
+        notified.push({
+          bindingId: b.id,
+          name: b.name,
+          delivered: false,
+          queued: true,
+          messageId: msg.id,
+          detail: 'Queued for Aside delivery.',
+        });
+      }
     }
 
     if (notified.length > 0) {
@@ -368,31 +394,47 @@ export class BridgeRouter extends EventEmitter {
     }
     this.resetAutoHops(updated.id);
 
-    if (!notifyAside || updated.asideDeliveryMode === 'inbox') {
+    const asideEndpoints = getEndpointsForApp(updated, 'aside');
+    if (
+      !notifyAside ||
+      asideEndpoints.length === 0 ||
+      updated.asideDeliveryMode === 'inbox'
+    ) {
       return {
         ok: true,
         binding: updated,
-        handshakeDetail: 'Reconnected (inbox mode — no push sent).',
+        handshakeDetail:
+          asideEndpoints.length === 0
+            ? 'Reconnected (Antigravity channel — no Aside notice needed).'
+            : 'Reconnected (inbox mode — no push sent).',
       };
     }
 
+    const toolName = isSameAppBinding(updated)
+      ? 'bridge_send_to_peer'
+      : 'bridge_send_to_antigravity';
     // Security (Q1 #9): omit raw channelToken from chat notice; Aside resolves by asideSessionId.
-    const msg = this.store.createMessage({
-      bindingId: updated.id,
-      sender: 'system',
-      recipient: 'aside',
-      kind: 'context_handoff',
-      body: `Binding "${updated.name}" has been reconnected with a fresh scoped token. Resume calling \`bridge_send_to_antigravity\` with asideSessionId="${updated.asideSessionId}" (or reply normally here). If no action is pending, no reply is required.`,
-      metadata: {
-        asideSessionId: updated.asideSessionId,
-        noticeType: 'reconnected',
-      },
-      deliveryStatus: 'queued',
-      deliveryState: 'queued',
-      nextAttemptAt: Date.now(),
-      deliveryDetail: 'Queued reconnect notice for Aside delivery.',
-    });
-    this.emitEvent('message:created', msg);
+    for (const ep of asideEndpoints) {
+      const msg = this.store.createMessage({
+        bindingId: updated.id,
+        sender: 'system',
+        recipient: 'aside',
+        kind: 'context_handoff',
+        body: `Binding "${updated.name}" has been reconnected with a fresh scoped token. Resume calling \`${toolName}\` with asideSessionId="${ep.sessionId}" (or reply normally here). If no action is pending, no reply is required.`,
+        metadata: {
+          asideSessionId: ep.sessionId,
+          targetSide: ep.side,
+          targetSessionId: ep.sessionId,
+          targetApp: 'aside',
+          noticeType: 'reconnected',
+        },
+        deliveryStatus: 'queued',
+        deliveryState: 'queued',
+        nextAttemptAt: Date.now(),
+        deliveryDetail: 'Queued reconnect notice for Aside delivery.',
+      });
+      this.emitEvent('message:created', msg);
+    }
     void this.deliveryWorker?.tick();
 
     return {
@@ -420,7 +462,7 @@ export class BridgeRouter extends EventEmitter {
     return ok;
   }
 
-  // ---------- Antigravity -> Aside ----------
+  // ---------- Antigravity -> Peer (Aside or Antigravity) ----------
 
   async sendFromAntigravity(opts: {
     conversationId?: string;
@@ -430,7 +472,13 @@ export class BridgeRouter extends EventEmitter {
     messageType?: string;
     kind?: MessageKind;
     attachments?: AttachmentRef[];
-    deliveryOverride?: 'push_resume' | 'push_queue' | 'push_steer' | 'inbox';
+    deliveryOverride?:
+      | 'push_resume'
+      | 'push_queue'
+      | 'push_steer'
+      | 'hybrid'
+      | 'push'
+      | 'inbox';
     waitSeconds?: number;
   }): Promise<SendResult> {
     const decision = this.policy.authorizeAntigravity(
@@ -438,7 +486,7 @@ export class BridgeRouter extends EventEmitter {
       opts.bindingRef,
       'send',
     );
-    if (!decision.allowed || !decision.binding) {
+    if (!decision.allowed || !decision.binding || !decision.caller || !decision.peer) {
       this.emitEvent('audit:created', this.store.listAuditEvents(1)[0]);
       return {
         ok: false,
@@ -448,26 +496,42 @@ export class BridgeRouter extends EventEmitter {
     }
 
     const binding = decision.binding;
+    const caller = decision.caller;
+    const peer = decision.peer;
     // Human/operator message starts a fresh back-and-forth burst budget
     this.resetAutoHops(binding.id);
 
     const attachments = opts.attachments ?? [];
-    const mode = opts.deliveryOverride ?? binding.asideDeliveryMode;
+    const peerIsAside = peer.app === 'aside';
+    const mode =
+      opts.deliveryOverride ??
+      (peerIsAside ? binding.asideDeliveryMode : binding.agyDeliveryMode);
     const isInbox = mode === 'inbox';
+    const hasDoneMarker = /\[BRIDGE_DONE\]/i.test(opts.body);
     const hop = isInbox ? null : this.consumeAutoHop(binding.id);
 
     const msg = this.store.createMessage({
       bindingId: binding.id,
       sender: 'antigravity',
-      recipient: 'aside',
+      recipient: peer.app,
       kind: opts.kind ?? 'message',
       body: opts.body,
       attachments,
       metadata: {
-        antigravityConversationId: binding.antigravityConversationId,
-        asideSessionId: binding.asideSessionId,
+        antigravityConversationId: caller.sessionId,
+        ...(peerIsAside ? { asideSessionId: peer.sessionId } : {}),
+        senderSide: caller.side,
+        senderSessionId: caller.sessionId,
+        targetSide: peer.side,
+        targetSessionId: peer.sessionId,
+        targetApp: peer.app,
         requestedMode: mode,
-        ...(hop ? { autoTurnsLeft: hop.remaining } : {}),
+        ...(hop
+          ? {
+              autoTurnsLeft: hop.remaining,
+              ...(peerIsAside ? {} : { stopped: hasDoneMarker || !hop.allowed }),
+            }
+          : {}),
         ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
         ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
       },
@@ -475,8 +539,8 @@ export class BridgeRouter extends EventEmitter {
       deliveryState: isInbox ? null : 'queued',
       nextAttemptAt: isInbox ? null : Date.now(),
       deliveryDetail: isInbox
-        ? 'Queued in Aside MCP inbox.'
-        : 'Queued for Aside delivery.',
+        ? `Queued in ${appDisplayName(peer.app)} inbox.`
+        : `Queued for ${appDisplayName(peer.app)} delivery.`,
     });
     this.emitEvent('message:created', msg);
 
@@ -491,7 +555,7 @@ export class BridgeRouter extends EventEmitter {
     };
   }
 
-  // ---------- Aside -> Antigravity ----------
+  // ---------- Aside -> Peer (Antigravity or Aside) ----------
 
   async sendFromAside(opts: {
     asideSessionId?: string;
@@ -502,7 +566,13 @@ export class BridgeRouter extends EventEmitter {
     messageType?: string;
     kind?: MessageKind;
     attachments?: AttachmentRef[];
-    deliveryOverride?: 'hybrid' | 'push' | 'inbox';
+    deliveryOverride?:
+      | 'hybrid'
+      | 'push'
+      | 'push_resume'
+      | 'push_queue'
+      | 'push_steer'
+      | 'inbox';
   }): Promise<SendResult> {
     const decision = this.policy.authorizeAside(
       {
@@ -512,7 +582,7 @@ export class BridgeRouter extends EventEmitter {
       opts.bindingRef,
       'send',
     );
-    if (!decision.allowed || !decision.binding) {
+    if (!decision.allowed || !decision.binding || !decision.caller || !decision.peer) {
       this.emitEvent('audit:created', this.store.listAuditEvents(1)[0]);
       return {
         ok: false,
@@ -522,11 +592,16 @@ export class BridgeRouter extends EventEmitter {
     }
 
     const binding = decision.binding;
+    const caller = decision.caller;
+    const peer = decision.peer;
     // Human/operator message starts a fresh back-and-forth burst budget
     this.resetAutoHops(binding.id);
 
     const attachments = opts.attachments ?? [];
-    const mode = opts.deliveryOverride ?? binding.agyDeliveryMode;
+    const peerIsAgy = peer.app === 'antigravity';
+    const mode =
+      opts.deliveryOverride ??
+      (peerIsAgy ? binding.agyDeliveryMode : binding.asideDeliveryMode);
     const isInbox = mode === 'inbox';
     const hasDoneMarker = /\[BRIDGE_DONE\]/i.test(opts.body);
     const hop = isInbox ? null : this.consumeAutoHop(binding.id);
@@ -534,13 +609,18 @@ export class BridgeRouter extends EventEmitter {
     const msg = this.store.createMessage({
       bindingId: binding.id,
       sender: 'aside',
-      recipient: 'antigravity',
+      recipient: peer.app,
       kind: opts.kind ?? 'message',
       body: opts.body,
       attachments,
       metadata: {
-        asideSessionId: binding.asideSessionId,
-        antigravityConversationId: binding.antigravityConversationId,
+        asideSessionId: caller.sessionId,
+        ...(peerIsAgy ? { antigravityConversationId: peer.sessionId } : {}),
+        senderSide: caller.side,
+        senderSessionId: caller.sessionId,
+        targetSide: peer.side,
+        targetSessionId: peer.sessionId,
+        targetApp: peer.app,
         requestedMode: mode,
         ...(hop
           ? {
@@ -555,8 +635,10 @@ export class BridgeRouter extends EventEmitter {
       deliveryState: isInbox ? null : 'queued',
       nextAttemptAt: isInbox ? null : Date.now(),
       deliveryDetail: isInbox
-        ? 'Queued in Antigravity inbox (will auto-inject on next turn or MCP pull).'
-        : 'Queued for Antigravity delivery.',
+        ? peerIsAgy
+          ? 'Queued in Antigravity inbox (will auto-inject on next turn or MCP pull).'
+          : 'Queued in Aside MCP inbox.'
+        : `Queued for ${appDisplayName(peer.app)} delivery.`,
     });
     this.emitEvent('message:created', msg);
 
@@ -573,6 +655,7 @@ export class BridgeRouter extends EventEmitter {
     bindingRef: string;
     sender: 'operator' | 'mobile';
     recipient: MessageRecipient;
+    targetSide?: BindingSide;
     body: string;
     kind?: MessageKind;
     attachments?: AttachmentRef[];
@@ -604,32 +687,56 @@ export class BridgeRouter extends EventEmitter {
 
     const attachments = opts.attachments ?? [];
     const shouldPush = opts.push !== false;
-    const wantsAsidePush =
-      shouldPush &&
-      (opts.recipient === 'aside' || opts.recipient === 'both') &&
-      binding.asideDeliveryMode !== 'inbox';
-    const wantsAgyPush =
-      shouldPush &&
-      (opts.recipient === 'antigravity' || opts.recipient === 'both') &&
-      binding.agyDeliveryMode !== 'inbox';
-    const needsWorker = wantsAsidePush || wantsAgyPush;
+
+    let effectiveRecipient: MessageRecipient = opts.recipient;
+    let targetSides: BindingSide[];
+    if (opts.targetSide) {
+      const ep = getEndpoint(binding, opts.targetSide);
+      effectiveRecipient = ep.app;
+      targetSides = [opts.targetSide];
+    } else if (opts.recipient === 'both') {
+      targetSides = ['left', 'right'];
+    } else {
+      targetSides = resolveMessageTargetSides(binding, {
+        recipient: opts.recipient,
+        metadata: {},
+      });
+      if (targetSides.length === 0) {
+        return {
+          ok: false,
+          error: `Channel "${binding.name}" does not have a ${opts.recipient} endpoint.`,
+        };
+      }
+    }
+
+    const pushSides = shouldPush
+      ? targetSides.filter((s) => isSidePushEnabled(binding, s))
+      : [];
+    const needsWorker = pushSides.length > 0;
+
+    const meta: Record<string, unknown> = { push: shouldPush };
+    if (targetSides.length === 1) {
+      const ep = getEndpoint(binding, targetSides[0]);
+      meta.targetSide = ep.side;
+      meta.targetSessionId = ep.sessionId;
+      meta.targetApp = ep.app;
+    } else if (effectiveRecipient === 'both') {
+      if (!pushSides.includes('left')) meta.leftDeliveryDone = true;
+      if (!pushSides.includes('right')) meta.rightDeliveryDone = true;
+      if (!isSameAppBinding(binding)) {
+        if (!pushSides.includes('left')) meta.agyDeliveryDone = true;
+        if (!pushSides.includes('right')) meta.asideDeliveryDone = true;
+      }
+    }
 
     const msg = this.store.createMessage({
       bindingId: binding.id,
       sender: opts.sender,
-      recipient: opts.recipient,
+      recipient: effectiveRecipient,
       kind: opts.kind ?? 'message',
       body: opts.body,
       attachments,
-      metadata: {
-        push: shouldPush,
-        ...(opts.recipient === 'both' && !wantsAsidePush
-          ? { asideDeliveryDone: true }
-          : {}),
-        ...(opts.recipient === 'both' && !wantsAgyPush
-          ? { agyDeliveryDone: true }
-          : {}),
-      },
+      metadata: meta,
       deliveryStatus: 'queued',
       deliveryState: needsWorker ? 'queued' : null,
       nextAttemptAt: needsWorker ? Date.now() : null,
@@ -657,6 +764,8 @@ export class BridgeRouter extends EventEmitter {
     action?:
       | 'send_aside'
       | 'send_agy'
+      | 'send_left'
+      | 'send_right'
       | 'send_both'
       | 'steer'
       | 'queue'
@@ -708,6 +817,14 @@ export class BridgeRouter extends EventEmitter {
           case 'antigravity':
           case 'to-agy':
             action = 'send_agy';
+            break;
+          case 'left':
+          case 'a':
+            action = 'send_left';
+            break;
+          case 'right':
+          case 'b':
+            action = 'send_right';
             break;
           case 'both':
           case 'broadcast':
@@ -806,53 +923,125 @@ export class BridgeRouter extends EventEmitter {
     }
 
     if (action === 'inspect') {
-      const [agyConv, asideInspected] = await Promise.all([
-        this.antigravity.getConversation(binding.antigravityConversationId),
-        this.aside.inspectSession(binding.asideSessionId),
+      const inspectEndpoint = async (side: BindingSide) => {
+        const ep = getEndpoint(binding, side);
+        if (ep.app === 'antigravity') {
+          const conv = await this.antigravity.getConversation(ep.sessionId);
+          return {
+            side,
+            app: 'antigravity' as const,
+            sessionId: ep.sessionId,
+            title: conv?.title || ep.title || ep.sessionId.slice(0, 8),
+            state: conv ? conv.runState : 'unavailable',
+            summary: conv?.summary || ep.sessionId,
+            conversation: conv,
+          };
+        }
+        const inspected = await this.aside.inspectSession(ep.sessionId);
+        return {
+          side,
+          app: 'aside' as const,
+          sessionId: ep.sessionId,
+          title: inspected.ok
+            ? String(inspected.session?.title || ep.title || ep.sessionId)
+            : ep.title || ep.sessionId,
+          state: inspected.ok
+            ? String(inspected.session?.status || 'unknown')
+            : 'unavailable',
+          summary: inspected.ok
+            ? inspected.answer ?? ep.sessionId
+            : inspected.error ?? 'unavailable',
+          aside: inspected.ok
+            ? {
+                session: inspected.session,
+                latestAnswer: inspected.answer ?? null,
+              }
+            : { error: inspected.error },
+        };
+      };
+
+      const [leftInfo, rightInfo] = await Promise.all([
+        inspectEndpoint('left'),
+        inspectEndpoint('right'),
       ]);
       const summary = [
-        `Antigravity: ${agyConv ? `${agyConv.title || agyConv.id.slice(0, 8)} [${agyConv.runState}]` : 'unavailable'}`,
-        `Aside: ${asideInspected.ok ? `${String(asideInspected.session?.title || binding.asideSessionId)} [${String(asideInspected.session?.status || 'unknown')}]` : asideInspected.error ?? 'unavailable'}`,
+        `${appDisplayName(leftInfo.app)}: ${leftInfo.title} [${leftInfo.state}]`,
+        `${appDisplayName(rightInfo.app)}: ${rightInfo.title} [${rightInfo.state}]`,
       ].join(' | ');
       return {
         ok: true,
         action,
         summary,
         data: {
-          antigravity: agyConv,
-          aside: asideInspected.ok
-            ? {
-                session: asideInspected.session,
-                latestAnswer: asideInspected.answer ?? null,
-              }
-            : { error: asideInspected.error },
+          left: leftInfo,
+          right: rightInfo,
+          antigravity:
+            leftInfo.app === 'antigravity'
+              ? leftInfo.conversation
+              : rightInfo.app === 'antigravity'
+                ? rightInfo.conversation
+                : null,
+          aside:
+            rightInfo.app === 'aside'
+              ? rightInfo.aside
+              : leftInfo.app === 'aside'
+                ? leftInfo.aside
+                : null,
           hops: this.getAutoHopStatus(binding.id),
         },
       };
     }
 
     if (action === 'stop_aside') {
-      const stopped = await this.aside.stopSession(binding.asideSessionId);
+      const asideEps = getEndpointsForApp(binding, 'aside');
+      if (asideEps.length === 0) {
+        return {
+          ok: false,
+          action,
+          summary: '',
+          error: `Channel "${binding.name}" has no Aside session to stop.`,
+        };
+      }
+      const results = await Promise.all(
+        asideEps.map((ep) => this.aside.stopSession(ep.sessionId)),
+      );
+      const allOk = results.every((r) => r.ok);
+      const detail = results
+        .map((r, idx) =>
+          asideEps.length > 1
+            ? `${formatEndpointLabel(asideEps[idx])}: ${r.detail}`
+            : r.detail,
+        )
+        .join(' | ');
       const msg = this.store.createMessage({
         bindingId: binding.id,
         sender,
         recipient: 'aside',
         kind: 'context_handoff',
-        body: `[Command /stop] ${stopped.detail}`,
-        deliveryStatus: stopped.ok ? 'delivered_push' : 'failed',
-        deliveryDetail: stopped.detail,
+        body: `[Command /stop] ${detail}`,
+        deliveryStatus: allOk ? 'delivered_push' : 'failed',
+        deliveryDetail: detail,
       });
       this.emitEvent('message:created', msg);
       return {
-        ok: stopped.ok,
+        ok: allOk,
         action,
-        summary: stopped.detail,
-        error: stopped.ok ? undefined : stopped.detail,
+        summary: detail,
+        error: allOk ? undefined : detail,
         data: { message: msg },
       };
     }
 
     if (action === 'steer' || action === 'queue') {
+      const asideEps = getEndpointsForApp(binding, 'aside');
+      if (asideEps.length === 0) {
+        return {
+          ok: false,
+          action,
+          summary: '',
+          error: `/${action} requires an Aside endpoint on channel "${binding.name}".`,
+        };
+      }
       if (!arg) {
         return {
           ok: false,
@@ -882,6 +1071,7 @@ export class BridgeRouter extends EventEmitter {
       }
       this.resetAutoHops(binding.id);
       const mode = action === 'steer' ? 'push_steer' : 'push_queue';
+      const targetEp = asideEps[asideEps.length - 1];
       const msg = this.store.createMessage({
         bindingId: binding.id,
         sender,
@@ -889,7 +1079,10 @@ export class BridgeRouter extends EventEmitter {
         kind: 'message',
         body: `[/${action}] ${arg}`,
         metadata: {
-          asideSessionId: binding.asideSessionId,
+          asideSessionId: targetEp.sessionId,
+          targetSide: targetEp.side,
+          targetSessionId: targetEp.sessionId,
+          targetApp: 'aside',
           requestedMode: mode,
           autoTurnsLeft: MAX_AUTO_HOPS_PER_BURST,
         },
@@ -947,7 +1140,13 @@ export class BridgeRouter extends EventEmitter {
       };
     }
 
-    if (action === 'send_aside' || action === 'send_agy' || action === 'send_both') {
+    if (
+      action === 'send_aside' ||
+      action === 'send_agy' ||
+      action === 'send_left' ||
+      action === 'send_right' ||
+      action === 'send_both'
+    ) {
       if (!arg) {
         return {
           ok: false,
@@ -956,8 +1155,15 @@ export class BridgeRouter extends EventEmitter {
           error: 'Message text is required.',
         };
       }
-      const recipient =
-        action === 'send_aside'
+      const targetSide: BindingSide | undefined =
+        action === 'send_left'
+          ? 'left'
+          : action === 'send_right'
+            ? 'right'
+            : undefined;
+      const recipient: MessageRecipient = targetSide
+        ? getEndpoint(binding, targetSide).app
+        : action === 'send_aside'
           ? 'aside'
           : action === 'send_agy'
             ? 'antigravity'
@@ -966,6 +1172,7 @@ export class BridgeRouter extends EventEmitter {
         bindingRef: binding.id,
         sender,
         recipient,
+        targetSide,
         body: arg,
       });
       return {
@@ -1009,18 +1216,22 @@ export class BridgeRouter extends EventEmitter {
       opts.bindingRef,
       'receive',
     );
-    if (!decision.allowed || !decision.binding) {
+    if (!decision.allowed || !decision.binding || !decision.callerSide || !decision.caller) {
       this.emitEvent('audit:created', this.store.listAuditEvents(1)[0]);
       return { ok: false, error: decision.reason };
     }
-    const messages = this.store.listMessages({
-      bindingId: decision.binding.id,
-      recipient: 'antigravity',
+    const messages = this.store.listMessagesForSession({
+      binding: decision.binding,
+      side: decision.callerSide,
       unreadOnly: opts.unreadOnly ?? true,
       limit: opts.limit ?? 30,
     });
     if (opts.markRead !== false && messages.length > 0) {
-      this.store.markMessagesRead(messages.map((m) => m.id));
+      this.store.markMessagesReadForSession(
+        messages,
+        decision.binding,
+        decision.caller.sessionId,
+      );
       const sensitiveIds = messages
         .filter((m) => m.kind === 'verification_response' && m.metadata.redacted === true)
         .map((m) => m.id);
@@ -1052,18 +1263,22 @@ export class BridgeRouter extends EventEmitter {
       opts.bindingRef,
       'receive',
     );
-    if (!decision.allowed || !decision.binding) {
+    if (!decision.allowed || !decision.binding || !decision.callerSide || !decision.caller) {
       this.emitEvent('audit:created', this.store.listAuditEvents(1)[0]);
       return { ok: false, error: decision.reason };
     }
-    const messages = this.store.listMessages({
-      bindingId: decision.binding.id,
-      recipient: 'aside',
+    const messages = this.store.listMessagesForSession({
+      binding: decision.binding,
+      side: decision.callerSide,
       unreadOnly: opts.unreadOnly ?? true,
       limit: opts.limit ?? 30,
     });
     if (opts.markRead !== false && messages.length > 0) {
-      this.store.markMessagesRead(messages.map((m) => m.id));
+      this.store.markMessagesReadForSession(
+        messages,
+        decision.binding,
+        decision.caller.sessionId,
+      );
       const sensitiveIds = messages
         .filter((m) => m.kind === 'verification_response' && m.metadata.redacted === true)
         .map((m) => m.id);
@@ -1081,7 +1296,9 @@ export class BridgeRouter extends EventEmitter {
     ok: boolean;
     error?: string;
     binding?: SessionBinding;
+    peerApp?: 'antigravity' | 'aside';
     asideSession?: Record<string, unknown>;
+    antigravityConversation?: unknown;
     latestAnswer?: string;
   }> {
     const decision = this.policy.authorizeAntigravity(
@@ -1089,23 +1306,32 @@ export class BridgeRouter extends EventEmitter {
       opts.bindingRef,
       'inspect',
     );
-    if (!decision.allowed || !decision.binding) {
+    if (!decision.allowed || !decision.binding || !decision.peer) {
       this.emitEvent('audit:created', this.store.listAuditEvents(1)[0]);
       return { ok: false, error: decision.reason };
     }
-    const inspected = await this.aside.inspectSession(
-      decision.binding.asideSessionId,
-    );
+    if (decision.peer.app === 'antigravity') {
+      const conv = await this.antigravity.getConversation(decision.peer.sessionId);
+      return {
+        ok: true,
+        binding: decision.binding,
+        peerApp: 'antigravity',
+        antigravityConversation: conv,
+      };
+    }
+    const inspected = await this.aside.inspectSession(decision.peer.sessionId);
     if (!inspected.ok) {
       return {
         ok: false,
         binding: decision.binding,
+        peerApp: 'aside',
         error: inspected.error,
       };
     }
     return {
       ok: true,
       binding: decision.binding,
+      peerApp: 'aside',
       asideSession: inspected.session,
       latestAnswer: inspected.answer,
     };
@@ -1229,40 +1455,53 @@ export class BridgeRouter extends EventEmitter {
       : null;
 
     if (binding) {
+      const endpoints = getEndpoints(binding);
+      const targetEndpoints =
+        resolved.autoResumeTarget === 'both'
+          ? endpoints
+          : resolved.autoResumeTarget === 'none'
+            ? []
+            : endpoints.filter(
+                (ep) =>
+                  ep.app === resolved.requester &&
+                  (!resolved.requesterSessionId ||
+                    ep.sessionId === resolved.requesterSessionId),
+              );
+      const finalTargets =
+        targetEndpoints.length > 0
+          ? targetEndpoints
+          : resolved.autoResumeTarget === 'requester'
+            ? endpoints.filter((ep) => ep.app === (resolved.requester === 'aside' ? 'aside' : 'antigravity')).slice(0, 1)
+            : [];
+
       const recipient: MessageRecipient =
         resolved.autoResumeTarget === 'both'
           ? 'both'
-          : resolved.requester === 'aside'
-            ? 'aside'
-            : 'antigravity';
+          : finalTargets[0]?.app ??
+            (resolved.requester === 'aside' ? 'aside' : 'antigravity');
 
       let pushed = false;
-      if (
-        resolved.autoResumeTarget !== 'none' &&
-        (recipient === 'aside' || recipient === 'both') &&
-        binding.asideDeliveryMode !== 'inbox'
-      ) {
-        const push = await this.aside.pushToSession(
-          binding.asideSessionId,
-          pushSummaryText,
-          binding.asideDeliveryMode,
-          { waitSeconds: 15 },
-        );
-        if (push.delivered) pushed = true;
-        deliveryNotes.push(`Aside: ${push.detail}`);
-      }
-
-      if (
-        resolved.autoResumeTarget !== 'none' &&
-        (recipient === 'antigravity' || recipient === 'both') &&
-        binding.agyDeliveryMode !== 'inbox'
-      ) {
-        const push = await this.antigravity.pushMessage(
-          binding.antigravityConversationId,
-          pushSummaryText,
-        );
-        if (push.delivered) pushed = true;
-        deliveryNotes.push(`Antigravity: ${push.detail}`);
+      for (const ep of finalTargets) {
+        if (ep.app === 'aside' && binding.asideDeliveryMode !== 'inbox') {
+          const push = await this.aside.pushToSession(
+            ep.sessionId,
+            pushSummaryText,
+            binding.asideDeliveryMode,
+            { waitSeconds: 15 },
+          );
+          if (push.delivered) pushed = true;
+          deliveryNotes.push(`${formatEndpointLabel(ep)}: ${push.detail}`);
+        } else if (
+          ep.app === 'antigravity' &&
+          binding.agyDeliveryMode !== 'inbox'
+        ) {
+          const push = await this.antigravity.pushMessage(
+            ep.sessionId,
+            pushSummaryText,
+          );
+          if (push.delivered) pushed = true;
+          deliveryNotes.push(`${formatEndpointLabel(ep)}: ${push.detail}`);
+        }
       }
 
       const persistedBody =
@@ -1281,6 +1520,13 @@ export class BridgeRouter extends EventEmitter {
           category: resolved.category,
           status: resolved.status,
           redacted: existing.redactResponse,
+          ...(finalTargets.length === 1
+            ? {
+                targetSide: finalTargets[0].side,
+                targetSessionId: finalTargets[0].sessionId,
+                targetApp: finalTargets[0].app,
+              }
+            : {}),
         },
         deliveryStatus: pushed ? 'delivered_push' : 'queued',
         deliveryState: pushed ? 'delivered' : null,

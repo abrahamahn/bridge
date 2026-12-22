@@ -1,4 +1,13 @@
-export type BindingDirection = 'bidirectional' | 'agy_to_aside' | 'aside_to_agy';
+export type SessionApp = 'antigravity' | 'aside';
+
+export type BindingSide = 'left' | 'right';
+
+export type BindingDirection =
+  | 'bidirectional'
+  | 'agy_to_aside'
+  | 'aside_to_agy'
+  | 'left_to_right'
+  | 'right_to_left';
 
 export type BindingStatus = 'active' | 'paused' | 'revoked';
 
@@ -57,9 +66,23 @@ export interface AttachmentRef {
   note?: string;
 }
 
+export interface BindingEndpoint {
+  side: BindingSide;
+  app: SessionApp;
+  sessionId: string;
+  title: string;
+}
+
 export interface SessionBinding {
   id: string;
   name: string;
+  leftApp: SessionApp;
+  leftSessionId: string;
+  leftTitle: string;
+  rightApp: SessionApp;
+  rightSessionId: string;
+  rightTitle: string;
+  // Legacy cross-app aliases (for cross-app bindings, left=antigravity and right=aside)
   antigravityConversationId: string;
   antigravityTitle: string;
   asideSessionId: string;
@@ -76,9 +99,15 @@ export interface SessionBinding {
 
 export interface CreateBindingInput {
   name?: string;
-  antigravityConversationId: string;
+  leftApp?: SessionApp;
+  leftSessionId?: string;
+  leftTitle?: string;
+  rightApp?: SessionApp;
+  rightSessionId?: string;
+  rightTitle?: string;
+  antigravityConversationId?: string;
   antigravityTitle?: string;
-  asideSessionId: string;
+  asideSessionId?: string;
   asideTitle?: string;
   direction?: BindingDirection;
   agyDeliveryMode?: AntigravityDeliveryMode;
@@ -88,6 +117,8 @@ export interface CreateBindingInput {
 
 export interface UpdateBindingInput {
   name?: string;
+  leftTitle?: string;
+  rightTitle?: string;
   antigravityTitle?: string;
   asideTitle?: string;
   direction?: BindingDirection;

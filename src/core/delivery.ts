@@ -1,19 +1,41 @@
 import type { BridgeRouter } from './router.js';
-import type { BridgeMessage, SessionBinding } from '../types.js';
+import type {
+  BindingSide,
+  BridgeMessage,
+  SessionBinding,
+} from '../types.js';
+import {
+  formatEndpointLabel,
+  getEndpoint,
+  getPeerEndpoint,
+  isSameAppBinding,
+  isSideDeliveryDone,
+  isSidePushEnabled,
+  resolveMessageTargetSides,
+} from './endpoints.js';
 
 export const DELIVERY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 export const DELIVERY_GIVE_UP_MS = 10 * 60_000;
 export const IDLE_HANDOFF_TICKS_BEFORE_RESUME = 2;
 export const MAX_COALESCE_BYTES = 24_000;
 
+interface QueuedTarget {
+  binding: SessionBinding;
+  targetSide: BindingSide;
+  msg: BridgeMessage;
+}
+
 interface DestBatch {
   kind: 'aside' | 'antigravity';
   destId: string;
-  binding: SessionBinding;
-  messages: BridgeMessage[];
+  items: QueuedTarget[];
 }
 
 function formatSenderLabel(binding: SessionBinding, msg: BridgeMessage): string {
+  const meta = msg.metadata ?? {};
+  if (meta.senderSide === 'left' || meta.senderSide === 'right') {
+    return formatEndpointLabel(getEndpoint(binding, meta.senderSide));
+  }
   if (msg.sender === 'antigravity') {
     return `Antigravity (${binding.antigravityTitle || binding.antigravityConversationId.slice(0, 8)})`;
   }
@@ -28,8 +50,13 @@ function formatSenderLabel(binding: SessionBinding, msg: BridgeMessage): string 
 export function formatAsideDeliveryEnvelope(
   binding: SessionBinding,
   batch: BridgeMessage[],
-  opts?: { isReconcileRetry?: boolean },
+  opts?: { isReconcileRetry?: boolean; targetSide?: BindingSide },
 ): string {
+  const targetSide: BindingSide =
+    opts?.targetSide ?? (binding.rightApp === 'aside' ? 'right' : 'left');
+  const targetEp = getEndpoint(binding, targetSide);
+  const peerEp = getPeerEndpoint(binding, targetSide);
+
   const sections = batch.map((msg) => {
     const senderLabel = formatSenderLabel(binding, msg);
     const meta = msg.metadata ?? {};
@@ -74,10 +101,20 @@ export function formatAsideDeliveryEnvelope(
       ? ` Auto-relay hops remaining in this burst: ${autoTurnsLeft}.`
       : '';
   const idList = batch.map((m) => m.id).join(', ');
-  const footer =
-    batch.length > 1
-      ? `[Cross-Communication Instructions: Complete the ${batch.length} batched messages above (${idList}) in order and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Antigravity conversation (or call MCP tool \`bridge_send_to_antigravity\` with asideSessionId="${binding.asideSessionId}"; if you already handled any msg id above, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`
-      : `[Cross-Communication Instructions: Complete the task for msg ${batch[0].id} and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Antigravity conversation (or call MCP tool \`bridge_send_to_antigravity\` with asideSessionId="${binding.asideSessionId}"; if you already handled msg ${batch[0].id}, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`;
+
+  let footer: string;
+  if (peerEp.app === 'aside') {
+    const peerName = peerEp.title || peerEp.sessionId;
+    footer =
+      batch.length > 1
+        ? `[Cross-Communication Instructions: Complete the ${batch.length} batched messages above (${idList}) in order and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Aside session "${peerName}" (or call MCP tool \`bridge_send_to_peer\` with binding="${binding.name}", asideSessionId="${targetEp.sessionId}"; if you already handled any msg id above, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`
+        : `[Cross-Communication Instructions: Complete the task for msg ${batch[0].id} and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Aside session "${peerName}" (or call MCP tool \`bridge_send_to_peer\` with binding="${binding.name}", asideSessionId="${targetEp.sessionId}"; if you already handled msg ${batch[0].id}, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`;
+  } else {
+    footer =
+      batch.length > 1
+        ? `[Cross-Communication Instructions: Complete the ${batch.length} batched messages above (${idList}) in order and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Antigravity conversation (or call MCP tool \`bridge_send_to_antigravity\` with asideSessionId="${targetEp.sessionId}"; if you already handled any msg id above, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`
+        : `[Cross-Communication Instructions: Complete the task for msg ${batch[0].id} and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Antigravity conversation (or call MCP tool \`bridge_send_to_antigravity\` with asideSessionId="${targetEp.sessionId}"; if you already handled msg ${batch[0].id}, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`;
+  }
 
   // Security (Q1 #9): NEVER embed raw channelToken inside delivered chat prompts.
   return `${sections.join('\n\n---\n\n')}\n\n${footer}`;
@@ -86,7 +123,12 @@ export function formatAsideDeliveryEnvelope(
 export function formatAntigravityDeliveryEnvelope(
   binding: SessionBinding,
   msg: BridgeMessage,
+  opts?: { targetSide?: BindingSide },
 ): string {
+  const targetSide: BindingSide =
+    opts?.targetSide ?? (binding.leftApp === 'antigravity' ? 'left' : 'right');
+  const peerEp = getPeerEndpoint(binding, targetSide);
+
   const senderLabel = formatSenderLabel(binding, msg);
   const meta = msg.metadata ?? {};
   const metaSuffix = [
@@ -119,17 +161,27 @@ export function formatAntigravityDeliveryEnvelope(
   if (stopped) {
     lines.push(
       '',
-      '[Cross-Communication Notice: The Aside session marked this exchange complete (or the automatic turn cap was reached). Summarize the outcome for the user — do NOT call bridge_send_to_aside again unless the user asks.]',
+      peerEp.app === 'antigravity'
+        ? '[Cross-Communication Notice: The paired Antigravity session marked this exchange complete (or the automatic turn cap was reached). Summarize the outcome for the user — do NOT send another message on this channel unless the user asks.]'
+        : '[Cross-Communication Notice: The Aside session marked this exchange complete (or the automatic turn cap was reached). Summarize the outcome for the user — do NOT call bridge_send_to_aside again unless the user asks.]',
     );
   } else {
     const turnsNote =
       typeof autoTurnsLeft === 'number'
         ? ` (${autoTurnsLeft} automatic hop(s) remaining in this burst.)`
         : '';
-    lines.push(
-      '',
-      `[Cross-Communication Instructions: You are cross-communicating with your paired Aside browser session on channel "${binding.name}". If more browser actions or a reply back to Aside are needed to complete the task, call MCP tool \`bridge_send_to_aside(binding="${binding.name}", message="...")\` automatically.${turnsNote} Once the goal is done or you need human input, summarize for the user without calling \`bridge_send_to_aside\`.]`,
-    );
+    if (peerEp.app === 'antigravity') {
+      const peerName = peerEp.title || peerEp.sessionId.slice(0, 8);
+      lines.push(
+        '',
+        `[Cross-Communication Instructions: You are cross-communicating with your paired Antigravity conversation "${peerName}" on channel "${binding.name}". If you need to reply or coordinate further, call MCP tool \`bridge_send_to_peer(binding="${binding.name}", message="...")\` (or \`bridge_send_to_aside\`) automatically.${turnsNote} Once the goal is done or you need human input, summarize for the user without sending another message.]`,
+      );
+    } else {
+      lines.push(
+        '',
+        `[Cross-Communication Instructions: You are cross-communicating with your paired Aside browser session on channel "${binding.name}". If more browser actions or a reply back to Aside are needed to complete the task, call MCP tool \`bridge_send_to_aside(binding="${binding.name}", message="...")\` automatically.${turnsNote} Once the goal is done or you need human input, summarize for the user without calling \`bridge_send_to_aside\`.]`,
+      );
+    }
   }
   return lines.join('\n');
 }
@@ -160,9 +212,10 @@ export function coalesceMessages(
 /**
  * Q1 Persistent Bidirectional Delivery Queue Worker.
  * Runs every 2s (unref'd), survives restarts, enforces FIFO per destination,
- * selects `session queue` vs `session resume --timeout 5s` from live Aside status,
- * reconciles stuck handoffs when Aside turns idle without advancing transcriptRevision,
- * coalesces queued messages for idle sessions, and retries with exponential backoff up to 10m.
+ * supports cross-app (Antigravity <-> Aside) AND same-app (Antigravity <-> Antigravity,
+ * Aside <-> Aside) channels, selects `session queue` vs `session resume --timeout 5s`
+ * from live Aside status, reconciles stuck handoffs, coalesces idle queues, and retries
+ * with exponential backoff up to 10m.
  */
 export class DeliveryWorker {
   private timer: NodeJS.Timeout | null = null;
@@ -226,38 +279,21 @@ export class DeliveryWorker {
           continue;
         }
 
-        const needsAside =
-          (msg.recipient === 'aside' || msg.recipient === 'both') &&
-          binding.asideDeliveryMode !== 'inbox' &&
-          !meta.asideDeliveryDone;
-        const needsAgy =
-          (msg.recipient === 'antigravity' || msg.recipient === 'both') &&
-          binding.agyDeliveryMode !== 'inbox' &&
-          !meta.agyDeliveryDone;
+        const targetSides = resolveMessageTargetSides(binding, msg);
+        for (const side of targetSides) {
+          if (!isSidePushEnabled(binding, side)) continue;
+          if (isSideDeliveryDone(binding, msg, side)) continue;
 
-        if (needsAside) {
-          const key = binding.asideSessionId;
-          const existing = asideGroups.get(key);
-          if (existing) existing.messages.push(msg);
+          const ep = getEndpoint(binding, side);
+          const groupMap = ep.app === 'aside' ? asideGroups : agyGroups;
+          const existing = groupMap.get(ep.sessionId);
+          const item: QueuedTarget = { binding, targetSide: side, msg };
+          if (existing) existing.items.push(item);
           else {
-            asideGroups.set(key, {
-              kind: 'aside',
-              destId: key,
-              binding,
-              messages: [msg],
-            });
-          }
-        }
-        if (needsAgy) {
-          const key = binding.antigravityConversationId;
-          const existing = agyGroups.get(key);
-          if (existing) existing.messages.push(msg);
-          else {
-            agyGroups.set(key, {
-              kind: 'antigravity',
-              destId: key,
-              binding,
-              messages: [msg],
+            groupMap.set(ep.sessionId, {
+              kind: ep.app,
+              destId: ep.sessionId,
+              items: [item],
             });
           }
         }
@@ -282,8 +318,7 @@ export class DeliveryWorker {
           }
           await this.deliverAside(
             batch.destId,
-            batch.binding,
-            batch.messages,
+            batch.items,
             sessionStatus,
             sessionError,
             nowMs,
@@ -293,7 +328,7 @@ export class DeliveryWorker {
       }
 
       for (const batch of agyGroups.values()) {
-        await this.deliverAntigravity(batch.binding, batch.messages, nowMs);
+        await this.deliverAntigravity(batch.destId, batch.items, nowMs);
         processed += 1;
       }
     } finally {
@@ -304,28 +339,31 @@ export class DeliveryWorker {
 
   private async deliverAside(
     sessionId: string,
-    binding: SessionBinding,
-    msgs: BridgeMessage[],
+    items: QueuedTarget[],
     status: string | undefined,
     listError: string | undefined,
     now: number,
   ): Promise<void> {
-    // 0. Short-circuit any messages already pulled through Aside MCP (`readAt` set)
-    // so we never double-deliver them into the session.
-    const alreadyRead = msgs.filter((m) => Boolean(m.readAt));
+    // 0. Short-circuit any messages already pulled through Aside MCP (`readAt` or `readBySessions`)
+    const isReadForSession = (m: BridgeMessage) => {
+      if (m.readAt) return true;
+      const readBy = Array.isArray(m.metadata?.readBySessions)
+        ? (m.metadata.readBySessions as unknown[])
+        : [];
+      return readBy.includes(sessionId);
+    };
+    const alreadyRead = items.filter((it) => isReadForSession(it.msg));
     if (alreadyRead.length > 0) {
-      this.markAsideComplete(alreadyRead, 'delivered', 'Delivered via Aside MCP inbox.');
+      this.markItemsComplete(alreadyRead, 'delivered', 'Delivered via Aside MCP inbox.');
     }
-    const activeMsgs = msgs.filter((m) => !m.readAt);
-    if (activeMsgs.length === 0) {
+    const activeItems = items.filter((it) => !isReadForSession(it.msg));
+    if (activeItems.length === 0) {
       this.idleHandoffTicks.delete(sessionId);
       return;
     }
 
-    // 1. Reconcile any in-flight `handed_off` messages first (strict FIFO: newer queued rows wait!).
-    // NEVER treat transcriptRevision advancing as proof of delivery — a running turn
-    // continuously bumps revision while our queued prompt still sits un-drained.
-    const handed = activeMsgs.filter((m) => m.deliveryState === 'handed_off');
+    // 1. Reconcile any in-flight `handed_off` messages first (strict FIFO)
+    const handed = activeItems.filter((it) => it.msg.deliveryState === 'handed_off');
     if (handed.length > 0) {
       const head = handed[0];
       if (status === 'idle') {
@@ -333,94 +371,99 @@ export class DeliveryWorker {
         this.idleHandoffTicks.set(sessionId, ticks);
         if (ticks >= IDLE_HANDOFF_TICKS_BEFORE_RESUME) {
           this.idleHandoffTicks.delete(sessionId);
-          const marker = `[Bridge msg ${head.id}`;
+          const marker = `[Bridge msg ${head.msg.id}`;
           const inTranscript = await this.router.aside.transcriptContains(
             sessionId,
             marker,
           );
           if (inTranscript === true) {
-            this.markAsideComplete(
+            this.markItemsComplete(
               handed,
               'delivered',
               'Confirmed in Aside session transcript.',
             );
           } else {
-            // Either confirmed missing from transcript OR CLI cannot expose transcript text:
-            // resume once with the [Bridge msg <id>] idempotency header.
-            await this.resumeAside(sessionId, binding, handed, now, true);
+            const sameChannel = handed.filter((it) => it.binding.id === head.binding.id);
+            await this.resumeAside(sessionId, sameChannel, now, true);
           }
         }
         return;
       }
 
-      // Session is still running (or temporarily unavailable): stay handed_off and reset idle counter
       this.idleHandoffTicks.delete(sessionId);
       return;
     }
 
     // 2. Strict FIFO on `queued` rows: if the head is waiting in backoff, NEVER jump msg 2 ahead!
-    const queued = activeMsgs.filter((m) => m.deliveryState === 'queued');
+    const queued = activeItems.filter((it) => it.msg.deliveryState === 'queued');
     if (queued.length === 0) return;
     const head = queued[0];
-    if ((head.nextAttemptAt ?? 0) > now) return;
+    if ((head.msg.nextAttemptAt ?? 0) > now) return;
 
-    // Collect contiguous ready items starting from head
-    const contiguousReady: BridgeMessage[] = [];
-    for (const m of queued) {
-      if ((m.nextAttemptAt ?? 0) > now) break;
-      contiguousReady.push(m);
+    // Collect contiguous ready items for the same channel & targetSide starting from head
+    const contiguousReady: QueuedTarget[] = [];
+    for (const it of queued) {
+      if ((it.msg.nextAttemptAt ?? 0) > now) break;
+      if (it.binding.id !== head.binding.id || it.targetSide !== head.targetSide) break;
+      contiguousReady.push(it);
     }
 
     // Explicit `push_steer` opt-in when session is running
-    if (status === 'running' && head.metadata?.requestedMode === 'push_steer') {
+    if (status === 'running' && head.msg.metadata?.requestedMode === 'push_steer') {
       const rev = await this.router.aside.transcriptRevision(sessionId);
-      const prompt = formatAsideDeliveryEnvelope(binding, [head]);
+      const prompt = formatAsideDeliveryEnvelope(head.binding, [head.msg], {
+        targetSide: head.targetSide,
+      });
       const r = await this.router.aside.run(
         ['session', 'steer', '--json', sessionId, prompt],
         20_000,
       );
       if (r.ok) {
-        this.markBatch([head], 'handed_off', {
+        this.markBatch([head.msg], 'handed_off', {
           handedOffRev: rev,
           handedOffAt: now,
           detail: 'Steered running Aside session (awaiting transcript advance).',
         });
       } else {
-        this.scheduleRetry([head], r.error ?? 'Aside steer failed', now);
+        this.scheduleRetry([head.msg], r.error ?? 'Aside steer failed', now);
       }
       return;
     }
 
     if (status === 'running') {
-      // Running session -> hand off 1 FIFO item via `session queue` & record transcriptRevision
       const rev = await this.router.aside.transcriptRevision(sessionId);
-      const prompt = formatAsideDeliveryEnvelope(binding, [head]);
+      const prompt = formatAsideDeliveryEnvelope(head.binding, [head.msg], {
+        targetSide: head.targetSide,
+      });
       const r = await this.router.aside.run(
         ['session', 'queue', '--json', sessionId, prompt],
         20_000,
       );
       if (r.ok) {
         this.idleHandoffTicks.delete(sessionId);
-        this.markBatch([head], 'handed_off', {
+        this.markBatch([head.msg], 'handed_off', {
           handedOffRev: rev,
           handedOffAt: now,
           detail: 'Handed off to running Aside follow-up queue (will reconcile if session goes idle).',
         });
       } else {
-        this.scheduleRetry([head], r.error ?? 'Aside queue failed', now);
+        this.scheduleRetry([head.msg], r.error ?? 'Aside queue failed', now);
       }
       return;
     }
 
     if (status === 'idle') {
-      // Idle session -> coalesce all contiguous ready messages up to 24 KB into ONE resume turn!
-      const batch = coalesceMessages(contiguousReady, MAX_COALESCE_BYTES);
-      await this.resumeAside(sessionId, binding, batch, now, false);
+      const coalescedMsgs = coalesceMessages(
+        contiguousReady.map((it) => it.msg),
+        MAX_COALESCE_BYTES,
+      );
+      const coalescedItems = contiguousReady.slice(0, coalescedMsgs.length);
+      await this.resumeAside(sessionId, coalescedItems, now, false);
       return;
     }
 
     this.scheduleRetry(
-      [head],
+      [head.msg],
       listError ?? `Aside session status is ${status ?? 'unknown'}`,
       now,
     );
@@ -428,12 +471,17 @@ export class DeliveryWorker {
 
   private async resumeAside(
     sessionId: string,
-    binding: SessionBinding,
-    batch: BridgeMessage[],
+    items: QueuedTarget[],
     now: number,
     isReconcileRetry: boolean,
   ): Promise<void> {
-    const prompt = formatAsideDeliveryEnvelope(binding, batch, { isReconcileRetry });
+    const first = items[0];
+    if (!first) return;
+    const msgs = items.map((it) => it.msg);
+    const prompt = formatAsideDeliveryEnvelope(first.binding, msgs, {
+      isReconcileRetry,
+      targetSide: first.targetSide,
+    });
     const r = await this.router.aside.run(
       ['session', 'resume', '--json', '--timeout', '5s', sessionId, prompt],
       25_000,
@@ -444,67 +492,92 @@ export class DeliveryWorker {
     if (r.ok || outcome === 'timed_out') {
       const detail = isReconcileRetry
         ? 'Reconciled stuck handoff: started Aside turn via resume.'
-        : batch.length > 1
-          ? `Started Aside turn with ${batch.length} coalesced messages.`
+        : msgs.length > 1
+          ? `Started Aside turn with ${msgs.length} coalesced messages.`
           : 'Started Aside turn via session resume.';
-      this.markAsideComplete(batch, 'started', detail);
+      this.markItemsComplete(items, 'started', detail);
       return;
     }
 
     const errLower = (r.error ?? '').toLowerCase();
-    // Race: session turned busy between `session list` and `session resume`.
-    // Do NOT burn an attempt or add backoff; the very next tick sees `running` and queues it cleanly!
     if (/running|busy|active|in progress/.test(errLower)) {
       return;
     }
 
-    this.scheduleRetry(batch, r.error ?? 'Aside session resume failed', now);
+    this.scheduleRetry(msgs, r.error ?? 'Aside session resume failed', now);
   }
 
   private async deliverAntigravity(
-    binding: SessionBinding,
-    msgs: BridgeMessage[],
+    conversationId: string,
+    items: QueuedTarget[],
     now: number,
   ): Promise<void> {
-    const head = msgs[0];
+    const head = items[0];
     if (!head) return;
 
-    // Hook inbox fallback already read & injected this message -> mark delivered immediately!
-    if (head.readAt) {
-      this.markAgyComplete(head, 'Delivered via Antigravity hook inbox.');
+    const readBy = Array.isArray(head.msg.metadata?.readBySessions)
+      ? (head.msg.metadata.readBySessions as unknown[])
+      : [];
+    if (head.msg.readAt || readBy.includes(conversationId)) {
+      this.markItemsComplete([head], 'delivered', 'Delivered via Antigravity hook inbox.');
       return;
     }
-    if ((head.nextAttemptAt ?? 0) > now) return;
+    if ((head.msg.nextAttemptAt ?? 0) > now) return;
 
-    const prompt = formatAntigravityDeliveryEnvelope(binding, head);
+    const prompt = formatAntigravityDeliveryEnvelope(head.binding, head.msg, {
+      targetSide: head.targetSide,
+    });
     const push = await this.router.antigravity.pushMessage(
-      binding.antigravityConversationId,
+      conversationId,
       prompt,
     );
     if (push.delivered) {
-      this.markAgyComplete(head, push.detail);
+      this.markItemsComplete([head], 'delivered', push.detail);
       return;
     }
 
-    this.scheduleRetry([head], push.detail || 'Antigravity push failed', now);
+    this.scheduleRetry([head.msg], push.detail || 'Antigravity push failed', now);
   }
 
-  private markAsideComplete(
-    batch: BridgeMessage[],
+  private markItemsComplete(
+    items: QueuedTarget[],
     state: 'started' | 'delivered',
     detail: string,
   ): void {
-    for (const m of batch) {
-      if (m.recipient === 'both' && !m.metadata?.agyDeliveryDone) {
-        const updatedMeta = { ...(m.metadata ?? {}), asideDeliveryDone: true };
-        this.router.store.updateMessageMetadata(m.id, updatedMeta);
-        const updated = this.router.store.updateDelivery(m.id, {
-          deliveryDetail: `Aside: ${detail} (Antigravity delivery pending)`,
+    for (const { binding, targetSide, msg } of items) {
+      // Re-read fresh metadata in case the peer side finished earlier in the same tick
+      const fresh = this.router.store.getMessageById(msg.id) ?? msg;
+      const otherSide: BindingSide = targetSide === 'left' ? 'right' : 'left';
+      const needsOtherSide =
+        fresh.recipient === 'both' &&
+        isSidePushEnabled(binding, otherSide) &&
+        !isSideDeliveryDone(binding, fresh, otherSide);
+
+      const nextMeta: Record<string, unknown> = {
+        ...(fresh.metadata ?? {}),
+        ...(targetSide === 'left'
+          ? { leftDeliveryDone: true }
+          : { rightDeliveryDone: true }),
+      };
+      if (!isSameAppBinding(binding)) {
+        const ep = getEndpoint(binding, targetSide);
+        if (ep.app === 'aside') nextMeta.asideDeliveryDone = true;
+        else nextMeta.agyDeliveryDone = true;
+      }
+
+      if (needsOtherSide) {
+        this.router.store.updateMessageMetadata(fresh.id, nextMeta);
+        const ep = getEndpoint(binding, targetSide);
+        const peer = getEndpoint(binding, otherSide);
+        const updated = this.router.store.updateDelivery(fresh.id, {
+          deliveryDetail: `${formatEndpointLabel(ep)}: ${detail} (${formatEndpointLabel(peer)} pending)`,
         });
         if (updated) this.router.emitEvent('message:updated', updated);
         continue;
       }
-      const updated = this.router.store.updateDelivery(m.id, {
+
+      this.router.store.updateMessageMetadata(fresh.id, nextMeta);
+      const updated = this.router.store.updateDelivery(fresh.id, {
         deliveryState: state,
         deliveryStatus: state,
         deliveryDetail: detail,
@@ -512,25 +585,6 @@ export class DeliveryWorker {
       });
       if (updated) this.router.emitEvent('message:updated', updated);
     }
-  }
-
-  private markAgyComplete(msg: BridgeMessage, detail: string): void {
-    if (msg.recipient === 'both' && !msg.metadata?.asideDeliveryDone) {
-      const updatedMeta = { ...(msg.metadata ?? {}), agyDeliveryDone: true };
-      this.router.store.updateMessageMetadata(msg.id, updatedMeta);
-      const updated = this.router.store.updateDelivery(msg.id, {
-        deliveryDetail: `Antigravity: ${detail} (Aside delivery pending)`,
-      });
-      if (updated) this.router.emitEvent('message:updated', updated);
-      return;
-    }
-    const updated = this.router.store.updateDelivery(msg.id, {
-      deliveryState: 'delivered',
-      deliveryStatus: 'delivered',
-      deliveryDetail: detail,
-      nextAttemptAt: null,
-    });
-    if (updated) this.router.emitEvent('message:updated', updated);
   }
 
   private markBatch(

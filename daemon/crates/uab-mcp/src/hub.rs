@@ -2233,12 +2233,62 @@ impl UniversalMcpHub {
                             "isError": false
                         }));
                     }
-                    let kind = uab_core::LlmProviderKind::parse(prov_raw.strip_prefix("api:").unwrap_or(prov_raw))
-                        .ok_or_else(|| anyhow::anyhow!("Unsupported provider \"{}\". Supported: grok, openai, anthropic, gemini, openrouter, ollama, or mcp:<connector>:<tool>", prov_raw))?;
-                    let base = str_arg(&args, "baseUrl").unwrap_or_else(|| kind.default_base_url());
-                    let model = model_opt.unwrap_or_else(|| kind.default_chat_model().to_string());
+                    // G22: NEVER accept `baseUrl` from agent arguments! Resolve endpoint ONLY from
+                    // operator-saved providers in SQLite or the provider's canonical default URL.
+                    if args.get("baseUrl").is_some() || args.get("base_url").is_some() {
+                        let _ = self.store.record_audit(
+                            "ask_model_baseurl_rejected",
+                            Some(&session.id),
+                            Some("bridge_ask_model"),
+                            false,
+                            "Rejected agent-supplied baseUrl override in bridge_ask_model (G22)",
+                        );
+                        anyhow::bail!(
+                            "BASE_URL_OVERRIDE_FORBIDDEN: Agents cannot supply baseUrl to bridge_ask_model; configure custom endpoints in Settings -> Models."
+                        );
+                    }
+                    let raw_provider_id = prov_raw.strip_prefix("api:").unwrap_or(prov_raw);
+                    let saved_prov = self
+                        .store
+                        .get_model_provider(prov_raw)
+                        .ok()
+                        .flatten()
+                        .or_else(|| self.store.get_model_provider(raw_provider_id).ok().flatten());
+                    let (kind, base, saved_default_model, saved_id) = if let Some(ref sp) = saved_prov
+                    {
+                        if !sp.enabled {
+                            anyhow::bail!("Saved model provider \"{}\" is disabled", sp.id);
+                        }
+                        let k = match sp.kind.as_str() {
+                            "ollama" => uab_core::LlmProviderKind::Ollama,
+                            "lmstudio" | "openai_compatible" | "kimi" => {
+                                uab_core::LlmProviderKind::OpenAiCompatible
+                            }
+                            other => uab_core::LlmProviderKind::parse(other)
+                                .unwrap_or(uab_core::LlmProviderKind::OpenAiCompatible),
+                        };
+                        let b = sp
+                            .base_url
+                            .clone()
+                            .filter(|u| !u.trim().is_empty())
+                            .unwrap_or_else(|| k.default_base_url().to_string());
+                        (k, b, sp.default_model.clone(), Some(sp.id.clone()))
+                    } else {
+                        let k = uab_core::LlmProviderKind::parse(raw_provider_id).ok_or_else(
+                            || {
+                                anyhow::anyhow!(
+                                    "Unsupported provider \"{}\". Supported: grok, openai, anthropic, gemini, openrouter, ollama, saved provider ID, or mcp:<connector>:<tool>",
+                                    prov_raw
+                                )
+                            },
+                        )?;
+                        (k, k.default_base_url().to_string(), None, None)
+                    };
+                    let model = model_opt
+                        .or(saved_default_model)
+                        .unwrap_or_else(|| kind.default_chat_model().to_string());
 
-                    // G4: Kill switch, sensitive-data egress check, spend-cap check, and mode gating!
+                    // G4 + G22: Kill switch, sensitive-data egress check, spend-cap check, and mode gating!
                     self.policy
                         .kill_switch()
                         .check()
@@ -2275,18 +2325,20 @@ impl UniversalMcpHub {
                         );
                     }
 
-                    // External (non-local) API model calls are Class-E egress:
-                    // blocked in Guard; require single-use prompt-bound human approval in Ask & Auto.
+                    // G22: Parse URL and check EXACT host (NEVER starts_with — `http://127.0.0.1.evil.test` MUST NOT pass!).
+                    let parsed_base = parse_safe_http_url(&base)
+                        .map_err(|e| anyhow::anyhow!("Invalid provider endpoint URL: {}", e))?;
+                    let exact_host = parsed_base.host_str().unwrap_or("");
                     let is_local_endpoint = kind == uab_core::LlmProviderKind::Ollama
-                        && (base.starts_with("http://127.0.0.1")
-                            || base.starts_with("http://localhost"));
+                        && matches!(exact_host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
                     if !is_local_endpoint {
                         match session.permission_mode {
                             uab_core::PermissionMode::Guard => {
                                 let reason = format!(
-                                    "BRIDGE_ASK_MODEL_GUARD_BLOCKED: Session \"{}\" is in Guard (read-only) mode; external LLM egress to {} is blocked.",
+                                    "BRIDGE_ASK_MODEL_GUARD_BLOCKED: Session \"{}\" is in Guard (read-only) mode; external LLM egress to {} ({}) is blocked.",
                                     session.name,
-                                    kind.as_str()
+                                    kind.as_str(),
+                                    base
                                 );
                                 let _ = self.store.record_audit(
                                     "ask_model_guard_blocked",
@@ -2299,11 +2351,13 @@ impl UniversalMcpHub {
                             }
                             uab_core::PermissionMode::Ask | uab_core::PermissionMode::Auto => {
                                 let prompt_hash = sha256_hex(prompt_txt);
+                                // G22: Bind approval strictly to model + exact endpoint URL + prompt hash!
+                                let target_binding = format!("{}@{}", model, base);
                                 if let Some(apr_id) = self.policy.consume_mcp_once(
                                     &session.id,
                                     "api_model",
                                     kind.as_str(),
-                                    &model,
+                                    &target_binding,
                                     &prompt_hash,
                                 ) {
                                     let _ = self.store.record_audit(
@@ -2312,10 +2366,11 @@ impl UniversalMcpHub {
                                         Some("bridge_ask_model"),
                                         true,
                                         &format!(
-                                            "Consumed single-use LLM egress approvalId={} provider={} model={}",
+                                            "Consumed single-use LLM egress approvalId={} provider={} model={} endpoint={}",
                                             apr_id,
                                             kind.as_str(),
-                                            model
+                                            model,
+                                            base
                                         ),
                                     );
                                 } else {
@@ -2347,7 +2402,7 @@ impl UniversalMcpHub {
                                                 session_id: session.id.clone(),
                                                 connector_name: "api_model".into(),
                                                 tool_name: kind.as_str().into(),
-                                                schema_hash: model.clone(),
+                                                schema_hash: target_binding.clone(),
                                                 args_hash: prompt_hash.clone(),
                                             },
                                         );
@@ -2357,9 +2412,10 @@ impl UniversalMcpHub {
                                         );
                                     }
                                     let reason = format!(
-                                        "BRIDGE_ASK_MODEL_APPROVAL_REQUIRED: External LLM egress to {}/{} requires single-use human approval for this prompt. approvalId={}",
+                                        "BRIDGE_ASK_MODEL_APPROVAL_REQUIRED: External LLM egress to {}/{} ({}) requires single-use human approval for this endpoint and prompt. approvalId={}",
                                         kind.as_str(),
                                         model,
+                                        base,
                                         apr_id_out
                                     );
                                     let _ = self.store.record_audit(
@@ -2375,21 +2431,40 @@ impl UniversalMcpHub {
                         }
                     }
 
-                    let api_key = self
-                        .vault
-                        .resolve_for_fill(&format!("llm:{}", kind.as_str()), base, "secret")
-                        .ok()
-                        .map(|(_, s)| s)
+                    // G22: Vault key is origin-bound to `base`. NEVER send an env API key to any
+                    // endpoint whose origin differs from that provider's canonical default origin!
+                    let vault_key = saved_id
+                        .as_deref()
+                        .and_then(|sid| {
+                            self.vault
+                                .resolve_for_fill(&format!("llm:{}", sid), &base, "secret")
+                                .ok()
+                                .map(|(_, s)| s)
+                        })
                         .or_else(|| {
+                            self.vault
+                                .resolve_for_fill(&format!("llm:{}", kind.as_str()), &base, "secret")
+                                .ok()
+                                .map(|(_, s)| s)
+                        });
+                    let base_origin = extract_origin(&base);
+                    let default_origin = extract_origin(kind.default_base_url());
+                    let is_canonical_provider_origin =
+                        base_origin.is_some() && base_origin == default_origin;
+                    let api_key = vault_key.or_else(|| {
+                        if is_canonical_provider_origin {
                             kind.env_key_name()
                                 .and_then(|e| std::env::var(e).ok())
                                 .filter(|v| !v.trim().is_empty())
-                        });
+                        } else {
+                            None
+                        }
+                    });
                     let client = uab_core::ByoLlmClient::new(uab_core::LlmConfig {
                         provider: kind,
                         model: model.clone(),
                         api_key,
-                        base_url: Some(base.to_string()),
+                        base_url: Some(base.clone()),
                         timeout_ms: 25_000,
                     })?;
                     let (reply, usage) = client
@@ -2407,7 +2482,7 @@ impl UniversalMcpHub {
                     self.record_live_step_with_cost(
                         session,
                         "bridge_ask_model",
-                        base,
+                        &base,
                         "allow",
                         None,
                         "ok",

@@ -384,7 +384,11 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
         if (meta.effort) footParts.push(EFFORT_LABELS[meta.effort] || meta.effort);
         if (meta.mcpAttached) footParts.push('MCP');
         if (meta.latencyMs) footParts.push(`${(meta.latencyMs / 1000).toFixed(1)}s`);
-        if (meta.usage?.estimatedUsd > 0) footParts.push(`$${meta.usage.estimatedUsd.toFixed(4)}`);
+        if (meta.usage?.estimatedUsd > 0) {
+          footParts.push(`$${meta.usage.estimatedUsd.toFixed(4)}`);
+        } else if (meta.usageStatus === 'unknown') {
+          footParts.push('cost: unknown');
+        }
         const footHtml =
           !isUser && footParts.length
             ? `<div class="chat-turn-foot">${esc(footParts.join(' · '))}</div>`
@@ -495,6 +499,7 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
           mcpAttached: res.mcpAttached,
           latencyMs: res.latencyMs,
           usage: res.usage,
+          usageStatus: res.usageStatus,
         },
       };
       await Promise.all([refreshChatAndSettings(), refreshAll()]);

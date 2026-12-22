@@ -488,10 +488,13 @@ const chromeProc = spawn(
   [
     '--headless=new',
     '--no-sandbox',
+    '--disable-dev-shm-usage',
     '--disable-gpu',
     '--no-first-run',
     '--no-default-browser-check',
     '--remote-debugging-port=0',
+    '--disable-features=DisableLoadExtensionCommandLineSwitch',
+    '--enable-unsafe-extension-debugging',
     `--user-data-dir=${CHROME_PROFILE}`,
     `--disable-extensions-except=${EXT_DIR}`,
     `--load-extension=${EXT_DIR}`,
@@ -512,13 +515,15 @@ chromeProc.stderr.on('data', (chunk) => {
 for (let i = 0; i < 60 && !cdpHttpBase; i++) await sleep(200);
 assert.ok(cdpHttpBase, `Chrome DevTools failed to start:\n${chromeStderr.slice(0, 600)}`);
 
-let swTarget = null;
 let extId = '';
-for (let i = 0; i < 50 && !swTarget; i++) {
+let lastTargets = [];
+let triedCdpLoadUnpacked = false;
+for (let i = 0; i < 50 && !extId; i++) {
   const targets = await fetch(`${cdpHttpBase}/json/list`).then((r) => r.json());
+  lastTargets = targets;
   const sws = targets.filter(
     (t) =>
-      t.type === 'service_worker' &&
+      (t.type === 'service_worker' || t.type === 'background_page') &&
       typeof t.url === 'string' &&
       t.url.startsWith('chrome-extension://') &&
       t.url.endsWith('/background.js'),
@@ -533,15 +538,45 @@ for (let i = 0; i < 50 && !swTarget; i++) {
       });
       c.close();
       if (ev.result?.value === 'Bridge Agent') {
-        swTarget = cand;
+        extId = new URL(cand.url).hostname;
         break;
       }
     } catch {}
   }
-  if (!swTarget) await sleep(200);
+  if (!extId && i >= 5 && !triedCdpLoadUnpacked) {
+    triedCdpLoadUnpacked = true;
+    try {
+      const ver = await fetch(`${cdpHttpBase}/json/version`).then((r) => r.json());
+      if (ver.webSocketDebuggerUrl) {
+        const bc = new CdpClient(ver.webSocketDebuggerUrl);
+        await bc.connect();
+        try {
+          const allT = await bc.send('Target.getTargets', {
+            filter: [{ type: 'service_worker', exclude: false }, { type: 'page', exclude: false }],
+          });
+          const found = (allT?.targetInfos || []).find(
+            (t) => typeof t.url === 'string' && t.url.startsWith('chrome-extension://') && t.url.endsWith('/background.js'),
+          );
+          if (found) {
+            extId = new URL(found.url).hostname;
+          } else {
+            const loaded = await bc.send('Extensions.loadUnpacked', { path: EXT_DIR });
+            if (loaded?.id) extId = String(loaded.id);
+          }
+        } finally {
+          bc.close();
+        }
+      }
+    } catch (err) {
+      chromeStderr += `\n[CDP Extensions.loadUnpacked fallback]: ${err.message}\n`;
+    }
+  }
+  if (!extId) await sleep(200);
 }
-assert.ok(swTarget, 'Bridge Agent MV3 extension service worker did not load in Chrome');
-extId = new URL(swTarget.url).hostname;
+assert.ok(
+  extId,
+  `Bridge Agent MV3 extension did not load in Chrome.\ntargets=${JSON.stringify(lastTargets)}\nstderr=${chromeStderr.slice(-1200)}`,
+);
 console.log(`[2/8] Real Chrome loaded Bridge Agent MV3 extension id=${extId}`);
 
 // ---------- 3. Start Isolated Disposable Relay & Core ----------

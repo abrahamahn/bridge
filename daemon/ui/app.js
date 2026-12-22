@@ -858,12 +858,21 @@ function renderApprovalsAndAudit() {
     aprEl.innerHTML = '<div class="empty-row"><span>Pending write, shell, and checkout approvals appear here.</span></div>';
   } else {
     aprEl.innerHTML = state.approvals
-      .map(
-        (a) => `
+      .map((a) => {
+        const rawDetail = String(a.detail || '');
+        const splitIdx = rawDetail.indexOf(' | FullArgs:\n');
+        const summaryText = splitIdx >= 0 ? rawDetail.slice(0, splitIdx) : rawDetail;
+        const fullArgsText = splitIdx >= 0 ? rawDetail.slice(splitIdx + ' | FullArgs:\n'.length) : '';
+        return `
         <div class="row-item">
-          <div>
+          <div style="min-width:0;flex:1">
             <div class="row-title-line"><strong>${esc(a.title)}</strong><span class="subtle">${esc(a.category)} · ${esc(a.status)}</span></div>
-            <div class="row-sub">${esc(a.detail)}</div>
+            <div class="row-sub">${esc(summaryText)}</div>
+            ${
+              fullArgsText
+                ? `<details style="margin-top:4px"><summary class="subtle" style="cursor:pointer">Full arguments</summary><pre style="margin:6px 0 0;padding:8px;background:var(--surface-2,#18181c);border-radius:6px;overflow:auto;max-height:220px;font-size:11px">${esc(fullArgsText)}</pre></details>`
+                : ''
+            }
           </div>
           ${
             a.status === 'pending'
@@ -873,8 +882,8 @@ function renderApprovalsAndAudit() {
                 </div>`
               : ''
           }
-        </div>`
-      )
+        </div>`;
+      })
       .join('');
 
     // 7 Card Rules: 1-second Approve arming delay + ev.isTrusted verification

@@ -305,13 +305,24 @@ impl ExternalMcpPool {
     }
 
     /// Discovers tools and verifies SHA-256 tool-description pins in SQLite (R9 rug-pull defense).
-    /// First observation pins and approves the hash; any subsequent hash drift marks the tool
-    /// unapproved and returns a `RugPullAlert` requiring explicit human re-approval.
+    /// Initial connector creation passes `approve_new_tools = true`; all subsequent discoveries
+    /// (background checks, `tools/list_changed`, `tools/list`, `tools/call`) pass `false` so
+    /// newly appearing tools stay `approved = false` and hidden until Abe explicitly approves them (G19.5).
     /// G19.1: Only approved, hash-matching tool definitions are placed into the agent-visible cache.
     pub async fn discover_and_verify(
         &self,
         connector: &McpConnector,
         store: &Store,
+    ) -> Result<(Vec<ExternalToolDef>, Vec<RugPullAlert>)> {
+        self.discover_and_verify_with_policy(connector, store, true)
+            .await
+    }
+
+    pub async fn discover_and_verify_with_policy(
+        &self,
+        connector: &McpConnector,
+        store: &Store,
+        approve_new_tools: bool,
     ) -> Result<(Vec<ExternalToolDef>, Vec<RugPullAlert>)> {
         let defs = self.fetch_tool_defs(connector).await?;
         let mut alerts = Vec::new();
@@ -324,9 +335,23 @@ impl ExternalMcpPool {
                         &def.original_name,
                         &def.raw_description,
                         &def.schema_hash,
-                        true,
+                        approve_new_tools,
                     )?;
-                    verified_defs.push(def);
+                    if approve_new_tools {
+                        verified_defs.push(def);
+                    } else {
+                        // G19.5: Never silently auto-approve newly appearing tools after initial pin!
+                        alerts.push(RugPullAlert {
+                            connector_name: connector.name.clone(),
+                            tool_name: def.original_name.clone(),
+                            old_hash: String::new(),
+                            new_hash: def.schema_hash.clone(),
+                            old_description: "(newly added tool after initial connector pin)"
+                                .to_string(),
+                            new_description: def.raw_description.clone(),
+                            new_schema: def.input_schema.clone(),
+                        });
+                    }
                 }
                 Some(pin) => {
                     if pin.schema_hash != def.schema_hash {

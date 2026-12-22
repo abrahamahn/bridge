@@ -350,3 +350,22 @@ pub struct StoredChatMessage {
     pub meta: serde_json::Value,
     pub created_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMcpCallRecord {
+    pub session_id: String,
+    pub connector_name: String,
+    pub tool_name: String,
+    pub schema_hash: String,
+    pub args_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRugpullPinRecord {
+    pub connector_name: String,
+    pub tool_name: String,
+    pub expected_hash: String,
+    pub description: String,
+}

@@ -871,7 +871,26 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
       } else {
         connEl.innerHTML = state.connectors
           .map(
-            ({ connector: c, toolCount }) => `
+            ({ connector: c, toolCount, pins }) => {
+              const pinRows = (pins || [])
+                .map(
+                  (p) => `
+                  <div class="prov-row" style="padding-left:20px;border-top:1px dashed var(--border)">
+                    <div>
+                      <div class="prov-name" style="font-size:12px">${esc(p.toolName)} <span class="subtle">· ${esc((p.schemaHash || '').slice(0, 8))} · ${p.approved ? (p.readOnly ? 'Read-only' : 'Consequential') : 'Needs approval'}</span></div>
+                      ${!p.approved ? `<div class="prov-sub">${esc((p.description || '').slice(0, 160))}</div>` : ''}
+                    </div>
+                    <div class="prov-right">
+                      ${
+                        !p.approved
+                          ? `<button type="button" class="btn btn-primary btn-xs" data-pin-approve="${esc(c.id)}" data-pin-tool="${esc(p.toolName)}" data-pin-hash="${esc(p.schemaHash)}">Approve</button>`
+                          : `<button type="button" class="btn btn-xs" data-pin-ro="${esc(c.id)}" data-pin-tool="${esc(p.toolName)}" data-pin-hash="${esc(p.schemaHash)}" data-pin-next-ro="${p.readOnly ? '0' : '1'}">${p.readOnly ? 'Mark write' : 'Mark read-only'}</button>`
+                      }
+                    </div>
+                  </div>`,
+                )
+                .join('');
+              return `
             <div class="prov-row">
               <div>
                 <div class="prov-name">${esc(c.name)} <span class="subtle">· ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span></div>
@@ -881,9 +900,47 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
                 <button type="button" class="btn btn-xs" data-s-disc="${esc(c.id)}">Refresh</button>
                 <button type="button" class="btn btn-danger btn-xs" data-s-del="${esc(c.id)}">Remove</button>
               </div>
-            </div>`,
+            </div>${pinRows}`;
+            },
           )
           .join('');
+        connEl.querySelectorAll('[data-pin-approve]').forEach((b) => {
+          b.addEventListener('click', async () => {
+            try {
+              await api(
+                `/api/connectors/${encodeURIComponent(b.dataset.pinApprove)}/pins/${encodeURIComponent(b.dataset.pinTool)}/approve`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({ expectedHash: b.dataset.pinHash }),
+                },
+              );
+              toast('Pin approved');
+              await Promise.all([refreshChatAndSettings(), refreshAll()]);
+            } catch (err) {
+              toast(err.message);
+            }
+          });
+        });
+        connEl.querySelectorAll('[data-pin-ro]').forEach((b) => {
+          b.addEventListener('click', async () => {
+            try {
+              await api(
+                `/api/connectors/${encodeURIComponent(b.dataset.pinRo)}/pins/${encodeURIComponent(b.dataset.pinTool)}/approve`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    expectedHash: b.dataset.pinHash,
+                    readOnly: b.dataset.pinNextRo === '1',
+                  }),
+                },
+              );
+              toast(b.dataset.pinNextRo === '1' ? 'Marked read-only' : 'Marked consequential');
+              await Promise.all([refreshChatAndSettings(), refreshAll()]);
+            } catch (err) {
+              toast(err.message);
+            }
+          });
+        });
         connEl.querySelectorAll('[data-s-disc]').forEach((b) => {
           b.addEventListener('click', async () => {
             await api(`/api/connectors/${encodeURIComponent(b.dataset.sDisc)}/discover`, { method: 'POST' });

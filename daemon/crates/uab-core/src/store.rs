@@ -1,8 +1,8 @@
 use crate::types::{
     AgentSession, ApprovalRequest, AuditEvent, BridgeMessage, ChatThread, CreateConnectorInput,
-    CreateSessionInput, McpConnector, McpTransportKind, ModelDefaults, PermissionMode,
-    SavedModelProvider, SessionStatus, StoredChatMessage, UpdateSessionInput,
-    UpsertModelProviderInput,
+    CreateSessionInput, McpConnector, McpTransportKind, ModelDefaults, PendingMcpCallRecord,
+    PendingRugpullPinRecord, PermissionMode, SavedModelProvider, SessionStatus, StoredChatMessage,
+    UpdateSessionInput, UpsertModelProviderInput,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -25,6 +25,10 @@ fn new_token() -> String {
     let a = Uuid::new_v4().simple().to_string();
     let b = Uuid::new_v4().simple().to_string();
     format!("uab_ses_{}{}", a, &b[..16])
+}
+
+pub fn slugify_name(input: &str) -> String {
+    slugify(input)
 }
 
 fn slugify(input: &str) -> String {
@@ -140,6 +144,25 @@ impl Store {
                 response_note TEXT,
                 created_at TEXT NOT NULL,
                 resolved_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_mcp_calls (
+                approval_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                connector_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                schema_hash TEXT NOT NULL,
+                args_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_rugpull_pins (
+                approval_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
+                connector_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                expected_hash TEXT NOT NULL,
+                description TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -838,6 +861,167 @@ impl Store {
             })
             .optional()?;
         Ok(row)
+    }
+
+    pub fn save_pending_mcp_call(
+        &self,
+        approval_id: &str,
+        rec: &PendingMcpCallRecord,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_mcp_calls (
+                approval_id, session_id, connector_name, tool_name, schema_hash, args_hash, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                approval_id,
+                &rec.session_id,
+                &rec.connector_name,
+                &rec.tool_name,
+                &rec.schema_hash,
+                &rec.args_hash,
+                now_iso(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_open_pending_mcp_call(
+        &self,
+        session_id: &str,
+        connector_name: &str,
+        tool_name: &str,
+        schema_hash: &str,
+        args_hash: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<String>> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(max_age_secs)).to_rfc3339();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT p.approval_id
+                 FROM pending_mcp_calls p
+                 JOIN approvals a ON a.id = p.approval_id
+                 WHERE a.status = 'pending'
+                   AND p.session_id = ?1
+                   AND p.connector_name = ?2
+                   AND p.tool_name = ?3
+                   AND p.schema_hash = ?4
+                   AND p.args_hash = ?5
+                   AND a.created_at >= ?6
+                 ORDER BY a.created_at DESC
+                 LIMIT 1",
+                params![session_id, connector_name, tool_name, schema_hash, args_hash, cutoff],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn take_pending_mcp_call(&self, approval_id: &str) -> Result<Option<PendingMcpCallRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let rec = conn
+            .query_row(
+                "SELECT session_id, connector_name, tool_name, schema_hash, args_hash
+                 FROM pending_mcp_calls WHERE approval_id = ?1",
+                params![approval_id],
+                |r| {
+                    Ok(PendingMcpCallRecord {
+                        session_id: r.get(0)?,
+                        connector_name: r.get(1)?,
+                        tool_name: r.get(2)?,
+                        schema_hash: r.get(3)?,
+                        args_hash: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        if rec.is_some() {
+            conn.execute(
+                "DELETE FROM pending_mcp_calls WHERE approval_id = ?1",
+                params![approval_id],
+            )?;
+        }
+        Ok(rec)
+    }
+
+    pub fn save_pending_rugpull_pin(
+        &self,
+        approval_id: &str,
+        rec: &PendingRugpullPinRecord,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_rugpull_pins (
+                approval_id, connector_name, tool_name, expected_hash, description, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                approval_id,
+                &rec.connector_name,
+                &rec.tool_name,
+                &rec.expected_hash,
+                &rec.description,
+                now_iso(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_open_pending_rugpull_pin(
+        &self,
+        connector_name: &str,
+        tool_name: &str,
+        expected_hash: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<String>> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(max_age_secs)).to_rfc3339();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT p.approval_id
+                 FROM pending_rugpull_pins p
+                 JOIN approvals a ON a.id = p.approval_id
+                 WHERE a.status = 'pending'
+                   AND p.connector_name = ?1
+                   AND p.tool_name = ?2
+                   AND p.expected_hash = ?3
+                   AND a.created_at >= ?4
+                 ORDER BY a.created_at DESC
+                 LIMIT 1",
+                params![connector_name, tool_name, expected_hash, cutoff],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn take_pending_rugpull_pin(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<PendingRugpullPinRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let rec = conn
+            .query_row(
+                "SELECT connector_name, tool_name, expected_hash, description
+                 FROM pending_rugpull_pins WHERE approval_id = ?1",
+                params![approval_id],
+                |r| {
+                    Ok(PendingRugpullPinRecord {
+                        connector_name: r.get(0)?,
+                        tool_name: r.get(1)?,
+                        expected_hash: r.get(2)?,
+                        description: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if rec.is_some() {
+            conn.execute(
+                "DELETE FROM pending_rugpull_pins WHERE approval_id = ?1",
+                params![approval_id],
+            )?;
+        }
+        Ok(rec)
     }
 
     pub fn resolve_approval(

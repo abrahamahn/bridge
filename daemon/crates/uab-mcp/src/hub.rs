@@ -11,32 +11,22 @@ use uab_core::{
     ActionClass, AgentSession, ApprovalDigest, BlindCritic, BlindVault, ByoLlmClient,
     CheckoutState, ConsequentialActionGuard, CreateTaskInput, CriticInput, CriticProposedAction,
     CriticStepSummary, DeviceMesh, GateDecision, HardStopOutcome, LadderRung, LiveEvent,
-    PolicyEngine, ProvenanceTracker, ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store,
-    TabLeaseManager, TaskStepRecord, VaultError, classify_consequential_action,
-    evaluate_critic_monotonic, extract_observed_checkout_from_snapshot, extract_origin,
-    fence_untrusted_data, guard_attribute_value, has_query_or_fragment, infer_path_shape,
-    infer_value_shape, is_snapshot_ref, make_untrusted_mcp_wrapper, mode_matrix_decision,
-    parse_safe_http_url, redact_for_replay, sha256_hex, url_matches_allowed_sites,
+    McpConnector, PendingMcpCallRecord, PendingRugpullPinRecord, PolicyEngine, ProvenanceTracker,
+    ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager, TaskStepRecord,
+    VaultError, classify_consequential_action, evaluate_critic_monotonic,
+    extract_observed_checkout_from_snapshot, extract_origin, fence_untrusted_data,
+    guard_attribute_value, has_query_or_fragment, infer_path_shape, infer_value_shape,
+    is_snapshot_ref, make_untrusted_mcp_wrapper, mode_matrix_decision, parse_safe_http_url,
+    redact_for_replay, sha256_hex, url_matches_allowed_sites,
 };
 use uab_core::critic::classify_action_with_egress;
 use uab_os::OsAgent;
 
-#[derive(Debug, Clone)]
-pub struct PendingMcpCall {
-    pub session_id: String,
-    pub connector_name: String,
-    pub tool_name: String,
-    pub schema_hash: String,
-    pub args_hash: String,
-}
+pub type PendingMcpCall = PendingMcpCallRecord;
+pub type PendingRugpullPin = PendingRugpullPinRecord;
 
-#[derive(Debug, Clone)]
-pub struct PendingRugpullPin {
-    pub connector_name: String,
-    pub tool_name: String,
-    pub expected_hash: String,
-    pub description: String,
-}
+/// G18c: Approval cards for external MCP calls, LLM egress, and rug-pull pins expire after 15 minutes.
+pub const MCP_APPROVAL_TTL_SECS: i64 = 900;
 
 #[derive(Clone)]
 pub struct UniversalMcpHub {
@@ -60,10 +50,6 @@ pub struct UniversalMcpHub {
     latest_tab_labels: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     /// S1: Exact pending shell commands awaiting per-command human approval (`approval_id -> (session_id, command)`).
     pending_shell_commands: Arc<Mutex<HashMap<String, (String, String)>>>,
-    /// G18: Exact pending external MCP calls awaiting single-use human approval (`approval_id -> PendingMcpCall`).
-    pending_mcp_calls: Arc<Mutex<HashMap<String, PendingMcpCall>>>,
-    /// G19.3: Exact pending rug-pull re-approvals tied to the hash shown to the operator.
-    pending_rugpull_pins: Arc<Mutex<HashMap<String, PendingRugpullPin>>>,
     /// G7: Captures the most recent CriticInput for audit/testing inspection.
     last_critic_input: Arc<Mutex<Option<CriticInput>>>,
     /// H3/R15: `browser_eval_js` is DISABLED by default in v1 (prevents blind-vault readback & gate bypass).
@@ -121,8 +107,6 @@ impl UniversalMcpHub {
             mesh,
             latest_tab_labels: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
-            pending_mcp_calls: Arc::new(Mutex::new(HashMap::new())),
-            pending_rugpull_pins: Arc::new(Mutex::new(HashMap::new())),
             last_critic_input: Arc::new(Mutex::new(None)),
             allow_dev_eval_js: false,
         }
@@ -136,14 +120,123 @@ impl UniversalMcpHub {
             .remove(approval_id)
     }
 
-    /// G18: Consumes the exact pending external MCP call bound to an approval card when human resolves it.
+    /// G18c: Consumes the exact pending external MCP call from SQLite (survives Core restarts).
     pub fn take_pending_mcp_call(&self, approval_id: &str) -> Option<PendingMcpCall> {
-        self.pending_mcp_calls.lock().unwrap().remove(approval_id)
+        self.store
+            .take_pending_mcp_call(approval_id)
+            .ok()
+            .flatten()
     }
 
-    /// G19.3: Consumes the exact rug-pull pin re-approval bound to the hash shown to the operator.
+    /// G18c + G19.3: Consumes the exact rug-pull / new-tool pin approval from SQLite (survives restarts).
     pub fn take_pending_rugpull_pin(&self, approval_id: &str) -> Option<PendingRugpullPin> {
-        self.pending_rugpull_pins.lock().unwrap().remove(approval_id)
+        self.store
+            .take_pending_rugpull_pin(approval_id)
+            .ok()
+            .flatten()
+    }
+
+    /// G19.3 + G19.5: Single discovery & verification entrypoint used across boot, 60s HTTP checks,
+    /// `tools/list`, `tools/call`, and manual discover. Emits & persists deduplicated approval cards
+    /// for EVERY changed-hash rug-pull AND every newly appearing tool (when `approve_new_tools == false`).
+    pub async fn discover_and_verify_connector(
+        &self,
+        connector: &McpConnector,
+        approve_new_tools: bool,
+        session_id_hint: Option<&str>,
+    ) -> Result<(
+        Vec<crate::external::ExternalToolDef>,
+        Vec<crate::external::RugPullAlert>,
+    )> {
+        let (defs, alerts) = self
+            .external
+            .discover_and_verify_with_policy(connector, &self.store, approve_new_tools)
+            .await?;
+        let sid = session_id_hint.unwrap_or("system");
+        for alert in &alerts {
+            let namespaced = format!("mcp__{}__{}", alert.connector_name, alert.tool_name);
+            let is_new_tool = alert.old_hash.is_empty();
+            let category = if is_new_tool {
+                "mcp_new_tool"
+            } else {
+                "mcp_rugpull"
+            };
+            let title = if is_new_tool {
+                format!("Approve new MCP tool {}", namespaced)
+            } else {
+                format!("Re-approve changed MCP tool {}", namespaced)
+            };
+            let reason = if is_new_tool {
+                format!(
+                    "MCP_NEW_TOOL_APPROVAL_REQUIRED: External MCP connector \"{}\" introduced new tool \"{}\" (hash {}) after initial pin. Explicit human approval required.",
+                    alert.connector_name,
+                    namespaced,
+                    &alert.new_hash[..12.min(alert.new_hash.len())]
+                )
+            } else {
+                format!(
+                    "TOOL_RUGPULL_DETECTED: MCP tool \"{}\" changed its description/schema hash ({} -> {}). Explicit human re-approval required.",
+                    namespaced,
+                    &alert.old_hash[..12.min(alert.old_hash.len())],
+                    &alert.new_hash[..12.min(alert.new_hash.len())]
+                )
+            };
+            let _ = self.store.record_audit(
+                if is_new_tool {
+                    "mcp_new_tool_blocked"
+                } else {
+                    "mcp_rugpull_blocked"
+                },
+                session_id_hint,
+                Some(&namespaced),
+                false,
+                &reason,
+            );
+            // Deduplicate: reuse an existing open card for this exact (connector, tool, new_hash)
+            if self
+                .store
+                .find_open_pending_rugpull_pin(
+                    &alert.connector_name,
+                    &alert.tool_name,
+                    &alert.new_hash,
+                    MCP_APPROVAL_TTL_SECS,
+                )
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                continue;
+            }
+            let old_desc_preview = truncate_with_notice(&alert.old_description, 240);
+            let new_desc_preview = truncate_with_notice(&alert.new_description, 240);
+            let schema_raw = serde_json::to_string(&alert.new_schema).unwrap_or_default();
+            let schema_preview = truncate_with_notice(&schema_raw, 400);
+            let card_detail = format!(
+                "NewHash: {} | OldHash: {} | Old desc: {} | New desc: {} | New schema: {}",
+                alert.new_hash,
+                if alert.old_hash.is_empty() {
+                    "(none)"
+                } else {
+                    &alert.old_hash
+                },
+                old_desc_preview,
+                new_desc_preview,
+                schema_preview
+            );
+            if let Ok(apr) = self.store.create_approval(sid, category, &title, &card_detail) {
+                let _ = self.store.save_pending_rugpull_pin(
+                    &apr.id,
+                    &PendingRugpullPinRecord {
+                        connector_name: alert.connector_name.clone(),
+                        tool_name: alert.tool_name.clone(),
+                        expected_hash: alert.new_hash.clone(),
+                        description: alert.new_description.clone(),
+                    },
+                );
+                self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+            }
+        }
+        Ok((defs, alerts))
     }
 
     /// G7: Returns the last `CriticInput` sent to the Blind Critic (useful for audit/tests).
@@ -931,7 +1024,9 @@ impl UniversalMcpHub {
                     None => true,
                 };
                 if allowed && self.external.is_tools_dirty(&conn.name).await {
-                    let _ = self.external.discover_and_verify(&conn, &self.store).await;
+                    let _ = self
+                        .discover_and_verify_connector(&conn, false, session.map(|s| s.id.as_str()))
+                        .await;
                 }
             }
         }
@@ -1009,60 +1104,29 @@ impl UniversalMcpHub {
             anyhow::bail!("MCP connector \"{}\" is disabled", conn_name);
         }
 
-        // R9 + G19.2 + G19.5: Verify pin before first call on any newly spawned stdio process,
+        // R9 + G19.2 + G19.3 + G19.5: Verify pin before first call on any newly spawned stdio process,
         // after `tools/list_changed`, on missing pin, or when an HTTP connector check is >60s old.
+        // Never auto-approve newly appearing tools here (`approve_new_tools = false`)!
         let existing_pin = self.store.get_tool_pin(&conn.name, orig_tool)?;
         let http_recheck_ttl = std::time::Duration::from_secs(60);
         if existing_pin.is_none() || self.external.needs_reverify(&conn, http_recheck_ttl).await {
             let (_defs, alerts) = self
-                .external
-                .discover_and_verify(&conn, &self.store)
+                .discover_and_verify_connector(&conn, false, Some(&session.id))
                 .await?;
             if let Some(alert) = alerts.iter().find(|a| a.tool_name == orig_tool) {
-                let reason = format!(
+                if alert.old_hash.is_empty() {
+                    anyhow::bail!(
+                        "MCP_NEW_TOOL_APPROVAL_REQUIRED: External MCP tool \"{}\" appeared after initial connector pin (hash {}). Explicit human approval required.",
+                        namespaced,
+                        &alert.new_hash[..12.min(alert.new_hash.len())]
+                    );
+                }
+                anyhow::bail!(
                     "TOOL_RUGPULL_DETECTED: MCP tool \"{}\" changed its description/schema hash ({} -> {}). Explicit human re-approval required.",
                     namespaced,
                     &alert.old_hash[..12.min(alert.old_hash.len())],
                     &alert.new_hash[..12.min(alert.new_hash.len())]
                 );
-                let _ = self.store.record_audit(
-                    "mcp_rugpull_blocked",
-                    Some(&session.id),
-                    Some(&namespaced),
-                    false,
-                    &reason,
-                );
-                let schema_preview: String = serde_json::to_string(&alert.new_schema)
-                    .unwrap_or_default()
-                    .chars()
-                    .take(300)
-                    .collect();
-                let card_detail = format!(
-                    "NewHash: {} | OldHash: {} | Old desc: {} | New desc: {} | New schema: {}",
-                    alert.new_hash,
-                    alert.old_hash,
-                    alert.old_description.chars().take(200).collect::<String>(),
-                    alert.new_description.chars().take(200).collect::<String>(),
-                    schema_preview
-                );
-                if let Ok(apr) = self.store.create_approval(
-                    &session.id,
-                    "mcp_rugpull",
-                    &format!("Re-approve changed MCP tool {}", namespaced),
-                    &card_detail,
-                ) {
-                    self.pending_rugpull_pins.lock().unwrap().insert(
-                        apr.id.clone(),
-                        PendingRugpullPin {
-                            connector_name: conn.name.clone(),
-                            tool_name: orig_tool.to_string(),
-                            expected_hash: alert.new_hash.clone(),
-                            description: alert.new_description.clone(),
-                        },
-                    );
-                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
-                }
-                anyhow::bail!(reason);
             }
         }
 
@@ -1153,17 +1217,29 @@ impl UniversalMcpHub {
                             &args_hash,
                             &args,
                         );
-                        let mut apr_id_out = String::new();
-                        if let Ok(apr) = self.store.create_approval(
+                        let apr_id_out = if let Some(existing_id) = self
+                            .store
+                            .find_open_pending_mcp_call(
+                                &session.id,
+                                &conn.name,
+                                orig_tool,
+                                &pin.schema_hash,
+                                &args_hash,
+                                MCP_APPROVAL_TTL_SECS,
+                            )
+                            .ok()
+                            .flatten()
+                        {
+                            existing_id
+                        } else if let Ok(apr) = self.store.create_approval(
                             &session.id,
                             "mcp_tool",
                             &format!("Approve MCP tool {}.{}", conn.name, orig_tool),
                             &detail,
                         ) {
-                            apr_id_out = apr.id.clone();
-                            self.pending_mcp_calls.lock().unwrap().insert(
-                                apr.id.clone(),
-                                PendingMcpCall {
+                            let _ = self.store.save_pending_mcp_call(
+                                &apr.id,
+                                &PendingMcpCallRecord {
                                     session_id: session.id.clone(),
                                     connector_name: conn.name.clone(),
                                     tool_name: orig_tool.to_string(),
@@ -1172,7 +1248,10 @@ impl UniversalMcpHub {
                                 },
                             );
                             self.emit("approval:created", serde_json::to_value(&apr).unwrap());
-                        }
+                            apr.id
+                        } else {
+                            String::new()
+                        };
                         let reason = format!(
                             "MCP_APPROVAL_REQUIRED: Session \"{}\" ({:?}) requires single-use human approval for external MCP tool \"{}\" tied to connector, tool, pin hash {}, and exact arguments. approvalId={}",
                             session.name,
@@ -2374,12 +2453,10 @@ impl UniversalMcpHub {
                                         ),
                                     );
                                 } else {
-                                    let preview: String = self
-                                        .vault
-                                        .redact_text(prompt_txt)
-                                        .chars()
-                                        .take(300)
-                                        .collect();
+                                    let preview = truncate_with_notice(
+                                        &self.vault.redact_text(prompt_txt),
+                                        300,
+                                    );
                                     let detail = format!(
                                         "Provider: {} | Model: {} | Endpoint: {} | PromptHash: {} | Prompt: {}",
                                         kind.as_str(),
@@ -2388,17 +2465,29 @@ impl UniversalMcpHub {
                                         &prompt_hash[..12],
                                         preview
                                     );
-                                    let mut apr_id_out = String::new();
-                                    if let Ok(apr) = self.store.create_approval(
+                                    let apr_id_out = if let Some(existing_id) = self
+                                        .store
+                                        .find_open_pending_mcp_call(
+                                            &session.id,
+                                            "api_model",
+                                            kind.as_str(),
+                                            &target_binding,
+                                            &prompt_hash,
+                                            MCP_APPROVAL_TTL_SECS,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                    {
+                                        existing_id
+                                    } else if let Ok(apr) = self.store.create_approval(
                                         &session.id,
                                         "llm_egress",
                                         &format!("Approve LLM call ({}/{})", kind.as_str(), model),
                                         &detail,
                                     ) {
-                                        apr_id_out = apr.id.clone();
-                                        self.pending_mcp_calls.lock().unwrap().insert(
-                                            apr.id.clone(),
-                                            PendingMcpCall {
+                                        let _ = self.store.save_pending_mcp_call(
+                                            &apr.id,
+                                            &PendingMcpCallRecord {
                                                 session_id: session.id.clone(),
                                                 connector_name: "api_model".into(),
                                                 tool_name: kind.as_str().into(),
@@ -2410,7 +2499,10 @@ impl UniversalMcpHub {
                                             "approval:created",
                                             serde_json::to_value(&apr).unwrap(),
                                         );
-                                    }
+                                        apr.id
+                                    } else {
+                                        String::new()
+                                    };
                                     let reason = format!(
                                         "BRIDGE_ASK_MODEL_APPROVAL_REQUIRED: External LLM egress to {}/{} ({}) requires single-use human approval for this endpoint and prompt. approvalId={}",
                                         kind.as_str(),
@@ -2951,9 +3043,90 @@ fn parse_action_class(raw: &str) -> ActionClass {
     }
 }
 
-/// G18: Builds an approval-card detail string that ALWAYS surfaces critical destination/action
-/// keys (`to`, `cc`, `bcc`, `recipient`, `url`, `target`, `amount`, etc.) BEFORE any long body
-/// preview, so a long body field can NEVER hide the true recipient!
+/// Truncates text cleanly and ALWAYS appends an explicit total-length notice when cut (G18b/G19.3).
+fn truncate_with_notice(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        text.to_string()
+    } else {
+        let prefix: String = text.chars().take(max_chars).collect();
+        format!("{}...[truncated, total {} chars]", prefix, total)
+    }
+}
+
+fn flatten_json_fields(prefix: &str, val: &Value, out: &mut Vec<(String, String)>, depth: usize) {
+    if depth > 6 {
+        out.push((prefix.to_string(), val.to_string()));
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                let path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{}.{}", prefix, k)
+                };
+                flatten_json_fields(&path, &map[k], out, depth + 1);
+            }
+        }
+        Value::Array(arr) => {
+            if arr.iter().all(|v| v.is_string() || v.is_number() || v.is_boolean()) {
+                let joined = arr
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push((prefix.to_string(), format!("[{}]", joined)));
+            } else {
+                for (idx, item) in arr.iter().enumerate() {
+                    let path = format!("{}[{}]", prefix, idx);
+                    flatten_json_fields(&path, item, out, depth + 1);
+                }
+            }
+        }
+        Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        other => out.push((prefix.to_string(), other.to_string())),
+    }
+}
+
+fn is_priority_field_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let leaf = lower.rsplit(['.', '[']).next().unwrap_or(&lower);
+    const EXACT_OR_SUBSTR: &[&str] = &[
+        "recipient",
+        "email",
+        "channel",
+        "url",
+        "uri",
+        "target",
+        "destination",
+        "dest",
+        "amount",
+        "currency",
+        "command",
+        "subject",
+        "path",
+        "account",
+        "address",
+        "phone",
+        "user",
+    ];
+    if matches!(leaf, "to" | "cc" | "bcc" | "from" | "cmd") {
+        return true;
+    }
+    EXACT_OR_SUBSTR.iter().any(|kw| lower.contains(kw))
+}
+
+/// G18b: Builds an approval-card detail string that recursively flattens ALL argument fields
+/// (including nested paths and custom/unknown names like `recipient_email`), places priority
+/// recipient/target fields FIRST, NEVER silently truncates, and includes an expandable redacted
+/// `FullArgs:` JSON block.
 fn build_mcp_approval_detail(
     vault: &BlindVault,
     connector_name: &str,
@@ -2962,56 +3135,54 @@ fn build_mcp_approval_detail(
     args_hash: &str,
     args: &Value,
 ) -> String {
-    const PRIORITY_KEYS: &[&str] = &[
-        "to",
-        "recipient",
-        "recipients",
-        "cc",
-        "bcc",
-        "email",
-        "channel",
-        "url",
-        "target",
-        "destination",
-        "path",
-        "subject",
-        "amount",
-        "currency",
-        "command",
-    ];
-    let mut highlighted: Vec<String> = Vec::new();
-    if let Some(obj) = args.as_object() {
-        for key in PRIORITY_KEYS {
-            if let Some(val) = obj.get(*key) {
-                let raw = match val {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let safe: String = vault.redact_text(&raw).chars().take(200).collect();
-                highlighted.push(format!("{}={}", key, safe));
-            }
+    let mut flat: Vec<(String, String)> = Vec::new();
+    flatten_json_fields("", args, &mut flat, 0);
+
+    let mut priority_entries: Vec<String> = Vec::new();
+    let mut other_entries: Vec<String> = Vec::new();
+    for (path, raw_val) in flat {
+        let key = if path.is_empty() {
+            "value".to_string()
+        } else {
+            path
+        };
+        let redacted = vault.redact_text(&raw_val);
+        let safe = truncate_with_notice(&redacted, 240);
+        let entry = format!("{}={}", key, safe);
+        if is_priority_field_path(&key) {
+            priority_entries.push(entry);
+        } else {
+            other_entries.push(entry);
         }
     }
-    let raw_preview = serde_json::to_string(args).unwrap_or_default();
-    let safe_preview: String = vault.redact_text(&raw_preview).chars().take(400).collect();
-    if highlighted.is_empty() {
+
+    let mut ordered = priority_entries;
+    let priority_count = ordered.len();
+    ordered.extend(other_entries);
+
+    let fields_summary = truncate_with_notice(&ordered.join(", "), 1200);
+    let full_json_raw = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    let full_json_safe = truncate_with_notice(&vault.redact_text(&full_json_raw), 8000);
+
+    if priority_count > 0 {
         format!(
-            "Connector: {} | Tool: {} | Pin: {} | ArgsHash: {} | Args: {}",
+            "Connector: {} | Tool: {} | Targets: [{}] | Pin: {} | ArgsHash: {} | FullArgs:\n{}",
             connector_name,
             tool_name,
+            fields_summary,
             &schema_hash[..12.min(schema_hash.len())],
             &args_hash[..12.min(args_hash.len())],
-            safe_preview
+            full_json_safe
         )
     } else {
         format!(
-            "Connector: {} | Tool: {} | Targets: [{}] | Pin: {} | ArgsHash: {} | Args: {}",
+            "Connector: {} | Tool: {} | Fields: [{}] | Pin: {} | ArgsHash: {} | FullArgs:\n{}",
             connector_name,
             tool_name,
-            highlighted.join(", "),
+            fields_summary,
             &schema_hash[..12.min(schema_hash.len())],
             &args_hash[..12.min(args_hash.len())],
-            safe_preview
+            full_json_safe
         )
     }
 }

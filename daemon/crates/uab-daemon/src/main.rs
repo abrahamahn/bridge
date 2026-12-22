@@ -859,7 +859,7 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         if let Ok(conns) = bg_hub.store.list_connectors() {
             for c in conns.into_iter().filter(|c| c.enabled) {
-                let _ = bg_hub.external.discover_and_verify(&c, &bg_hub.store).await;
+                let _ = bg_hub.discover_and_verify_connector(&c, false, None).await;
             }
         }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -871,7 +871,7 @@ async fn main() -> Result<()> {
                     .into_iter()
                     .filter(|c| c.enabled && c.transport == uab_core::McpTransportKind::Http)
                 {
-                    let _ = bg_hub.external.discover_and_verify(&c, &bg_hub.store).await;
+                    let _ = bg_hub.discover_and_verify_connector(&c, false, None).await;
                 }
             }
         }
@@ -1856,10 +1856,16 @@ async fn list_connectors(State(state): State<AppState>) -> Json<Value> {
     let mut enriched = Vec::new();
     for c in connectors {
         let tools = state.hub.external.cached_tools_for(&c.name).await;
+        let pins = state
+            .hub
+            .store
+            .list_tool_pins(Some(&c.name))
+            .unwrap_or_default();
         enriched.push(json!({
             "connector": c,
             "toolCount": tools.len(),
             "tools": tools,
+            "pins": pins,
         }));
     }
     Json(json!({ "ok": true, "connectors": enriched }))
@@ -1869,14 +1875,22 @@ async fn upsert_connector(
     State(state): State<AppState>,
     Json(input): Json<CreateConnectorInput>,
 ) -> impl IntoResponse {
-    // G19.4: Inspect previous connector BEFORE editing so we always stop its process and
-    // clear stale pins whenever command, args, URL, transport, or enabled state changes!
-    let prev = state.hub.store.get_connector(&input.name).ok().flatten();
+    // G19.4: Lookup by BOTH raw input AND slugified name (e.g. "My Mail" -> "my-mail") so editing
+    // an existing connector ALWAYS stops its old process and clears stale pins!
+    let slug = uab_core::slugify_name(&input.name);
+    let prev = state
+        .hub
+        .store
+        .get_connector(&input.name)
+        .ok()
+        .flatten()
+        .or_else(|| state.hub.store.get_connector(&slug).ok().flatten());
     match state.hub.store.upsert_connector(input) {
         Ok(conn) => {
+            let mut endpoint_changed = false;
             if let Some(ref old) = prev {
                 state.hub.external.remove_connector(&old.name).await;
-                let endpoint_changed = old.transport != conn.transport
+                endpoint_changed = old.transport != conn.transport
                     || old.command != conn.command
                     || old.args != conn.args
                     || old.url != conn.url;
@@ -1884,11 +1898,13 @@ async fn upsert_connector(
                     let _ = state.hub.store.delete_tool_pins_for_connector(&old.name);
                 }
             }
+            // G19.5: Auto-approve initial pins ONLY when creating a new connector or after operator
+            // explicitly re-pointed the endpoint (and cleared stale pins); never on non-endpoint edits!
+            let approve_new_tools = prev.is_none() || endpoint_changed;
             let discovered = if conn.enabled {
                 state
                     .hub
-                    .external
-                    .discover_and_verify(&conn, &state.hub.store)
+                    .discover_and_verify_connector(&conn, approve_new_tools, None)
                     .await
                     .ok()
             } else {
@@ -1937,7 +1953,13 @@ async fn discover_connector(
             Json(json!({ "ok": false, "error": "Connector not found" })),
         );
     };
-    match state.hub.external.discover_and_verify(&conn, &state.hub.store).await {
+    // G19.3 + G19.5: Refreshing an existing connector NEVER auto-approves newly appearing tools
+    // and ALWAYS emits persisted approval cards for changed/new tools.
+    match state
+        .hub
+        .discover_and_verify_connector(&conn, false, None)
+        .await
+    {
         Ok((tools, alerts)) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "connector": conn.name, "tools": tools, "rugPullAlerts": alerts })),
@@ -1980,6 +2002,24 @@ async fn approve_connector_pin(
     body: Option<Json<ApprovePinInput>>,
 ) -> impl IntoResponse {
     let input = body.map(|b| b.0).unwrap_or_default();
+    // G18d: Require explicit expectedHash so approval is ALWAYS bound to the exact inspected schema hash!
+    let expected_hash = match input
+        .expected_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => h.to_string(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "EXPECTED_HASH_REQUIRED: expectedHash is required so approval binds strictly to the schema hash you inspected."
+                })),
+            );
+        }
+    };
     let conn_name = state
         .hub
         .store
@@ -1990,17 +2030,14 @@ async fn approve_connector_pin(
         .unwrap_or(id);
     match state.hub.store.get_tool_pin(&conn_name, &tool) {
         Ok(Some(pin)) => {
-            if let Some(ref exp) = input.expected_hash
-                && !exp.trim().is_empty()
-                && pin.schema_hash != exp.trim()
-            {
+            if pin.schema_hash != expected_hash {
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({
                         "ok": false,
                         "error": format!(
                             "PIN_HASH_MISMATCH: expected {}, current is {}. Reload and inspect the latest schema before approving.",
-                            exp.trim(),
+                            expected_hash,
                             pin.schema_hash
                         )
                     })),
@@ -2023,6 +2060,14 @@ async fn approve_connector_pin(
                         )
                     {
                         updated = ro_pin;
+                    }
+                    if let Ok(Some(conn)) = state.hub.store.get_connector(&conn_name)
+                        && conn.enabled
+                    {
+                        let _ = state
+                            .hub
+                            .discover_and_verify_connector(&conn, false, None)
+                            .await;
                     }
                     (StatusCode::OK, Json(json!({ "ok": true, "pin": updated })))
                 }
@@ -2350,6 +2395,30 @@ async fn resolve_approval(
         .map(|v| v.eq_ignore_ascii_case("trusted"))
         .unwrap_or(false);
 
+    // G18c: Enforce explicit expiry TTL on pending MCP / LLM / rug-pull approval cards!
+    if status == "approved"
+        && let Ok(Some(existing_apr)) = state.hub.store.get_approval(&id)
+        && existing_apr.status == "pending"
+        && matches!(
+            existing_apr.category.as_str(),
+            "mcp_tool" | "llm_egress" | "mcp_rugpull" | "mcp_new_tool"
+        )
+        && let Ok(created_dt) = chrono::DateTime::parse_from_rfc3339(&existing_apr.created_at)
+        && (chrono::Utc::now() - created_dt.with_timezone(&chrono::Utc)).num_seconds()
+            > uab_mcp::hub::MCP_APPROVAL_TTL_SECS
+    {
+        let _ = state
+            .hub
+            .store
+            .resolve_approval(&id, "expired", Some("Approval card expired after 15 minutes".into()));
+        let _ = state.hub.take_pending_mcp_call(&id);
+        let _ = state.hub.take_pending_rugpull_pin(&id);
+        return json_err(
+            StatusCode::GONE,
+            "APPROVAL_EXPIRED: Approval card expired after 15 minutes. Trigger the action again to review fresh arguments.",
+        );
+    }
+
     match state
         .hub
         .store
@@ -2394,8 +2463,7 @@ async fn resolve_approval(
                     if let Ok(Some(conn)) = state.hub.store.get_connector(&rp.connector_name) {
                         let _ = state
                             .hub
-                            .external
-                            .discover_and_verify(&conn, &state.hub.store)
+                            .discover_and_verify_connector(&conn, false, Some(&apr.session_id))
                             .await;
                     }
                 }
@@ -3511,5 +3579,125 @@ mod tests {
         assert_eq!(reply2["type"], "gate_result");
         assert_eq!(reply2["id"], "e4_2");
         assert_eq!(reply2["allowed"], true);
+    }
+
+    #[tokio::test]
+    async fn g18d_g19_4_pin_approve_requires_hash_slug_upsert_wipes_pins_and_expiry() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let admin_token = "test_g18d_admin_token_1234567890".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: PathBuf::from("."),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: Some("http://127.0.0.1:4789".into()),
+            http_client: reqwest::Client::new(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let client = reqwest::Client::new();
+
+        // 1. G19.4: Create connector `"My Mail"` (slugified to `my-mail`), seed a pin, then edit `"My Mail"` URL -> pin MUST be wiped!
+        let c1: Value = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({
+                "name": "My Mail",
+                "transport": "http",
+                "url": "http://127.0.0.1:19991/mcp",
+                "enabled": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(c1["ok"], true);
+        assert_eq!(c1["connector"]["name"], "my-mail");
+        let pin = store
+            .upsert_tool_pin("my-mail", "send_mail", "Send mail", "hash_abc_123", false)
+            .unwrap();
+
+        // 2. G18d: Approve pin WITHOUT expectedHash -> 400 BAD_REQUEST!
+        let missing_hash = client
+            .post(format!("{}/api/connectors/my-mail/pins/send_mail/approve", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "readOnly": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_hash.status(), 400);
+
+        // Wrong expectedHash -> 409 CONFLICT!
+        let wrong_hash = client
+            .post(format!("{}/api/connectors/my-mail/pins/send_mail/approve", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "expectedHash": "wrong_hash", "readOnly": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_hash.status(), 409);
+
+        // Exact expectedHash -> 200 OK & sets readOnly = true!
+        let ok_approve = client
+            .post(format!("{}/api/connectors/my-mail/pins/send_mail/approve", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "expectedHash": pin.schema_hash, "readOnly": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_approve.status(), 200);
+        let ok_json: Value = ok_approve.json().await.unwrap();
+        assert_eq!(ok_json["pin"]["approved"], true);
+        assert_eq!(ok_json["pin"]["readOnly"], true);
+
+        // GET /api/connectors exposes `pins` for UI Capabilities view
+        let listed: Value = client
+            .get(format!("{}/api/connectors", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["connectors"][0]["pins"][0]["toolName"], "send_mail");
+
+        // Now edit `"My Mail"` (mixed case + space!) with a new URL -> G19.4 slug lookup MUST wipe old pins!
+        let c2 = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({
+                "name": "My Mail",
+                "transport": "http",
+                "url": "http://127.0.0.1:19992/mcp",
+                "enabled": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c2.status(), 201);
+        assert!(
+            store.list_tool_pins(Some("my-mail")).unwrap().is_empty(),
+            "G19.4 regression: editing 'My Mail' by display name failed to wipe 'my-mail' pins!"
+        );
     }
 }

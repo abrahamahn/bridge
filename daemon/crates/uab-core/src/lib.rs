@@ -32,7 +32,7 @@ pub use security::{
     normalize_url, parse_and_fence_ics, parse_safe_http_url, sha256_hex,
 };
 pub use site_terms::{SitePolicyDecision, SiteTermsGuard};
-pub use store::Store;
+pub use store::{Store, slugify_name};
 pub use types::*;
 pub use llm::{
     ByoLlmClient, ChatMessage, ChatStepOutput, LlmConfig, LlmProviderKind, LlmUsage,

@@ -1930,10 +1930,13 @@ async fn run_agent_chat_with_cli_dir(
             let mut mcp_attached = false;
             // G8: Only forward `UAB_SESSION_TOKEN` in child env when that CLI actually uses Bridge MCP over env.
             let mut pass_token_env = false;
+            // G2d: Some CLIs (e.g. real `grok`) accept `--prompt-file <path>` instead of bare `-p` stdin.
+            let mut deliver_via_stdin = true;
 
             match agent_id {
                 "claude-code" => {
-                    // G2: Probe `claude --help` to verify required lockdown flags BEFORE spawning!
+                    // G2b/G2c: Probe `claude --help` and require built-in tool disablement PLUS
+                    // `--restricted` or `--setting-sources` so user hooks/plugins/skills never load!
                     let help_txt = probe_cli_help(&bin_path, None, &work_dir.0).await?;
                     let mut missing: Vec<&str> = Vec::new();
                     for required_flag in [
@@ -1945,6 +1948,11 @@ async fn run_agent_chat_with_cli_dir(
                         if !help_txt.contains(required_flag) {
                             missing.push(required_flag);
                         }
+                    }
+                    let has_restricted = help_txt.contains("--restricted");
+                    let has_setting_sources = help_txt.contains("--setting-sources");
+                    if !has_restricted && !has_setting_sources {
+                        missing.push("--restricted or --setting-sources");
                     }
                     if req.enable_mcp_tools {
                         for mcp_flag in ["--mcp-config", "--allowedTools"] {
@@ -1971,7 +1979,7 @@ async fn run_agent_chat_with_cli_dir(
                     args.push("-p".into());
                     args.push("--output-format".into());
                     args.push("json".into());
-                    // G2: Disable ALL built-in Claude shell/file/web tools and user MCP configs
+                    // G2: Disable ALL built-in Claude shell/file/web tools, user settings/hooks, and slash commands
                     args.push("--tools".into());
                     args.push(String::new());
                     args.push("--strict-mcp-config".into());
@@ -1979,8 +1987,15 @@ async fn run_agent_chat_with_cli_dir(
                     args.push("dontAsk".into());
                     args.push("--max-turns".into());
                     args.push("8".into());
-                    if help_txt.contains("--restricted") {
+                    if has_restricted {
                         args.push("--restricted".into());
+                    }
+                    if has_setting_sources {
+                        args.push("--setting-sources".into());
+                        args.push(String::new());
+                    }
+                    if help_txt.contains("--disable-slash-commands") {
+                        args.push("--disable-slash-commands".into());
                     }
                     if let Some(ref guard) = mcp_guard {
                         args.push("--mcp-config".into());
@@ -1999,7 +2014,8 @@ async fn run_agent_chat_with_cli_dir(
                     }
                 }
                 "codex" => {
-                    // G2: Probe `codex exec --help` and require `--sandbox` and `--ephemeral`
+                    // G2a: Probe `codex exec --help`, require `--sandbox` + `--ephemeral`,
+                    // and disable Codex's built-in `shell_tool` and `web_search`!
                     let help_txt = probe_cli_help(&bin_path, Some("exec"), &work_dir.0).await?;
                     let mut missing: Vec<&str> = Vec::new();
                     for required_flag in ["--sandbox", "--ephemeral"] {
@@ -2027,6 +2043,15 @@ async fn run_agent_chat_with_cli_dir(
                     args.push("--sandbox".into());
                     args.push("read-only".into());
                     args.push("--ephemeral".into());
+                    // G2a: Disable built-in Codex shell execution and native web search!
+                    args.push("-c".into());
+                    args.push("features.shell_tool=false".into());
+                    args.push("-c".into());
+                    args.push("web_search=\"disabled\"".into());
+                    if help_txt.contains("--disable") {
+                        args.push("--disable".into());
+                        args.push("shell_tool".into());
+                    }
                     if help_txt.contains("--ignore-user-config") {
                         args.push("--ignore-user-config".into());
                     }
@@ -2062,8 +2087,42 @@ async fn run_agent_chat_with_cli_dir(
                     args.push("-".into());
                 }
                 "grok" => {
-                    // G8 + G9: Read prompt via stdin; Bridge MCP is NOT attached for Grok CLI.
-                    args.push("-p".into());
+                    // G2d + G8 + G9: Real `grok` requires `<PROMPT>` on `-p` but supports `--prompt-file <PATH>`
+                    // plus built-in tool disablement (`--tools ""`, `--disable-web-search`, `--no-subagents`).
+                    let help_txt = probe_cli_help(&bin_path, None, &work_dir.0)
+                        .await
+                        .unwrap_or_default();
+                    if help_txt.contains("--prompt-file") {
+                        let prompt_file = work_dir.0.join("prompt.txt");
+                        std::fs::write(&prompt_file, combined_prompt.as_bytes())?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &prompt_file,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                        args.push("--prompt-file".into());
+                        args.push(prompt_file.display().to_string());
+                        deliver_via_stdin = false;
+                    } else {
+                        args.push("-p".into());
+                    }
+                    if help_txt.contains("--tools") {
+                        args.push("--tools".into());
+                        args.push(String::new());
+                    }
+                    if help_txt.contains("--disable-web-search") {
+                        args.push("--disable-web-search".into());
+                    }
+                    if help_txt.contains("--no-subagents") {
+                        args.push("--no-subagents".into());
+                    }
+                    if help_txt.contains("--permission-mode") {
+                        args.push("--permission-mode".into());
+                        args.push("dontAsk".into());
+                    }
                     args.push("--output-format".into());
                     args.push("json".into());
                     args.push("--reasoning-effort".into());
@@ -2145,11 +2204,20 @@ async fn run_agent_chat_with_cli_dir(
                 .with_context(|| format!("Failed to spawn subscription CLI `{}`", bin_name))?;
             let child_pid = child.id();
 
-            // G8: Deliver prompt strictly via child stdin and close stdin for EOF
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(combined_prompt.as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            }
+            // G2e + G8: Write child stdin asynchronously INSIDE the timeout & kill-switch budget
+            // so a hung CLI that never drains stdin can NEVER block agent chat!
+            let stdin_pipe = child.stdin.take();
+            let stdin_payload = if deliver_via_stdin {
+                Some(combined_prompt.clone().into_bytes())
+            } else {
+                None
+            };
+            let stdin_task = tokio::spawn(async move {
+                if let (Some(mut stdin), Some(bytes)) = (stdin_pipe, stdin_payload) {
+                    let _ = stdin.write_all(&bytes).await;
+                    let _ = stdin.shutdown().await;
+                }
+            });
 
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
@@ -2176,6 +2244,7 @@ async fn run_agent_chat_with_cli_dir(
             let exit_status = tokio::select! {
                 res = child.wait() => res?,
                 _ = wait_for_kill_switch(&mut ks_rx) => {
+                    stdin_task.abort();
                     terminate_cli_process_tree(child_pid).await;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
@@ -2189,6 +2258,7 @@ async fn run_agent_chat_with_cli_dir(
                     ));
                 }
                 _ = &mut sleep => {
+                    stdin_task.abort();
                     terminate_cli_process_tree(child_pid).await;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
@@ -2204,6 +2274,7 @@ async fn run_agent_chat_with_cli_dir(
                 }
             };
 
+            let _ = stdin_task.await;
             let out_bytes = stdout_task.await.unwrap_or_default();
             let err_bytes = stderr_task.await.unwrap_or_default();
             drop(mcp_guard);
@@ -2572,12 +2643,12 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let record_file = tmp.join("claude_capture.json");
 
-        // 1. Fake `claude` supporting all lockdown flags + `--restricted`
+        // 1. Fake `claude` supporting all lockdown flags + `--restricted`, `--setting-sources`, `--disable-slash-commands`
         let script = format!(
             r#"#!/usr/bin/env python3
 import sys, os, json, pathlib
 if "--help" in sys.argv:
-    print("Usage: claude -p --tools --strict-mcp-config --mcp-config --allowedTools --permission-mode --max-turns --restricted")
+    print("Usage: claude -p --tools --strict-mcp-config --mcp-config --allowedTools --permission-mode --max-turns --restricted --setting-sources --disable-slash-commands")
     sys.exit(0)
 rec = {{
     "argv": sys.argv[1:],
@@ -2642,6 +2713,8 @@ print(json.dumps({{"type":"result","result":"Locked-down Claude reply","session_
         assert!(argv.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "dontAsk"));
         assert!(argv.contains(&"--max-turns".to_string()));
         assert!(argv.contains(&"--restricted".to_string()));
+        assert!(argv.windows(2).any(|w| w[0] == "--setting-sources" && w[1].is_empty()));
+        assert!(argv.contains(&"--disable-slash-commands".to_string()));
 
         // G8: prompt delivered via stdin, NOT in argv, and no token in argv or env
         assert_eq!(captured["stdin"].as_str().unwrap(), secret_prompt);
@@ -2663,11 +2736,11 @@ print(json.dumps({{"type":"result","result":"Locked-down Claude reply","session_
         assert_ne!(child_cwd, std::env::current_dir().unwrap());
         assert!(!child_cwd.exists(), "ephemeral CLI workdir must be removed on drop");
 
-        // 2. Fail closed when installed `claude` lacks required lockdown flags
+        // 2. Fail closed when installed `claude` lacks `--restricted` AND `--setting-sources` (G2c)
         let old_claude = r#"#!/usr/bin/env python3
 import sys
 if "--help" in sys.argv:
-    print("Usage: claude -p --output-format")
+    print("Usage: claude -p --tools --strict-mcp-config --mcp-config --allowedTools --permission-mode --max-turns")
     sys.exit(0)
 sys.exit(99)
 "#;
@@ -2715,7 +2788,7 @@ sys.exit(99)
             r#"#!/usr/bin/env python3
 import sys, os, json, pathlib
 if "--help" in sys.argv:
-    print("Usage: codex exec --sandbox --ephemeral --ignore-user-config --ignore-rules")
+    print("Usage: codex exec --sandbox --ephemeral --disable --ignore-user-config --ignore-rules")
     sys.exit(0)
 rec = {{
     "argv": sys.argv[1:],
@@ -2733,11 +2806,20 @@ print(json.dumps({{"type":"item.completed","item":{{"type":"agent_message","text
         let grok_script = format!(
             r#"#!/usr/bin/env python3
 import sys, os, json, pathlib
+if "--help" in sys.argv:
+    print("Usage: grok --prompt-file --tools --disable-web-search --no-subagents --permission-mode --output-format")
+    sys.exit(0)
+prompt_txt = ""
+if "--prompt-file" in sys.argv:
+    idx = sys.argv.index("--prompt-file")
+    prompt_txt = pathlib.Path(sys.argv[idx + 1]).read_text()
+else:
+    prompt_txt = sys.stdin.read()
 rec = {{
     "argv": sys.argv[1:],
     "cwd": os.getcwd(),
     "has_tok_env": "UAB_SESSION_TOKEN" in os.environ,
-    "stdin": sys.stdin.read(),
+    "prompt": prompt_txt,
 }}
 pathlib.Path({rec:?}).write_text(json.dumps(rec))
 print(json.dumps({{"response":"Grok chat reply"}}))
@@ -2830,6 +2912,9 @@ print(json.dumps({{"response":"Grok chat reply"}}))
         let argv_joined = argv.join(" ");
         assert!(argv.windows(2).any(|w| w[0] == "--sandbox" && w[1] == "read-only"));
         assert!(argv.contains(&"--ephemeral".to_string()));
+        assert!(argv.windows(2).any(|w| w[0] == "-c" && w[1] == "features.shell_tool=false"));
+        assert!(argv.windows(2).any(|w| w[0] == "-c" && w[1] == "web_search=\"disabled\""));
+        assert!(argv.windows(2).any(|w| w[0] == "--disable" && w[1] == "shell_tool"));
         assert!(argv.contains(&"--ignore-user-config".to_string()));
         assert!(argv.contains(&"--ignore-rules".to_string()));
         assert_eq!(argv.last().map(String::as_str), Some("-"));
@@ -2871,8 +2956,17 @@ print(json.dumps({{"response":"Grok chat reply"}}))
         assert!(!grok_res.mcp_attached, "G9: Grok must report mcp_attached=false");
         let gcap: Value = serde_json::from_str(&std::fs::read_to_string(&grok_rec).unwrap()).unwrap();
         assert_eq!(gcap["has_tok_env"], false);
-        assert_eq!(gcap["stdin"].as_str().unwrap(), "Grok stdin prompt");
-        assert!(!gcap["argv"].to_string().contains("Grok stdin prompt"));
+        assert_eq!(gcap["prompt"].as_str().unwrap(), "Grok stdin prompt");
+        let gargv: Vec<String> = gcap["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(gargv.contains(&"--prompt-file".to_string()));
+        assert!(gargv.contains(&"--disable-web-search".to_string()));
+        assert!(gargv.contains(&"--no-subagents".to_string()));
+        assert!(!gargv.join(" ").contains("Grok stdin prompt"));
 
         // G9: list_models_overview accurately flags mcp_attached per CLI
         let overview = list_models_overview(&hub).await.unwrap();
@@ -2948,14 +3042,13 @@ print(json.dumps({{"response":"Grok chat reply"}}))
         std::fs::create_dir_all(&tmp).unwrap();
         let child_pid_file = tmp.join("grandchild.pid");
 
-        // Fake `claude` that spawns a background grandchild `sleep 30` and blocks 30s itself!
+        // Fake `claude` that spawns a background grandchild `sleep 30`, NEVER drains a huge >256KB stdin (G2e!), and blocks 30s!
         let script = format!(
             r#"#!/usr/bin/env python3
 import sys, os, time, subprocess, pathlib
 if "--help" in sys.argv:
-    print("Usage: claude -p --tools --strict-mcp-config --mcp-config --allowedTools --permission-mode --max-turns")
+    print("Usage: claude -p --tools --strict-mcp-config --mcp-config --allowedTools --permission-mode --max-turns --restricted --setting-sources")
     sys.exit(0)
-_ = sys.stdin.read()
 gc = subprocess.Popen(["sleep", "30"])
 pathlib.Path({pidf:?}).write_text(str(gc.pid))
 time.sleep(30)
@@ -2984,7 +3077,7 @@ time.sleep(30)
                     backend_kind: Some("subscription_cli".into()),
                     model: None,
                     effort: Some("high".into()),
-                    prompt: "Long running command".into(),
+                    prompt: "X".repeat(300_000),
                     history: vec![],
                     session_id: None,
                     thread_id: None,

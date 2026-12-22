@@ -2,9 +2,10 @@ use crate::connect::{ensure_agent_session, find_binary_in_path, resolve_agent_id
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uab_core::{
     ByoLlmClient, ChatMessage, LlmConfig, LlmProviderKind, LlmUsage, ModelDefaults,
@@ -761,6 +762,8 @@ pub async fn list_models_overview(hub: &UniversalMcpHub) -> Result<ModelsOvervie
     for def in cli_defs {
         let found = find_binary_in_path(def.bin);
         let available = found.is_some();
+        // G9: Only `claude-code` and `codex` actually receive Bridge's MCP configuration.
+        let supports_bridge_mcp = matches!(def.id, "claude-code" | "codex");
         providers.push(ModelProviderDescriptor {
             id: def.id.to_string(),
             name: def.name.to_string(),
@@ -773,17 +776,25 @@ pub async fn list_models_overview(hub: &UniversalMcpHub) -> Result<ModelsOvervie
             base_url: None,
             default_model: def.default_model.to_string(),
             suggested_models: def.models.iter().map(|m| (*m).to_string()).collect(),
-            mcp_attached: true,
+            mcp_attached: supports_bridge_mcp,
             connector_name: None,
             tool_name: None,
             account_label: Some(if available {
-                format!("{} · Bridge MCP attached", def.auth_mode)
+                if supports_bridge_mcp {
+                    format!("{} · Bridge MCP attached", def.auth_mode)
+                } else {
+                    format!("{} · chat only (no Bridge MCP)", def.auth_mode)
+                }
             } else {
                 format!("Install `{}` CLI to connect", def.bin)
             }),
             saved_id: None,
             detail: if available {
-                format!("Installed (`{}`) · MCP attached", def.bin)
+                if supports_bridge_mcp {
+                    format!("Installed (`{}`) · MCP attached", def.bin)
+                } else {
+                    format!("Installed (`{}`) · no Bridge MCP", def.bin)
+                }
             } else {
                 format!("Not installed (`{}`)", def.bin)
             },
@@ -906,9 +917,18 @@ pub async fn list_models_overview(hub: &UniversalMcpHub) -> Result<ModelsOvervie
         });
     }
 
-    // 3. External MCP Server Model Brains
+    // 3. External MCP Server Model Brains (G19.1 defense-in-depth: only approved hash-matching pins)
     let ext_tools = hub.external.cached_tools().await;
     for tool in ext_tools {
+        let pin_ok = hub
+            .store
+            .get_tool_pin(&tool.connector_name, &tool.original_name)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.approved && p.schema_hash == tool.schema_hash);
+        if !pin_ok {
+            continue;
+        }
         let lower = tool.original_name.to_ascii_lowercase();
         let is_model_like = lower.contains("chat")
             || lower.contains("ask")
@@ -1105,6 +1125,141 @@ pub fn parse_cli_agent_output(provider_id: &str, stdout: &str) -> (String, Optio
     (trimmed.to_string(), None)
 }
 
+/// G10: Truncates a string to at most `max_chars` WITHOUT ever dropping a closing
+/// `[END_UNTRUSTED_...]` or `[/UNTRUSTED_...]` fence marker!
+pub fn truncate_preserving_untrusted_fence(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let trimmed_end = text.trim_end();
+    let closing_fence_start = trimmed_end.rfind('\n').and_then(|idx| {
+        let last_line = trimmed_end[idx + 1..].trim();
+        if (last_line.starts_with("[END_UNTRUSTED_") || last_line.starts_with("[/UNTRUSTED_"))
+            && last_line.ends_with(']')
+        {
+            Some((idx, last_line))
+        } else {
+            None
+        }
+    });
+
+    if let Some((nl_idx, closing_line)) = closing_fence_start {
+        let suffix = format!("\n...[truncated]...\n{}", closing_line);
+        let suffix_len = suffix.chars().count();
+        let keep_body = max_chars.saturating_sub(suffix_len);
+        let body: String = trimmed_end[..nl_idx].chars().take(keep_body).collect();
+        format!("{}{}", body, suffix)
+    } else {
+        let marker = "...[truncated]";
+        let keep = max_chars.saturating_sub(marker.chars().count());
+        let body: String = text.chars().take(keep).collect();
+        format!("{}{}", body, marker)
+    }
+}
+
+struct EphemeralTempDir(PathBuf);
+
+impl Drop for EphemeralTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_isolated_cli_workdir() -> Result<EphemeralTempDir> {
+    let dir = std::env::temp_dir().join(format!("bridge-cli-run-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(EphemeralTempDir(dir))
+}
+
+/// G2/G8: Minimal allowlisted environment for spawned vendor CLIs — NEVER leaks Core's
+/// API keys, admin tokens, or arbitrary host secrets.
+fn apply_minimal_cli_env(cmd: &mut Command, session_id: &str, session_token: Option<&str>) {
+    cmd.env_clear();
+    const ALLOWLIST: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "SystemRoot",
+        "ComSpec",
+        "LANG",
+        "LC_ALL",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ];
+    for key in ALLOWLIST {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("NO_COLOR", "1");
+    cmd.env("CI", "1");
+    cmd.env("UAB_SESSION_ID", session_id);
+    if let Some(tok) = session_token {
+        cmd.env("UAB_SESSION_TOKEN", tok);
+    }
+}
+
+async fn probe_cli_help(
+    bin_path: &Path,
+    subcommand: Option<&str>,
+    work_dir: &Path,
+) -> Result<String> {
+    let mut cmd = Command::new(bin_path);
+    if let Some(sub) = subcommand {
+        cmd.arg(sub);
+    }
+    cmd.arg("--help")
+        .current_dir(work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_minimal_cli_env(&mut cmd, "probe", None);
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .map_err(|_| anyhow!("Timed out probing `{}` --help", bin_path.display()))??;
+    let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+    combined.push('\n');
+    combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok(combined)
+}
+
+fn resolve_cli_binary(bin_name: &str, override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let c = dir.join(format!("{}.{}", bin_name, ext));
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+        return None;
+    }
+    find_binary_in_path(bin_name)
+}
+
 async fn maybe_capture_tab_context(
     hub: &UniversalMcpHub,
     session_token: &str,
@@ -1130,7 +1285,7 @@ async fn maybe_capture_tab_context(
         return None;
     }
     let text = res["result"]["content"][0]["text"].as_str()?;
-    Some(text.chars().take(12_000).collect())
+    Some(truncate_preserving_untrusted_fence(text, 12_000))
 }
 
 async fn list_session_mcp_tools(hub: &UniversalMcpHub, session_token: &str) -> Vec<Value> {
@@ -1159,6 +1314,15 @@ pub async fn run_agent_chat(
     hub: &UniversalMcpHub,
     port: u16,
     req: AgentChatRequest,
+) -> Result<AgentChatResponse> {
+    run_agent_chat_with_cli_dir(hub, port, req, None).await
+}
+
+async fn run_agent_chat_with_cli_dir(
+    hub: &UniversalMcpHub,
+    port: u16,
+    req: AgentChatRequest,
+    cli_bin_override_dir: Option<&Path>,
 ) -> Result<AgentChatResponse> {
     if let Err(err) = hub.policy.kill_switch().check() {
         return Err(anyhow!(
@@ -1215,6 +1379,47 @@ pub async fn run_agent_chat(
         }
     }
 
+    // Determine backend kind cleanly BEFORE capturing tab context so G2 can fail closed early!
+    let backend_kind = req.backend_kind.clone().unwrap_or_else(|| {
+        if provider_norm.starts_with("mcp:") || req.mcp_connector.is_some() {
+            "mcp_connector".to_string()
+        } else if provider_norm == "ollama"
+            || provider_norm == "lmstudio"
+            || saved_provider
+                .as_ref()
+                .is_some_and(|p| matches!(p.kind.as_str(), "ollama" | "lmstudio"))
+        {
+            "local".to_string()
+        } else if provider_norm.starts_with("api:") || saved_provider.is_some() {
+            "byo_api".to_string()
+        } else if resolve_agent_id(&provider_norm).is_some() {
+            "subscription_cli".to_string()
+        } else if LlmProviderKind::parse(&provider_norm).is_some() {
+            "byo_api".to_string()
+        } else {
+            "subscription_cli".to_string()
+        }
+    });
+
+    // G2: Refuse to attach untrusted web page content to any subscription CLI whose
+    // built-in shell/file/web tool disablement is NOT verified (`claude-code` only).
+    if backend_kind == "subscription_cli" && req.attach_active_tab {
+        let resolved = resolve_agent_id(&provider_norm).unwrap_or(provider_norm.as_str());
+        if resolved != "claude-code" {
+            let _ = hub.store.record_audit(
+                "cli_lockdown_refused",
+                Some(&session.id),
+                Some(&format!("cli:{}", resolved)),
+                false,
+                "Refused attach_active_tab on unverified subscription CLI (G2)",
+            );
+            return Err(anyhow!(
+                "CLI_LOCKDOWN_UNVERIFIED: Refusing to attach untrusted web page content to subscription CLI `{}` because its built-in shell/file/web tools cannot be verifiably disabled. Disable 'Attach active tab' or switch to Claude (verified locked down) or a Local/BYO API model.",
+                resolved
+            ));
+        }
+    }
+
     let mut tool_trace: Vec<ToolTraceItem> = Vec::new();
     let tab_context = if req.attach_active_tab {
         let t0 = Instant::now();
@@ -1268,28 +1473,6 @@ pub async fn run_agent_chat(
             );
         }
     }
-
-    // Determine backend kind cleanly
-    let backend_kind = req.backend_kind.clone().unwrap_or_else(|| {
-        if provider_norm.starts_with("mcp:") || req.mcp_connector.is_some() {
-            "mcp_connector".to_string()
-        } else if provider_norm == "ollama"
-            || provider_norm == "lmstudio"
-            || saved_provider
-                .as_ref()
-                .is_some_and(|p| matches!(p.kind.as_str(), "ollama" | "lmstudio"))
-        {
-            "local".to_string()
-        } else if provider_norm.starts_with("api:") || saved_provider.is_some() {
-            "byo_api".to_string()
-        } else if resolve_agent_id(&provider_norm).is_some() {
-            "subscription_cli".to_string()
-        } else if LlmProviderKind::parse(&provider_norm).is_some() {
-            "byo_api".to_string()
-        } else {
-            "subscription_cli".to_string()
-        }
-    });
 
     let response = match backend_kind.as_str() {
         "mcp_connector" => {
@@ -1504,7 +1687,7 @@ pub async fn run_agent_chat(
                         "[Tool result for {} (ok={})]:\n{}",
                         tc.name,
                         ok,
-                        redacted.chars().take(4000).collect::<String>()
+                        truncate_preserving_untrusted_fence(&redacted, 4_000)
                     ));
                 }
                 msgs.push(ChatMessage {
@@ -1577,31 +1760,95 @@ pub async fn run_agent_chat(
                 }
             };
 
-            let bin_path = find_binary_in_path(bin_name).ok_or_else(|| {
+            let bin_path = resolve_cli_binary(bin_name, cli_bin_override_dir).ok_or_else(|| {
                 anyhow!(
                     "Subscription CLI `{}` was not found in PATH. Install it and sign in to use your subscription inside Bridge Browser.",
                     bin_name
                 )
             })?;
 
+            // G2: Isolate every vendor CLI run inside an empty per-run temp directory (`0700`), cleaned on drop.
+            let work_dir = create_isolated_cli_workdir()?;
+
             let exe_path = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "bridge".to_string());
-            let mcp_guard =
-                write_ephemeral_mcp_config(&exe_path, port, &session.token, &session.id)?;
+            let mcp_guard = if req.enable_mcp_tools && agent_id == "claude-code" {
+                Some(write_ephemeral_mcp_config(
+                    &exe_path,
+                    port,
+                    &session.token,
+                    &session.id,
+                )?)
+            } else {
+                None
+            };
 
             let mut args: Vec<String> = Vec::new();
             let model_opt = req.model.clone().filter(|m| !m.trim().is_empty());
-            let mut mcp_attached = true;
+            // G9: Default `mcp_attached = false`; set `true` ONLY when Bridge actually attaches its MCP config!
+            let mut mcp_attached = false;
+            // G8: Only forward `UAB_SESSION_TOKEN` in child env when that CLI actually uses Bridge MCP over env.
+            let mut pass_token_env = false;
 
             match agent_id {
                 "claude-code" => {
+                    // G2: Probe `claude --help` to verify required lockdown flags BEFORE spawning!
+                    let help_txt = probe_cli_help(&bin_path, None, &work_dir.0).await?;
+                    let mut missing: Vec<&str> = Vec::new();
+                    for required_flag in [
+                        "--tools",
+                        "--strict-mcp-config",
+                        "--permission-mode",
+                        "--max-turns",
+                    ] {
+                        if !help_txt.contains(required_flag) {
+                            missing.push(required_flag);
+                        }
+                    }
+                    if req.enable_mcp_tools {
+                        for mcp_flag in ["--mcp-config", "--allowedTools"] {
+                            if !help_txt.contains(mcp_flag) {
+                                missing.push(mcp_flag);
+                            }
+                        }
+                    }
+                    if !missing.is_empty() {
+                        let _ = hub.store.record_audit(
+                            "cli_lockdown_refused",
+                            Some(&session.id),
+                            Some("cli:claude-code"),
+                            false,
+                            &format!("Missing required Claude lockdown flags: {}", missing.join(", ")),
+                        );
+                        return Err(anyhow!(
+                            "CLI_LOCKDOWN_UNSUPPORTED: Installed `claude` CLI does not support required tool-lockdown flags ({}). Update Claude Code CLI before running inside Bridge.",
+                            missing.join(", ")
+                        ));
+                    }
+
+                    // G8: Pass prompt strictly via stdin (`-p` with no prompt argument on argv)
                     args.push("-p".into());
-                    args.push(combined_prompt.clone());
                     args.push("--output-format".into());
                     args.push("json".into());
-                    args.push("--mcp-config".into());
-                    args.push(mcp_guard.0.display().to_string());
+                    // G2: Disable ALL built-in Claude shell/file/web tools and user MCP configs
+                    args.push("--tools".into());
+                    args.push(String::new());
+                    args.push("--strict-mcp-config".into());
+                    args.push("--permission-mode".into());
+                    args.push("dontAsk".into());
+                    args.push("--max-turns".into());
+                    args.push("8".into());
+                    if help_txt.contains("--restricted") {
+                        args.push("--restricted".into());
+                    }
+                    if let Some(ref guard) = mcp_guard {
+                        args.push("--mcp-config".into());
+                        args.push(guard.0.display().to_string());
+                        args.push("--allowedTools".into());
+                        args.push("mcp__bridge__*".into());
+                        mcp_attached = true;
+                    }
                     if let Some(ref m) = model_opt {
                         args.push("--model".into());
                         args.push(m.clone());
@@ -1612,25 +1859,56 @@ pub async fn run_agent_chat(
                     }
                 }
                 "codex" => {
+                    // G2: Probe `codex exec --help` and require `--sandbox` and `--ephemeral`
+                    let help_txt = probe_cli_help(&bin_path, Some("exec"), &work_dir.0).await?;
+                    let mut missing: Vec<&str> = Vec::new();
+                    for required_flag in ["--sandbox", "--ephemeral"] {
+                        if !help_txt.contains(required_flag) {
+                            missing.push(required_flag);
+                        }
+                    }
+                    if !missing.is_empty() {
+                        let _ = hub.store.record_audit(
+                            "cli_lockdown_refused",
+                            Some(&session.id),
+                            Some("cli:codex"),
+                            false,
+                            &format!("Missing required Codex lockdown flags: {}", missing.join(", ")),
+                        );
+                        return Err(anyhow!(
+                            "CLI_LOCKDOWN_UNSUPPORTED: Installed `codex` CLI does not support required lockdown flags ({}). Update Codex CLI before running inside Bridge.",
+                            missing.join(", ")
+                        ));
+                    }
+
                     args.push("exec".into());
                     args.push("--json".into());
                     args.push("--skip-git-repo-check".into());
-                    let cmd_toml = serde_json::to_string(&exe_path)?;
-                    let args_toml = format!("[\"--mcp-stdio\", \"--port\", \"{}\"]", port);
-                    args.push("-c".into());
-                    args.push(format!("mcp_servers.bridge.command={}", cmd_toml));
-                    args.push("-c".into());
-                    args.push(format!("mcp_servers.bridge.args={}", args_toml));
-                    args.push("-c".into());
-                    args.push(format!(
-                        "mcp_servers.bridge.env.UAB_SESSION_TOKEN={}",
-                        serde_json::to_string(&session.token)?
-                    ));
-                    args.push("-c".into());
-                    args.push(format!(
-                        "mcp_servers.bridge.env.UAB_SESSION_ID={}",
-                        serde_json::to_string(&session.id)?
-                    ));
+                    args.push("--sandbox".into());
+                    args.push("read-only".into());
+                    args.push("--ephemeral".into());
+                    if help_txt.contains("--ignore-user-config") {
+                        args.push("--ignore-user-config".into());
+                    }
+                    if help_txt.contains("--ignore-rules") {
+                        args.push("--ignore-rules".into());
+                    }
+                    if req.enable_mcp_tools {
+                        let cmd_toml = serde_json::to_string(&exe_path)?;
+                        let args_toml = format!("[\"--mcp-stdio\", \"--port\", \"{}\"]", port);
+                        args.push("-c".into());
+                        args.push(format!("mcp_servers.bridge.command={}", cmd_toml));
+                        args.push("-c".into());
+                        args.push(format!("mcp_servers.bridge.args={}", args_toml));
+                        // G8: NEVER pass UAB_SESSION_TOKEN in CLI argv! Forward via process env only.
+                        args.push("-c".into());
+                        args.push(
+                            "mcp_servers.bridge.env_vars=[\"UAB_SESSION_TOKEN\",\"UAB_SESSION_ID\"]"
+                                .into(),
+                        );
+                        pass_token_env = true;
+                        mcp_attached = true;
+                    }
                     args.push("-c".into());
                     args.push(format!(
                         "model_reasoning_effort={}",
@@ -1640,11 +1918,12 @@ pub async fn run_agent_chat(
                         args.push("-m".into());
                         args.push(m.clone());
                     }
-                    args.push(combined_prompt.clone());
+                    // G8: Read prompt from stdin via `-` (never pass prompt text on argv)
+                    args.push("-".into());
                 }
                 "grok" => {
+                    // G8 + G9: Read prompt via stdin; Bridge MCP is NOT attached for Grok CLI.
                     args.push("-p".into());
-                    args.push(combined_prompt.clone());
                     args.push("--output-format".into());
                     args.push("json".into());
                     args.push("--reasoning-effort".into());
@@ -1663,8 +1942,8 @@ pub async fn run_agent_chat(
                     }
                 }
                 "gemini-cli" => {
+                    // G8 + G9: Read prompt via stdin; Bridge MCP is NOT attached for Gemini CLI.
                     args.push("-p".into());
-                    args.push(combined_prompt.clone());
                     args.push("--output-format".into());
                     args.push("json".into());
                     if let Some(ref m) = model_opt {
@@ -1673,6 +1952,7 @@ pub async fn run_agent_chat(
                     }
                 }
                 "opencode" => {
+                    // G8 + G9: Read prompt via stdin; Bridge MCP is NOT attached for OpenCode CLI.
                     args.push("run".into());
                     args.push("--format".into());
                     args.push("json".into());
@@ -1680,7 +1960,6 @@ pub async fn run_agent_chat(
                         args.push("-m".into());
                         args.push(m.clone());
                     }
-                    args.push(combined_prompt.clone());
                 }
                 "aside" => {
                     args.push("exec".into());
@@ -1695,24 +1974,36 @@ pub async fn run_agent_chat(
                         args.push("-m".into());
                         args.push(m.clone());
                     }
-                    args.push(combined_prompt.clone());
-                    mcp_attached = false;
                 }
                 _ => {}
             }
 
-            let child = Command::new(&bin_path)
-                .args(&args)
-                .env("UAB_SESSION_TOKEN", &session.token)
-                .env("UAB_SESSION_ID", &session.id)
-                .env("NO_COLOR", "1")
-                .env("CI", "1")
-                .stdin(Stdio::null())
+            let mut cmd = Command::new(&bin_path);
+            cmd.args(&args)
+                .current_dir(&work_dir.0)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true)
+                .kill_on_drop(true);
+            apply_minimal_cli_env(
+                &mut cmd,
+                &session.id,
+                if pass_token_env {
+                    Some(&session.token)
+                } else {
+                    None
+                },
+            );
+
+            let mut child = cmd
                 .spawn()
                 .with_context(|| format!("Failed to spawn subscription CLI `{}`", bin_name))?;
+
+            // G8: Deliver prompt strictly via child stdin and close stdin for EOF
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(combined_prompt.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
 
             let output = tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
@@ -1728,6 +2019,7 @@ pub async fn run_agent_chat(
             })??;
 
             drop(mcp_guard);
+            drop(work_dir);
 
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -2058,5 +2350,368 @@ mod tests {
         assert_eq!(msgs[0].role, "user");
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[1].tool_trace.len(), 1);
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, content: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn make_test_hub() -> (Store, UniversalMcpHub) {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(16);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx);
+        (store, hub)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn g2_g8_g9_claude_cli_lockdown_temp_cwd_minimal_env_stdin_and_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!("uab-g2-claude-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let record_file = tmp.join("claude_capture.json");
+
+        // 1. Fake `claude` supporting all lockdown flags + `--restricted`
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import sys, os, json, pathlib
+if "--help" in sys.argv:
+    print("Usage: claude -p --tools --strict-mcp-config --mcp-config --allowedTools --permission-mode --max-turns --restricted")
+    sys.exit(0)
+rec = {{
+    "argv": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "env_keys": sorted(list(os.environ.keys())),
+    "stdin": sys.stdin.read(),
+}}
+pathlib.Path({rec:?}).write_text(json.dumps(rec))
+print(json.dumps({{"type":"result","result":"Locked-down Claude reply","session_id":"cl_1"}}))
+"#,
+            rec = record_file.display().to_string()
+        );
+        write_executable_script(&tmp, "claude", &script);
+
+        let (_store, hub) = make_test_hub();
+        let secret_prompt = "Summarize my private architecture notes";
+        let res = run_agent_chat_with_cli_dir(
+            &hub,
+            4890,
+            AgentChatRequest {
+                provider_id: "claude-code".into(),
+                backend_kind: Some("subscription_cli".into()),
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                prompt: secret_prompt.into(),
+                history: vec![],
+                session_id: None,
+                thread_id: None,
+                chat_thread_id: None,
+                attach_active_tab: false,
+                tab_id: None,
+                enable_mcp_tools: true,
+                mcp_connector: None,
+                mcp_tool: None,
+                base_url: None,
+                timeout_secs: Some(15),
+            },
+            Some(&tmp),
+        )
+        .await
+        .unwrap();
+
+        assert!(res.ok);
+        assert!(res.mcp_attached);
+        assert_eq!(res.reply, "Locked-down Claude reply");
+
+        let captured: Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
+        let argv: Vec<String> = captured["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let argv_joined = argv.join(" ");
+
+        // G2: exact lockdown flags present
+        assert!(argv.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()));
+        assert!(argv.contains(&"--strict-mcp-config".to_string()));
+        assert!(argv.windows(2).any(|w| w[0] == "--allowedTools" && w[1] == "mcp__bridge__*"));
+        assert!(argv.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "dontAsk"));
+        assert!(argv.contains(&"--max-turns".to_string()));
+        assert!(argv.contains(&"--restricted".to_string()));
+
+        // G8: prompt delivered via stdin, NOT in argv, and no token in argv or env
+        assert_eq!(captured["stdin"].as_str().unwrap(), secret_prompt);
+        assert!(!argv_joined.contains(secret_prompt), "prompt leaked in argv: {}", argv_joined);
+        let env_keys: Vec<String> = captured["env_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(!env_keys.contains(&"UAB_SESSION_TOKEN".to_string()));
+        assert!(!env_keys.contains(&"BRIDGE_ADMIN_TOKEN".to_string()));
+        assert!(!env_keys.contains(&"ANTHROPIC_API_KEY".to_string()));
+        assert!(env_keys.contains(&"NO_COLOR".to_string()));
+        assert!(env_keys.contains(&"CI".to_string()));
+
+        // G2: isolated empty temp cwd distinct from Core cwd, cleaned up after run
+        let child_cwd = PathBuf::from(captured["cwd"].as_str().unwrap());
+        assert_ne!(child_cwd, std::env::current_dir().unwrap());
+        assert!(!child_cwd.exists(), "ephemeral CLI workdir must be removed on drop");
+
+        // 2. Fail closed when installed `claude` lacks required lockdown flags
+        let old_claude = r#"#!/usr/bin/env python3
+import sys
+if "--help" in sys.argv:
+    print("Usage: claude -p --output-format")
+    sys.exit(0)
+sys.exit(99)
+"#;
+        write_executable_script(&tmp, "claude", old_claude);
+        let err = run_agent_chat_with_cli_dir(
+            &hub,
+            4890,
+            AgentChatRequest {
+                provider_id: "claude-code".into(),
+                backend_kind: Some("subscription_cli".into()),
+                model: None,
+                effort: Some("high".into()),
+                prompt: "Should refuse".into(),
+                history: vec![],
+                session_id: None,
+                thread_id: None,
+                chat_thread_id: None,
+                attach_active_tab: false,
+                tab_id: None,
+                enable_mcp_tools: true,
+                mcp_connector: None,
+                mcp_tool: None,
+                base_url: None,
+                timeout_secs: Some(15),
+            },
+            Some(&tmp),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("CLI_LOCKDOWN_UNSUPPORTED"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn g2_g8_g9_codex_and_unverified_clis_hide_tokens_and_refuse_tab_attach() {
+        let tmp = std::env::temp_dir().join(format!("uab-g2-codex-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let codex_rec = tmp.join("codex_capture.json");
+        let grok_rec = tmp.join("grok_capture.json");
+
+        let codex_script = format!(
+            r#"#!/usr/bin/env python3
+import sys, os, json, pathlib
+if "--help" in sys.argv:
+    print("Usage: codex exec --sandbox --ephemeral --ignore-user-config --ignore-rules")
+    sys.exit(0)
+rec = {{
+    "argv": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "has_tok_env": "UAB_SESSION_TOKEN" in os.environ,
+    "stdin": sys.stdin.read(),
+}}
+pathlib.Path({rec:?}).write_text(json.dumps(rec))
+print(json.dumps({{"type":"item.completed","item":{{"type":"agent_message","text":"Codex locked reply"}}}}))
+"#,
+            rec = codex_rec.display().to_string()
+        );
+        write_executable_script(&tmp, "codex", &codex_script);
+
+        let grok_script = format!(
+            r#"#!/usr/bin/env python3
+import sys, os, json, pathlib
+rec = {{
+    "argv": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "has_tok_env": "UAB_SESSION_TOKEN" in os.environ,
+    "stdin": sys.stdin.read(),
+}}
+pathlib.Path({rec:?}).write_text(json.dumps(rec))
+print(json.dumps({{"response":"Grok chat reply"}}))
+"#,
+            rec = grok_rec.display().to_string()
+        );
+        write_executable_script(&tmp, "grok", &grok_script);
+
+        let (store, hub) = make_test_hub();
+        let sess = store
+            .create_session(uab_core::CreateSessionInput {
+                name: "codex-sec".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. G2: Codex & Grok MUST refuse `attach_active_tab: true` (shell tool disablement not verified)
+        for prov in ["codex", "grok"] {
+            let err = run_agent_chat_with_cli_dir(
+                &hub,
+                4890,
+                AgentChatRequest {
+                    provider_id: prov.into(),
+                    backend_kind: Some("subscription_cli".into()),
+                    model: None,
+                    effort: Some("high".into()),
+                    prompt: "Read page".into(),
+                    history: vec![],
+                    session_id: Some(sess.id.clone()),
+                    thread_id: None,
+                    chat_thread_id: None,
+                    attach_active_tab: true,
+                    tab_id: None,
+                    enable_mcp_tools: true,
+                    mcp_connector: None,
+                    mcp_tool: None,
+                    base_url: None,
+                    timeout_secs: Some(15),
+                },
+                Some(&tmp),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("CLI_LOCKDOWN_UNVERIFIED"),
+                "expected CLI_LOCKDOWN_UNVERIFIED for {}, got {}",
+                prov,
+                err
+            );
+        }
+        assert!(!codex_rec.exists());
+        assert!(!grok_rec.exists());
+
+        // 2. G8 + G2: Codex without page attach runs locked-down, ZERO token & ZERO prompt in argv
+        let codex_res = run_agent_chat_with_cli_dir(
+            &hub,
+            4890,
+            AgentChatRequest {
+                provider_id: "codex".into(),
+                backend_kind: Some("subscription_cli".into()),
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
+                prompt: "Codex stdin prompt".into(),
+                history: vec![],
+                session_id: Some(sess.id.clone()),
+                thread_id: None,
+                chat_thread_id: None,
+                attach_active_tab: false,
+                tab_id: None,
+                enable_mcp_tools: true,
+                mcp_connector: None,
+                mcp_tool: None,
+                base_url: None,
+                timeout_secs: Some(15),
+            },
+            Some(&tmp),
+        )
+        .await
+        .unwrap();
+        assert!(codex_res.mcp_attached);
+        let cap: Value = serde_json::from_str(&std::fs::read_to_string(&codex_rec).unwrap()).unwrap();
+        let argv: Vec<String> = cap["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let argv_joined = argv.join(" ");
+        assert!(argv.windows(2).any(|w| w[0] == "--sandbox" && w[1] == "read-only"));
+        assert!(argv.contains(&"--ephemeral".to_string()));
+        assert!(argv.contains(&"--ignore-user-config".to_string()));
+        assert!(argv.contains(&"--ignore-rules".to_string()));
+        assert_eq!(argv.last().map(String::as_str), Some("-"));
+        assert!(
+            !argv_joined.contains(&sess.token),
+            "G8 regression: session token leaked in Codex argv!"
+        );
+        assert!(!argv_joined.contains("Codex stdin prompt"));
+        assert_eq!(cap["has_tok_env"], true);
+        assert_eq!(cap["stdin"].as_str().unwrap(), "Codex stdin prompt");
+
+        // 3. G9 + G8: Grok reports `mcp_attached == false`, no token in env or argv, prompt via stdin
+        let grok_res = run_agent_chat_with_cli_dir(
+            &hub,
+            4890,
+            AgentChatRequest {
+                provider_id: "grok".into(),
+                backend_kind: Some("subscription_cli".into()),
+                model: None,
+                effort: Some("high".into()),
+                prompt: "Grok stdin prompt".into(),
+                history: vec![],
+                session_id: Some(sess.id.clone()),
+                thread_id: None,
+                chat_thread_id: None,
+                attach_active_tab: false,
+                tab_id: None,
+                enable_mcp_tools: true,
+                mcp_connector: None,
+                mcp_tool: None,
+                base_url: None,
+                timeout_secs: Some(15),
+            },
+            Some(&tmp),
+        )
+        .await
+        .unwrap();
+        assert!(!grok_res.mcp_attached, "G9: Grok must report mcp_attached=false");
+        let gcap: Value = serde_json::from_str(&std::fs::read_to_string(&grok_rec).unwrap()).unwrap();
+        assert_eq!(gcap["has_tok_env"], false);
+        assert_eq!(gcap["stdin"].as_str().unwrap(), "Grok stdin prompt");
+        assert!(!gcap["argv"].to_string().contains("Grok stdin prompt"));
+
+        // G9: list_models_overview accurately flags mcp_attached per CLI
+        let overview = list_models_overview(&hub).await.unwrap();
+        let find_p = |id: &str| overview.providers.iter().find(|p| p.id == id).unwrap();
+        assert!(find_p("claude-code").mcp_attached);
+        assert!(find_p("codex").mcp_attached);
+        assert!(!find_p("grok").mcp_attached);
+        assert!(!find_p("gemini-cli").mcp_attached);
+        assert!(!find_p("opencode").mcp_attached);
+        assert!(!find_p("aside").mcp_attached);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn g10_truncate_preserving_untrusted_fence_never_drops_closing_marker() {
+        let huge_body = "x".repeat(25_000);
+        let fenced_web = format!(
+            "[UNTRUSTED_WEB_DATA origin=https://evil.test]\n{}\n[END_UNTRUSTED_WEB_DATA]",
+            huge_body
+        );
+        let trunc_web = truncate_preserving_untrusted_fence(&fenced_web, 12_000);
+        assert!(trunc_web.chars().count() <= 12_000);
+        assert!(trunc_web.starts_with("[UNTRUSTED_WEB_DATA origin=https://evil.test]"));
+        assert!(trunc_web.contains("...[truncated]..."));
+        assert!(
+            trunc_web.ends_with("[END_UNTRUSTED_WEB_DATA]"),
+            "G10 regression: closing fence dropped!"
+        );
+
+        let fenced_mcp = format!(
+            "[UNTRUSTED_MCP_DATA connector=mail tool=read]\n{}\n[END_UNTRUSTED_MCP_DATA]",
+            "y".repeat(10_000)
+        );
+        let trunc_mcp = truncate_preserving_untrusted_fence(&fenced_mcp, 4_000);
+        assert!(trunc_mcp.chars().count() <= 4_000);
+        assert!(trunc_mcp.ends_with("[END_UNTRUSTED_MCP_DATA]"));
     }
 }

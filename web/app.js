@@ -191,6 +191,83 @@ async function renameBindingById(bindingId, nextName) {
   await Promise.all([refreshAll(), loadDashboard()]);
 }
 
+function openConfirmDialog({ title, message, confirmLabel = 'Delete' }) {
+  const modal = $('confirm-modal');
+  const titleEl = $('confirm-modal-title');
+  const bodyEl = $('confirm-modal-body');
+  const cancelBtn = $('confirm-modal-cancel');
+  const okBtn = $('confirm-modal-ok');
+  if (!modal || !titleEl || !bodyEl || !cancelBtn || !okBtn) {
+    return Promise.resolve(false);
+  }
+  titleEl.textContent = title;
+  bodyEl.textContent = message;
+  okBtn.textContent = confirmLabel;
+  modal.classList.remove('hidden');
+  cancelBtn.focus();
+
+  return new Promise((resolve) => {
+    const cleanup = (result) => {
+      modal.classList.add('hidden');
+      cancelBtn.removeEventListener('click', onCancel);
+      okBtn.removeEventListener('click', onOk);
+      modal.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+    const onCancel = () => cleanup(false);
+    const onOk = () => cleanup(true);
+    const onBackdrop = (ev) => {
+      if (ev.target === modal) cleanup(false);
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        cleanup(false);
+      }
+    };
+    cancelBtn.addEventListener('click', onCancel);
+    okBtn.addEventListener('click', onOk);
+    modal.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey);
+  });
+}
+
+async function deleteBindingById(bindingId) {
+  if (!bindingId) return;
+  const binding =
+    state.dashboardBridges.find((x) => x.id === bindingId) ||
+    state.bindings.find((x) => x.id === bindingId);
+  const label = binding?.name || bindingId.slice(0, 8);
+  const confirmed = await openConfirmDialog({
+    title: 'Delete channel',
+    message: `Delete "${label}"? Its channel token will be revoked and its relay messages deleted.`,
+    confirmLabel: 'Delete',
+  });
+  if (!confirmed) return;
+
+  try {
+    await api(`/api/bindings/${encodeURIComponent(bindingId)}`, {
+      method: 'DELETE',
+    });
+    const wasSelected = state.activeRelayBindingId === bindingId;
+    if (wasSelected) {
+      state.activeRelayBindingId = '';
+      state.activeContext = null;
+      state.activeDigest = null;
+      state.relayMessages = [];
+      state.editingDigest = false;
+      state.showContextStrip = false;
+    }
+    await Promise.all([refreshAll(), loadDashboard()]);
+    if (wasSelected && state.activeRelayBindingId) {
+      await loadBridgeContext(state.activeRelayBindingId, false);
+    }
+  } catch (err) {
+    showToast(err?.message || 'Delete failed');
+  }
+}
+
 async function renameLiveSession(app, sessionId, nextTitle) {
   const res = await api(
     `/api/sessions/${encodeURIComponent(app)}/${encodeURIComponent(sessionId)}`,
@@ -253,7 +330,8 @@ function renderMonitor() {
           <div class="rail-item-top">
             <span class="rail-item-title"><i class="dot ${dotClass}" style="margin-right:6px;flex-shrink:0"></i><span class="rail-item-title-text renameable-text" data-rail-bridge-name="${escapeHtml(b.id)}" title="${escapeHtml(b.name)} (double-click to rename)">${escapeHtml(b.name)}</span></span>
             <span class="rail-item-right">
-              <button type="button" class="icon-rename-btn" data-rail-rename-bridge="${escapeHtml(b.id)}" title="Rename channel">✎</button>
+              <button type="button" class="icon-rename-btn" data-rail-rename-bridge="${escapeHtml(b.id)}" title="Rename channel" aria-label="Rename ${escapeHtml(b.name)}">✎</button>
+              <button type="button" class="icon-rename-btn icon-delete-btn" data-rail-delete-bridge="${escapeHtml(b.id)}" title="Delete channel" aria-label="Delete ${escapeHtml(b.name)}">×</button>
               ${b.pendingHandoffs ? `<span class="count-dot">${b.pendingHandoffs}</span>` : `<span class="muted">${b.lastMessage ? formatTime(b.lastMessage.createdAt) : ''}</span>`}
             </span>
           </div>
@@ -273,7 +351,13 @@ function renderMonitor() {
 
   listEl.querySelectorAll('[data-select-bridge]').forEach((row) => {
     row.addEventListener('click', (ev) => {
-      if (ev.target.closest('[data-rail-rename-bridge]') || ev.target.closest('.inline-rename-input')) return;
+      if (
+        ev.target.closest('[data-rail-rename-bridge]') ||
+        ev.target.closest('[data-rail-delete-bridge]') ||
+        ev.target.closest('.inline-rename-input')
+      ) {
+        return;
+      }
       state.feedScope = 'selected';
       state.activeRelayBindingId = row.dataset.selectBridge;
       $('relay-binding-select').value = state.activeRelayBindingId;
@@ -297,6 +381,13 @@ function renderMonitor() {
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       triggerRailBridgeRename(btn.dataset.railRenameBridge);
+    });
+  });
+
+  listEl.querySelectorAll('[data-rail-delete-bridge]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void deleteBindingById(btn.dataset.railDeleteBridge);
     });
   });
 
@@ -1232,6 +1323,8 @@ function renderBindings() {
       state.bindings.find((b) => b.status === 'active') || state.bindings[0];
     state.activeRelayBindingId = pick.id;
     relaySel.value = pick.id;
+  } else {
+    state.activeRelayBindingId = '';
   }
 
   const listEl = $('bindings-list');
@@ -1270,7 +1363,7 @@ function renderBindings() {
                   ? `<button type="button" class="btn btn-xs" data-reconnect-binding="${escapeHtml(b.id)}">Reconnect</button>`
                   : `<button type="button" class="btn btn-xs" data-set-status="${escapeHtml(b.id)}" data-status="active">Resume</button>`
             }
-            <button type="button" class="btn btn-xs btn-danger" data-delete-binding="${escapeHtml(b.id)}" title="Delete">×</button>
+            <button type="button" class="btn btn-xs btn-danger" data-delete-binding="${escapeHtml(b.id)}" title="Delete" aria-label="Delete ${escapeHtml(b.name)}">×</button>
           </div>
         </div>`;
     })
@@ -1347,14 +1440,8 @@ function renderBindings() {
   });
 
   listEl.querySelectorAll('[data-delete-binding]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      await api(`/api/bindings/${encodeURIComponent(btn.dataset.deleteBinding)}`, {
-        method: 'DELETE',
-      });
-      if (state.activeRelayBindingId === btn.dataset.deleteBinding) {
-        state.activeRelayBindingId = '';
-      }
-      await Promise.all([refreshAll(), loadDashboard()]);
+    btn.addEventListener('click', () => {
+      void deleteBindingById(btn.dataset.deleteBinding);
     });
   });
 }
@@ -1897,6 +1984,11 @@ function wireEvents() {
   };
   $('rename-canvas-btn')?.addEventListener('click', triggerCanvasRename);
   $('canvas-title')?.addEventListener('dblclick', triggerCanvasRename);
+
+  $('delete-canvas-btn')?.addEventListener('click', () => {
+    if (state.feedScope === 'all' || !state.activeRelayBindingId) return;
+    void deleteBindingById(state.activeRelayBindingId);
+  });
 
   $('inspect-context-btn')?.addEventListener('click', () => {
     if (!state.activeRelayBindingId) return;

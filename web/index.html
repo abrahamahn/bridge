@@ -48,6 +48,19 @@
       </div>
     </div>
 
+    <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h1 id="confirm-modal-title">Delete channel</h1>
+        </div>
+        <p id="confirm-modal-body" class="confirm-text"></p>
+        <div class="row-end">
+          <button type="button" id="confirm-modal-cancel" class="btn btn-sm">Cancel</button>
+          <button type="button" id="confirm-modal-ok" class="btn btn-danger btn-sm">Delete</button>
+        </div>
+      </div>
+    </div>
+
     <div id="app-shell" class="app-shell">
       <header class="topbar">
         <div class="topbar-left">
@@ -113,6 +126,7 @@
                   <button type="button" class="btn btn-xs" id="inspect-context-btn">Inspect</button>
                   <button type="button" class="btn btn-xs" data-quick-cmd="stop_aside">Stop</button>
                   <button type="button" class="btn btn-xs" data-quick-cmd="toggle_pause" id="ctx-pause-btn">Pause</button>
+                  <button type="button" class="btn btn-xs btn-danger" id="delete-canvas-btn">Delete</button>
                 </div>
               </div>
 

@@ -1854,5 +1854,13 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
       body: JSON.stringify({ name: '   ' }),
     });
     expect(emptyBindRes.status).toBe(400);
+
+    // Monitor UI exposes header + rail delete controls backed by the confirmation dialog
+    const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'web/index.html'), 'utf8');
+    const appJs = fs.readFileSync(path.resolve(process.cwd(), 'web/app.js'), 'utf8');
+    expect(indexHtml).toContain('id="delete-canvas-btn"');
+    expect(indexHtml).toContain('id="confirm-modal"');
+    expect(appJs).toContain('data-rail-delete-bridge=');
+    expect(appJs).toContain('deleteBindingById');
   });
 });

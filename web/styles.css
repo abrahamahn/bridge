@@ -380,6 +380,11 @@ body {
   background: rgba(255, 255, 255, 0.09);
 }
 
+.icon-delete-btn:hover {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.14);
+}
+
 .inline-rename-input {
   width: 100%;
   min-width: 90px;
@@ -1654,6 +1659,13 @@ textarea:focus {
   font-weight: 600;
 }
 
+.confirm-text {
+  margin: 0 0 16px;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
 .toast {
   position: fixed;
   bottom: 20px;
@@ -1689,6 +1701,13 @@ textarea:focus {
   }
   .mobile-only {
     display: inline-block;
+  }
+  .canvas-head {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+  }
+  .canvas-actions {
+    flex-wrap: wrap;
   }
   .canvas-title {
     display: none;

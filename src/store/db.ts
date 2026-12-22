@@ -83,6 +83,7 @@ export class BridgeStore {
     }
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
   }
@@ -214,6 +215,24 @@ export class BridgeStore {
         title TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (app, session_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS binding_rate_state (
+        binding_id TEXT PRIMARY KEY REFERENCES bindings(id) ON DELETE CASCADE,
+        auto_hop_count INTEGER NOT NULL DEFAULT 0,
+        hourly_send_limit INTEGER,
+        deliberate_send_ts_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS aside_turn_owners (
+        aside_session_id TEXT PRIMARY KEY,
+        binding_id TEXT NOT NULL,
+        message_id TEXT,
+        suppress_auto_relay INTEGER NOT NULL DEFAULT 0,
+        baseline_revision INTEGER,
+        baseline_answer TEXT,
+        updated_at TEXT NOT NULL
       );
     `);
 
@@ -1115,6 +1134,158 @@ export class BridgeStore {
     return rows.map((row) => this.mapMessage(row));
   }
 
+  isHeldMessage(m: BridgeMessage): boolean {
+    return Boolean(m.metadata?.heldReason) && m.deliveryState === null;
+  }
+
+  getBindingRateState(bindingId: string): {
+    autoHopCount: number;
+    hourlySendLimit: number | null;
+    deliberateSendTimestamps: number[];
+  } {
+    const row = this.db
+      .prepare('SELECT * FROM binding_rate_state WHERE binding_id = ?')
+      .get(bindingId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        autoHopCount: 0,
+        hourlySendLimit: null,
+        deliberateSendTimestamps: [],
+      };
+    }
+    const parsedTs = safeJsonParse<unknown[]>(
+      String(row.deliberate_send_ts_json ?? '[]'),
+      [],
+    )
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n));
+    return {
+      autoHopCount: Math.max(0, Number(row.auto_hop_count ?? 0)),
+      hourlySendLimit:
+        row.hourly_send_limit !== null && row.hourly_send_limit !== undefined
+          ? Number(row.hourly_send_limit)
+          : null,
+      deliberateSendTimestamps: parsedTs,
+    };
+  }
+
+  saveBindingRateState(
+    bindingId: string,
+    state: {
+      autoHopCount: number;
+      hourlySendLimit: number | null;
+      deliberateSendTimestamps: number[];
+    },
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO binding_rate_state (
+          binding_id, auto_hop_count, hourly_send_limit, deliberate_send_ts_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(binding_id) DO UPDATE SET
+          auto_hop_count = excluded.auto_hop_count,
+          hourly_send_limit = excluded.hourly_send_limit,
+          deliberate_send_ts_json = excluded.deliberate_send_ts_json,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        bindingId,
+        Math.max(0, Math.floor(state.autoHopCount)),
+        state.hourlySendLimit !== null ? Math.max(1, Math.floor(state.hourlySendLimit)) : null,
+        JSON.stringify(state.deliberateSendTimestamps),
+        nowIso(),
+      );
+  }
+
+  setAsideTurnOwner(input: {
+    asideSessionId: string;
+    bindingId: string;
+    messageId?: string | null;
+    suppressAutoRelay: boolean;
+    baselineRevision?: number | null;
+    baselineAnswer?: string | null;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO aside_turn_owners (
+          aside_session_id, binding_id, message_id, suppress_auto_relay,
+          baseline_revision, baseline_answer, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(aside_session_id) DO UPDATE SET
+          binding_id = excluded.binding_id,
+          message_id = excluded.message_id,
+          suppress_auto_relay = excluded.suppress_auto_relay,
+          baseline_revision = excluded.baseline_revision,
+          baseline_answer = excluded.baseline_answer,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.asideSessionId,
+        input.bindingId,
+        input.messageId ?? null,
+        input.suppressAutoRelay ? 1 : 0,
+        input.baselineRevision ?? null,
+        input.baselineAnswer ?? null,
+        nowIso(),
+      );
+  }
+
+  getAsideTurnOwner(asideSessionId: string): {
+    asideSessionId: string;
+    bindingId: string;
+    messageId: string | null;
+    suppressAutoRelay: boolean;
+    baselineRevision: number | null;
+    baselineAnswer: string | null;
+    updatedAt: string;
+  } | null {
+    const row = this.db
+      .prepare('SELECT * FROM aside_turn_owners WHERE aside_session_id = ?')
+      .get(asideSessionId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      asideSessionId: String(row.aside_session_id),
+      bindingId: String(row.binding_id),
+      messageId: row.message_id ? String(row.message_id) : null,
+      suppressAutoRelay: Number(row.suppress_auto_relay ?? 0) !== 0,
+      baselineRevision:
+        row.baseline_revision !== null && row.baseline_revision !== undefined
+          ? Number(row.baseline_revision)
+          : null,
+      baselineAnswer:
+        row.baseline_answer !== null && row.baseline_answer !== undefined
+          ? String(row.baseline_answer)
+          : null,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  consumeAsideTurnOwner(asideSessionId: string): {
+    asideSessionId: string;
+    bindingId: string;
+    messageId: string | null;
+    suppressAutoRelay: boolean;
+    baselineRevision: number | null;
+    baselineAnswer: string | null;
+    updatedAt: string;
+  } | null {
+    const owner = this.getAsideTurnOwner(asideSessionId);
+    if (owner) {
+      this.db
+        .prepare('DELETE FROM aside_turn_owners WHERE aside_session_id = ?')
+        .run(asideSessionId);
+    }
+    return owner;
+  }
+
+  clearAsideTurnOwnerIfMessage(asideSessionId: string, messageId: string): void {
+    this.db
+      .prepare(
+        'DELETE FROM aside_turn_owners WHERE aside_session_id = ? AND message_id = ?',
+      )
+      .run(asideSessionId, messageId);
+  }
+
   listHeldMessages(bindingId?: string): BridgeMessage[] {
     const rows = bindingId
       ? (this.db
@@ -1142,6 +1313,9 @@ export class BridgeStore {
     for (const m of held) {
       const nextMeta = { ...m.metadata };
       delete nextMeta.heldReason;
+      // G16: Clear forced `stopped` / stale `autoTurnsLeft` so Continue actually resumes back-and-forth
+      delete nextMeta.stopped;
+      delete nextMeta.autoTurnsLeft;
       this.updateMessageMetadata(m.id, nextMeta);
       this.db
         .prepare(
@@ -1274,13 +1448,15 @@ export class BridgeStore {
       limit: Math.min(limit * 4, 200),
     });
     return all
-      .filter((m) =>
-        messageTargetsSession(
-          opts.binding,
-          m,
-          opts.side,
-          opts.unreadOnly ?? false,
-        ),
+      .filter(
+        (m) =>
+          !this.isHeldMessage(m) &&
+          messageTargetsSession(
+            opts.binding,
+            m,
+            opts.side,
+            opts.unreadOnly ?? false,
+          ),
       )
       .slice(-limit);
   }
@@ -1343,7 +1519,10 @@ export class BridgeStore {
     }
     const row = this.db
       .prepare(
-        `SELECT COUNT(*) AS count FROM messages WHERE binding_id = ? AND (recipient = ? OR recipient = 'both') AND read_at IS NULL`,
+        `SELECT COUNT(*) AS count FROM messages
+         WHERE binding_id = ? AND (recipient = ? OR recipient = 'both')
+           AND read_at IS NULL
+           AND NOT (delivery_state IS NULL AND metadata_json LIKE '%"heldReason"%')`,
       )
       .get(bindingId, recipient) as { count: number };
     return Number(row?.count ?? 0);

@@ -958,6 +958,14 @@ export function createBridgeHttpServer(
             deliveryDetail: m.deliveryDetail,
             createdAt: m.createdAt,
           })),
+          heldDeliveries: router.store.listHeldMessages().map((m) => ({
+            id: m.id,
+            bindingId: m.bindingId,
+            recipient: m.recipient,
+            heldReason: m.metadata?.heldReason ?? 'auto_hop_cap',
+            deliveryDetail: m.deliveryDetail,
+            createdAt: m.createdAt,
+          })),
         });
         return;
       }

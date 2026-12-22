@@ -1,4 +1,5 @@
-import type { BridgeRouter } from './router.js';
+import { extractLastTurnPromptFromInspect } from '../adapters/aside.js';
+import { hasTrailingBridgeDoneMarker, type BridgeRouter } from './router.js';
 import type {
   BindingSide,
   BridgeMessage,
@@ -93,10 +94,11 @@ export function formatAsideDeliveryEnvelope(
     return lines.join('\n');
   });
 
-  const lastMeta = batch[batch.length - 1]?.metadata ?? {};
-  const stopped = batch.some(
-    (m) => Boolean(m.metadata?.stopped) || /\[BRIDGE_DONE\]/i.test(m.body),
-  );
+  const lastMsg = batch[batch.length - 1];
+  const lastMeta = lastMsg?.metadata ?? {};
+  // G16: Check ONLY the last message in a batch, and only when [BRIDGE_DONE] is alone on the last line
+  const stopped =
+    Boolean(lastMeta.stopped) || hasTrailingBridgeDoneMarker(lastMsg?.body ?? '');
   const autoTurnsLeft =
     typeof lastMeta.autoTurnsLeft === 'number' ? lastMeta.autoTurnsLeft : undefined;
   const turnsNote =
@@ -107,7 +109,7 @@ export function formatAsideDeliveryEnvelope(
 
   let footer: string;
   if (stopped) {
-    footer = `[Cross-Communication Notice: The peer marked this exchange complete with [BRIDGE_DONE] (or the automatic relay limit was reached). Summarize the outcome for the user — do NOT reply to continue cross-communication unless the user asks.]`;
+    footer = `[Cross-Communication Notice: The peer marked this exchange complete with [BRIDGE_DONE] on the final line. Summarize the outcome for the user — do NOT reply to continue cross-communication unless the user asks.]`;
   } else if (peerEp.app === 'aside') {
     const peerName = peerEp.title || peerEp.sessionId;
     footer =
@@ -415,7 +417,11 @@ export class DeliveryWorker {
 
     // Explicit `push_steer` opt-in when session is running
     if (status === 'running' && head.msg.metadata?.requestedMode === 'push_steer') {
-      const rev = await this.router.aside.transcriptRevision(sessionId);
+      const inspected = await this.router.aside.inspectSession(sessionId);
+      const rev =
+        inspected.ok && typeof inspected.session?.transcriptRevision === 'number'
+          ? inspected.session.transcriptRevision
+          : await this.router.aside.transcriptRevision(sessionId);
       const prompt = formatAsideDeliveryEnvelope(head.binding, [head.msg], {
         targetSide: head.targetSide,
       });
@@ -424,11 +430,6 @@ export class DeliveryWorker {
         20_000,
       );
       if (r.ok) {
-        const suppressAutoRelay =
-          Boolean(head.msg.metadata?.stopped) || /\[BRIDGE_DONE\]/i.test(head.msg.body);
-        this.router.recordBridgeInitiatedAsideTurn(sessionId, head.binding.id, {
-          suppressAutoRelay,
-        });
         this.markBatch([head.msg], 'handed_off', {
           handedOffRev: rev,
           handedOffAt: now,
@@ -441,7 +442,19 @@ export class DeliveryWorker {
     }
 
     if (status === 'running') {
-      const rev = await this.router.aside.transcriptRevision(sessionId);
+      // G17: Check whether Aside `inspect` exposes transcript text so watcher can attribute
+      // each turn accurately from `[Bridge msg <id>`. If transcript is NOT exposed, keep the
+      // message safely in Bridge's own queue until the session is idle — NEVER steal the
+      // active running turn (e.g. Abe's own turn)!
+      const inspected = await this.router.aside.inspectSession(sessionId);
+      const hasTranscript = extractLastTurnPromptFromInspect(inspected).hasTranscript;
+      if (!hasTranscript) {
+        return;
+      }
+      const rev =
+        typeof inspected.session?.transcriptRevision === 'number'
+          ? inspected.session.transcriptRevision
+          : await this.router.aside.transcriptRevision(sessionId);
       const prompt = formatAsideDeliveryEnvelope(head.binding, [head.msg], {
         targetSide: head.targetSide,
       });
@@ -451,11 +464,8 @@ export class DeliveryWorker {
       );
       if (r.ok) {
         this.idleHandoffTicks.delete(sessionId);
-        const suppressAutoRelay =
-          Boolean(head.msg.metadata?.stopped) || /\[BRIDGE_DONE\]/i.test(head.msg.body);
-        this.router.recordBridgeInitiatedAsideTurn(sessionId, head.binding.id, {
-          suppressAutoRelay,
-        });
+        // NOTE (G17): Do NOT overwrite `aside_turn_owners` here while another turn is running;
+        // watcher attributes each finished turn from `[Bridge msg <id>` in the transcript.
         this.markBatch([head.msg], 'handed_off', {
           handedOffRev: rev,
           handedOffAt: now,
@@ -497,6 +507,17 @@ export class DeliveryWorker {
       isReconcileRetry,
       targetSide: first.targetSide,
     });
+    const lastMsg = msgs[msgs.length - 1];
+    const suppressAutoRelay =
+      Boolean(lastMsg.metadata?.stopped) || hasTrailingBridgeDoneMarker(lastMsg.body);
+
+    // G17: Persist turn owner (using latest watcher baseline for restart safety) in SQLite
+    // BEFORE invoking `aside session resume`, eliminating the 5s fast-reply race with zero extra CLI calls.
+    this.router.recordBridgeInitiatedAsideTurn(sessionId, first.binding.id, {
+      messageId: lastMsg.id,
+      suppressAutoRelay,
+    });
+
     const r = await this.router.aside.run(
       ['session', 'resume', '--json', '--timeout', '5s', sessionId, prompt],
       25_000,
@@ -505,13 +526,6 @@ export class DeliveryWorker {
       typeof r.json?.outcome === 'string' ? r.json.outcome : undefined;
 
     if (r.ok || outcome === 'timed_out') {
-      const suppressAutoRelay = msgs.some(
-        (m) => Boolean(m.metadata?.stopped) || /\[BRIDGE_DONE\]/i.test(m.body),
-      );
-      this.router.recordBridgeInitiatedAsideTurn(sessionId, first.binding.id, {
-        suppressAutoRelay,
-        reconcile: isReconcileRetry,
-      });
       const detail = isReconcileRetry
         ? 'Reconciled stuck handoff: started Aside turn via resume.'
         : msgs.length > 1
@@ -520,6 +534,9 @@ export class DeliveryWorker {
       this.markItemsComplete(items, 'started', detail);
       return;
     }
+
+    // Roll back persisted owner if resume failed before starting a turn
+    this.router.clearBridgeInitiatedAsideTurnIfMessage(sessionId, lastMsg.id);
 
     const errLower = (r.error ?? '').toLowerCase();
     if (/running|busy|active|in progress/.test(errLower)) {

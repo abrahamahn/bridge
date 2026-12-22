@@ -1,4 +1,9 @@
-import type { BridgeRouter } from './router.js';
+import { extractLastTurnPromptFromInspect } from '../adapters/aside.js';
+import {
+  hasTrailingBridgeDoneMarker,
+  type BridgeInitiatedTurn,
+  type BridgeRouter,
+} from './router.js';
 import type { BindingSide, HandoffCategory, SessionBinding } from '../types.js';
 import {
   directionAllowsSendFromSide,
@@ -277,9 +282,27 @@ export class VerificationAutoWatcher {
     const prev = this.baselines.get(asideSessionId);
     const seedOnFirst = this.options.seedBaselinesOnFirstPoll !== false;
     const autoRelay = this.options.autoRelayReplies !== false;
+    const promptInfo = extractLastTurnPromptFromInspect(inspected);
+    const persistedOwner = this.router.getBridgeInitiatedAsideTurn(asideSessionId);
 
-    if (!prev) {
+    // G17: Across a relay restart (when in-memory `prev` is empty), check if a persisted
+    // SQLite turn owner already exists with a different answer/revision than its pre-turn
+    // baseline so an in-flight reply is NEVER silently swallowed by `seedOnFirst`!
+    const restartPendingAnswer =
+      !prev &&
+      Boolean(answer) &&
+      status !== 'running' &&
+      persistedOwner !== null &&
+      ((persistedOwner.baselineAnswer !== null && answer !== persistedOwner.baselineAnswer) ||
+        (revision !== null &&
+          persistedOwner.baselineRevision !== null &&
+          revision !== persistedOwner.baselineRevision) ||
+        (persistedOwner.baselineAnswer === null &&
+          persistedOwner.baselineRevision === null));
+
+    if (!prev && !restartPendingAnswer) {
       this.baselines.set(asideSessionId, { revision, answer });
+      this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
       if (seedOnFirst) {
         // Record baseline without replaying old pre-existing answers from before startup
         return { verificationsCreated, repliesRelayed };
@@ -287,10 +310,11 @@ export class VerificationAutoWatcher {
     }
 
     const answerChanged =
-      Boolean(answer) &&
-      (!prev ||
-        answer !== prev.answer ||
-        (revision !== null && prev.revision !== null && revision !== prev.revision));
+      restartPendingAnswer ||
+      (Boolean(answer) &&
+        (!prev ||
+          answer !== prev.answer ||
+          (revision !== null && prev.revision !== null && revision !== prev.revision)));
 
     // Only relay finished replies (not partial text while still running)
     if (
@@ -300,12 +324,55 @@ export class VerificationAutoWatcher {
       !this.router.hasSeenAsideAnswer(asideSessionId, answer)
     ) {
       this.baselines.set(asideSessionId, { revision, answer });
+      this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
       this.router.markAsideAnswerSeen(asideSessionId, answer);
 
-      // G17 + G16: Relay ONLY to the single channel whose Bridge message started this turn.
-      // If no Bridge message started this turn (e.g., user spoke directly to Aside) or the
-      // triggering message carried [BRIDGE_DONE], do NOT auto-relay.
-      const originTurn = this.router.consumeBridgeInitiatedAsideTurn(asideSessionId);
+      // G17 + G16: Determine single channel owner of this answered turn.
+      // 1) If Aside `inspect` includes transcript text, derive owner strictly from `[Bridge msg <id>`
+      //    at the very start of the user prompt that started this turn, verified in SQLite.
+      // 2) Otherwise consume the persisted SQLite turn owner recorded before `session resume`.
+      let originTurn: BridgeInitiatedTurn | null = null;
+      if (promptInfo.hasTranscript) {
+        if (promptInfo.bridgeMessageId) {
+          const dbMsg = this.router.store.getMessageById(promptInfo.bridgeMessageId);
+          const matchingBinding = dbMsg
+            ? entries.find((e) => e.binding.id === dbMsg.bindingId)
+            : undefined;
+          const targetedThisSession =
+            dbMsg &&
+            matchingBinding &&
+            (dbMsg.metadata?.targetSessionId === asideSessionId ||
+              (!dbMsg.metadata?.targetSessionId &&
+                (matchingBinding.binding.leftSessionId === asideSessionId ||
+                  matchingBinding.binding.rightSessionId === asideSessionId)));
+          const wasDelivered =
+            dbMsg &&
+            (dbMsg.deliveryState === 'started' ||
+              dbMsg.deliveryState === 'delivered' ||
+              dbMsg.deliveryState === 'handed_off' ||
+              dbMsg.deliveryStatus !== 'queued');
+          if (dbMsg && targetedThisSession && wasDelivered) {
+            originTurn = {
+              bindingId: dbMsg.bindingId,
+              messageId: dbMsg.id,
+              suppressAutoRelay:
+                Boolean(dbMsg.metadata?.stopped) ||
+                hasTrailingBridgeDoneMarker(dbMsg.body),
+            };
+          }
+        }
+        // Clear any stale persisted fallback owner if it matches this message
+        if (
+          persistedOwner &&
+          (!promptInfo.bridgeMessageId ||
+            persistedOwner.messageId === promptInfo.bridgeMessageId)
+        ) {
+          this.router.consumeBridgeInitiatedAsideTurn(asideSessionId);
+        }
+      } else {
+        originTurn = this.router.consumeBridgeInitiatedAsideTurn(asideSessionId);
+      }
+
       if (originTurn && !originTurn.suppressAutoRelay) {
         const match = entries.find((e) => e.binding.id === originTurn.bindingId);
         if (match && directionAllowsSendFromSide(match.binding.direction, match.side)) {

@@ -213,8 +213,12 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     vi.spyOn(aside, 'inspectSession').mockImplementation(async () => ({
       ok: true,
       session: { id: 'aside-stuck', status: currentStatus, transcriptRevision: currentRev },
-      // Simulates real Aside CLI returning only { session, answer } (or transcript without the id)
-      raw: { session: { id: 'aside-stuck', status: currentStatus, transcriptRevision: currentRev }, answer: 'Finished old turn' },
+      // Transcript exposed, but queued message ID never appeared in it (stuck follow-up queue)
+      raw: {
+        session: { id: 'aside-stuck', status: currentStatus, transcriptRevision: currentRev },
+        transcript: 'Old running turn only',
+        answer: 'Finished old turn',
+      },
     }));
     const runSpy = vi.spyOn(aside, 'run').mockResolvedValue({
       ok: true,
@@ -288,6 +292,11 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
       sessions: [makeAsideSession('aside-race', currentStatus)],
     }));
     vi.spyOn(aside, 'transcriptRevision').mockResolvedValue(7);
+    vi.spyOn(aside, 'inspectSession').mockImplementation(async () => ({
+      ok: true,
+      session: { id: 'aside-race', status: currentStatus, transcriptRevision: 7 },
+      raw: { transcript: 'Prior turn' },
+    }));
     const runSpy = vi
       .spyOn(aside, 'run')
       .mockResolvedValueOnce({
@@ -651,7 +660,7 @@ describe('Q1 Persistent Bidirectional Delivery Queue', () => {
     expect(store2.getMessageById(staleMsg.id)!.deliveryState).toBe('started');
 
     store2.close();
-  });
+  }, 15_000);
 
   it('8. Antigravity direction: retries on push failure -> delivered on 3rd attempt, and hook-inbox readAt short-circuits double-push', async () => {
     const { store, antigravity, router, worker } = makeQueueHarness();

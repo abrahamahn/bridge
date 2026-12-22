@@ -42,6 +42,105 @@ function tryParseJson(stdout: string): Record<string, unknown> | undefined {
   }
 }
 
+function extractMessageText(entry: unknown): string {
+  if (typeof entry === 'string') return entry;
+  if (!entry || typeof entry !== 'object') return '';
+  const obj = entry as Record<string, unknown>;
+  if (typeof obj.content === 'string') return obj.content;
+  if (typeof obj.text === 'string') return obj.text;
+  if (typeof obj.body === 'string') return obj.body;
+  if (Array.isArray(obj.content)) {
+    return obj.content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          const p = part as Record<string, unknown>;
+          return typeof p.text === 'string' ? p.text : '';
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+export function extractLastTurnPromptFromInspect(inspected: {
+  ok: boolean;
+  session?: Record<string, unknown>;
+  answer?: string;
+  raw?: Record<string, unknown>;
+}): {
+  hasTranscript: boolean;
+  userPrompt: string | null;
+  bridgeMessageId: string | null;
+} {
+  if (!inspected.ok) {
+    return { hasTranscript: false, userPrompt: null, bridgeMessageId: null };
+  }
+  const session = inspected.session;
+  const raw = inspected.raw;
+  const candidates: unknown[] = [
+    raw?.transcript,
+    raw?.messages,
+    session?.transcript,
+    session?.messages,
+    session?.lastUserMessage,
+    session?.lastPrompt,
+  ].filter((c) => c !== undefined && c !== null);
+
+  if (candidates.length === 0) {
+    return { hasTranscript: false, userPrompt: null, bridgeMessageId: null };
+  }
+
+  let userPrompt: string | null = null;
+  for (const c of candidates) {
+    if (Array.isArray(c)) {
+      for (let i = c.length - 1; i >= 0; i--) {
+        const item = c[i];
+        if (item && typeof item === 'object') {
+          const role = String(
+            (item as Record<string, unknown>).role ??
+              (item as Record<string, unknown>).sender ??
+              '',
+          ).toLowerCase();
+          if (role === 'user' || role === 'human') {
+            userPrompt = extractMessageText(item);
+            break;
+          }
+        }
+      }
+      if (userPrompt !== null) break;
+    } else if (typeof c === 'string') {
+      const trimmed = c.trim();
+      if (!trimmed) continue;
+      // Check for structured `User:` / `Assistant:` blocks in plain-text transcripts
+      const userTurnMatches = Array.from(
+        trimmed.matchAll(/(?:^|\n)(?:User|Human):\s*([\s\S]*?)(?=\n(?:Assistant|User|Human):|$)/gi),
+      );
+      if (userTurnMatches.length > 0) {
+        userPrompt = userTurnMatches[userTurnMatches.length - 1][1].trim();
+        break;
+      }
+      // Otherwise treat the latest paragraph/line block as the prompt context
+      const blocks = trimmed
+        .split(/\n{2,}/)
+        .map((b) => b.trim())
+        .filter(Boolean);
+      userPrompt = blocks.length > 0 ? blocks[blocks.length - 1] : trimmed;
+      break;
+    }
+  }
+
+  const trimmedPrompt = (userPrompt ?? '').trim();
+  const m = trimmedPrompt.match(/^\[Bridge msg (msg_[a-zA-Z0-9_-]+)/);
+  return {
+    hasTranscript: true,
+    userPrompt: trimmedPrompt || null,
+    bridgeMessageId: m ? m[1] : null,
+  };
+}
+
 export class AsideAdapter {
   constructor(
     private binPath: string | null,
@@ -277,6 +376,24 @@ export class AsideAdapter {
       if (text.includes(marker)) return true;
     }
     return false;
+  }
+
+  /**
+   * G17: Extracts the user message that started the latest answered turn from an
+   * `inspectSession` response, and checks if it begins with `[Bridge msg <id>`.
+   * Returns `hasTranscript: false` when `inspectSession` does not include transcript/messages.
+   */
+  extractLastTurnPrompt(inspected: {
+    ok: boolean;
+    session?: Record<string, unknown>;
+    answer?: string;
+    raw?: Record<string, unknown>;
+  }): {
+    hasTranscript: boolean;
+    userPrompt: string | null;
+    bridgeMessageId: string | null;
+  } {
+    return extractLastTurnPromptFromInspect(inspected);
   }
 
   async stopSession(sessionId: string): Promise<{

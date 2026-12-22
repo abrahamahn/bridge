@@ -943,30 +943,43 @@ function renderStream() {
   const failedBanner = $('failed-delivery-banner');
   if (failedBanner) {
     const failedList = state.status?.failedDeliveries || [];
-    const heldList = (!isGlobal ? rawList : []).filter(
-      (m) => m.metadata?.heldReason && m.deliveryState === null,
-    );
+    const globalHeld = state.status?.heldDeliveries || [];
+    const heldList = isGlobal
+      ? globalHeld
+      : rawList.filter((m) => m.metadata?.heldReason && m.deliveryState === null);
     if (heldList.length > 0) {
       failedBanner.classList.remove('hidden');
+      const reasonCode = heldList[0].heldReason || heldList[0].metadata?.heldReason;
       const reasonTxt =
-        heldList[0].metadata?.heldReason === 'auto_hop_cap'
+        reasonCode === 'auto_hop_cap'
           ? 'Automatic relay limit reached.'
           : 'Hourly send limit reached.';
+      const heldBindingIds = isGlobal
+        ? Array.from(new Set(heldList.map((m) => m.bindingId).filter(Boolean)))
+        : [state.activeRelayBindingId].filter(Boolean);
+      const actionButtons = heldBindingIds
+        .slice(0, 3)
+        .map((bid) => {
+          const b = state.bindings.find((item) => item.id === bid);
+          const label = isGlobal && b ? `Continue (${b.name})` : 'Continue';
+          return `<button type="button" class="btn btn-primary btn-xs" data-continue-binding="${escapeHtml(bid)}">${escapeHtml(label)}</button>`;
+        })
+        .join('');
       failedBanner.innerHTML = `
         <span><strong>${heldList.length}</strong> message(s) held (${escapeHtml(reasonTxt)})</span>
-        <div class="failed-banner-actions">
-          <button type="button" class="btn btn-primary btn-xs" id="continue-held-btn">Continue</button>
-        </div>`;
-      $('continue-held-btn')?.addEventListener('click', async () => {
-        try {
-          await api(
-            `/api/bindings/${encodeURIComponent(state.activeRelayBindingId)}/continue`,
-            { method: 'POST', body: {} },
-          );
-          await Promise.all([refreshAll(), loadDashboard()]);
-        } catch (err) {
-          showToast(err.message);
-        }
+        <div class="failed-banner-actions">${actionButtons}</div>`;
+      failedBanner.querySelectorAll('[data-continue-binding]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            await api(
+              `/api/bindings/${encodeURIComponent(btn.dataset.continueBinding)}/continue`,
+              { method: 'POST', body: {} },
+            );
+            await Promise.all([refreshAll(), loadDashboard()]);
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
       });
     } else if (failedList.length > 0) {
       failedBanner.classList.remove('hidden');

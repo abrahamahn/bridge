@@ -700,7 +700,7 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     const pushSpy = vi.spyOn(harness.antigravity, 'pushMessage');
     await harness.router.sendFromAside({
       channelToken: binding.channelToken,
-      body: 'All done on staging! [BRIDGE_DONE]',
+      body: 'All done on staging!\n[BRIDGE_DONE]',
     });
     const worker = new DeliveryWorker(harness.router, 60_000);
     await worker.tick();

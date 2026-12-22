@@ -20,7 +20,7 @@ afterEach(async () => {
   }
 });
 
-function createHarness() {
+function createHarness(opts?: { autoAttachWorker?: boolean }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-sameapp-'));
   const store = new BridgeStore(path.join(dir, 'bridge.db'));
   const aside = new AsideAdapter(null, 5000);
@@ -30,7 +30,9 @@ function createHarness() {
   );
   const router = new BridgeRouter(store, aside, antigravity);
   const worker = new DeliveryWorker(router, 60_000);
-  router.attachDeliveryWorker(worker);
+  if (opts?.autoAttachWorker !== false) {
+    router.attachDeliveryWorker(worker);
+  }
 
   cleanups.push(() => {
     worker.stop();
@@ -390,7 +392,7 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
   });
 
   it('G16: enforces 6 consecutive auto-relays, holds excess without dropping, releases on Continue, and stops on [BRIDGE_DONE]', async () => {
-    const { dir, store, aside, router, worker } = createHarness();
+    const { dir, store, aside, router, worker } = createHarness({ autoAttachWorker: false });
     const resumed: Array<{ sessionId: string; prompt: string }> = [];
     aside.setBinaryPath('/fake/aside.exe');
     aside.listSessions = async () => ({
@@ -513,11 +515,23 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     expect(raised.releasedCount).toBe(1);
     expect(raised.hourlyLimit).toBe(10);
 
-    // [BRIDGE_DONE] delivers once with stop notice and suppresses watcher auto-relay of the answer
+    // [BRIDGE_DONE] in prose MUST NOT stop a channel; only [BRIDGE_DONE] alone on the last line of the final batch msg stops it
+    const proseMsg = await router.sendFromAside({
+      asideSessionId: 'as-a',
+      bindingRef: binding.id,
+      body: 'We checked [BRIDGE_DONE] handling and found it works.\nPlease continue.',
+    });
+    expect(proseMsg.ok).toBe(true);
+    expect(proseMsg.message?.metadata.stopped).toBe(false);
+    const proseEnv = formatAsideDeliveryEnvelope(binding, [proseMsg.message!], {
+      targetSide: 'right',
+    });
+    expect(proseEnv).not.toContain('do NOT reply to continue cross-communication');
+
     const doneSend = await router.sendFromAside({
       asideSessionId: 'as-a',
       bindingRef: binding.id,
-      body: 'All checks passed. [BRIDGE_DONE]',
+      body: 'All checks passed.\n[BRIDGE_DONE]',
     });
     expect(doneSend.ok).toBe(true);
     const envText = formatAsideDeliveryEnvelope(binding, [doneSend.message!], {
@@ -525,6 +539,14 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     });
     expect(envText).toContain('[BRIDGE_DONE]');
     expect(envText).toContain('do NOT reply to continue cross-communication');
+
+    // Batch where first msg had [BRIDGE_DONE] but LAST msg does NOT -> NOT stopped
+    const batchEnv = formatAsideDeliveryEnvelope(
+      binding,
+      [doneSend.message!, proseMsg.message!],
+      { targetSide: 'right' },
+    );
+    expect(batchEnv).not.toContain('do NOT reply to continue cross-communication');
 
     await worker.tick(Date.now() + 300);
 
@@ -542,7 +564,400 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     ansB = 'Thanks, acknowledged.';
     const pollAfterDone = await watcher.pollOnce();
     expect(pollAfterDone.repliesRelayed).toBe(0);
-  });
+  }, 15_000);
+
+  it('G16 Pass 2: two always-replying sessions produce 6 auto-relays + 1 held message, Continue resumes, and held messages never leak to receive or hook inbox', async () => {
+    const { dir, store, aside, antigravity, router, worker } = createHarness({ autoAttachWorker: false });
+    aside.setBinaryPath('/fake/aside.exe');
+
+    // Simulated two Aside sessions that always reply to every incoming resume
+    const sessionState: Record<
+      string,
+      { rev: number; answer: string; status: string; turns: number }
+    > = {
+      'as-ping': { rev: 1, answer: 'init-ping', status: 'idle', turns: 0 },
+      'as-pong': { rev: 1, answer: 'init-pong', status: 'idle', turns: 0 },
+    };
+    aside.listSessions = async () => ({
+      sessions: Object.entries(sessionState).map(([id, st]) => ({
+        id,
+        title: id,
+        status: st.status,
+        incognito: false,
+        ephemeral: false,
+        createdAt: null,
+        updatedAt: null,
+        source: 'mock',
+      })),
+    });
+    aside.inspectSession = async (id) => ({
+      ok: true,
+      session: {
+        id,
+        status: sessionState[id]?.status ?? 'idle',
+        transcriptRevision: sessionState[id]?.rev ?? 1,
+      },
+      answer: sessionState[id]?.answer ?? '',
+    });
+    aside.run = async (args) => {
+      if (args[0] === 'session' && args[1] === 'resume') {
+        const sid = args[5];
+        const st = sessionState[sid];
+        st.turns += 1;
+        st.rev += 1;
+        st.answer = `reply-from-${sid}-turn-${st.turns}`;
+        return { ok: true, stdout: '{"outcome":"completed"}', stderr: '', json: { outcome: 'completed' } };
+      }
+      return { ok: true, stdout: '{}', stderr: '', json: {} };
+    };
+
+    const binding = router.createBinding({
+      name: 'ping-pong',
+      leftApp: 'aside',
+      leftSessionId: 'as-ping',
+      rightApp: 'aside',
+      rightSessionId: 'as-pong',
+    });
+
+    const watcher = new VerificationAutoWatcher(router, 60_000);
+    await watcher.pollOnce(); // seed baselines
+
+    // Operator sends 1 seed prompt to as-ping -> triggers real worker + watcher ping-pong loop
+    await router.sendFromOperator({
+      bindingRef: binding.id,
+      sender: 'operator',
+      recipient: 'aside',
+      targetSide: 'left',
+      body: 'Start ping pong',
+    });
+
+    let totalRelayed = 0;
+    for (let step = 0; step < 12; step++) {
+      await worker.tick(Date.now() + step * 100);
+      const poll = await watcher.pollOnce();
+      totalRelayed += poll.repliesRelayed;
+    }
+
+    // Must produce EXACTLY 6 automatic relays and 1 HELD message (the 7th reply)
+    expect(totalRelayed).toBe(6);
+    expect(router.getAutoHopStatus(binding.id)).toEqual({ used: 6, max: 6 });
+    const heldBeforeContinue = store.listHeldMessages(binding.id);
+    expect(heldBeforeContinue).toHaveLength(1);
+    expect(heldBeforeContinue[0].metadata.heldReason).toBe('auto_hop_cap');
+
+    // Held message MUST NOT appear in receiveForAside!
+    const targetSide = heldBeforeContinue[0].metadata.targetSide as 'left' | 'right';
+    const targetSid =
+      targetSide === 'left' ? binding.leftSessionId : binding.rightSessionId;
+    const recvWhileHeld = router.receiveForAside({
+      asideSessionId: targetSid,
+      bindingRef: binding.id,
+      unreadOnly: true,
+    });
+    expect(recvWhileHeld.messages?.some((m) => m.id === heldBeforeContinue[0].id)).toBe(false);
+
+    // Clicking Continue releases the held message (clearing `stopped`), and loop resumes!
+    const cont = router.continueHeldMessages(binding.id);
+    expect(cont.ok).toBe(true);
+    expect(cont.releasedCount).toBe(1);
+    expect(cont.messages?.[0].metadata.stopped).toBeUndefined();
+
+    await worker.tick(Date.now() + 5000);
+    const afterContinuePoll = await watcher.pollOnce();
+    expect(afterContinuePoll.repliesRelayed).toBe(1);
+
+    // Held message targeting Antigravity MUST NEVER appear in /api/hooks/inbox or receiveForAntigravity!
+    const agyBinding = router.createBinding({
+      name: 'agy-held-check',
+      antigravityConversationId: 'agy-dest',
+      asideSessionId: 'as-src',
+      agyDeliveryMode: 'inbox',
+    });
+    router.setHourlySendLimit(agyBinding.id, 1);
+    await router.sendFromAside({
+      asideSessionId: 'as-src',
+      bindingRef: agyBinding.id,
+      body: 'allowed msg 1',
+    });
+    const heldAgy = await router.sendFromAside({
+      asideSessionId: 'as-src',
+      bindingRef: agyBinding.id,
+      body: 'HELD_SECRET_MSG_2',
+    });
+    expect(heldAgy.held).toBe(true);
+
+    const agyRecv = router.receiveForAntigravity({
+      conversationId: 'agy-dest',
+      bindingRef: agyBinding.id,
+      unreadOnly: true,
+    });
+    expect(agyRecv.messages?.map((m) => m.body)).toEqual(['allowed msg 1']);
+    expect(agyRecv.messages?.some((m) => m.body === 'HELD_SECRET_MSG_2')).toBe(false);
+
+    const adminToken = 'test_g16p2_admin_1234567890';
+    const srv = createBridgeHttpServer(
+      {
+        host: '127.0.0.1',
+        port: 0,
+        https: false,
+        dataDir: dir,
+        dbPath: path.join(dir, 'bridge.db'),
+        adminToken,
+        runtimeStatePath: path.join(dir, 'runtime-state.json'),
+        asideBin: null,
+        asideTimeoutMs: 5000,
+      },
+      router,
+    );
+    const bound = await srv.start();
+    cleanups.push(async () => {
+      await srv.stop();
+    });
+    const hookRes = (await fetch(
+      `http://127.0.0.1:${bound.port}/api/hooks/inbox/agy-dest`,
+      { headers: { Authorization: `Bearer ${adminToken}` } },
+    ).then((r) => r.json())) as {
+      unreadBatches: Array<{ messages: Array<{ body: string }> }>;
+    };
+    const hookBodies = hookRes.unreadBatches.flatMap((b) => b.messages.map((m) => m.body));
+    expect(hookBodies).not.toContain('HELD_SECRET_MSG_2');
+
+    // Global /api/status exposes heldDeliveries so global All-Channels banner renders Continue
+    const statusRes = (await fetch(`http://127.0.0.1:${bound.port}/api/status`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json())) as { heldDeliveries: Array<{ id: string }> };
+    expect(statusRes.heldDeliveries.some((h) => h.id === heldAgy.message?.id)).toBe(true);
+    expect(antigravity).toBeTruthy();
+  }, 15_000);
+
+  it('G17 Pass 2: busy session answering Abe never leaks to Channel B, fast <5s / >30m / progress-note / restart replies each arrive once', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-g17-pass2-'));
+    const dbPath = path.join(dir, 'bridge.db');
+    cleanups.push(() => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const store1 = new BridgeStore(dbPath);
+    const aside1 = new AsideAdapter('/fake/aside.exe', 5000);
+    const agy1 = new AntigravityAdapter(path.join(dir, 'rt1.json'), store1);
+    const router1 = new BridgeRouter(store1, aside1, agy1);
+    const worker1 = new DeliveryWorker(router1, 60_000);
+    const watcher1 = new VerificationAutoWatcher(router1, 60_000);
+
+    const bChan = router1.createBinding({
+      name: 'chan-b',
+      antigravityConversationId: 'agy-b',
+      asideSessionId: 'as-busy',
+      agyDeliveryMode: 'inbox',
+    });
+
+    // --- 1. Busy session answering Abe (NO transcript exposed by inspect) ---
+    let status = 'running';
+    let rev = 10;
+    let answer = 'old baseline';
+    const resumedPrompts: string[] = [];
+
+    aside1.listSessions = async () => ({
+      sessions: [
+        { id: 'as-busy', title: 'Busy', status, incognito: false, ephemeral: false, createdAt: null, updatedAt: null, source: 'mock' },
+      ],
+    });
+    aside1.inspectSession = async () => ({
+      ok: true,
+      session: { id: 'as-busy', status, transcriptRevision: rev },
+      answer,
+      // No transcript field!
+      raw: { session: { id: 'as-busy', status, transcriptRevision: rev }, answer },
+    });
+    aside1.run = async (args) => {
+      if (args[0] === 'session' && args[1] === 'resume') {
+        resumedPrompts.push(args[6]);
+        return { ok: true, stdout: '{"outcome":"completed"}', stderr: '', json: { outcome: 'completed' } };
+      }
+      return { ok: true, stdout: '{}', stderr: '', json: {} };
+    };
+
+    await watcher1.pollOnce(); // seed baseline
+
+    // Channel B sends while Aside is busy answering Abe
+    const bMsg = await router1.sendFromAntigravity({
+      conversationId: 'agy-b',
+      bindingRef: bChan.id,
+      body: 'Channel B task',
+    });
+    await worker1.tick(Date.now());
+    // Must stay in Bridge's queue (NOT sent via `session queue` while running without transcript)
+    expect(store1.getMessageById(bMsg.message!.id)!.deliveryState).toBe('queued');
+    expect(resumedPrompts).toHaveLength(0);
+
+    // Abe's turn finishes -> answer is for Abe -> MUST go NOWHERE!
+    status = 'idle';
+    rev = 11;
+    answer = 'Private answer exclusively for Abe';
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
+    expect(
+      router1.receiveForAntigravity({ conversationId: 'agy-b', bindingRef: bChan.id, unreadOnly: false }).messages,
+    ).toHaveLength(0);
+
+    // Now session is idle -> worker delivers Channel B's queued message via resume
+    await worker1.tick(Date.now() + 100);
+    expect(resumedPrompts).toHaveLength(1);
+    expect(resumedPrompts[0]).toContain('Channel B task');
+
+    // Progress note via MCP mid-turn MUST NOT clear the owner of the final answer
+    await router1.sendFromAside({
+      asideSessionId: 'as-busy',
+      bindingRef: bChan.id,
+      body: 'Progress: halfway done',
+      origin: 'agent',
+    });
+
+    // Channel B's own answer finishes -> relayed ONCE to Channel B
+    rev = 12;
+    answer = 'Final answer specifically for Channel B';
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(1);
+    const bRecv1 = router1.receiveForAntigravity({
+      conversationId: 'agy-b',
+      bindingRef: bChan.id,
+      unreadOnly: true,
+    });
+    expect(bRecv1.messages?.map((m) => m.body)).toEqual([
+      'Progress: halfway done',
+      'Final answer specifically for Channel B',
+    ]);
+
+    // --- 2. Fast reply (< 5s): arrives BEFORE `session resume` even returns ---
+    let resolveResume!: () => void;
+    aside1.run = async (args) => {
+      if (args[0] === 'session' && args[1] === 'resume') {
+        // Turn completes immediately while `session resume --timeout 5s` is still in flight
+        rev = 13;
+        answer = 'Lightning fast reply under 5s';
+        await new Promise<void>((r) => {
+          resolveResume = r;
+        });
+        return { ok: true, stdout: '{"outcome":"completed"}', stderr: '', json: { outcome: 'completed' } };
+      }
+      return { ok: true, stdout: '{}', stderr: '', json: {} };
+    };
+    await router1.sendFromAntigravity({
+      conversationId: 'agy-b',
+      bindingRef: bChan.id,
+      body: 'Fast question',
+    });
+    const tickPromise = worker1.tick(Date.now() + 200);
+    await new Promise((r) => setTimeout(r, 25)); // let resume start & persist owner
+    // Watcher polls BEFORE resume returns -> MUST catch fast reply immediately!
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(1);
+    resolveResume();
+    await tickPromise;
+    // Subsequent unsolicited answer MUST NOT be claimed by any leftover owner
+    rev = 14;
+    answer = 'Unsolicited follow-up for Abe';
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
+
+    // --- 3. Long turn (> 30 min) ---
+    aside1.run = async () => ({
+      ok: true,
+      stdout: '{"outcome":"timed_out"}',
+      stderr: '',
+      json: { outcome: 'timed_out' },
+    });
+    await router1.sendFromAntigravity({
+      conversationId: 'agy-b',
+      bindingRef: bChan.id,
+      body: 'Deep research task',
+    });
+    await worker1.tick(Date.now() + 300);
+    // Simulate 2 hours elapsed in DB
+    store1['db']
+      .prepare("UPDATE aside_turn_owners SET updated_at = '2020-01-01T00:00:00.000Z' WHERE aside_session_id = ?")
+      .run('as-busy');
+    rev = 15;
+    answer = 'Deep research completed after 2 hours';
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(1);
+
+    // --- 4. Reply across a full Relay restart (plus rate limits survive restart!) ---
+    router1.setHourlySendLimit(bChan.id, 17);
+    await router1.sendFromAntigravity({
+      conversationId: 'agy-b',
+      bindingRef: bChan.id,
+      body: 'Run task across relay restart',
+    });
+    await worker1.tick(Date.now() + 400);
+    store1.close();
+
+    // Brand-new Relay instance opens the same SQLite DB after restart
+    const store2 = new BridgeStore(dbPath);
+    const aside2 = new AsideAdapter('/fake/aside.exe', 5000);
+    const agy2 = new AntigravityAdapter(path.join(dir, 'rt2.json'), store2);
+    const router2 = new BridgeRouter(store2, aside2, agy2);
+    const watcher2 = new VerificationAutoWatcher(router2, 60_000);
+    cleanups.push(() => store2.close());
+
+    // Rate state survived restart!
+    expect(router2.getHourlySendLimit(bChan.id)).toBe(17);
+    expect(router2.getAutoHopStatus(bChan.id).used).toBe(3);
+
+    // Aside finished its turn while Relay was restarting
+    rev = 16;
+    answer = 'Finished while relay was restarting';
+    aside2.inspectSession = async () => ({
+      ok: true,
+      session: { id: 'as-busy', status: 'idle', transcriptRevision: rev },
+      answer,
+      raw: { session: { id: 'as-busy', status: 'idle', transcriptRevision: rev }, answer },
+    });
+
+    // Very first poll after restart MUST relay the finished answer ONCE (never swallowed by baseline seeding)
+    expect((await watcher2.pollOnce()).repliesRelayed).toBe(1);
+    expect((await watcher2.pollOnce()).repliesRelayed).toBe(0);
+    const afterRestartMsgs = router2.receiveForAntigravity({
+      conversationId: 'agy-b',
+      bindingRef: bChan.id,
+      unreadOnly: true,
+    });
+    expect(afterRestartMsgs.messages?.some((m) => m.body === 'Finished while relay was restarting')).toBe(true);
+
+    // --- 5. Transcript-present attribution: verifies `[Bridge msg <id>` at start of user prompt in DB ---
+    const bTranscript = await router2.sendFromAntigravity({
+      conversationId: 'agy-b',
+      bindingRef: bChan.id,
+      body: 'Transcript check task',
+    });
+    store2.updateDelivery(bTranscript.message!.id, { deliveryState: 'started', deliveryStatus: 'started' });
+    // Abe's own user prompt in transcript (does NOT start with `[Bridge msg`) -> goes nowhere
+    rev = 17;
+    answer = 'Answer to Abe in transcript mode';
+    aside2.inspectSession = async () => ({
+      ok: true,
+      session: { id: 'as-busy', status: 'idle', transcriptRevision: rev },
+      answer,
+      raw: {
+        messages: [
+          { role: 'user', content: 'Hey Aside, check my calendar' },
+          { role: 'assistant', content: answer },
+        ],
+      },
+    });
+    expect((await watcher2.pollOnce()).repliesRelayed).toBe(0);
+
+    // Bridge-started user prompt in transcript (starts with `[Bridge msg <id>`) -> verified in DB -> relayed once!
+    rev = 18;
+    answer = 'Answer to Channel B in transcript mode';
+    aside2.inspectSession = async () => ({
+      ok: true,
+      session: { id: 'as-busy', status: 'idle', transcriptRevision: rev },
+      answer,
+      raw: {
+        messages: [
+          { role: 'user', content: `[Bridge msg ${bTranscript.message!.id} | Channel: chan-b]\nTranscript check task` },
+          { role: 'assistant', content: answer },
+        ],
+      },
+    });
+    expect((await watcher2.pollOnce()).repliesRelayed).toBe(1);
+  }, 15_000);
 
   it('G17: watcher relays Aside replies ONLY to the single channel that started the turn and ignores unsolicited turns', async () => {
     const { aside, antigravity, router, worker } = createHarness();

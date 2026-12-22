@@ -417,7 +417,10 @@ async function dispatchRpc(method, params) {
         navigateTab(parseTabId(params.tabId), params.url)
       );
     case 'browser_snapshot':
-      return await snapshotTab(parseTabId(params.tabId));
+      return await snapshotTab(parseTabId(params.tabId), {
+        refStart: typeof params.refStart === 'number' ? params.refStart : 0,
+        preserveRefs: Boolean(params.preserveRefs),
+      });
     case 'browser_click':
       return await withAgentActionInFlight(parseTabId(params.tabId), () =>
         clickInTab(
@@ -437,7 +440,9 @@ async function dispatchRpc(method, params) {
           typeof params.expectedOrigin === 'string' ? params.expectedOrigin : null,
           params.expectedLabel ?? null,
           params.expectedContext ?? null,
-          Boolean(params.allowSelectorForVault)
+          Boolean(params.allowSelectorForVault),
+          params.expectedSubmitLabel ?? null,
+          params.expectedSubmitContext ?? null
         )
       );
     case 'browser_scroll':
@@ -869,10 +874,12 @@ function compactAxTree(nodes, maxNodes = 160) {
 
 let cachedSnapshotScript = null;
 
-async function snapshotTab(tabId) {
+async function snapshotTab(tabId, opts = null) {
+  const refStart = opts && typeof opts.refStart === 'number' && opts.refStart > 0 ? Math.floor(opts.refStart) : 0;
+  const preserveRefs = Boolean(opts && opts.preserveRefs);
   let domSnap = null;
-  // Inject standalone R1+R12 hardened snapshot-dom.js via chrome.scripting (no template-literal double-escaping)
-  if (chrome.scripting?.executeScript) {
+  if (!preserveRefs && refStart === 0 && chrome.scripting?.executeScript) {
+    // Inject standalone R1+R12 hardened snapshot-dom.js via chrome.scripting (no template-literal double-escaping)
     try {
       const results = await chrome.scripting.executeScript({
         target: { tabId },
@@ -884,27 +891,31 @@ async function snapshotTab(tabId) {
     }
   }
   if (!domSnap) {
-    if (!cachedSnapshotScript) {
-      const resp = await fetch(chrome.runtime.getURL('snapshot-dom.js'));
-      cachedSnapshotScript = await resp.text();
-    }
-    domSnap = await evalInTab(tabId, cachedSnapshotScript);
+    const src = (await loadSnapshotScript()).trim().replace(/;+\s*$/, '');
+    const expr =
+      preserveRefs || refStart > 0
+        ? `(() => { const __BRIDGE_SNAPSHOT_OPTS__ = ${JSON.stringify({ refStart, preserveRefs })}; return (\n${src}\n); })()`
+        : src;
+    domSnap = await evalInTab(tabId, expr);
   }
 
-  // Filter AXTree nodes so R1 hidden/offscreen/tiny/same-color text cannot leak back via accessibility labels
-  const visibleLower = String(domSnap?.textPreview || '').toLowerCase();
-  const titleLower = String(domSnap?.title || '').toLowerCase();
+  // Filter AXTree nodes so R1 hidden/offscreen/tiny/same-color text cannot leak back via accessibility labels.
+  // Skip AXTree on internal `preserveRefs` verification checks to keep pre-action latency minimal.
   let axTree = [];
-  try {
-    const axRes = await sendCdp(tabId, 'Accessibility.getFullAXTree', { depth: 8 });
-    axTree = compactAxTree(axRes?.nodes || [], 160).filter((node) => {
-      if (!node.name) return true;
-      if (node.role === 'RootWebArea') return true;
-      const nLower = node.name.toLowerCase();
-      return visibleLower.includes(nLower) || titleLower.includes(nLower);
-    });
-  } catch {
-    // Non-fatal on restricted pages
+  if (!preserveRefs) {
+    const visibleLower = String(domSnap?.textPreview || '').toLowerCase();
+    const titleLower = String(domSnap?.title || '').toLowerCase();
+    try {
+      const axRes = await sendCdp(tabId, 'Accessibility.getFullAXTree', { depth: 8 });
+      axTree = compactAxTree(axRes?.nodes || [], 160).filter((node) => {
+        if (!node.name) return true;
+        if (node.role === 'RootWebArea') return true;
+        const nLower = node.name.toLowerCase();
+        return visibleLower.includes(nLower) || titleLower.includes(nLower);
+      });
+    } catch {
+      // Non-fatal on restricted pages
+    }
   }
 
   // Update local R11/R13 provenance table from snapshot (exact observed URLs only, armed for full lease)
@@ -965,7 +976,9 @@ async function typeInTab(
   expectedOrigin = null,
   expectedLabel = null,
   expectedContext = null,
-  allowSelectorForVault = false
+  allowSelectorForVault = false,
+  expectedSubmitLabel = null,
+  expectedSubmitContext = null
 ) {
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
@@ -978,6 +991,8 @@ async function typeInTab(
     expectedLabel: expectedLabel || null,
     expectedContext: expectedContext || null,
     allowSelectorForVault: Boolean(allowSelectorForVault),
+    expectedSubmitLabel: expectedSubmitLabel || null,
+    expectedSubmitContext: expectedSubmitContext || null,
   });
 }
 

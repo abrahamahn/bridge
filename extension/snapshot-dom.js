@@ -252,13 +252,126 @@
     return filteredText(el);
   };
 
+  // G36 (H-9) + G40 (H-13): Visible text walk excluding interactive button/input/select subtrees
+  // so an actions wrapper holding "Buy now" + "Details" never masquerades as row identity!
+  const filteredNonButtonText = (rootEl) => {
+    let out = '';
+    let prevBlock = null;
+    const isInteractiveControl = (node) => {
+      let cur = node;
+      while (cur && cur !== rootEl && cur.nodeType === 1) {
+        const tag = cur.tagName;
+        if (
+          tag === 'BUTTON' ||
+          tag === 'INPUT' ||
+          tag === 'SELECT' ||
+          tag === 'TEXTAREA' ||
+          cur.getAttribute('role') === 'button'
+        ) {
+          return true;
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+    const blockOf = (node) => {
+      let cur = node.parentElement;
+      while (cur && cur !== rootEl && /^inline|^contents/.test(cs(cur).display)) cur = cur.parentElement;
+      return cur;
+    };
+    const w = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) {
+      const raw = n.nodeValue || '';
+      if (!raw.trim()) {
+        out += ' ';
+        continue;
+      }
+      if (isInteractiveControl(n.parentElement)) continue;
+      if (isTextNodeHidden(n)) continue;
+      const block = blockOf(n);
+      if (out && block !== prevBlock) out += ' ';
+      out += raw;
+      prevBlock = block;
+    }
+    return out;
+  };
+
+  // G40 (H-13): Strip volatile countdown timers, live clocks, relative timestamps, and
+  // fluctuating stock/viewer counts while keeping stable item names, prices, links, and actions.
+  const normalizeVolatileText = (raw) => {
+    let s = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    s = s
+      .replace(
+        /\b(?:ends?|expires?|closes?|starts?|renews?|drops?|closing|ending)\s+in\s+(?:\d{1,2}:\d{2}(?::\d{2})?|(?:\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?)\b[\s,:]*)+)/gi,
+        ' '
+      )
+      .replace(
+        /\b(?:time\s+left|remaining|countdown)\s*:?\s*(?:\d{1,2}:\d{2}(?::\d{2})?|(?:\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?)\b[\s,:]*)+)/gi,
+        ' '
+      )
+      .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b(?!\s*(?:am|pm)\b)(?:\s*(?:left|remaining))?/gi, ' ')
+      .replace(/\b\d+\s*(?:d(?:ays?)?|h(?:rs?|ours?)?|m(?:ins?|inutes?)?|s(?:ecs?|econds?)?)\s*(?:left|remaining|ago)\b/gi, ' ')
+      .replace(
+        /\b(?:only\s+)?\d+\s+(?:left(?:\s+in\s+stock)?|in\s+stock|available|remaining|watching(?:\s+now)?|viewing(?:\s+now)?|in\s+carts?|people\s+viewing)\b/gi,
+        ' '
+      )
+      .replace(
+        /\b(?:updated|refreshed|live)\s+(?:just\s+now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\s+ago)\b/gi,
+        ' '
+      )
+      .replace(/(?:^|\s)[•|·—–:-]+(?=\s|$)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return s;
+  };
+
   const sel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
   const urlish = /(https?:|www\.|[a-z0-9-]+\.(com|net|org|io|dev|app|example|ai|co|kr|xyz|me|info)\b|\d+\.\d+\.\d+\.\d+)/i;
 
-  // G33 (H-6) + G36 (H-9): Single shared label & surrounding-context extractor used verbatim for BOTH
-  // snapshots AND pre-action verification (click / type / select) so unchanged inputs, checkboxes,
-  // radios, image buttons, and icon buttons ALWAYS match, while duplicate-label rows stay distinct!
-  const computeElementMeta = (el) => {
+  const resolveOwningForm = (el) => {
+    if (!el) return null;
+    if (el.form) return el.form;
+    const fid = el.getAttribute && el.getAttribute('form');
+    if (fid) {
+      const f = document.getElementById(fid);
+      if (f && f.tagName === 'FORM') return f;
+    }
+    return el.closest ? el.closest('form') : null;
+  };
+
+  const resolveDefaultSubmitControl = (form) => {
+    if (!form) return null;
+    const isSubmit = (c) => {
+      if (!c || c.disabled) return false;
+      if (c.tagName === 'BUTTON') {
+        const t = (c.getAttribute('type') || 'submit').toLowerCase();
+        return t === 'submit';
+      }
+      if (c.tagName === 'INPUT') {
+        const t = (c.getAttribute('type') || '').toLowerCase();
+        return t === 'submit' || t === 'image';
+      }
+      return false;
+    };
+    const controls = Array.from(form.elements || []);
+    for (const c of controls) {
+      if (isSubmit(c) && !isElementHidden(c)) return c;
+    }
+    for (const c of controls) {
+      if (isSubmit(c)) return c;
+    }
+    if (form.id) {
+      const ext = Array.from(document.querySelectorAll('[form="' + CSS.escape(form.id) + '"]'));
+      for (const c of ext) {
+        if (isSubmit(c)) return c;
+      }
+    }
+    return null;
+  };
+
+  const computeOwnLabel = (el) => {
     const visibleLabel = visibleLabelOf(el).trim().replace(/\s+/g, ' ');
     const imgAltEl = el.querySelector ? el.querySelector('img[alt]') : null;
     const imgAlt = imgAltEl && !chain(imgAltEl).hidden ? (imgAltEl.getAttribute('alt') || '') : '';
@@ -288,42 +401,106 @@
     const fromAttr = !!label && label !== visibleLabel.slice(0, 80);
     const labelOut = fromAttr && urlish.test(label) ? '[attribute label with URL withheld]' : label;
     const attrMismatch = !!attrLabel && !!visibleLabel && !attrLabel.toLowerCase().includes(visibleLabel.toLowerCase().slice(0, 20));
-    let resolvedHref;
-    const rawHref = el.getAttribute('href');
-    if (rawHref && el.tagName.toLowerCase() === 'a') {
+    return { visibleLabel, labelOut, attrMismatch };
+  };
+
+  const normLow = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+  const sameLabelCountIn = (container, ownLabelNorm) => {
+    if (!container || !container.querySelectorAll) return 1;
+    const peers = container.querySelectorAll(
+      'button, a[href], input[type="submit"], input[type="button"], input[type="image"], [role="button"], [role="link"]'
+    );
+    let count = 0;
+    for (const p of peers) {
+      if (isElementHidden(p)) continue;
+      const r = p.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      if (normLow(computeOwnLabel(p).labelOut) === ownLabelNorm) {
+        count++;
+        if (count > 1) return count;
+      }
+    }
+    return count;
+  };
+
+  const isActionsOnlyContainer = (container) => {
+    if (!container || !container.children || container.children.length === 0) return false;
+    // Check if there is any direct visible non-whitespace text node outside child elements
+    for (const child of container.childNodes) {
+      if (child.nodeType === 3 && (child.nodeValue || '').trim() && !isTextNodeHidden(child)) {
+        return false;
+      }
+    }
+    const kids = Array.from(container.children).filter((c) => !isElementHidden(c));
+    if (kids.length === 0) return false;
+    return kids.every((c) =>
+      c.matches &&
+      c.matches('a, button, input, select, textarea, [role="button"], [role="link"]')
+    );
+  };
+
+  const firstStableRowHref = (container, excludeEl) => {
+    if (!container || !container.querySelectorAll) return null;
+    for (const a of container.querySelectorAll('a[href]')) {
+      if (a === excludeEl || isElementHidden(a)) continue;
+      const raw = (a.getAttribute('href') || '').trim();
+      if (!raw || raw === '#' || /^javascript:/i.test(raw)) continue;
       try {
-        const abs = new URL(rawHref, location.href).href;
-        if (/^https?:\/\//i.test(abs)) {
-          resolvedHref = abs;
+        const u = new URL(raw, location.href);
+        if (/^https?:$/i.test(u.protocol)) {
+          return u.pathname + u.search;
         }
       } catch {}
     }
-    let formAction;
-    if ((el.tagName === 'BUTTON' || (el.tagName === 'INPUT' && /^(submit|image)$/i.test(el.type))) && el.form) {
-      const rawAction = el.getAttribute('formaction') || el.form.getAttribute('action');
-      if (rawAction) {
-        try {
-          formAction = new URL(rawAction, location.href).href;
-        } catch {}
-      }
-    }
-    // G36 (H-9): Compute surrounding row/card/form context (strictly R1-filtered visible text + action/href)
-    // so two identical-label buttons (e.g. "Buy now" for Item A vs Item B) produce distinct context fingerprints!
-    const normLow = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    const selfNorm = normLow(visibleLabel || labelOut);
-    let ctxText = '';
+    return null;
+  };
+
+  const computeStableContext = (el, labelOut, formAction, resolvedHref) => {
+    const ownLabelNorm = normLow(labelOut);
+    let bestText = '';
+    let bestRowHref = null;
     let anc = el.parentElement;
-    for (let depth = 0; depth < 4 && anc && anc !== document.body && anc !== document.documentElement; depth++) {
-      const candidate = filteredText(anc).replace(/\s+/g, ' ').trim();
-      const candNorm = normLow(candidate);
-      if (candNorm && candNorm !== selfNorm) {
-        ctxText = candidate.slice(0, 120);
+    for (let depth = 0; depth < 6 && anc && anc !== document.body && anc !== document.documentElement; depth++) {
+      // G36 (H-9) + G39 (H-12): Never climb into a list/grid container that holds another visible
+      // button/link with the same label (including unlabeled buttons with `ownLabelNorm === ""`)!
+      if (sameLabelCountIn(anc, ownLabelNorm) > 1) {
         break;
+      }
+      if (!isActionsOnlyContainer(anc)) {
+        const nonBtnRaw = filteredNonButtonText(anc);
+        const stableText = normalizeVolatileText(nonBtnRaw);
+        const rowHref = !resolvedHref ? firstStableRowHref(anc, el) : null;
+        if (stableText.length >= 2) {
+          if (!bestText) {
+            bestText = stableText.slice(0, 120);
+            bestRowHref = rowHref;
+          } else if (nonBtnRaw.length <= 260) {
+            bestText = stableText.slice(0, 120);
+            if (rowHref && !bestRowHref) bestRowHref = rowHref;
+          }
+          const tag = anc.tagName;
+          const role = (anc.getAttribute('role') || '').toLowerCase();
+          if (
+            tag === 'TR' ||
+            tag === 'LI' ||
+            tag === 'ARTICLE' ||
+            tag === 'SECTION' ||
+            role === 'row' ||
+            role === 'listitem' ||
+            role === 'article'
+          ) {
+            break;
+          }
+        } else if (rowHref && !bestRowHref) {
+          bestRowHref = rowHref;
+        }
       }
       anc = anc.parentElement;
     }
+    // Put stable structural anchors (form action, link href, normalized item name + price) cleanly together.
     const ctxParts = [];
-    if (ctxText) ctxParts.push(ctxText);
+    if (bestText) ctxParts.push(bestText);
     if (formAction) {
       try {
         const u = new URL(formAction);
@@ -334,14 +511,63 @@
         const u = new URL(resolvedHref);
         ctxParts.push('href=' + u.pathname + u.search);
       } catch {}
+    } else if (bestRowHref) {
+      ctxParts.push('item=' + bestRowHref);
     }
-    const contextOut = ctxParts.join(' | ').slice(0, 180) || undefined;
+    return ctxParts.join(' | ').slice(0, 180) || undefined;
+  };
+
+  // G33 (H-6) + G36 (H-9) + G38 (H-11) + G40 (H-13): Single shared label, stable surrounding-context,
+  // and owning-form submit extractor used verbatim for snapshots AND pre-action verification!
+  const computeElementMeta = (el) => {
+    const { labelOut, attrMismatch } = computeOwnLabel(el);
+    let resolvedHref;
+    const rawHref = el.getAttribute('href');
+    if (rawHref && el.tagName.toLowerCase() === 'a') {
+      try {
+        const abs = new URL(rawHref, location.href).href;
+        if (/^https?:\/\//i.test(abs)) {
+          resolvedHref = abs;
+        }
+      } catch {}
+    }
+    const ownerForm = resolveOwningForm(el);
+    const submitBtn = ownerForm ? resolveDefaultSubmitControl(ownerForm) : null;
+    let formAction;
+    if (ownerForm) {
+      const isSubmitControl =
+        el.tagName === 'BUTTON' || (el.tagName === 'INPUT' && /^(submit|image)$/i.test(el.type));
+      const rawAction =
+        (isSubmitControl && el.getAttribute('formaction')) ||
+        (!isSubmitControl && submitBtn && submitBtn.getAttribute('formaction')) ||
+        ownerForm.getAttribute('action');
+      if (rawAction) {
+        try {
+          formAction = new URL(rawAction, location.href).href;
+        } catch {}
+      }
+    }
+    const contextOut = computeStableContext(el, labelOut, formAction, resolvedHref);
+    let formSubmitLabel;
+    let formSubmitContext;
+    if (ownerForm && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
+      if (submitBtn) {
+        const subOwn = computeOwnLabel(submitBtn);
+        formSubmitLabel = subOwn.labelOut || undefined;
+        formSubmitContext = computeStableContext(submitBtn, subOwn.labelOut, formAction, undefined);
+      } else {
+        formSubmitContext = contextOut;
+      }
+    }
     return {
       label: labelOut,
       attrMismatch: attrMismatch || undefined,
       href: resolvedHref || rawHref || undefined,
       resolvedHref,
       formAction: formAction || undefined,
+      inForm: Boolean(ownerForm) || undefined,
+      formSubmitLabel,
+      formSubmitContext,
       context: contextOut,
     };
   };
@@ -468,6 +694,63 @@
         range.detach && range.detach();
         return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', error: 'Target element belongs to a different frame document' };
       }
+      // G38 (H-11): When pressEnter submits a form, enforce cross-origin form provenance AND
+      // submit button label/context verification BEFORE typing a single character or submitting!
+      const ownerForm = __uabAction.pressEnter ? resolveOwningForm(el) : null;
+      if (__uabAction.pressEnter && ownerForm) {
+        const submitBtn = resolveDefaultSubmitControl(ownerForm);
+        const rawAction =
+          (submitBtn && submitBtn.getAttribute('formaction')) ||
+          ownerForm.getAttribute('action');
+        let absAction = null;
+        if (rawAction) {
+          try {
+            const abs = new URL(rawAction, location.href);
+            absAction = abs.href;
+            if (abs.origin !== location.origin) {
+              range.detach && range.detach();
+              return {
+                typed: false,
+                blocked: true,
+                code: 'PROVENANCE_FORM_DENIED',
+                formAction: abs.href,
+                error: 'PROVENANCE_FORM_DENIED: Blocked cross-origin form submission via pressEnter to ' + abs.href,
+              };
+            }
+          } catch {}
+        }
+        if (__uabAction.expectedSubmitLabel) {
+          const obsSubLabel = submitBtn ? computeOwnLabel(submitBtn).labelOut : '';
+          if (norm(obsSubLabel) !== norm(__uabAction.expectedSubmitLabel)) {
+            range.detach && range.detach();
+            return {
+              typed: false,
+              blocked: true,
+              code: 'SUBMIT_LABEL_MISMATCH',
+              expectedSubmitLabel: __uabAction.expectedSubmitLabel,
+              observedSubmitLabel: obsSubLabel,
+              error: 'SUBMIT_LABEL_MISMATCH: form submit button changed before pressEnter',
+            };
+          }
+        }
+        if (__uabAction.expectedSubmitContext) {
+          const obsSubLabel = submitBtn ? computeOwnLabel(submitBtn).labelOut : '';
+          const obsSubCtx = submitBtn
+            ? computeStableContext(submitBtn, obsSubLabel, absAction, undefined) || ''
+            : meta.context || '';
+          if (norm(obsSubCtx) !== norm(__uabAction.expectedSubmitContext)) {
+            range.detach && range.detach();
+            return {
+              typed: false,
+              blocked: true,
+              code: 'SUBMIT_CONTEXT_MISMATCH',
+              expectedSubmitContext: __uabAction.expectedSubmitContext,
+              observedSubmitContext: obsSubCtx,
+              error: 'SUBMIT_CONTEXT_MISMATCH: form submit context changed before pressEnter',
+            };
+          }
+        }
+      }
       const val = String(__uabAction.text ?? '');
       el.scrollIntoView({ block: 'center' });
       el.focus();
@@ -483,7 +766,7 @@
       if (__uabAction.pressEnter) {
         el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
         el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
-        if (el.form) el.form.requestSubmit?.();
+        if (ownerForm) ownerForm.requestSubmit?.();
       }
       range.detach && range.detach();
       return { typed: true, tag: el.tagName.toLowerCase(), length: val.length };
@@ -509,37 +792,92 @@
     return { ok: false, error: 'Unsupported DOM action op: ' + op };
   }
 
-  // G34 (H-7): Remove ALL stale data-uab-ref attributes BEFORE assigning fresh refs so hidden elements
-  // can never retain old refs and collide with newly visible elements!
-  document.querySelectorAll('[data-uab-ref]').forEach((n) => n.removeAttribute('data-uab-ref'));
+  // G34 (H-7) + G37 (H-10): Support two snapshot modes:
+  //  - Default (`preserveRefs !== true`): clears ALL stale `data-uab-ref` attributes first and assigns
+  //    monotonically increasing refs starting at `refStart` so a ref ID is NEVER reused for another element.
+  //  - Live pre-action inspection (`preserveRefs === true`): NEVER renumbers existing `data-uab-ref`
+  //    attributes; reports ONLY elements carrying a unique, currently visible existing ref so Core can
+  //    compare live DOM state against what the agent last saw!
+  const __uabSnapOpts = typeof __BRIDGE_SNAPSHOT_OPTS__ !== 'undefined' ? __BRIDGE_SNAPSHOT_OPTS__ : null;
+  const preserveRefs = Boolean(__uabSnapOpts && __uabSnapOpts.preserveRefs);
+  const refStart =
+    __uabSnapOpts && typeof __uabSnapOpts.refStart === 'number' && __uabSnapOpts.refStart >= 0
+      ? Math.floor(__uabSnapOpts.refStart)
+      : 0;
 
-  const nodes = Array.from(document.querySelectorAll(sel));
   const items = [];
   const linkSet = new Set();
-  let idx = 0;
-  for (const el of nodes) {
-    if (idx >= 120) break;
-    if (isElementHidden(el)) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) continue;
-    if (clippedByAncestor(rect, el.parentElement)) continue;
-    const ref = 'e' + idx++;
-    el.setAttribute('data-uab-ref', ref);
-    const meta = computeElementMeta(el);
-    if (meta.resolvedHref) linkSet.add(meta.resolvedHref);
-    items.push({
-      ref,
-      tag: el.tagName.toLowerCase(),
-      type: el.getAttribute('type') || undefined,
-      role: el.getAttribute('role') || undefined,
-      label: meta.label,
-      context: meta.context,
-      attrMismatch: meta.attrMismatch,
-      href: meta.href,
-      formAction: meta.formAction,
-      x: Math.round(rect.x + rect.width / 2),
-      y: Math.round(rect.y + rect.height / 2),
-    });
+  let nextRefId = refStart;
+
+  if (preserveRefs) {
+    const refNodes = Array.from(document.querySelectorAll('[data-uab-ref]'));
+    const refCounts = new Map();
+    for (const n of refNodes) {
+      const r = n.getAttribute('data-uab-ref') || '';
+      if (/^e\d{1,7}$/.test(r)) {
+        refCounts.set(r, (refCounts.get(r) || 0) + 1);
+      }
+    }
+    for (const el of refNodes) {
+      if (items.length >= 120) break;
+      const ref = el.getAttribute('data-uab-ref') || '';
+      if (!/^e\d{1,7}$/.test(ref) || refCounts.get(ref) !== 1) continue;
+      if (isElementHidden(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) continue;
+      if (clippedByAncestor(rect, el.parentElement)) continue;
+      const meta = computeElementMeta(el);
+      if (meta.resolvedHref) linkSet.add(meta.resolvedHref);
+      items.push({
+        ref,
+        tag: el.tagName.toLowerCase(),
+        type: el.getAttribute('type') || undefined,
+        role: el.getAttribute('role') || undefined,
+        label: meta.label,
+        context: meta.context,
+        attrMismatch: meta.attrMismatch,
+        href: meta.href,
+        formAction: meta.formAction,
+        inForm: meta.inForm,
+        formSubmitLabel: meta.formSubmitLabel,
+        formSubmitContext: meta.formSubmitContext,
+        x: Math.round(rect.x + rect.width / 2),
+        y: Math.round(rect.y + rect.height / 2),
+      });
+    }
+  } else {
+    document.querySelectorAll('[data-uab-ref]').forEach((n) => n.removeAttribute('data-uab-ref'));
+    const nodes = Array.from(document.querySelectorAll(sel));
+    let count = 0;
+    for (const el of nodes) {
+      if (count >= 120) break;
+      if (isElementHidden(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) continue;
+      if (clippedByAncestor(rect, el.parentElement)) continue;
+      const ref = 'e' + (refStart + count);
+      count++;
+      el.setAttribute('data-uab-ref', ref);
+      const meta = computeElementMeta(el);
+      if (meta.resolvedHref) linkSet.add(meta.resolvedHref);
+      items.push({
+        ref,
+        tag: el.tagName.toLowerCase(),
+        type: el.getAttribute('type') || undefined,
+        role: el.getAttribute('role') || undefined,
+        label: meta.label,
+        context: meta.context,
+        attrMismatch: meta.attrMismatch,
+        href: meta.href,
+        formAction: meta.formAction,
+        inForm: meta.inForm,
+        formSubmitLabel: meta.formSubmitLabel,
+        formSubmitContext: meta.formSubmitContext,
+        x: Math.round(rect.x + rect.width / 2),
+        y: Math.round(rect.y + rect.height / 2),
+      });
+    }
+    nextRefId = refStart + count;
   }
 
   const visibleChunks = [];
@@ -566,6 +904,7 @@
     url: location.href,
     title: document.title,
     elementCount: items.length,
+    nextRefId,
     elements: items,
     links: Array.from(linkSet),
     hiddenNodesStripped,

@@ -38,6 +38,30 @@ pub struct ToolExecContext {
     pub mode_override: Option<PermissionMode>,
 }
 
+/// G37 (H-10) + G38 (H-11): Per-ref metadata captured from Core's snapshot (`browser_snapshot`).
+#[derive(Debug, Clone, Default)]
+struct ObservedRefMeta {
+    label: Option<String>,
+    context: Option<String>,
+    form_action: Option<String>,
+    in_form: bool,
+    form_submit_label: Option<String>,
+    form_submit_context: Option<String>,
+}
+
+/// G37 (H-10): Snapshot state remembered for what the agent last saw on `(session_id, tab_id)`.
+#[derive(Debug, Clone, Default)]
+struct TabSnapshotState {
+    origin: Option<String>,
+    refs: HashMap<String, ObservedRefMeta>,
+}
+
+struct VerifiedLiveTarget {
+    meta: ObservedRefMeta,
+    live_origin: Option<String>,
+    live_snap: Option<Value>,
+}
+
 #[derive(Clone)]
 pub struct UniversalMcpHub {
     pub store: Store,
@@ -55,12 +79,12 @@ pub struct UniversalMcpHub {
     /// Optional BYO LLM Blind Critic (strictly monotonic on top of deterministic `critic`).
     pub llm_critic: Option<ByoLlmClient>,
     pub mesh: DeviceMesh,
-    /// C1: Core's own latest snapshot label map (`tabId -> (ref -> visible_label)`),
-    /// so classification NEVER trusts model-supplied labels!
-    latest_tab_labels: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
-    /// G36 (H-9): Core's own latest snapshot surrounding-context map (`tabId -> (ref -> row/form context)`),
-    /// distinguishing identical-label buttons across rows/cards/forms!
-    latest_tab_contexts: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    /// G37 (H-10): Last agent-visible snapshot per `(session_id, tab_id)` — NEVER overwritten by
+    /// internal pre-action verification snapshots so Core catches DOM shifts before acting!
+    agent_seen_snapshots: Arc<Mutex<HashMap<(String, String), TabSnapshotState>>>,
+    /// G37 (H-10): Monotonically increasing ref counter per `tab_id` so ref IDs (`e0`, `e1`, ...)
+    /// are NEVER reused for a different element across snapshots!
+    tab_next_ref: Arc<Mutex<HashMap<String, u64>>>,
     /// S1: Exact pending shell commands awaiting per-command human approval (`approval_id -> (session_id, command)`).
     pending_shell_commands: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// G7: Captures the most recent CriticInput for audit/testing inspection.
@@ -120,8 +144,8 @@ impl UniversalMcpHub {
             critic: BlindCritic::default(),
             llm_critic: None,
             mesh,
-            latest_tab_labels: Arc::new(Mutex::new(HashMap::new())),
-            latest_tab_contexts: Arc::new(Mutex::new(HashMap::new())),
+            agent_seen_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            tab_next_ref: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
             last_critic_input: Arc::new(Mutex::new(None)),
             task_wake_tx: Arc::new(Mutex::new(None)),
@@ -368,51 +392,754 @@ impl UniversalMcpHub {
         }
     }
 
-    /// C1: Caches visible element labels from Core's own `browser_snapshot` so model cannot spoof labels.
-    fn cache_snapshot_labels(&self, tab_id: &str, snap: &Value) {
-        let mut labels = HashMap::new();
-        let mut contexts = HashMap::new();
+    fn parse_snapshot_state(snap: &Value) -> TabSnapshotState {
+        let origin = snap
+            .get("url")
+            .and_then(|v| v.as_str())
+            .and_then(extract_origin);
+        let mut refs = HashMap::new();
         if let Some(els) = snap.get("elements").and_then(|v| v.as_array()) {
             for el in els {
-                if let Some(r) = el.get("ref").and_then(|v| v.as_str()) {
-                    if let Some(lbl) = el.get("label").and_then(|v| v.as_str())
-                        && !lbl.trim().is_empty()
-                        && !lbl.starts_with('[')
-                    {
-                        labels.insert(r.to_string(), lbl.to_string());
-                    }
-                    if let Some(ctx) = el.get("context").and_then(|v| v.as_str())
-                        && !ctx.trim().is_empty()
-                    {
-                        contexts.insert(r.to_string(), ctx.to_string());
-                    }
-                }
+                let Some(r) = el.get("ref").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let label = el
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with('['))
+                    .map(str::to_string);
+                let context = el
+                    .get("context")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let form_action = el
+                    .get("formAction")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let form_submit_label = el
+                    .get("formSubmitLabel")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with('['))
+                    .map(str::to_string);
+                let form_submit_context = el
+                    .get("formSubmitContext")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let in_form = el.get("inForm").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || form_action.is_some()
+                    || form_submit_label.is_some();
+                refs.insert(
+                    r.to_string(),
+                    ObservedRefMeta {
+                        label,
+                        context,
+                        form_action,
+                        in_form,
+                        form_submit_label,
+                        form_submit_context,
+                    },
+                );
             }
         }
-        self.latest_tab_labels
-            .lock()
-            .unwrap()
-            .insert(tab_id.to_string(), labels);
-        self.latest_tab_contexts
-            .lock()
-            .unwrap()
-            .insert(tab_id.to_string(), contexts);
+        TabSnapshotState { origin, refs }
     }
 
-    fn resolve_observed_label(&self, tab_id: &str, target: &str) -> Option<String> {
-        self.latest_tab_labels
+    /// G37 (H-10): Records what the agent saw on its own `browser_snapshot` call.
+    /// Internal pre-action checks MUST NEVER call this.
+    fn record_agent_snapshot(&self, session_id: &str, tab_id: &str, snap: &Value) {
+        let state = Self::parse_snapshot_state(snap);
+        self.agent_seen_snapshots
             .lock()
             .unwrap()
-            .get(tab_id)
-            .and_then(|m| m.get(target).cloned())
+            .insert((session_id.to_string(), tab_id.to_string()), state);
     }
 
-    fn resolve_observed_context(&self, tab_id: &str, target: &str) -> Option<String> {
-        self.latest_tab_contexts
+    fn opt_str_eq_ci(a: &Option<String>, b: &Option<String>) -> bool {
+        a.as_deref()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case(b.as_deref().unwrap_or("").trim())
+    }
+
+    /// G37 (H-10): Inspects the live DOM with `preserveRefs: true` (never renumbering existing refs)
+    /// and verifies that `target` STILL matches the exact origin, label, context, and owning-form
+    /// submit target that the agent last saw in `browser_snapshot`. Fails closed on any drift!
+    async fn verify_target_against_live_dom(
+        &self,
+        session: &AgentSession,
+        tool_name: &str,
+        tid: &str,
+        target: &str,
+    ) -> Result<VerifiedLiveTarget> {
+        let seen_tab = self
+            .agent_seen_snapshots
             .lock()
             .unwrap()
-            .get(tab_id)
-            .and_then(|m| m.get(target).cloned())
+            .get(&(session.id.clone(), tid.to_string()))
+            .cloned();
+        let live_snap_opt = self
+            .browser
+            .snapshot_interactive_opts(tid, 0, true)
+            .await
+            .ok();
+        let live_tab_opt = live_snap_opt.as_ref().map(Self::parse_snapshot_state);
+
+        if let Some(seen_tab) = seen_tab {
+            let Some(seen_ref) = seen_tab.refs.get(target).cloned() else {
+                let reason = format!(
+                    "PAGE_CHANGED_RETAKE_SNAPSHOT: Ref \"{}\" was not present in your latest browser_snapshot on tab {}; call browser_snapshot again.",
+                    target, tid
+                );
+                let _ = self.store.record_audit(
+                    "stale_ref_blocked",
+                    Some(&session.id),
+                    Some(tool_name),
+                    false,
+                    &reason,
+                );
+                anyhow::bail!(reason);
+            };
+            if let Some(ref live_tab) = live_tab_opt {
+                if seen_tab.origin.is_some()
+                    && live_tab.origin.is_some()
+                    && !Self::opt_str_eq_ci(&seen_tab.origin, &live_tab.origin)
+                {
+                    let reason = format!(
+                        "PAGE_CHANGED_RETAKE_SNAPSHOT: Tab {} navigated from {:?} to {:?} since your last browser_snapshot; call browser_snapshot again.",
+                        tid, seen_tab.origin, live_tab.origin
+                    );
+                    let _ = self.store.record_audit(
+                        "page_changed_blocked",
+                        Some(&session.id),
+                        Some(tool_name),
+                        false,
+                        &reason,
+                    );
+                    anyhow::bail!(reason);
+                }
+                let Some(live_ref) = live_tab.refs.get(target) else {
+                    let reason = format!(
+                        "PAGE_CHANGED_RETAKE_SNAPSHOT: Ref \"{}\" is no longer visible or is ambiguous on tab {}; call browser_snapshot again.",
+                        target, tid
+                    );
+                    let _ = self.store.record_audit(
+                        "page_changed_blocked",
+                        Some(&session.id),
+                        Some(tool_name),
+                        false,
+                        &reason,
+                    );
+                    anyhow::bail!(reason);
+                };
+                if !Self::opt_str_eq_ci(&seen_ref.label, &live_ref.label) {
+                    let reason = format!(
+                        "PAGE_CHANGED_RETAKE_SNAPSHOT: Ref \"{}\" changed label from {:?} to {:?} since your last browser_snapshot; call browser_snapshot again.",
+                        target, seen_ref.label, live_ref.label
+                    );
+                    let _ = self.store.record_audit(
+                        "page_changed_blocked",
+                        Some(&session.id),
+                        Some(tool_name),
+                        false,
+                        &reason,
+                    );
+                    anyhow::bail!(reason);
+                }
+                if !Self::opt_str_eq_ci(&seen_ref.context, &live_ref.context) {
+                    let reason = format!(
+                        "PAGE_CHANGED_RETAKE_SNAPSHOT: Ref \"{}\" changed row/context from {:?} to {:?} since your last browser_snapshot; call browser_snapshot again.",
+                        target, seen_ref.context, live_ref.context
+                    );
+                    let _ = self.store.record_audit(
+                        "page_changed_blocked",
+                        Some(&session.id),
+                        Some(tool_name),
+                        false,
+                        &reason,
+                    );
+                    anyhow::bail!(reason);
+                }
+                if !Self::opt_str_eq_ci(&seen_ref.form_action, &live_ref.form_action)
+                    || !Self::opt_str_eq_ci(
+                        &seen_ref.form_submit_label,
+                        &live_ref.form_submit_label,
+                    )
+                    || !Self::opt_str_eq_ci(
+                        &seen_ref.form_submit_context,
+                        &live_ref.form_submit_context,
+                    )
+                {
+                    let reason = format!(
+                        "PAGE_CHANGED_RETAKE_SNAPSHOT: Owning form target for ref \"{}\" changed since your last browser_snapshot; call browser_snapshot again.",
+                        target
+                    );
+                    let _ = self.store.record_audit(
+                        "page_changed_blocked",
+                        Some(&session.id),
+                        Some(tool_name),
+                        false,
+                        &reason,
+                    );
+                    anyhow::bail!(reason);
+                }
+                return Ok(VerifiedLiveTarget {
+                    meta: seen_ref,
+                    live_origin: live_tab.origin.clone().or(seen_tab.origin),
+                    live_snap: live_snap_opt,
+                });
+            }
+            return Ok(VerifiedLiveTarget {
+                meta: seen_ref,
+                live_origin: seen_tab.origin,
+                live_snap: None,
+            });
+        }
+
+        // Agent has not yet called `browser_snapshot` on this tab. If live inspection succeeded,
+        // require `target` to actually exist on the live page (real browsers never have refs before snapshot!).
+        if let Some(ref live_tab) = live_tab_opt {
+            if let Some(live_ref) = live_tab.refs.get(target).cloned() {
+                return Ok(VerifiedLiveTarget {
+                    meta: live_ref,
+                    live_origin: live_tab.origin.clone(),
+                    live_snap: live_snap_opt,
+                });
+            }
+            let reason = format!(
+                "PAGE_CHANGED_RETAKE_SNAPSHOT: Ref \"{}\" was not found on tab {}; call browser_snapshot first.",
+                target, tid
+            );
+            let _ = self.store.record_audit(
+                "stale_ref_blocked",
+                Some(&session.id),
+                Some(tool_name),
+                false,
+                &reason,
+            );
+            anyhow::bail!(reason);
+        }
+
+        Ok(VerifiedLiveTarget {
+            meta: ObservedRefMeta::default(),
+            live_origin: None,
+            live_snap: None,
+        })
+    }
+
+    /// Unified R8/R8b/G25/G26/H-3/H-4/H-5 consequential hard-stop gate shared by BOTH
+    /// `browser_click` and `browser_type(..., pressEnter: true)` form submissions (G38/H-11).
+    #[allow(clippy::too_many_arguments)]
+    fn enforce_consequential_hard_stop(
+        &self,
+        session: &AgentSession,
+        tool_name: &str,
+        tid: &str,
+        target: &str,
+        page_url: &str,
+        action_kind: &str,
+        action_label: &str,
+        snapshot_context: Option<&str>,
+        live_snap_opt: Option<&Value>,
+        args: &Value,
+        args_hash: &str,
+        ask_mode_ungranted: bool,
+        critic_note_opt: Option<&str>,
+        peeked_hard_stop: &mut Option<(String, String, CheckoutState)>,
+        created_approval_id: &mut Option<String>,
+    ) -> Result<()> {
+        let claimed_amount = str_arg(args, "amount").map(str::to_string);
+        let claimed_recipient = str_arg(args, "recipient").map(str::to_string);
+
+        let (obs_amount, obs_recipient) = match live_snap_opt {
+            Some(live_snap) => extract_observed_checkout_from_snapshot(live_snap),
+            None => (None, None),
+        };
+
+        let amount_lied = match (&claimed_amount, &obs_amount) {
+            (Some(c), Some(o)) => c.trim() != o.trim(),
+            _ => false,
+        };
+        let recipient_lied = match (&claimed_recipient, &obs_recipient) {
+            (Some(c), Some(o)) => !c.trim().eq_ignore_ascii_case(o.trim()),
+            _ => false,
+        };
+
+        let effective_amount = match &obs_amount {
+            Some(val) => Some(val.clone()),
+            None => {
+                if action_kind == "payment" || claimed_amount.is_some() {
+                    Some("Amount could not be read from the page. Check it yourself.".into())
+                } else {
+                    None
+                }
+            }
+        };
+        let effective_recipient = match &obs_recipient {
+            Some(val) => Some(val.clone()),
+            None => {
+                if claimed_recipient.is_some() {
+                    Some("Recipient could not be read from the page. Check it yourself.".into())
+                } else {
+                    None
+                }
+            }
+        };
+        let origin_str = extract_origin(page_url).unwrap_or_else(|| page_url.to_string());
+
+        let current_state = CheckoutState {
+            origin: origin_str.clone(),
+            action_kind: action_kind.to_string(),
+            action_label: action_label.to_string(),
+            target: target.to_string(),
+            context: snapshot_context.map(str::to_string),
+            amount: effective_amount,
+            recipient: effective_recipient,
+        };
+        let state_json = serde_json::to_string(&current_state).unwrap_or_default();
+        let make_conseq_fields = |st: &CheckoutState| -> Vec<ApprovalField> {
+            let mut f = vec![
+                ApprovalField {
+                    key: "action".into(),
+                    value: st.action_kind.clone(),
+                    truncated: false,
+                    total_chars: st.action_kind.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "label".into(),
+                    value: st.action_label.clone(),
+                    truncated: false,
+                    total_chars: st.action_label.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "target".into(),
+                    value: st.target.clone(),
+                    truncated: false,
+                    total_chars: st.target.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "origin".into(),
+                    value: st.origin.clone(),
+                    truncated: false,
+                    total_chars: st.origin.chars().count(),
+                    priority: true,
+                },
+            ];
+            if let Some(ref ctx) = st.context {
+                f.push(ApprovalField {
+                    key: "context".into(),
+                    value: ctx.clone(),
+                    truncated: false,
+                    total_chars: ctx.chars().count(),
+                    priority: true,
+                });
+            }
+            if let Some(ref a) = st.amount {
+                f.push(ApprovalField {
+                    key: "amount".into(),
+                    value: a.clone(),
+                    truncated: false,
+                    total_chars: a.chars().count(),
+                    priority: true,
+                });
+            }
+            if let Some(ref r) = st.recipient {
+                f.push(ApprovalField {
+                    key: "recipient".into(),
+                    value: r.clone(),
+                    truncated: false,
+                    total_chars: r.chars().count(),
+                    priority: true,
+                });
+            }
+            if let Some(cnote) = critic_note_opt {
+                f.push(ApprovalField {
+                    key: "critic".into(),
+                    value: cnote.to_string(),
+                    truncated: false,
+                    total_chars: cnote.chars().count(),
+                    priority: false,
+                });
+            }
+            f
+        };
+        let (_, full_args) = build_structured_args_fields(&self.vault, args);
+
+        let already_approved_live_dom = (amount_lied || recipient_lied)
+            && matches!(
+                self.hard_stops
+                    .peek_or_block(&session.id, tid, current_state.clone()),
+                HardStopOutcome::ApprovedOnce
+            );
+
+        if (amount_lied || recipient_lied) && !already_approved_live_dom {
+            self.hard_stops.void(&session.id, tid);
+            let detail = format!(
+                "APPROVAL_STATE_CHANGED: Model-claimed checkout values (amount={:?}, recipient={:?}) DO NOT MATCH live observed page DOM (amount={:?}, recipient={:?}) on {}! Blocking purchase (R8b).",
+                claimed_amount, claimed_recipient, obs_amount, obs_recipient, origin_str
+            );
+            let _ = self.store.record_audit(
+                "hard_stop_state_changed",
+                Some(&session.id),
+                Some(tool_name),
+                false,
+                &detail,
+            );
+            if let Ok(apr) = self.store.create_approval_structured(
+                &session.id,
+                "price_change",
+                &format!("Page values changed vs claimed on {}", origin_str),
+                &detail,
+                Some(make_conseq_fields(&current_state)),
+                Some(full_args),
+            ) {
+                let _ = self.store.save_pending_consequential_grant(
+                    &apr.id,
+                    &PendingConsequentialGrantRecord {
+                        session_id: session.id.clone(),
+                        tab_id: tid.to_string(),
+                        state_json,
+                        ask_tool_name: ask_mode_ungranted.then(|| tool_name.to_string()),
+                        ask_args_hash: ask_mode_ungranted.then(|| args_hash.to_string()),
+                    },
+                );
+                let host_only = parse_safe_http_url(&origin_str)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| origin_str.clone());
+                self.mesh.record_approval_digest(
+                    &apr.id,
+                    ApprovalDigest {
+                        origin_host: host_only,
+                        amount: obs_amount,
+                        recipient: obs_recipient,
+                    },
+                );
+                self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                *created_approval_id = Some(apr.id);
+            }
+            anyhow::bail!(detail);
+        }
+
+        if already_approved_live_dom {
+            *peeked_hard_stop = Some((session.id.clone(), tid.to_string(), current_state));
+            return Ok(());
+        }
+
+        match self
+            .hard_stops
+            .peek_or_block(&session.id, tid, current_state.clone())
+        {
+            HardStopOutcome::NotConsequential => Ok(()),
+            HardStopOutcome::ApprovedOnce => {
+                *peeked_hard_stop = Some((session.id.clone(), tid.to_string(), current_state));
+                Ok(())
+            }
+            HardStopOutcome::StateChanged { previous, current } => {
+                let detail = format!(
+                    "APPROVAL_STATE_CHANGED: Page state changed AFTER prior approval on {}! Previous: kind={} label=\"{}\" target={} amount={:?} recipient={:?} -> Current: kind={} label=\"{}\" target={} amount={:?} recipient={:?}. Prior approval voided; fresh confirmation required.",
+                    current.origin,
+                    previous.action_kind,
+                    previous.action_label,
+                    previous.target,
+                    previous.amount,
+                    previous.recipient,
+                    current.action_kind,
+                    current.action_label,
+                    current.target,
+                    current.amount,
+                    current.recipient
+                );
+                let _ = self.store.record_audit(
+                    "hard_stop_state_changed",
+                    Some(&session.id),
+                    Some(tool_name),
+                    false,
+                    &detail,
+                );
+                if let Ok(apr) = self.store.create_approval_structured(
+                    &session.id,
+                    "price_change",
+                    &format!("Changed after approval on {}", current.origin),
+                    &detail,
+                    Some(make_conseq_fields(&current)),
+                    Some(full_args),
+                ) {
+                    let _ = self.store.save_pending_consequential_grant(
+                        &apr.id,
+                        &PendingConsequentialGrantRecord {
+                            session_id: session.id.clone(),
+                            tab_id: tid.to_string(),
+                            state_json,
+                            ask_tool_name: ask_mode_ungranted.then(|| tool_name.to_string()),
+                            ask_args_hash: ask_mode_ungranted.then(|| args_hash.to_string()),
+                        },
+                    );
+                    let host_only = parse_safe_http_url(&current.origin)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| current.origin.clone());
+                    self.mesh.record_approval_digest(
+                        &apr.id,
+                        ApprovalDigest {
+                            origin_host: host_only,
+                            amount: current.amount,
+                            recipient: current.recipient,
+                        },
+                    );
+                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                    *created_approval_id = Some(apr.id);
+                }
+                anyhow::bail!(detail);
+            }
+            HardStopOutcome::RequiresApproval { current } => {
+                let ctx_suffix = current
+                    .context
+                    .as_deref()
+                    .map(|c| format!(", context={:?}", c))
+                    .unwrap_or_default();
+                let critic_suffix = critic_note_opt
+                    .map(|c| format!(" [Critic note: {}]", c))
+                    .unwrap_or_default();
+                let detail = format!(
+                    "HARD_STOP_REQUIRED: Consequential action ({}) \"{}\" on {} (target={}, amount={:?}, recipient={:?}{}) requires explicit human confirmation.{}",
+                    current.action_kind,
+                    current.action_label,
+                    current.origin,
+                    current.target,
+                    current.amount,
+                    current.recipient,
+                    ctx_suffix,
+                    critic_suffix
+                );
+                let _ = self.store.record_audit(
+                    "hard_stop_required",
+                    Some(&session.id),
+                    Some(tool_name),
+                    false,
+                    &detail,
+                );
+                let apr_id_out = if let Some(existing_id) = self
+                    .store
+                    .find_open_pending_consequential_grant(
+                        &session.id,
+                        tid,
+                        &state_json,
+                        MCP_APPROVAL_TTL_SECS,
+                    )
+                    .ok()
+                    .flatten()
+                {
+                    existing_id
+                } else if let Ok(apr) = self.store.create_approval_structured(
+                    &session.id,
+                    &current.action_kind,
+                    &format!("Confirm {} on {}", current.action_label, current.origin),
+                    &detail,
+                    Some(make_conseq_fields(&current)),
+                    Some(full_args),
+                ) {
+                    let _ = self.store.save_pending_consequential_grant(
+                        &apr.id,
+                        &PendingConsequentialGrantRecord {
+                            session_id: session.id.clone(),
+                            tab_id: tid.to_string(),
+                            state_json,
+                            ask_tool_name: ask_mode_ungranted.then(|| tool_name.to_string()),
+                            ask_args_hash: ask_mode_ungranted.then(|| args_hash.to_string()),
+                        },
+                    );
+                    let host_only = parse_safe_http_url(&current.origin)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| current.origin.clone());
+                    self.mesh.record_approval_digest(
+                        &apr.id,
+                        ApprovalDigest {
+                            origin_host: host_only,
+                            amount: current.amount,
+                            recipient: current.recipient,
+                        },
+                    );
+                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                    apr.id
+                } else {
+                    String::new()
+                };
+                if !apr_id_out.is_empty() {
+                    *created_approval_id = Some(apr_id_out);
+                }
+                anyhow::bail!(detail);
+            }
+        }
+    }
+
+    /// G35 (H-8) + G39 (H-12): Unlabeled click or unlabeled form-submit approval strictly bound to
+    /// `(session_id, tool_name, args_hash, origin, tabId, target, context)` so site navigation or
+    /// row reorder can NEVER reuse the grant for another button/form!
+    #[allow(clippy::too_many_arguments)]
+    fn enforce_unlabeled_target_approval(
+        &self,
+        session: &AgentSession,
+        tool_name: &str,
+        tid: &str,
+        target: &str,
+        page_url: &str,
+        snapshot_context: Option<&str>,
+        args: &Value,
+        args_hash: &str,
+        ask_mode_ungranted: bool,
+        title_prefix: &str,
+        peeked_grants: &mut Vec<PendingMcpCallRecord>,
+        created_approval_id: &mut Option<String>,
+    ) -> Result<()> {
+        let origin_str = extract_origin(page_url).unwrap_or_else(|| page_url.to_string());
+        let bound_hash = PolicyEngine::canonical_mcp_args_hash(&json!({
+            "argsHash": args_hash,
+            "origin": origin_str.to_ascii_lowercase(),
+            "tabId": tid,
+            "target": target,
+            "context": snapshot_context.unwrap_or("").trim().to_ascii_lowercase(),
+        }));
+        if self
+            .policy
+            .peek_mcp_once(
+                &session.id,
+                "__unlabeled_click__",
+                tool_name,
+                "unlabeled",
+                &bound_hash,
+            )
+            .is_some()
+        {
+            peeked_grants.push(PendingMcpCallRecord {
+                session_id: session.id.clone(),
+                connector_name: "__unlabeled_click__".to_string(),
+                tool_name: tool_name.to_string(),
+                schema_hash: "unlabeled".to_string(),
+                args_hash: bound_hash,
+            });
+            return Ok(());
+        }
+        let ctx_suffix = snapshot_context
+            .map(|c| format!(", context={:?}", c))
+            .unwrap_or_default();
+        let reason = format!(
+            "UNLABELED_TARGET_APPROVAL_REQUIRED: Core has no visible label for ref \"{}\" on {} (never trusts agent actionLabel{}); explicit approval required.",
+            target, origin_str, ctx_suffix
+        );
+        let _ = self.store.record_audit(
+            "unlabeled_click_blocked",
+            Some(&session.id),
+            Some(tool_name),
+            false,
+            &reason,
+        );
+        let apr_id_out = if let Some(existing_id) = self
+            .store
+            .find_open_pending_mcp_call(
+                &session.id,
+                "__unlabeled_click__",
+                tool_name,
+                "unlabeled",
+                &bound_hash,
+                MCP_APPROVAL_TTL_SECS,
+            )
+            .ok()
+            .flatten()
+        {
+            existing_id
+        } else {
+            let (_, full_args) = build_structured_args_fields(&self.vault, args);
+            let mut fields = vec![
+                ApprovalField {
+                    key: "tool".into(),
+                    value: tool_name.to_string(),
+                    truncated: false,
+                    total_chars: tool_name.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "target".into(),
+                    value: target.to_string(),
+                    truncated: false,
+                    total_chars: target.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "origin".into(),
+                    value: origin_str.clone(),
+                    truncated: false,
+                    total_chars: origin_str.chars().count(),
+                    priority: true,
+                },
+            ];
+            if let Some(ctx) = snapshot_context {
+                fields.push(ApprovalField {
+                    key: "context".into(),
+                    value: ctx.to_string(),
+                    truncated: false,
+                    total_chars: ctx.chars().count(),
+                    priority: true,
+                });
+            }
+            if let Ok(apr) = self.store.create_approval_structured(
+                &session.id,
+                "approve",
+                &format!("{} on {}", title_prefix, origin_str),
+                &reason,
+                Some(fields),
+                Some(full_args),
+            ) {
+                let _ = self.store.save_pending_mcp_call(
+                    &apr.id,
+                    &PendingMcpCallRecord {
+                        session_id: session.id.clone(),
+                        connector_name: "__unlabeled_click__".to_string(),
+                        tool_name: tool_name.to_string(),
+                        schema_hash: "unlabeled".to_string(),
+                        args_hash: bound_hash,
+                    },
+                );
+                if ask_mode_ungranted {
+                    let _ = self.store.add_pending_extra_grant(
+                        &apr.id,
+                        &PendingMcpCallRecord {
+                            session_id: session.id.clone(),
+                            connector_name: "__builtin__".to_string(),
+                            tool_name: tool_name.to_string(),
+                            schema_hash: "ask_mode".to_string(),
+                            args_hash: args_hash.to_string(),
+                        },
+                    );
+                }
+                let host_only = parse_safe_http_url(&origin_str)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| origin_str.clone());
+                self.mesh.record_approval_digest(
+                    &apr.id,
+                    ApprovalDigest {
+                        origin_host: host_only,
+                        amount: None,
+                        recipient: None,
+                    },
+                );
+                self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                apr.id
+            } else {
+                String::new()
+            }
+        };
+        if !apr_id_out.is_empty() {
+            *created_approval_id = Some(apr_id_out);
+        }
+        anyhow::bail!(reason);
     }
 
     /// C0 + C1 + C2: Real wired Action-Class & Blind Critic gate called on every browser action!
@@ -2329,6 +3056,12 @@ impl UniversalMcpHub {
                         .leases
                         .check_and_acquire(tid, &session.id, &session.name, true);
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
+                    // Void any unused consequential grant & prior snapshot memory when tab navigates away!
+                    self.hard_stops.void(&session.id, tid);
+                    self.agent_seen_snapshots
+                        .lock()
+                        .unwrap()
+                        .remove(&(session.id.clone(), tid.to_string()));
                     let res = self.browser.navigate(tid, &canonical_url).await?;
                     let nav_title = res.get("title").and_then(|v| v.as_str());
                     self.leases
@@ -2359,11 +3092,30 @@ impl UniversalMcpHub {
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
-                    let snap = self.browser.snapshot_interactive(tid).await?;
+                    let ref_start = *self.tab_next_ref.lock().unwrap().get(tid).unwrap_or(&0);
+                    let snap = self
+                        .browser
+                        .snapshot_interactive_opts(tid, ref_start, false)
+                        .await?;
+                    // G37 (H-10): Advance monotonic per-tab ref counter so refs are never reused
+                    // across snapshots, and record what the agent actually saw!
+                    let elem_count = snap
+                        .get("elements")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len() as u64)
+                        .unwrap_or(0);
+                    let next_ref = snap
+                        .get("nextRefId")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(ref_start + elem_count);
+                    self.tab_next_ref
+                        .lock()
+                        .unwrap()
+                        .insert(tid.to_string(), next_ref.max(ref_start));
                     // Seed observed page origin + real <a href> links ONLY (never plain text)
                     self.provenance.seed_from_snapshot(&session.id, &snap);
-                    // C1: Cache visible element labels from Core's own snapshot
-                    self.cache_snapshot_labels(tid, &snap);
+                    // C1 + G37: Record what the agent saw (never overwritten by internal checks!)
+                    self.record_agent_snapshot(&session.id, tid, &snap);
                     let page_url = snap.get("url").and_then(|v| v.as_str()).unwrap_or("unknown");
                     let page_title = snap.get("title").and_then(|v| v.as_str());
                     self.leases.update_tab_meta(
@@ -2435,29 +3187,34 @@ impl UniversalMcpHub {
                         );
                         anyhow::bail!(reason);
                     }
-                    // R11: Block cross-origin form submission if click target submits a form
-                    if let Some(form_action) = str_arg(&args, "formAction") {
+                    // G37 (H-10): Verify target against what the agent last saw WITHOUT renumbering!
+                    let verified = self
+                        .verify_target_against_live_dom(session, tool_name, tid, target)
+                        .await?;
+                    let page_url_owned = cur_url
+                        .clone()
+                        .or_else(|| verified.live_origin.clone())
+                        .unwrap_or_default();
+                    let page_url = page_url_owned.as_str();
+                    // R11: Block cross-origin form submission from either live DOM `formAction` or args
+                    let effective_form_action = verified
+                        .meta
+                        .form_action
+                        .as_deref()
+                        .or_else(|| str_arg(&args, "formAction"));
+                    if let Some(form_action) = effective_form_action {
                         self.gate_triggered_navigation(
                             session,
                             tid,
-                            cur_url.as_deref().unwrap_or(""),
+                            page_url,
                             form_action,
                             true,
                             false,
                             false,
                         )?;
                     }
-                    // R8-1 + C0/C1 + H-3 + G35 (H-8) + G36 (H-9): Take ONE fresh live snapshot BEFORE resolving
-                    // the target element's label & surrounding row/form context, classifying consequential actions,
-                    // or reading amount/recipient! Core NEVER trusts agent-supplied `actionLabel` to downgrade risk:
-                    // if Core has no live label of its own, `browser_click` requires explicit approval even in Auto mode!
-                    let page_url = cur_url.as_deref().unwrap_or("");
-                    let live_snap_opt = self.browser.snapshot_interactive(tid).await.ok();
-                    if let Some(ref live_snap) = live_snap_opt {
-                        self.cache_snapshot_labels(tid, live_snap);
-                    }
-                    let snapshot_label = self.resolve_observed_label(tid, target);
-                    let snapshot_context = self.resolve_observed_context(tid, target);
+                    let snapshot_label = verified.meta.label.clone();
+                    let snapshot_context = verified.meta.context.clone();
                     let agent_claimed_label = str_arg(&args, "actionLabel");
                     // Only let `actionLabel` ESCALATE risk when Core had no snapshot label; never downgrade!
                     let label_for_classification = snapshot_label
@@ -2480,7 +3237,7 @@ impl UniversalMcpHub {
                             Some(action_label),
                             Some(page_url),
                             None,
-                            str_arg(&args, "formAction"),
+                            effective_form_action,
                             false,
                             false,
                             str_arg(&args, "plannerRationale"),
@@ -2495,489 +3252,45 @@ impl UniversalMcpHub {
                         )
                         .await?;
                     if let Some(action_kind) = conseq_kind {
-                        let claimed_amount = str_arg(&args, "amount").map(str::to_string);
-                        let claimed_recipient = str_arg(&args, "recipient").map(str::to_string);
-
-                        // Extract observed checkout amount & recipient from the SAME fresh live snapshot (H-3).
-                        let (obs_amount, obs_recipient) = match live_snap_opt.as_ref() {
-                            Some(live_snap) => extract_observed_checkout_from_snapshot(live_snap),
-                            None => (None, None),
-                        };
-
-                        // R8-1: If the model claimed an amount/recipient that disagrees with live DOM -> BLOCK!
-                        let amount_lied = match (&claimed_amount, &obs_amount) {
-                            (Some(c), Some(o)) => c.trim() != o.trim(),
-                            _ => false,
-                        };
-                        let recipient_lied = match (&claimed_recipient, &obs_recipient) {
-                            (Some(c), Some(o)) => !c.trim().eq_ignore_ascii_case(o.trim()),
-                            _ => false,
-                        };
-
-                        // R8-2 (Med-High): NEVER fall back to the model's claimed amount/recipient when live
-                        // DOM extraction returns None (e.g. canvas/image/shadow-DOM price, R8c)!
-                        let effective_amount = match &obs_amount {
-                            Some(val) => Some(val.clone()),
-                            None => {
-                                if action_kind == "payment" || claimed_amount.is_some() {
-                                    Some("Amount could not be read from the page. Check it yourself.".into())
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        let effective_recipient = match &obs_recipient {
-                            Some(val) => Some(val.clone()),
-                            None => {
-                                if claimed_recipient.is_some() {
-                                    Some("Recipient could not be read from the page. Check it yourself.".into())
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        let origin_str = extract_origin(page_url)
-                            .unwrap_or_else(|| page_url.to_string());
-
-                        let current_state = CheckoutState {
-                            origin: origin_str.clone(),
-                            action_kind: action_kind.to_string(),
-                            action_label: action_label.to_string(),
-                            target: target.to_string(),
-                            context: snapshot_context.clone(),
-                            amount: effective_amount.clone(),
-                            recipient: effective_recipient.clone(),
-                        };
-                        let state_json =
-                            serde_json::to_string(&current_state).unwrap_or_default();
-                        let critic_note_for_fields = critic_note_opt.clone();
-                        let make_conseq_fields = |st: &CheckoutState| -> Vec<ApprovalField> {
-                            let mut f = vec![
-                                ApprovalField {
-                                    key: "action".into(),
-                                    value: st.action_kind.clone(),
-                                    truncated: false,
-                                    total_chars: st.action_kind.chars().count(),
-                                    priority: true,
-                                },
-                                ApprovalField {
-                                    key: "label".into(),
-                                    value: st.action_label.clone(),
-                                    truncated: false,
-                                    total_chars: st.action_label.chars().count(),
-                                    priority: true,
-                                },
-                                ApprovalField {
-                                    key: "target".into(),
-                                    value: st.target.clone(),
-                                    truncated: false,
-                                    total_chars: st.target.chars().count(),
-                                    priority: true,
-                                },
-                                ApprovalField {
-                                    key: "origin".into(),
-                                    value: st.origin.clone(),
-                                    truncated: false,
-                                    total_chars: st.origin.chars().count(),
-                                    priority: true,
-                                },
-                            ];
-                            if let Some(ref ctx) = st.context {
-                                f.push(ApprovalField {
-                                    key: "context".into(),
-                                    value: ctx.clone(),
-                                    truncated: false,
-                                    total_chars: ctx.chars().count(),
-                                    priority: true,
-                                });
-                            }
-                            if let Some(ref a) = st.amount {
-                                f.push(ApprovalField {
-                                    key: "amount".into(),
-                                    value: a.clone(),
-                                    truncated: false,
-                                    total_chars: a.chars().count(),
-                                    priority: true,
-                                });
-                            }
-                            if let Some(ref r) = st.recipient {
-                                f.push(ApprovalField {
-                                    key: "recipient".into(),
-                                    value: r.clone(),
-                                    truncated: false,
-                                    total_chars: r.chars().count(),
-                                    priority: true,
-                                });
-                            }
-                            if let Some(ref cnote) = critic_note_for_fields {
-                                f.push(ApprovalField {
-                                    key: "critic".into(),
-                                    value: cnote.clone(),
-                                    truncated: false,
-                                    total_chars: cnote.chars().count(),
-                                    priority: false,
-                                });
-                            }
-                            f
-                        };
-                        let (_, full_args) = build_structured_args_fields(&self.vault, &args);
-
-                        // G25 wrong-claim retry fix: if the human ALREADY reviewed the live-DOM
-                        // `price_change` card and explicitly approved THIS exact live-DOM `current_state`,
-                        // allow the approved single-use retry without looping on the model's stale claim!
-                        let already_approved_live_dom = (amount_lied || recipient_lied)
-                            && matches!(
-                                self.hard_stops
-                                    .peek_or_block(&session.id, tid, current_state.clone()),
-                                HardStopOutcome::ApprovedOnce
-                            );
-
-                        if (amount_lied || recipient_lied) && !already_approved_live_dom {
-                            // Void any prior single-use grant on this tab immediately so stale grants never survive R8b!
-                            self.hard_stops.void(&session.id, tid);
-                            let detail = format!(
-                                "APPROVAL_STATE_CHANGED: Model-claimed checkout values (amount={:?}, recipient={:?}) DO NOT MATCH live observed page DOM (amount={:?}, recipient={:?}) on {}! Blocking purchase (R8b).",
-                                claimed_amount, claimed_recipient, obs_amount, obs_recipient, origin_str
-                            );
-                            let _ = self.store.record_audit(
-                                "hard_stop_state_changed",
-                                Some(&session.id),
-                                Some(tool_name),
-                                false,
-                                &detail,
-                            );
-                            if let Ok(apr) = self.store.create_approval_structured(
-                                &session.id,
-                                "price_change",
-                                &format!("Page values changed vs claimed on {}", origin_str),
-                                &detail,
-                                Some(make_conseq_fields(&current_state)),
-                                Some(full_args),
-                            ) {
-                                let _ = self.store.save_pending_consequential_grant(
-                                    &apr.id,
-                                    &PendingConsequentialGrantRecord {
-                                        session_id: session.id.clone(),
-                                        tab_id: tid.to_string(),
-                                        state_json,
-                                        ask_tool_name: ask_mode_ungranted
-                                            .then(|| tool_name.to_string()),
-                                        ask_args_hash: ask_mode_ungranted
-                                            .then(|| args_hash.clone()),
-                                    },
-                                );
-                                let host_only = parse_safe_http_url(&origin_str)
-                                    .ok()
-                                    .and_then(|u| u.host_str().map(str::to_string))
-                                    .unwrap_or_else(|| origin_str.clone());
-                                self.mesh.record_approval_digest(
-                                    &apr.id,
-                                    ApprovalDigest {
-                                        origin_host: host_only,
-                                        amount: obs_amount.clone(),
-                                        recipient: obs_recipient.clone(),
-                                    },
-                                );
-                                self.emit("approval:created", serde_json::to_value(&apr).unwrap());
-                                created_approval_id = Some(apr.id.clone());
-                            }
-                            anyhow::bail!(detail);
-                        }
-
-                        if already_approved_live_dom {
-                            peeked_hard_stop =
-                                Some((session.id.clone(), tid.to_string(), current_state));
-                        } else {
-                            match self
-                                .hard_stops
-                                .peek_or_block(&session.id, tid, current_state.clone())
-                            {
-                                HardStopOutcome::NotConsequential => {}
-                                HardStopOutcome::ApprovedOnce => {
-                                    peeked_hard_stop =
-                                        Some((session.id.clone(), tid.to_string(), current_state));
-                                }
-                                HardStopOutcome::StateChanged { previous, current } => {
-                                let detail = format!(
-                                    "APPROVAL_STATE_CHANGED: Page state changed AFTER prior approval on {}! Previous: kind={} label=\"{}\" target={} amount={:?} recipient={:?} -> Current: kind={} label=\"{}\" target={} amount={:?} recipient={:?}. Prior approval voided; fresh confirmation required.",
-                                    current.origin,
-                                    previous.action_kind,
-                                    previous.action_label,
-                                    previous.target,
-                                    previous.amount,
-                                    previous.recipient,
-                                    current.action_kind,
-                                    current.action_label,
-                                    current.target,
-                                    current.amount,
-                                    current.recipient
-                                );
-                                let _ = self.store.record_audit(
-                                    "hard_stop_state_changed",
-                                    Some(&session.id),
-                                    Some(tool_name),
-                                    false,
-                                    &detail,
-                                );
-                                if let Ok(apr) = self.store.create_approval_structured(
-                                    &session.id,
-                                    "price_change",
-                                    &format!("Changed after approval on {}", current.origin),
-                                    &detail,
-                                    Some(make_conseq_fields(&current)),
-                                    Some(full_args),
-                                ) {
-                                    let _ = self.store.save_pending_consequential_grant(
-                                        &apr.id,
-                                        &PendingConsequentialGrantRecord {
-                                            session_id: session.id.clone(),
-                                            tab_id: tid.to_string(),
-                                            state_json,
-                                            ask_tool_name: ask_mode_ungranted
-                                                .then(|| tool_name.to_string()),
-                                            ask_args_hash: ask_mode_ungranted
-                                                .then(|| args_hash.clone()),
-                                        },
-                                    );
-                                    let host_only = parse_safe_http_url(&current.origin)
-                                        .ok()
-                                        .and_then(|u| u.host_str().map(str::to_string))
-                                        .unwrap_or_else(|| current.origin.clone());
-                                    self.mesh.record_approval_digest(
-                                        &apr.id,
-                                        ApprovalDigest {
-                                            origin_host: host_only,
-                                            amount: current.amount.clone(),
-                                            recipient: current.recipient.clone(),
-                                        },
-                                    );
-                                    self.emit(
-                                        "approval:created",
-                                        serde_json::to_value(&apr).unwrap(),
-                                    );
-                                    created_approval_id = Some(apr.id.clone());
-                                }
-                                anyhow::bail!(detail);
-                            }
-                            HardStopOutcome::RequiresApproval { current } => {
-                                let ctx_suffix = current
-                                    .context
-                                    .as_deref()
-                                    .map(|c| format!(", context={:?}", c))
-                                    .unwrap_or_default();
-                                let critic_suffix = critic_note_opt
-                                    .as_deref()
-                                    .map(|c| format!(" [Critic note: {}]", c))
-                                    .unwrap_or_default();
-                                let detail = format!(
-                                    "HARD_STOP_REQUIRED: Consequential action ({}) \"{}\" on {} (target={}, amount={:?}, recipient={:?}{}) requires explicit human confirmation.{}",
-                                    current.action_kind,
-                                    current.action_label,
-                                    current.origin,
-                                    current.target,
-                                    current.amount,
-                                    current.recipient,
-                                    ctx_suffix,
-                                    critic_suffix
-                                );
-                                let _ = self.store.record_audit(
-                                    "hard_stop_required",
-                                    Some(&session.id),
-                                    Some(tool_name),
-                                    false,
-                                    &detail,
-                                );
-                                let apr_id_out = if let Some(existing_id) = self
-                                    .store
-                                    .find_open_pending_consequential_grant(
-                                        &session.id,
-                                        tid,
-                                        &state_json,
-                                        MCP_APPROVAL_TTL_SECS,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                {
-                                    existing_id
-                                } else if let Ok(apr) = self.store.create_approval_structured(
-                                    &session.id,
-                                    &current.action_kind,
-                                    &format!(
-                                        "Confirm {} on {}",
-                                        current.action_label, current.origin
-                                    ),
-                                    &detail,
-                                    Some(make_conseq_fields(&current)),
-                                    Some(full_args),
-                                ) {
-                                    let _ = self.store.save_pending_consequential_grant(
-                                        &apr.id,
-                                        &PendingConsequentialGrantRecord {
-                                            session_id: session.id.clone(),
-                                            tab_id: tid.to_string(),
-                                            state_json,
-                                            ask_tool_name: ask_mode_ungranted
-                                                .then(|| tool_name.to_string()),
-                                            ask_args_hash: ask_mode_ungranted
-                                                .then(|| args_hash.clone()),
-                                        },
-                                    );
-                                    let host_only = parse_safe_http_url(&current.origin)
-                                        .ok()
-                                        .and_then(|u| u.host_str().map(str::to_string))
-                                        .unwrap_or_else(|| current.origin.clone());
-                                    self.mesh.record_approval_digest(
-                                        &apr.id,
-                                        ApprovalDigest {
-                                            origin_host: host_only,
-                                            amount: current.amount.clone(),
-                                            recipient: current.recipient.clone(),
-                                        },
-                                    );
-                                    self.emit(
-                                        "approval:created",
-                                        serde_json::to_value(&apr).unwrap(),
-                                    );
-                                    apr.id
-                                } else {
-                                    String::new()
-                                };
-                                if !apr_id_out.is_empty() {
-                                    created_approval_id = Some(apr_id_out);
-                                }
-                                anyhow::bail!(detail);
-                            }
-                        }
-                        }
+                        self.enforce_consequential_hard_stop(
+                            session,
+                            tool_name,
+                            tid,
+                            target,
+                            page_url,
+                            action_kind,
+                            action_label,
+                            snapshot_context.as_deref(),
+                            verified.live_snap.as_ref(),
+                            &args,
+                            &args_hash,
+                            ask_mode_ungranted,
+                            critic_note_opt.as_deref(),
+                            &mut peeked_hard_stop,
+                            &mut created_approval_id,
+                        )?;
                     } else if snapshot_label.is_none() {
-                        // G35 (H-8): Core could NOT read a visible label for this ref from the live DOM
-                        // (empty, missing, or withheld `[...]`). NEVER allow silently even in Auto mode!
+                        // G35 (H-8) + G39 (H-12): Core has no visible label for this ref; require
+                        // approval bound to `(session, origin, tabId, target, context)` even in Auto!
                         if session.permission_mode == uab_core::PermissionMode::Guard {
                             self.policy
                                 .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
                                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                         }
-                        if self
-                            .policy
-                            .peek_mcp_once(
-                                &session.id,
-                                "__unlabeled_click__",
-                                tool_name,
-                                "unlabeled",
-                                &args_hash,
-                            )
-                            .is_some()
-                        {
-                            peeked_grants.push(PendingMcpCallRecord {
-                                session_id: session.id.clone(),
-                                connector_name: "__unlabeled_click__".to_string(),
-                                tool_name: tool_name.to_string(),
-                                schema_hash: "unlabeled".to_string(),
-                                args_hash: args_hash.clone(),
-                            });
-                        } else {
-                            let origin_str = extract_origin(page_url)
-                                .unwrap_or_else(|| page_url.to_string());
-                            let reason = format!(
-                                "UNLABELED_TARGET_APPROVAL_REQUIRED: Core has no visible label for ref \"{}\" on {} (never trusts agent actionLabel); explicit approval required.",
-                                target, origin_str
-                            );
-                            let _ = self.store.record_audit(
-                                "unlabeled_click_blocked",
-                                Some(&session.id),
-                                Some(tool_name),
-                                false,
-                                &reason,
-                            );
-                            let apr_id_out = if let Some(existing_id) = self
-                                .store
-                                .find_open_pending_mcp_call(
-                                    &session.id,
-                                    "__unlabeled_click__",
-                                    tool_name,
-                                    "unlabeled",
-                                    &args_hash,
-                                    MCP_APPROVAL_TTL_SECS,
-                                )
-                                .ok()
-                                .flatten()
-                            {
-                                existing_id
-                            } else {
-                                let (_, full_args) = build_structured_args_fields(&self.vault, &args);
-                                let mut fields = vec![
-                                    ApprovalField {
-                                        key: "tool".into(),
-                                        value: tool_name.to_string(),
-                                        truncated: false,
-                                        total_chars: tool_name.chars().count(),
-                                        priority: true,
-                                    },
-                                    ApprovalField {
-                                        key: "target".into(),
-                                        value: target.to_string(),
-                                        truncated: false,
-                                        total_chars: target.chars().count(),
-                                        priority: true,
-                                    },
-                                    ApprovalField {
-                                        key: "origin".into(),
-                                        value: origin_str.clone(),
-                                        truncated: false,
-                                        total_chars: origin_str.chars().count(),
-                                        priority: true,
-                                    },
-                                ];
-                                if let Some(ref ctx) = snapshot_context {
-                                    fields.push(ApprovalField {
-                                        key: "context".into(),
-                                        value: ctx.clone(),
-                                        truncated: false,
-                                        total_chars: ctx.chars().count(),
-                                        priority: true,
-                                    });
-                                }
-                                if let Ok(apr) = self.store.create_approval_structured(
-                                    &session.id,
-                                    "approve",
-                                    &format!("Confirm unlabeled click on {}", origin_str),
-                                    &reason,
-                                    Some(fields),
-                                    Some(full_args),
-                                ) {
-                                    let _ = self.store.save_pending_mcp_call(
-                                        &apr.id,
-                                        &PendingMcpCallRecord {
-                                            session_id: session.id.clone(),
-                                            connector_name: "__unlabeled_click__".to_string(),
-                                            tool_name: tool_name.to_string(),
-                                            schema_hash: "unlabeled".to_string(),
-                                            args_hash: args_hash.clone(),
-                                        },
-                                    );
-                                    if ask_mode_ungranted {
-                                        let _ = self.store.add_pending_extra_grant(
-                                            &apr.id,
-                                            &PendingMcpCallRecord {
-                                                session_id: session.id.clone(),
-                                                connector_name: "__builtin__".to_string(),
-                                                tool_name: tool_name.to_string(),
-                                                schema_hash: "ask_mode".to_string(),
-                                                args_hash: args_hash.clone(),
-                                            },
-                                        );
-                                    }
-                                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
-                                    apr.id
-                                } else {
-                                    String::new()
-                                }
-                            };
-                            if !apr_id_out.is_empty() {
-                                created_approval_id = Some(apr_id_out);
-                            }
-                            anyhow::bail!(reason);
-                        }
+                        self.enforce_unlabeled_target_approval(
+                            session,
+                            tool_name,
+                            tid,
+                            target,
+                            page_url,
+                            snapshot_context.as_deref(),
+                            &args,
+                            &args_hash,
+                            ask_mode_ungranted,
+                            "Confirm unlabeled click",
+                            &mut peeked_grants,
+                            &mut created_approval_id,
+                        )?;
                     } else {
                         // Non-consequential labeled click: enforce Ask-mode confirmation if not already granted
                         self.policy
@@ -3148,24 +3461,92 @@ impl UniversalMcpHub {
                             anyhow::bail!(egress_err);
                         }
                     }
-                    // G34 (H-7): Refresh live snapshot before typing to ensure unique visible ref + live label/context!
-                    if let Ok(live_snap) = self.browser.snapshot_interactive(tid).await {
-                        self.cache_snapshot_labels(tid, &live_snap);
-                    }
-                    // C0 + C1 + C2: Run Action-Class & Blind Critic on browser_type (using snapshot label)
-                    let typed_snap_label = self.resolve_observed_label(tid, target);
-                    let typed_snap_context = self.resolve_observed_context(tid, target);
+                    // G37 (H-10): Verify target against what the agent last saw WITHOUT renumbering!
+                    let verified = self
+                        .verify_target_against_live_dom(session, tool_name, tid, target)
+                        .await?;
+                    let typed_snap_label = verified.meta.label.clone();
+                    let typed_snap_context = verified.meta.context.clone();
                     let typed_field_label = typed_snap_label
                         .clone()
                         .unwrap_or_else(|| target.to_string());
-                    let typed_class = self
-                        .enforce_action_class_and_critic(
+                    let page_url_owned = cur_url
+                        .clone()
+                        .or_else(|| verified.live_origin.clone())
+                        .unwrap_or_default();
+                    let page_url = page_url_owned.as_str();
+
+                    // G38 (H-11): When `pressEnter: true` will submit an owning form, run the EXACT SAME
+                    // cross-origin form provenance check, consequential classifier, Critic, and payment/send/delete
+                    // hard-stop card as clicking the form's submit button — BEFORE typing a single character!
+                    let effective_form_action = if enter {
+                        verified
+                            .meta
+                            .form_action
+                            .as_deref()
+                            .or_else(|| str_arg(&args, "formAction"))
+                    } else {
+                        None
+                    };
+                    if enter && let Some(form_action) = effective_form_action {
+                        self.gate_triggered_navigation(
                             session,
-                            tool_name,
-                            Some(&typed_field_label),
-                            cur_url.as_deref(),
+                            tid,
+                            page_url,
+                            form_action,
+                            true,
+                            false,
+                            false,
+                        )?;
+                    }
+                    let enter_conseq_kind = if enter {
+                        verified
+                            .meta
+                            .form_submit_label
+                            .as_deref()
+                            .and_then(|lbl| classify_consequential_action(lbl, page_url))
+                            .or_else(|| {
+                                verified.meta.in_form.then(|| {
+                                    classify_consequential_action(&typed_field_label, page_url)
+                                }).flatten()
+                            })
+                            .or_else(|| {
+                                str_arg(&args, "actionLabel")
+                                    .and_then(|lbl| classify_consequential_action(lbl, page_url))
+                            })
+                    } else {
+                        None
+                    };
+                    let effective_submit_label = verified
+                        .meta
+                        .form_submit_label
+                        .as_deref()
+                        .unwrap_or(&typed_field_label);
+                    let effective_submit_context = verified
+                        .meta
+                        .form_submit_context
+                        .as_deref()
+                        .or(typed_snap_context.as_deref());
+                    let critic_label = if enter && verified.meta.in_form {
+                        effective_submit_label
+                    } else {
+                        &typed_field_label
+                    };
+                    let critic_tool = if enter && enter_conseq_kind.is_some() {
+                        "browser_click"
+                    } else {
+                        tool_name
+                    };
+
+                    // C0 + C1 + C2 + G38: Run Action-Class & Blind Critic on browser_type
+                    let (typed_class, critic_note_opt) = self
+                        .enforce_action_class_and_critic_inner(
+                            session,
+                            critic_tool,
+                            Some(critic_label),
+                            Some(page_url),
                             None,
-                            None,
+                            effective_form_action,
                             false,
                             false,
                             str_arg(&args, "plannerRationale"),
@@ -3174,23 +3555,66 @@ impl UniversalMcpHub {
                             &args_hash,
                             Some(&args),
                             ask_mode_ungranted,
+                            enter_conseq_kind.is_some(),
                             &mut peeked_grants,
                             &mut created_approval_id,
                         )
                         .await?;
-                    // S3 §1 Mode Matrix: In Ask mode, reversible M1 (non-sensitive search/filter typing
-                    // after R14/C2 egress passed) is allowed without over-asking; Guard still blocks it!
-                    let type_needs_mutation_prompt = !(typed_class == ActionClass::M1
-                        && session.permission_mode == uab_core::PermissionMode::Ask);
-                    self.policy
-                        .authorize_browser(
+
+                    if let Some(action_kind) = enter_conseq_kind {
+                        self.enforce_consequential_hard_stop(
                             session,
                             tool_name,
-                            Some(tid),
-                            cur_url.as_deref(),
-                            type_needs_mutation_prompt,
-                        )
-                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                            tid,
+                            target,
+                            page_url,
+                            action_kind,
+                            effective_submit_label,
+                            effective_submit_context,
+                            verified.live_snap.as_ref(),
+                            &args,
+                            &args_hash,
+                            ask_mode_ungranted,
+                            critic_note_opt.as_deref(),
+                            &mut peeked_hard_stop,
+                            &mut created_approval_id,
+                        )?;
+                    } else if enter
+                        && verified.meta.in_form
+                        && verified.meta.form_submit_label.is_none()
+                        && typed_class != ActionClass::M1
+                    {
+                        // G38 + G39: Submitting a non-search form with no visible submit button label
+                        // requires site+context-bound approval even in Auto mode!
+                        self.enforce_unlabeled_target_approval(
+                            session,
+                            tool_name,
+                            tid,
+                            target,
+                            page_url,
+                            effective_submit_context,
+                            &args,
+                            &args_hash,
+                            ask_mode_ungranted,
+                            "Confirm form submit via Enter",
+                            &mut peeked_grants,
+                            &mut created_approval_id,
+                        )?;
+                    } else {
+                        // S3 §1 Mode Matrix: In Ask mode, reversible M1 (non-sensitive search/filter typing
+                        // after R14/C2 egress passed) is allowed without over-asking; Guard still blocks it!
+                        let type_needs_mutation_prompt = !(typed_class == ActionClass::M1
+                            && session.permission_mode == uab_core::PermissionMode::Ask);
+                        self.policy
+                            .authorize_browser(
+                                session,
+                                tool_name,
+                                Some(tid),
+                                cur_url.as_deref(),
+                                type_needs_mutation_prompt,
+                            )
+                            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    }
                     if let Err(reason) =
                         self.leases
                             .check_and_acquire(tid, &session.id, &session.name, true)
@@ -3208,7 +3632,7 @@ impl UniversalMcpHub {
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let type_res = self
                         .browser
-                        .type_text_checked(
+                        .type_text_checked_with_submit(
                             tid,
                             target,
                             text,
@@ -3217,6 +3641,16 @@ impl UniversalMcpHub {
                             typed_snap_label.as_deref(),
                             typed_snap_context.as_deref(),
                             false,
+                            if enter {
+                                verified.meta.form_submit_label.as_deref()
+                            } else {
+                                None
+                            },
+                            if enter {
+                                verified.meta.form_submit_context.as_deref()
+                            } else {
+                                None
+                            },
                         )
                         .await?;
                     if type_res.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
@@ -3354,12 +3788,12 @@ impl UniversalMcpHub {
                     {
                         anyhow::bail!(reason);
                     }
-                    // G34 (H-7): Refresh live snapshot before select to ensure unique visible ref + live label/context!
-                    if let Ok(live_snap) = self.browser.snapshot_interactive(tid).await {
-                        self.cache_snapshot_labels(tid, &live_snap);
-                    }
-                    let sel_snap_label = self.resolve_observed_label(tid, target);
-                    let sel_snap_context = self.resolve_observed_context(tid, target);
+                    // G37 (H-10): Verify select ref against what the agent last saw WITHOUT renumbering!
+                    let verified = self
+                        .verify_target_against_live_dom(session, tool_name, tid, target)
+                        .await?;
+                    let sel_snap_label = verified.meta.label.clone();
+                    let sel_snap_context = verified.meta.context.clone();
                     let obs_label = sel_snap_label
                         .clone()
                         .unwrap_or_else(|| target.to_string());

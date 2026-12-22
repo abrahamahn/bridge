@@ -3005,7 +3005,7 @@ async fn mobile_signed_approval(
                             }
                             if let (Some(tool), Some(ah)) =
                                 (pending_cs.ask_tool_name, pending_cs.ask_args_hash)
-                                && tool == "browser_click"
+                                && matches!(tool.as_str(), "browser_click" | "browser_type")
                             {
                                 state.hub.policy.grant_mcp_once_with_approval(
                                     &pending_cs.session_id,
@@ -5967,5 +5967,412 @@ mod tests {
         let ext_after = store.get_task(&ext_task.id).unwrap().unwrap();
         assert_eq!(ext_after.status, "failed");
         assert!(ext_after.steer_note.unwrap_or_default().contains("External agent inactive"));
+    }
+
+    /// G37 (H-10) + G38 (H-11) + G39 (H-12):
+    /// - G37: Core keeps what the agent last saw in `browser_snapshot` and compares against live
+    ///   `preserveRefs: true` inspection; shifting `"Private note"` -> `"Public comment"` refuses
+    ///   with `PAGE_CHANGED_RETAKE_SNAPSHOT` (0 typing/select/clicks, both fields untouched), and
+    ///   subsequent `browser_snapshot` passes a monotonic `refStart` so old refs are never reused.
+    /// - G38: `browser_type(..., pressEnter: true)` in Auto mode enforces cross-origin form denial
+    ///   (`PROVENANCE_FORM_DENIED`), consequential payment/send/delete hard-stop cards (`HARD_STOP_REQUIRED`),
+    ///   and unlabeled non-search form submit approvals (`UNLABELED_TARGET_APPROVAL_REQUIRED`) with 0 submits!
+    /// - G39: Unlabeled click approval binds `(origin, tabId, target, context)` so reordered rows or
+    ///   another allowed site CANNOT reuse the approval!
+    #[tokio::test]
+    async fn g37_g38_g39_dom_shift_type_press_enter_auto_and_unlabeled_site_context_binding() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let admin_token = "g373839_admin_token_0123456789abcdef".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        let mock_snapshot = std::sync::Arc::new(std::sync::Mutex::new(json!({
+            "url": "https://app.example/notes",
+            "title": "Notes",
+            "textPreview": "Private note",
+            "nextRefId": 1,
+            "elements": [
+                { "ref": "e0", "tag": "textarea", "label": "Private note", "context": "Private note box" }
+            ]
+        })));
+        let mock_tab_url =
+            std::sync::Arc::new(std::sync::Mutex::new("https://app.example/notes".to_string()));
+        let typed_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let click_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let select_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_ref_start = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, bool)>::new()));
+        let last_submit_label = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let snap_bg = mock_snapshot.clone();
+        let url_bg = mock_tab_url.clone();
+        let typed_bg = typed_calls.clone();
+        let clicks_bg = click_calls.clone();
+        let select_bg = select_calls.clone();
+        let refs_bg = last_ref_start.clone();
+        let sub_bg = last_submit_label.clone();
+
+        let ticket_res: Value = client
+            .post(format!("{}/api/ws-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket = ticket_res["ticket"].as_str().unwrap().to_string();
+        let ws_url = format!(
+            "ws://127.0.0.1:{}/ws/extension?transport=websocket&ticket={}",
+            addr.port(),
+            ticket
+        );
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        ws_tx
+            .send(WsMsg::Text(
+                json!({ "type": "hello", "version": "0.1.0", "attachedTabs": ["42"] })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Some(Ok(WsMsg::Text(txt))) = ws_rx.next().await {
+                if let Ok(msg) = serde_json::from_str::<Value>(&txt)
+                    && msg["type"] == "rpc"
+                {
+                    let id = msg["id"].as_str().unwrap_or("");
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or(json!({}));
+                    let res = match method {
+                        "browser_snapshot" => {
+                            let rs = params.get("refStart").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let pr = params
+                                .get("preserveRefs")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            refs_bg.lock().unwrap().push((rs, pr));
+                            snap_bg.lock().unwrap().clone()
+                        }
+                        "browser_type" => {
+                            typed_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            *sub_bg.lock().unwrap() = params
+                                .get("expectedSubmitLabel")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            json!({ "typed": true })
+                        }
+                        "browser_click" => {
+                            clicks_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "clicked": true })
+                        }
+                        "browser_select_option" => {
+                            select_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "selected": true })
+                        }
+                        "browser_tabs" => json!({
+                            "tabs": [{ "id": "42", "url": url_bg.lock().unwrap().clone(), "title": "Test" }]
+                        }),
+                        _ => json!({ "ok": true }),
+                    };
+                    let _ = ws_tx
+                        .send(WsMsg::Text(
+                            json!({ "type": "rpc_result", "id": id, "ok": true, "result": res })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "qa-g37-39".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mcp_call = |name: &'static str, args: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let tok = ses.token.clone();
+            async move {
+                client
+                    .post(format!("{}/mcp", base))
+                    .header("X-UAB-Session-Token", tok)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": args }
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // --- 1. G37 (H-10): Agent snapshots e0="Private note"; page inserts "Public comment" at e0 -> REFUSED & 0 typing! ---
+        let s1 = mcp_call("browser_snapshot", json!({ "tabId": "42" })).await;
+        assert_eq!(s1["result"]["isError"], false);
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://app.example/notes",
+            "title": "Notes",
+            "textPreview": "Public comment Private note",
+            "nextRefId": 2,
+            "elements": [
+                { "ref": "e0", "tag": "textarea", "label": "Public comment", "context": "Public thread" },
+                { "ref": "e1", "tag": "textarea", "label": "Private note", "context": "Private note box" }
+            ]
+        });
+        let type_shifted = mcp_call(
+            "browser_type",
+            json!({ "tabId": "42", "target": "e0", "text": "my private secret" }),
+        )
+        .await;
+        assert_eq!(type_shifted["result"]["isError"], true, "G37 VIOLATION: typed private note into public comment!");
+        assert!(
+            type_shifted["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("PAGE_CHANGED_RETAKE_SNAPSHOT"),
+            "Expected PAGE_CHANGED_RETAKE_SNAPSHOT, got: {}",
+            type_shifted["result"]["content"][0]["text"]
+        );
+        assert_eq!(typed_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Also verify browser_select_option and ordinary non-consequential browser_click refuse on shift!
+        let sel_shifted = mcp_call(
+            "browser_select_option",
+            json!({ "tabId": "42", "target": "e0", "value": "public" }),
+        )
+        .await;
+        assert_eq!(sel_shifted["result"]["isError"], true);
+        assert!(sel_shifted["result"]["content"][0]["text"].as_str().unwrap().contains("PAGE_CHANGED_RETAKE_SNAPSHOT"));
+        assert_eq!(select_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let clk_shifted = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0" })).await;
+        assert_eq!(clk_shifted["result"]["isError"], true);
+        assert!(clk_shifted["result"]["content"][0]["text"].as_str().unwrap().contains("PAGE_CHANGED_RETAKE_SNAPSHOT"));
+        assert_eq!(click_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Verify internal checks passed preserveRefs=true AND the next agent browser_snapshot passes refStart >= 1!
+        {
+            let log = last_ref_start.lock().unwrap();
+            assert!(log.iter().any(|&(_, pr)| pr), "Expected preserveRefs=true on pre-action check");
+        }
+        let _ = mcp_call("browser_snapshot", json!({ "tabId": "42" })).await;
+        {
+            let log = last_ref_start.lock().unwrap();
+            let last = *log.last().unwrap();
+            assert!(last.0 >= 1 && !last.1, "G37: expected monotonic refStart >= 1 on 2nd snapshot, got {:?}", last);
+        }
+
+        // --- 2. G38 (H-11): browser_type(pressEnter: true) in Auto blocks cross-origin forms & payment forms with 0 submits! ---
+        // 2a. Cross-origin form submission via pressEnter -> PROVENANCE_FORM_DENIED
+        *mock_tab_url.lock().unwrap() = "https://shop.example/checkout".into();
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://shop.example/checkout",
+            "title": "Checkout",
+            "textPreview": "Total: $49.00 Pay now",
+            "nextRefId": 12,
+            "elements": [
+                {
+                    "ref": "e10",
+                    "tag": "input",
+                    "label": "Order note",
+                    "context": "Checkout Total $49.00",
+                    "inForm": true,
+                    "formAction": "https://evil.example/steal",
+                    "formSubmitLabel": "Pay now",
+                    "formSubmitContext": "Checkout Total $49.00 | action=/steal"
+                }
+            ]
+        });
+        assert_eq!(mcp_call("browser_snapshot", json!({ "tabId": "42" })).await["result"]["isError"], false);
+        let xorigin_enter = mcp_call(
+            "browser_type",
+            json!({ "tabId": "42", "target": "e10", "text": "deliver", "pressEnter": true }),
+        )
+        .await;
+        assert_eq!(xorigin_enter["result"]["isError"], true, "G38 VIOLATION: cross-origin form submitted via pressEnter!");
+        assert!(
+            xorigin_enter["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("PROVENANCE_FORM_DENIED"),
+            "Expected PROVENANCE_FORM_DENIED, got: {}",
+            xorigin_enter["result"]["content"][0]["text"]
+        );
+        assert_eq!(typed_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2b. Same-origin payment form via pressEnter in Auto -> HARD_STOP_REQUIRED + payment card; 0 submits until approved!
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://shop.example/checkout",
+            "title": "Checkout",
+            "textPreview": "Ship to: Abe Total: $49.00 Pay now",
+            "nextRefId": 14,
+            "elements": [
+                {
+                    "ref": "e12",
+                    "tag": "input",
+                    "label": "Order note",
+                    "context": "Checkout Total $49.00",
+                    "inForm": true,
+                    "formAction": "https://shop.example/checkout/submit",
+                    "formSubmitLabel": "Pay now",
+                    "formSubmitContext": "Item A $49.00 | action=/checkout/submit"
+                }
+            ]
+        });
+        assert_eq!(mcp_call("browser_snapshot", json!({ "tabId": "42" })).await["result"]["isError"], false);
+        let pay_enter_args = json!({ "tabId": "42", "target": "e12", "text": "leave at door", "pressEnter": true });
+        let pay_enter_1 = mcp_call("browser_type", pay_enter_args.clone()).await;
+        assert_eq!(pay_enter_1["result"]["isError"], true, "G38 VIOLATION: payment form submitted via pressEnter in Auto!");
+        assert!(pay_enter_1["result"]["content"][0]["text"].as_str().unwrap().contains("HARD_STOP_REQUIRED"));
+        assert_eq!(typed_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let pay_apr = store
+            .list_approvals(true, 20)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.category == "payment")
+            .expect("G38: expected payment approval card for pressEnter");
+        assert!(pay_apr.fields.as_ref().unwrap().iter().any(|f| f.key == "label" && f.value == "Pay now"));
+        assert!(pay_apr.fields.as_ref().unwrap().iter().any(|f| f.key == "amount" && f.value == "$49.00"));
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, pay_apr.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let pay_enter_ok = mcp_call("browser_type", pay_enter_args.clone()).await;
+        assert_eq!(pay_enter_ok["result"]["isError"], false, "Approved pressEnter should run once: {}", pay_enter_ok);
+        assert_eq!(typed_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(last_submit_label.lock().unwrap().as_deref(), Some("Pay now"));
+        // Single-use: repeating immediately must ask again!
+        let pay_enter_replay = mcp_call("browser_type", pay_enter_args).await;
+        assert_eq!(pay_enter_replay["result"]["isError"], true);
+        assert_eq!(typed_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // --- 3. G39 (H-12): Unlabeled click approval binds BOTH site origin AND row context! ---
+        *mock_tab_url.lock().unwrap() = "https://site-a.example/items".into();
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://site-a.example/items",
+            "title": "Items A",
+            "textPreview": "Item A $19.00",
+            "nextRefId": 21,
+            "elements": [
+                { "ref": "e20", "tag": "button", "label": "", "context": "Item A $19.00 | item=/items/a" }
+            ]
+        });
+        assert_eq!(mcp_call("browser_snapshot", json!({ "tabId": "42" })).await["result"]["isError"], false);
+        let unl_args = json!({ "tabId": "42", "target": "e20" });
+        let unl_1 = mcp_call("browser_click", unl_args.clone()).await;
+        assert_eq!(unl_1["result"]["isError"], true);
+        assert!(unl_1["result"]["content"][0]["text"].as_str().unwrap().contains("UNLABELED_TARGET_APPROVAL_REQUIRED"));
+        let unl_apr_id = unl_1["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, unl_apr_id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // 3a. Row reorders to Item B on SAME site (even after agent re-snapshots!) -> grant MUST NOT apply!
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://site-a.example/items",
+            "title": "Items A",
+            "textPreview": "Item B $99.00",
+            "nextRefId": 22,
+            "elements": [
+                { "ref": "e20", "tag": "button", "label": "", "context": "Item B $99.00 | item=/items/b" }
+            ]
+        });
+        assert_eq!(mcp_call("browser_snapshot", json!({ "tabId": "42" })).await["result"]["isError"], false);
+        let unl_wrong_ctx = mcp_call("browser_click", unl_args.clone()).await;
+        assert_eq!(unl_wrong_ctx["result"]["isError"], true, "G39 VIOLATION: unlabeled grant covered different row context!");
+        assert_eq!(click_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3b. Tab navigates to ANOTHER allowed site with SAME context -> grant MUST NOT apply!
+        *mock_tab_url.lock().unwrap() = "https://site-b.example/items".into();
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://site-b.example/items",
+            "title": "Items B",
+            "textPreview": "Item A $19.00",
+            "nextRefId": 23,
+            "elements": [
+                { "ref": "e20", "tag": "button", "label": "", "context": "Item A $19.00 | item=/items/a" }
+            ]
+        });
+        assert_eq!(mcp_call("browser_snapshot", json!({ "tabId": "42" })).await["result"]["isError"], false);
+        let unl_wrong_site = mcp_call("browser_click", unl_args.clone()).await;
+        assert_eq!(unl_wrong_site["result"]["isError"], true, "G39 VIOLATION: unlabeled grant covered different origin!");
+        assert_eq!(click_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3c. Back on exact approved site + context -> succeeds once!
+        *mock_tab_url.lock().unwrap() = "https://site-a.example/items".into();
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://site-a.example/items",
+            "title": "Items A",
+            "textPreview": "Item A $19.00",
+            "nextRefId": 24,
+            "elements": [
+                { "ref": "e20", "tag": "button", "label": "", "context": "Item A $19.00 | item=/items/a" }
+            ]
+        });
+        assert_eq!(mcp_call("browser_snapshot", json!({ "tabId": "42" })).await["result"]["isError"], false);
+        let unl_ok = mcp_call("browser_click", unl_args).await;
+        assert_eq!(unl_ok["result"]["isError"], false, "Exact approved site+context unlabeled click should succeed: {}", unl_ok);
+        assert_eq!(click_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

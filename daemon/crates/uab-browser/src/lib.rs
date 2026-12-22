@@ -195,18 +195,34 @@ impl BrowserDriver {
     }
 
     pub async fn snapshot_interactive(&self, tab_id: &str) -> Result<Value> {
+        self.snapshot_interactive_opts(tab_id, 0, false).await
+    }
+
+    /// G37 (H-10): Snapshot with monotonic `ref_start` (never reuses ref IDs) or
+    /// `preserve_refs: true` (live pre-action inspection without renumbering existing refs).
+    pub async fn snapshot_interactive_opts(
+        &self,
+        tab_id: &str,
+        ref_start: u64,
+        preserve_refs: bool,
+    ) -> Result<Value> {
         if self.extension.is_connected().await {
+            let mut params = json!({ "tabId": tab_id });
+            if ref_start > 0 {
+                params["refStart"] = json!(ref_start);
+            }
+            if preserve_refs {
+                params["preserveRefs"] = json!(true);
+            }
             return self
                 .extension
-                .request(
-                    "browser_snapshot",
-                    json!({ "tabId": tab_id }),
-                    Duration::from_secs(20),
-                )
+                .request("browser_snapshot", params, Duration::from_secs(20))
                 .await;
         }
         self.require_cdp_allowed()?;
-        self.cdp.snapshot_interactive(tab_id).await
+        self.cdp
+            .snapshot_interactive_opts(tab_id, ref_start, preserve_refs)
+            .await
     }
 
     pub async fn click(&self, tab_id: &str, target: &str) -> Result<Value> {
@@ -289,7 +305,8 @@ impl BrowserDriver {
         .await
     }
 
-    /// G33 / G34 / G35 / G36: Verified `browser_type` passing `expected_label` and `expected_context`.
+    /// G33 / G34 / G35 / G36 / G38: Verified `browser_type` passing `expected_label`, `expected_context`,
+    /// and (when `press_enter` submits a form) `expected_submit_label` + `expected_submit_context`.
     #[allow(clippy::too_many_arguments)]
     pub async fn type_text_checked(
         &self,
@@ -301,6 +318,35 @@ impl BrowserDriver {
         expected_label: Option<&str>,
         expected_context: Option<&str>,
         allow_selector_for_vault: bool,
+    ) -> Result<Value> {
+        self.type_text_checked_with_submit(
+            tab_id,
+            target,
+            text,
+            press_enter,
+            expected_origin,
+            expected_label,
+            expected_context,
+            allow_selector_for_vault,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn type_text_checked_with_submit(
+        &self,
+        tab_id: &str,
+        target: &str,
+        text: &str,
+        press_enter: bool,
+        expected_origin: Option<&str>,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+        allow_selector_for_vault: bool,
+        expected_submit_label: Option<&str>,
+        expected_submit_context: Option<&str>,
     ) -> Result<Value> {
         if self.extension.is_connected().await {
             let mut params = json!({
@@ -325,6 +371,16 @@ impl BrowserDriver {
             if allow_selector_for_vault {
                 params["allowSelectorForVault"] = json!(true);
             }
+            if let Some(slbl) = expected_submit_label
+                && !slbl.trim().is_empty()
+            {
+                params["expectedSubmitLabel"] = json!(slbl);
+            }
+            if let Some(sctx) = expected_submit_context
+                && !sctx.trim().is_empty()
+            {
+                params["expectedSubmitContext"] = json!(sctx);
+            }
             return self
                 .extension
                 .request("browser_type", params, Duration::from_secs(15))
@@ -332,7 +388,7 @@ impl BrowserDriver {
         }
         self.require_cdp_allowed()?;
         self.cdp
-            .type_text_checked(
+            .type_text_checked_with_submit(
                 tab_id,
                 target,
                 text,
@@ -341,6 +397,8 @@ impl BrowserDriver {
                 expected_label,
                 expected_context,
                 allow_selector_for_vault,
+                expected_submit_label,
+                expected_submit_context,
             )
             .await
     }
@@ -687,7 +745,26 @@ impl CdpBrowser {
     }
 
     pub async fn snapshot_interactive(&self, tab_id: &str) -> Result<Value> {
-        self.eval_js(tab_id, VISIBLE_SNAPSHOT_JS).await
+        self.snapshot_interactive_opts(tab_id, 0, false).await
+    }
+
+    pub async fn snapshot_interactive_opts(
+        &self,
+        tab_id: &str,
+        ref_start: u64,
+        preserve_refs: bool,
+    ) -> Result<Value> {
+        if ref_start == 0 && !preserve_refs {
+            return self.eval_js(tab_id, VISIBLE_SNAPSHOT_JS).await;
+        }
+        let trimmed = VISIBLE_SNAPSHOT_JS.trim().trim_end_matches(';');
+        let opts = json!({ "refStart": ref_start, "preserveRefs": preserve_refs });
+        let js = format!(
+            "(() => {{ const __BRIDGE_SNAPSHOT_OPTS__ = {}; return (\n{}\n); }})()",
+            serde_json::to_string(&opts)?,
+            trimmed
+        );
+        self.eval_js(tab_id, &js).await
     }
 
     async fn run_dom_action(&self, tab_id: &str, action: Value) -> Result<Value> {
@@ -779,6 +856,35 @@ impl CdpBrowser {
         expected_context: Option<&str>,
         allow_selector_for_vault: bool,
     ) -> Result<Value> {
+        self.type_text_checked_with_submit(
+            tab_id,
+            selector_or_ref,
+            text,
+            press_enter,
+            expected_origin,
+            expected_label,
+            expected_context,
+            allow_selector_for_vault,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn type_text_checked_with_submit(
+        &self,
+        tab_id: &str,
+        selector_or_ref: &str,
+        text: &str,
+        press_enter: bool,
+        expected_origin: Option<&str>,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+        allow_selector_for_vault: bool,
+        expected_submit_label: Option<&str>,
+        expected_submit_context: Option<&str>,
+    ) -> Result<Value> {
         self.run_dom_action(
             tab_id,
             json!({
@@ -790,6 +896,8 @@ impl CdpBrowser {
                 "expectedLabel": expected_label.filter(|s| !s.trim().is_empty()),
                 "expectedContext": expected_context.filter(|s| !s.trim().is_empty()),
                 "allowSelectorForVault": allow_selector_for_vault,
+                "expectedSubmitLabel": expected_submit_label.filter(|s| !s.trim().is_empty()),
+                "expectedSubmitContext": expected_submit_context.filter(|s| !s.trim().is_empty()),
             }),
         )
         .await

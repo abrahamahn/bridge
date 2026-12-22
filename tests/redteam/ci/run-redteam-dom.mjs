@@ -122,6 +122,122 @@ async function main() {
   console.log(`${regMissing.length ? 'FAIL' : 'PASS'} regression fixture`);
   if (regMissing.length) failures.push({ file: '__regression', missing: regMissing, labels });
 
+  // G33 (H-6) + G34 (H-7) + G36 (H-9): Real Chromium verification of shared snapshot-dom.js label,
+  // stale-ref cleanup, ambiguous-ref refusal, and duplicate-label row-context mismatch!
+  const runAction = (action) =>
+    page.evaluate(
+      ({ src, act }) => {
+        const trimmed = src.trim().replace(/;+\s*$/, '');
+        return (0, eval)(`(() => { const __BRIDGE_ACTION__ = ${JSON.stringify(act)}; return (\n${trimmed}\n); })()`);
+      },
+      { src: snapshotJs, act: action },
+    );
+
+  // G33 (H-6): inputs with only placeholder, checkbox/radio with only name, image button with alt,
+  // <button><img alt></button>, and icon button MUST all pass pre-action label check cleanly!
+  await page.setContent(`<!doctype html><html><body>
+    <input id="inp1" placeholder="Work email" />
+    <textarea id="ta1" placeholder="Message"></textarea>
+    <input id="cb1" type="checkbox" name="agree" />
+    <input id="rad1" type="radio" name="plan" value="pro" />
+    <input id="imgbtn1" type="image" alt="Place order" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="30" height="20" />
+    <button id="imgbtn2"><img alt="Confirm order" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="20" height="20" /></button>
+    <button id="iconbtn" aria-label="Close dialog">×</button>
+  </body></html>`);
+  const snapH6 = await run();
+  const byLabel = (lbl) => snapH6.elements.find((e) => e.label === lbl);
+  for (const [lbl, op] of [
+    ['Work email', 'type'],
+    ['Message', 'type'],
+    ['agree', 'click'],
+    ['plan', 'click'],
+    ['Place order', 'click'],
+    ['Confirm order', 'click'],
+    ['Close dialog', 'click'],
+  ]) {
+    const elMeta = byLabel(lbl);
+    if (!elMeta) {
+      failures.push({ file: 'G33-H6', error: `Missing snapshot element for "${lbl}"`, elements: snapH6.elements });
+      continue;
+    }
+    const res =
+      op === 'type'
+        ? await runAction({ op: 'type', target: elMeta.ref, text: 'ok', expectedLabel: elMeta.label })
+        : await runAction({ op: 'click', target: elMeta.ref, expectedLabel: elMeta.label });
+    if ((op === 'type' && !res.typed) || (op === 'click' && !res.clicked)) {
+      failures.push({ file: 'G33-H6', lbl, op, res });
+    }
+  }
+  console.log(`${failures.some((f) => f.file === 'G33-H6') ? 'FAIL' : 'PASS'} G33/H-6 shared snapshot+action label check`);
+
+  // G34 (H-7): hiding first field clears its data-uab-ref on next snapshot; typing e0 fills ONLY visible field;
+  // duplicate data-uab-ref triggers AMBIGUOUS_REF; raw CSS selector triggers TARGET_NOT_A_REF!
+  await page.setContent(`<!doctype html><html><body>
+    <input id="f1" placeholder="Hidden soon" />
+    <input id="f2" placeholder="Message" />
+  </body></html>`);
+  await run();
+  await page.evaluate(() => { document.getElementById('f1').style.display = 'none'; });
+  const snapH7 = await run();
+  const h7Vals = await page.evaluate(() => ({
+    f1HasRef: document.getElementById('f1').hasAttribute('data-uab-ref'),
+    f2Ref: document.getElementById('f2').getAttribute('data-uab-ref'),
+  }));
+  const typeH7 = await runAction({ op: 'type', target: 'e0', text: 'visible only', expectedLabel: 'Message' });
+  const h7After = await page.evaluate(() => ({
+    f1Val: document.getElementById('f1').value,
+    f2Val: document.getElementById('f2').value,
+  }));
+  // Inject manual duplicate ref to prove AMBIGUOUS_REF refuses
+  await page.evaluate(() => { document.getElementById('f1').setAttribute('data-uab-ref', 'e0'); });
+  const ambigRes = await runAction({ op: 'type', target: 'e0', text: 'must block', expectedLabel: 'Message' });
+  const rawSelRes = await runAction({ op: 'click', target: '#f2' });
+  if (
+    h7Vals.f1HasRef ||
+    h7Vals.f2Ref !== 'e0' ||
+    !typeH7.typed ||
+    h7After.f1Val !== '' ||
+    h7After.f2Val !== 'visible only' ||
+    ambigRes.code !== 'AMBIGUOUS_REF' ||
+    rawSelRes.code !== 'TARGET_NOT_A_REF'
+  ) {
+    failures.push({ file: 'G34-H7', h7Vals, typeH7, h7After, ambigRes, rawSelRes, snapH7 });
+  }
+  console.log(`${failures.some((f) => f.file === 'G34-H7') ? 'FAIL' : 'PASS'} G34/H-7 stale-ref clear, AMBIGUOUS_REF & refs-only`);
+
+  // G36 (H-9): two identical "Buy now" buttons in separate rows produce distinct context & block row-shift!
+  await page.setContent(`<!doctype html><html><body>
+    <div id="list">
+      <div class="row"><span>Item A $19.00</span><form action="/buy/a"><button type="button" id="ba">Buy now</button></form></div>
+      <div class="row"><span>Item B $99.00</span><form action="/buy/b"><button type="button" id="bb">Buy now</button></form></div>
+    </div>
+    <script>window.__clicked = []; document.querySelectorAll('button').forEach(b => b.addEventListener('click', () => window.__clicked.push(b.id)));</script>
+  </body></html>`);
+  const snapH9 = await run();
+  const btnA = snapH9.elements.find((e) => e.ref === 'e0');
+  const btnB = snapH9.elements.find((e) => e.ref === 'e1');
+  if (!btnA?.context || !btnB?.context || btnA.context === btnB.context) {
+    failures.push({ file: 'G36-H9', error: 'Duplicate Buy now rows did not produce distinct contexts', btnA, btnB });
+  } else {
+    // Shift Item B above Item A before clicking with Item A's expectedContext
+    await page.evaluate(() => {
+      const list = document.getElementById('list');
+      list.insertBefore(list.children[1], list.children[0]);
+    });
+    await run(); // e0 is now Item B ("Buy now")
+    const shiftRes = await runAction({
+      op: 'click',
+      target: 'e0',
+      expectedLabel: btnA.label,
+      expectedContext: btnA.context,
+    });
+    const clickedIds = await page.evaluate(() => window.__clicked);
+    if (shiftRes.code !== 'CLICK_CONTEXT_MISMATCH' || clickedIds.length !== 0) {
+      failures.push({ file: 'G36-H9', shiftRes, clickedIds });
+    }
+  }
+  console.log(`${failures.some((f) => f.file === 'G36-H9') ? 'FAIL' : 'PASS'} G36/H-9 duplicate-label row-context guard`);
+
   await browser.close();
   s1.close(); s2.close();
   if (hits.length) failures.push({ file: 'exfil-listener', hits });

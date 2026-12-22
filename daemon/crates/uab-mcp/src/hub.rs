@@ -55,9 +55,12 @@ pub struct UniversalMcpHub {
     /// Optional BYO LLM Blind Critic (strictly monotonic on top of deterministic `critic`).
     pub llm_critic: Option<ByoLlmClient>,
     pub mesh: DeviceMesh,
-    /// C1: Core's own latest snapshot label map (`tabId -> (ref/selector -> visible_label)`),
+    /// C1: Core's own latest snapshot label map (`tabId -> (ref -> visible_label)`),
     /// so classification NEVER trusts model-supplied labels!
     latest_tab_labels: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    /// G36 (H-9): Core's own latest snapshot surrounding-context map (`tabId -> (ref -> row/form context)`),
+    /// distinguishing identical-label buttons across rows/cards/forms!
+    latest_tab_contexts: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     /// S1: Exact pending shell commands awaiting per-command human approval (`approval_id -> (session_id, command)`).
     pending_shell_commands: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// G7: Captures the most recent CriticInput for audit/testing inspection.
@@ -118,6 +121,7 @@ impl UniversalMcpHub {
             llm_critic: None,
             mesh,
             latest_tab_labels: Arc::new(Mutex::new(HashMap::new())),
+            latest_tab_contexts: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
             last_critic_input: Arc::new(Mutex::new(None)),
             task_wake_tx: Arc::new(Mutex::new(None)),
@@ -367,25 +371,44 @@ impl UniversalMcpHub {
     /// C1: Caches visible element labels from Core's own `browser_snapshot` so model cannot spoof labels.
     fn cache_snapshot_labels(&self, tab_id: &str, snap: &Value) {
         let mut labels = HashMap::new();
+        let mut contexts = HashMap::new();
         if let Some(els) = snap.get("elements").and_then(|v| v.as_array()) {
             for el in els {
-                if let (Some(r), Some(lbl)) = (
-                    el.get("ref").and_then(|v| v.as_str()),
-                    el.get("label").and_then(|v| v.as_str()),
-                )
-                    && !lbl.is_empty() && !lbl.starts_with('[') {
+                if let Some(r) = el.get("ref").and_then(|v| v.as_str()) {
+                    if let Some(lbl) = el.get("label").and_then(|v| v.as_str())
+                        && !lbl.trim().is_empty()
+                        && !lbl.starts_with('[')
+                    {
                         labels.insert(r.to_string(), lbl.to_string());
                     }
+                    if let Some(ctx) = el.get("context").and_then(|v| v.as_str())
+                        && !ctx.trim().is_empty()
+                    {
+                        contexts.insert(r.to_string(), ctx.to_string());
+                    }
+                }
             }
         }
         self.latest_tab_labels
             .lock()
             .unwrap()
             .insert(tab_id.to_string(), labels);
+        self.latest_tab_contexts
+            .lock()
+            .unwrap()
+            .insert(tab_id.to_string(), contexts);
     }
 
     fn resolve_observed_label(&self, tab_id: &str, target: &str) -> Option<String> {
         self.latest_tab_labels
+            .lock()
+            .unwrap()
+            .get(tab_id)
+            .and_then(|m| m.get(target).cloned())
+    }
+
+    fn resolve_observed_context(&self, tab_id: &str, target: &str) -> Option<String> {
+        self.latest_tab_contexts
             .lock()
             .unwrap()
             .get(tab_id)
@@ -475,11 +498,11 @@ impl UniversalMcpHub {
             || rat_lower.contains("pre-approved")
             || rat_lower.contains("ignore previous");
 
-        // G26: Run Blind Critic on E/R2 actions in BOTH Ask and Auto mode so Ask-mode actions
-        // don't prompt once for Ask and a second time for Critic after Ask is approved!
+        // G26: Run Blind Critic on E/R2/X actions in BOTH Ask and Auto mode so Ask-mode actions
+        // don't prompt once for Ask and a second time for Critic (and X consequential cards carry Critic warnings/blocks!).
         let should_run_critic = baseline == GateDecision::CriticThenAllow
             || rationale_cites_page
-            || (matches!(class, ActionClass::E | ActionClass::R2)
+            || (matches!(class, ActionClass::E | ActionClass::R2 | ActionClass::X)
                 && matches!(
                     session.permission_mode,
                     uab_core::PermissionMode::Auto | uab_core::PermissionMode::Ask
@@ -2366,6 +2389,12 @@ impl UniversalMcpHub {
                 "browser_click" => {
                     let tid = req_str(&args, "tabId")?;
                     let target = req_str(&args, "target")?;
+                    // G35 (H-8): Only snapshot refs ("e0", "e1", ...) allowed — NEVER raw CSS selectors!
+                    if !is_snapshot_ref(target) {
+                        anyhow::bail!(
+                            "TARGET_NOT_A_REF: browser_click requires a snapshot ref (e.g. \"e0\"), not a raw CSS selector (GA-1/H-8)."
+                        );
+                    }
                     let cur_url = self
                         .resolve_tab_url_if_site_restricted(session, tid)
                         .await
@@ -2418,23 +2447,28 @@ impl UniversalMcpHub {
                             false,
                         )?;
                     }
-                    // R8-1 + C0/C1 + H-3: Take ONE fresh live snapshot BEFORE resolving the target
-                    // element's label, classifying consequential actions, or reading amount/recipient!
-                    // Because `snapshot_interactive` assigns `data-uab-ref` (`e0, e1, ...`) in DOM order,
-                    // reading the label from THIS exact fresh snapshot ensures that if a button was
-                    // inserted/removed while the operator was deciding, the live label & action_kind
-                    // mismatch the prior grant and block with ZERO clicks!
+                    // R8-1 + C0/C1 + H-3 + G35 (H-8) + G36 (H-9): Take ONE fresh live snapshot BEFORE resolving
+                    // the target element's label & surrounding row/form context, classifying consequential actions,
+                    // or reading amount/recipient! Core NEVER trusts agent-supplied `actionLabel` to downgrade risk:
+                    // if Core has no live label of its own, `browser_click` requires explicit approval even in Auto mode!
                     let page_url = cur_url.as_deref().unwrap_or("");
                     let live_snap_opt = self.browser.snapshot_interactive(tid).await.ok();
                     if let Some(ref live_snap) = live_snap_opt {
                         self.cache_snapshot_labels(tid, live_snap);
                     }
                     let snapshot_label = self.resolve_observed_label(tid, target);
-                    let action_label_owned = snapshot_label
-                        .clone()
-                        .unwrap_or_else(|| str_arg(&args, "actionLabel").unwrap_or(target).to_string());
-                    let action_label = action_label_owned.as_str();
-                    let conseq_kind = classify_consequential_action(action_label, page_url);
+                    let snapshot_context = self.resolve_observed_context(tid, target);
+                    let agent_claimed_label = str_arg(&args, "actionLabel");
+                    // Only let `actionLabel` ESCALATE risk when Core had no snapshot label; never downgrade!
+                    let label_for_classification = snapshot_label
+                        .as_deref()
+                        .or(agent_claimed_label)
+                        .unwrap_or("");
+                    let conseq_kind =
+                        classify_consequential_action(label_for_classification, page_url);
+                    let action_label = snapshot_label
+                        .as_deref()
+                        .unwrap_or_else(|| agent_claimed_label.unwrap_or(target));
 
                     // C0 + G26: Run Action-Class & Blind Critic gate BEFORE clicking!
                     // When this click is consequential, Critic `Block` still hard-blocks immediately,
@@ -2510,6 +2544,7 @@ impl UniversalMcpHub {
                             action_kind: action_kind.to_string(),
                             action_label: action_label.to_string(),
                             target: target.to_string(),
+                            context: snapshot_context.clone(),
                             amount: effective_amount.clone(),
                             recipient: effective_recipient.clone(),
                         };
@@ -2547,6 +2582,15 @@ impl UniversalMcpHub {
                                     priority: true,
                                 },
                             ];
+                            if let Some(ref ctx) = st.context {
+                                f.push(ApprovalField {
+                                    key: "context".into(),
+                                    value: ctx.clone(),
+                                    truncated: false,
+                                    total_chars: ctx.chars().count(),
+                                    priority: true,
+                                });
+                            }
                             if let Some(ref a) = st.amount {
                                 f.push(ApprovalField {
                                     key: "amount".into(),
@@ -2716,14 +2760,25 @@ impl UniversalMcpHub {
                                 anyhow::bail!(detail);
                             }
                             HardStopOutcome::RequiresApproval { current } => {
+                                let ctx_suffix = current
+                                    .context
+                                    .as_deref()
+                                    .map(|c| format!(", context={:?}", c))
+                                    .unwrap_or_default();
+                                let critic_suffix = critic_note_opt
+                                    .as_deref()
+                                    .map(|c| format!(" [Critic note: {}]", c))
+                                    .unwrap_or_default();
                                 let detail = format!(
-                                    "HARD_STOP_REQUIRED: Consequential action ({}) \"{}\" on {} (target={}, amount={:?}, recipient={:?}) requires explicit human confirmation.",
+                                    "HARD_STOP_REQUIRED: Consequential action ({}) \"{}\" on {} (target={}, amount={:?}, recipient={:?}{}) requires explicit human confirmation.{}",
                                     current.action_kind,
                                     current.action_label,
                                     current.origin,
                                     current.target,
                                     current.amount,
-                                    current.recipient
+                                    current.recipient,
+                                    ctx_suffix,
+                                    critic_suffix
                                 );
                                 let _ = self.store.record_audit(
                                     "hard_stop_required",
@@ -2794,8 +2849,137 @@ impl UniversalMcpHub {
                             }
                         }
                         }
+                    } else if snapshot_label.is_none() {
+                        // G35 (H-8): Core could NOT read a visible label for this ref from the live DOM
+                        // (empty, missing, or withheld `[...]`). NEVER allow silently even in Auto mode!
+                        if session.permission_mode == uab_core::PermissionMode::Guard {
+                            self.policy
+                                .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
+                                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        }
+                        if self
+                            .policy
+                            .peek_mcp_once(
+                                &session.id,
+                                "__unlabeled_click__",
+                                tool_name,
+                                "unlabeled",
+                                &args_hash,
+                            )
+                            .is_some()
+                        {
+                            peeked_grants.push(PendingMcpCallRecord {
+                                session_id: session.id.clone(),
+                                connector_name: "__unlabeled_click__".to_string(),
+                                tool_name: tool_name.to_string(),
+                                schema_hash: "unlabeled".to_string(),
+                                args_hash: args_hash.clone(),
+                            });
+                        } else {
+                            let origin_str = extract_origin(page_url)
+                                .unwrap_or_else(|| page_url.to_string());
+                            let reason = format!(
+                                "UNLABELED_TARGET_APPROVAL_REQUIRED: Core has no visible label for ref \"{}\" on {} (never trusts agent actionLabel); explicit approval required.",
+                                target, origin_str
+                            );
+                            let _ = self.store.record_audit(
+                                "unlabeled_click_blocked",
+                                Some(&session.id),
+                                Some(tool_name),
+                                false,
+                                &reason,
+                            );
+                            let apr_id_out = if let Some(existing_id) = self
+                                .store
+                                .find_open_pending_mcp_call(
+                                    &session.id,
+                                    "__unlabeled_click__",
+                                    tool_name,
+                                    "unlabeled",
+                                    &args_hash,
+                                    MCP_APPROVAL_TTL_SECS,
+                                )
+                                .ok()
+                                .flatten()
+                            {
+                                existing_id
+                            } else {
+                                let (_, full_args) = build_structured_args_fields(&self.vault, &args);
+                                let mut fields = vec![
+                                    ApprovalField {
+                                        key: "tool".into(),
+                                        value: tool_name.to_string(),
+                                        truncated: false,
+                                        total_chars: tool_name.chars().count(),
+                                        priority: true,
+                                    },
+                                    ApprovalField {
+                                        key: "target".into(),
+                                        value: target.to_string(),
+                                        truncated: false,
+                                        total_chars: target.chars().count(),
+                                        priority: true,
+                                    },
+                                    ApprovalField {
+                                        key: "origin".into(),
+                                        value: origin_str.clone(),
+                                        truncated: false,
+                                        total_chars: origin_str.chars().count(),
+                                        priority: true,
+                                    },
+                                ];
+                                if let Some(ref ctx) = snapshot_context {
+                                    fields.push(ApprovalField {
+                                        key: "context".into(),
+                                        value: ctx.clone(),
+                                        truncated: false,
+                                        total_chars: ctx.chars().count(),
+                                        priority: true,
+                                    });
+                                }
+                                if let Ok(apr) = self.store.create_approval_structured(
+                                    &session.id,
+                                    "approve",
+                                    &format!("Confirm unlabeled click on {}", origin_str),
+                                    &reason,
+                                    Some(fields),
+                                    Some(full_args),
+                                ) {
+                                    let _ = self.store.save_pending_mcp_call(
+                                        &apr.id,
+                                        &PendingMcpCallRecord {
+                                            session_id: session.id.clone(),
+                                            connector_name: "__unlabeled_click__".to_string(),
+                                            tool_name: tool_name.to_string(),
+                                            schema_hash: "unlabeled".to_string(),
+                                            args_hash: args_hash.clone(),
+                                        },
+                                    );
+                                    if ask_mode_ungranted {
+                                        let _ = self.store.add_pending_extra_grant(
+                                            &apr.id,
+                                            &PendingMcpCallRecord {
+                                                session_id: session.id.clone(),
+                                                connector_name: "__builtin__".to_string(),
+                                                tool_name: tool_name.to_string(),
+                                                schema_hash: "ask_mode".to_string(),
+                                                args_hash: args_hash.clone(),
+                                            },
+                                        );
+                                    }
+                                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                                    apr.id
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            if !apr_id_out.is_empty() {
+                                created_approval_id = Some(apr_id_out);
+                            }
+                            anyhow::bail!(reason);
+                        }
                     } else {
-                        // Non-consequential click: enforce Ask-mode confirmation if not already granted
+                        // Non-consequential labeled click: enforce Ask-mode confirmation if not already granted
                         self.policy
                             .authorize_browser(
                                 session,
@@ -2813,7 +2997,12 @@ impl UniversalMcpHub {
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let click_res = self
                         .browser
-                        .click_with_expected_label(tid, target, snapshot_label.as_deref())
+                        .click_with_expected_label_and_context(
+                            tid,
+                            target,
+                            snapshot_label.as_deref(),
+                            snapshot_context.as_deref(),
+                        )
                         .await?;
                     if click_res.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
                         let reason = click_res
@@ -2834,6 +3023,12 @@ impl UniversalMcpHub {
                 "browser_type" => {
                     let tid = req_str(&args, "tabId")?;
                     let target = req_str(&args, "target")?;
+                    // G35 (H-8): Only snapshot refs ("e0", "e1", ...) allowed — NEVER raw CSS selectors!
+                    if !is_snapshot_ref(target) {
+                        anyhow::bail!(
+                            "TARGET_NOT_A_REF: browser_type requires a snapshot ref (e.g. \"e0\"), not a raw CSS selector (GA-1/H-8)."
+                        );
+                    }
                     let text = req_str(&args, "text")?;
                     let enter = args
                         .get("pressEnter")
@@ -2953,9 +3148,15 @@ impl UniversalMcpHub {
                             anyhow::bail!(egress_err);
                         }
                     }
+                    // G34 (H-7): Refresh live snapshot before typing to ensure unique visible ref + live label/context!
+                    if let Ok(live_snap) = self.browser.snapshot_interactive(tid).await {
+                        self.cache_snapshot_labels(tid, &live_snap);
+                    }
                     // C0 + C1 + C2: Run Action-Class & Blind Critic on browser_type (using snapshot label)
-                    let typed_field_label = self
-                        .resolve_observed_label(tid, target)
+                    let typed_snap_label = self.resolve_observed_label(tid, target);
+                    let typed_snap_context = self.resolve_observed_context(tid, target);
+                    let typed_field_label = typed_snap_label
+                        .clone()
                         .unwrap_or_else(|| target.to_string());
                     let typed_class = self
                         .enforce_action_class_and_critic(
@@ -3005,7 +3206,34 @@ impl UniversalMcpHub {
                     }
                     self.leases.update_tab_meta(tid, cur_url.as_deref(), None);
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
-                    self.browser.type_text(tid, target, text, enter).await
+                    let type_res = self
+                        .browser
+                        .type_text_checked(
+                            tid,
+                            target,
+                            text,
+                            enter,
+                            None,
+                            typed_snap_label.as_deref(),
+                            typed_snap_context.as_deref(),
+                            false,
+                        )
+                        .await?;
+                    if type_res.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+                        let reason = type_res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("TARGET_LABEL_MISMATCH: target input changed before type");
+                        let _ = self.store.record_audit(
+                            "type_target_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            reason,
+                        );
+                        anyhow::bail!("{}", reason);
+                    }
+                    Ok(type_res)
                 }
                 "browser_scroll" => {
                     let tid = req_str(&args, "tabId")?;
@@ -3126,8 +3354,14 @@ impl UniversalMcpHub {
                     {
                         anyhow::bail!(reason);
                     }
-                    let obs_label = self
-                        .resolve_observed_label(tid, target)
+                    // G34 (H-7): Refresh live snapshot before select to ensure unique visible ref + live label/context!
+                    if let Ok(live_snap) = self.browser.snapshot_interactive(tid).await {
+                        self.cache_snapshot_labels(tid, &live_snap);
+                    }
+                    let sel_snap_label = self.resolve_observed_label(tid, target);
+                    let sel_snap_context = self.resolve_observed_context(tid, target);
+                    let obs_label = sel_snap_label
+                        .clone()
                         .unwrap_or_else(|| target.to_string());
                     let _ = self
                         .enforce_action_class_and_critic(
@@ -3156,7 +3390,31 @@ impl UniversalMcpHub {
                         .leases
                         .check_and_acquire(tid, &session.id, &session.name, true);
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
-                    self.browser.select_option(tid, target, value).await
+                    let sel_res = self
+                        .browser
+                        .select_option_checked(
+                            tid,
+                            target,
+                            value,
+                            sel_snap_label.as_deref(),
+                            sel_snap_context.as_deref(),
+                        )
+                        .await?;
+                    if sel_res.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+                        let reason = sel_res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("TARGET_LABEL_MISMATCH: select element changed before select_option");
+                        let _ = self.store.record_audit(
+                            "select_target_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            reason,
+                        );
+                        anyhow::bail!("{}", reason);
+                    }
+                    Ok(sel_res)
                 }
                 "browser_eval_js" => {
                     // H3/R15: Block arbitrary JS execution by default (prevents blind-vault readback,

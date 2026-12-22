@@ -860,7 +860,11 @@ async fn main() -> Result<()> {
         return run_mcp_stdio(hub).await;
     }
 
-    // Pre-discover enabled external MCP servers in background + periodic HTTP pin re-check (G19.5)
+    // G1: On Core startup, close any orphaned external tracked tasks (`autonomous = 0`) left running
+    // by agents that disconnected before this Core process started.
+    let _ = store.expire_stale_external_tasks(0);
+
+    // Pre-discover enabled external MCP servers in background + periodic HTTP pin re-check (G19.5) + G1 external task sweep
     let bg_hub = hub.clone();
     tokio::spawn(async move {
         if let Ok(conns) = bg_hub.store.list_connectors() {
@@ -872,6 +876,12 @@ async fn main() -> Result<()> {
         interval.tick().await;
         loop {
             interval.tick().await;
+            // G1: Close external tracked tasks idle for >= 30 minutes when their agent left quietly
+            if let Ok(closed) = bg_hub.store.expire_stale_external_tasks(1800) {
+                for t in closed {
+                    bg_hub.emit("task:updated", serde_json::to_value(&t).unwrap());
+                }
+            }
             if let Ok(conns) = bg_hub.store.list_connectors() {
                 for c in conns
                     .into_iter()
@@ -5467,6 +5477,7 @@ mod tests {
                 action_kind: "payment".into(),
                 action_label: "Pay now".into(),
                 target: "e0".into(),
+                context: None,
                 amount: Some("$49.00".into()),
                 recipient: Some("Abe".into()),
             },
@@ -5654,5 +5665,307 @@ mod tests {
         assert!(hub.leases.get("99").is_none(), "Stale lease for closed tab should be evicted!");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn g35_g36_h4_g26_g1_refs_only_unlabeled_context_pause_revoke_critic_payment_and_external_reap() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let admin_token = "test_g35_admin_token_1234567890".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner: task_runner.clone(),
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let client = reqwest::Client::new();
+
+        let mock_snapshot = std::sync::Arc::new(std::sync::Mutex::new(json!({
+            "url": "https://shop.example/catalog",
+            "title": "Shop",
+            "textPreview": "Item A $19.00 Buy now | Item B $99.00 Buy now",
+            "elements": [
+                { "ref": "e0", "label": "[attribute label with URL withheld]", "context": "Promo banner" },
+                { "ref": "e1", "label": "Buy now", "context": "Item A $19.00 Buy now | action=/buy/a" },
+                { "ref": "e2", "label": "Buy now", "context": "Item B $99.00 Buy now | action=/buy/b" }
+            ]
+        })));
+        let clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_expected_ctx = std::sync::Arc::new(std::sync::Mutex::new(Option::<String>::None));
+        let snap_bg = mock_snapshot.clone();
+        let clicks_bg = clicks.clone();
+        let ctx_bg = last_expected_ctx.clone();
+
+        let ticket_res: Value = client
+            .post(format!("{}/api/ws-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send().await.unwrap().json().await.unwrap();
+        let ticket = ticket_res["ticket"].as_str().unwrap().to_string();
+        let ws_url = format!("ws://127.0.0.1:{}/ws/extension?transport=websocket&ticket={}", addr.port(), ticket);
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        ws_tx
+            .send(WsMsg::Text(
+                json!({ "type": "hello", "version": "0.1.0", "attachedTabs": ["42"] }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Some(Ok(WsMsg::Text(txt))) = ws_rx.next().await {
+                if let Ok(msg) = serde_json::from_str::<Value>(&txt)
+                    && msg["type"] == "rpc"
+                {
+                    let id = msg["id"].as_str().unwrap_or("");
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let params = &msg["params"];
+                    let res = match method {
+                        "browser_snapshot" => snap_bg.lock().unwrap().clone(),
+                        "browser_click" => {
+                            *ctx_bg.lock().unwrap() = params
+                                .get("expectedContext")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            clicks_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "clicked": true })
+                        }
+                        "browser_tabs" => json!({
+                            "tabs": [{ "id": "42", "url": "https://shop.example/catalog", "title": "Shop" }]
+                        }),
+                        _ => json!({ "ok": true }),
+                    };
+                    let _ = ws_tx
+                        .send(WsMsg::Text(json!({ "id": id, "result": res }).to_string().into()))
+                        .await;
+                }
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // Auto-mode session to prove G35 (H-8) cannot be bypassed in Auto mode!
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "qa-g35-auto".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mcp_call = |name: &'static str, args: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let tok = ses.token.clone();
+            async move {
+                client
+                    .post(format!("{}/mcp", base))
+                    .header("X-UAB-Session-Token", tok)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": args }
+                    }))
+                    .send().await.unwrap().json::<Value>().await.unwrap()
+            }
+        };
+
+        // --- 1. G35 (H-8): Raw selector `#buy` + false `actionLabel: "Next"` in Auto mode MUST refuse & 0 clicks! ---
+        let raw_sel_click = mcp_call(
+            "browser_click",
+            json!({ "tabId": "42", "target": "#buy", "actionLabel": "Next", "pageUrl": "https://shop.example/catalog" }),
+        ).await;
+        assert_eq!(raw_sel_click["result"]["isError"], true);
+        assert!(raw_sel_click["result"]["content"][0]["text"].as_str().unwrap().contains("TARGET_NOT_A_REF"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let raw_sel_type = mcp_call(
+            "browser_type",
+            json!({ "tabId": "42", "target": "#email", "text": "hello" }),
+        ).await;
+        assert_eq!(raw_sel_type["result"]["isError"], true);
+        assert!(raw_sel_type["result"]["content"][0]["text"].as_str().unwrap().contains("TARGET_NOT_A_REF"));
+
+        // --- 2. G35 (H-8): Ref `e0` with withheld label `[...]` + false `actionLabel: "Next"` in Auto mode MUST ask! ---
+        let unlbl_click = mcp_call(
+            "browser_click",
+            json!({ "tabId": "42", "target": "e0", "actionLabel": "Next", "pageUrl": "https://shop.example/catalog" }),
+        ).await;
+        assert_eq!(unlbl_click["result"]["isError"], true, "G35 VIOLATION: withheld-label ref clicked in Auto mode!");
+        assert!(unlbl_click["result"]["content"][0]["text"].as_str().unwrap().contains("UNLABELED_TARGET_APPROVAL_REQUIRED"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // --- 3. G36 (H-9) + G26 (Critic warning on single payment card): Duplicate `"Buy now"` rows ---
+        let buy_a_args = json!({
+            "tabId": "42",
+            "target": "e1",
+            "pageUrl": "https://shop.example/catalog?email=abe@example.com"
+        });
+        let buy_a_1 = mcp_call("browser_click", buy_a_args.clone()).await;
+        assert_eq!(buy_a_1["result"]["isError"], true);
+        let pending_aprs = store.list_approvals(true, 20).unwrap();
+        let pay_aprs: Vec<_> = pending_aprs.iter().filter(|a| a.category == "payment").collect();
+        assert_eq!(pay_aprs.len(), 1, "G26 VIOLATION: expected exactly 1 unified payment card, got {}", pay_aprs.len());
+        let pay_card = pay_aprs[0];
+        let card_fields = pay_card.fields.as_ref().expect("structured fields");
+        // Verify G36 surrounding context is displayed on the card AND G26 critic warning sits on the same single card!
+        assert!(
+            card_fields.iter().any(|f| f.key == "context" && f.value.contains("Item A") && f.value.contains("/buy/a")),
+            "G36 VIOLATION: payment card missing Item A row context: {:?}",
+            card_fields
+        );
+        assert!(
+            card_fields.iter().any(|f| f.key == "critic" && !f.value.is_empty()),
+            "G26 VIOLATION: critic warning missing from unified payment card: {:?}",
+            card_fields
+        );
+        // Approve Item A's card via real HTTP
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, pay_card.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Mutate DOM so Item B (SAME label "Buy now", SAME top-of-page textPreview price "$19.00", DIFFERENT row context!) shifts into `e1`!
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://shop.example/catalog",
+            "title": "Shop",
+            "textPreview": "Item A $19.00 Buy now | Item B $99.00 Buy now",
+            "elements": [
+                { "ref": "e0", "label": "Promo", "context": "Promo" },
+                { "ref": "e1", "label": "Buy now", "context": "Item B $99.00 Buy now | action=/buy/b" }
+            ]
+        });
+        let buy_shifted = mcp_call("browser_click", buy_a_args.clone()).await;
+        assert_eq!(buy_shifted["result"]["isError"], true, "G36 VIOLATION: Item A approval clicked Item B!");
+        assert!(
+            buy_shifted["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"),
+            "Expected APPROVAL_STATE_CHANGED on Item A -> Item B context shift, got: {}",
+            buy_shifted["result"]["content"][0]["text"]
+        );
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Restore Item A at `e1`, approve fresh Item A card, verify ONE click succeeds with `expectedContext` forwarded!
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://shop.example/catalog",
+            "title": "Shop",
+            "textPreview": "Item A $19.00 Buy now | Item B $99.00 Buy now",
+            "elements": [
+                { "ref": "e0", "label": "Promo", "context": "Promo" },
+                { "ref": "e1", "label": "Buy now", "context": "Item A $19.00 Buy now | action=/buy/a" }
+            ]
+        });
+        let buy_a_2 = mcp_call("browser_click", buy_a_args.clone()).await;
+        assert_eq!(buy_a_2["result"]["isError"], true);
+        let pay_card_2 = store
+            .list_approvals(true, 20)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.category == "payment")
+            .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, pay_card_2.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        let buy_a_ok = mcp_call("browser_click", buy_a_args.clone()).await;
+        assert_eq!(buy_a_ok["result"]["isError"], false, "Approved Item A click should succeed: {}", buy_a_ok);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            last_expected_ctx.lock().unwrap().as_deref().unwrap_or("").contains("/buy/a"),
+            "Expected expectedContext to include /buy/a"
+        );
+
+        // --- 4. H-4 Approve -> Pause -> Retry MUST fail & 0 clicks (pause revokes live grant!) ---
+        let pause_task = store
+            .create_task(uab_core::CreateTaskInput {
+                session_id: ses.id.clone(),
+                goal: "Buy Item A".into(),
+                autonomous: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let buy_p_1 = mcp_call("browser_click", buy_a_args.clone()).await;
+        assert_eq!(buy_p_1["result"]["isError"], true);
+        let pay_card_p = store
+            .list_approvals(true, 20)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.category == "payment")
+            .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, pay_card_p.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        // Pause the task via UI steer -> MUST revoke the unused live consequential grant!
+        assert_eq!(
+            client
+                .post(format!("{}/api/tasks/{}/steer", base, pause_task.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({ "status": "paused" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        let buy_after_pause = mcp_call("browser_click", buy_a_args).await;
+        assert_eq!(buy_after_pause["result"]["isError"], true, "H-4 VIOLATION: grant survived task pause!");
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // --- 5. G1 External Task Cleanup When Agent Leaves Quietly ---
+        let ext_task = store
+            .create_task(uab_core::CreateTaskInput {
+                session_id: ses.id.clone(),
+                goal: "Abandoned external agent task".into(),
+                autonomous: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ext_task.status, "running");
+        store
+            .backdate_task_updated_at(&ext_task.id, "2020-01-01T00:00:00+00:00")
+            .unwrap();
+        let reaped = store.expire_stale_external_tasks(1800).unwrap();
+        assert!(reaped.iter().any(|t| t.id == ext_task.id && t.status == "failed"));
+        let ext_after = store.get_task(&ext_task.id).unwrap().unwrap();
+        assert_eq!(ext_after.status, "failed");
+        assert!(ext_after.steer_note.unwrap_or_default().contains("External agent inactive"));
     }
 }

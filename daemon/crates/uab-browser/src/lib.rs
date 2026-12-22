@@ -210,16 +210,28 @@ impl BrowserDriver {
     }
 
     pub async fn click(&self, tab_id: &str, target: &str) -> Result<Value> {
-        self.click_with_expected_label(tab_id, target, None).await
+        self.click_with_expected_label_and_context(tab_id, target, None, None)
+            .await
     }
 
-    /// H-3: Clicks `target`, passing `expected_label` so the browser verifies the live DOM element
-    /// label immediately before clicking (preventing TOCTOU element-renumbering clicks).
     pub async fn click_with_expected_label(
         &self,
         tab_id: &str,
         target: &str,
         expected_label: Option<&str>,
+    ) -> Result<Value> {
+        self.click_with_expected_label_and_context(tab_id, target, expected_label, None)
+            .await
+    }
+
+    /// H-3 / G33 / G36: Clicks `target` (refs-only), passing `expected_label` and `expected_context`
+    /// so the browser verifies the live DOM element using the exact same `snapshot-dom.js` extractor!
+    pub async fn click_with_expected_label_and_context(
+        &self,
+        tab_id: &str,
+        target: &str,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
     ) -> Result<Value> {
         if self.extension.is_connected().await {
             let mut params = json!({ "tabId": tab_id, "target": target });
@@ -228,6 +240,11 @@ impl BrowserDriver {
             {
                 params["expectedLabel"] = json!(lbl);
             }
+            if let Some(ctx) = expected_context
+                && !ctx.trim().is_empty()
+            {
+                params["expectedContext"] = json!(ctx);
+            }
             return self
                 .extension
                 .request("browser_click", params, Duration::from_secs(15))
@@ -235,7 +252,7 @@ impl BrowserDriver {
         }
         self.require_cdp_allowed()?;
         self.cdp
-            .click_with_expected_label(tab_id, target, expected_label)
+            .click_with_expected_label_and_context(tab_id, target, expected_label, expected_context)
             .await
     }
 
@@ -246,13 +263,11 @@ impl BrowserDriver {
         text: &str,
         press_enter: bool,
     ) -> Result<Value> {
-        self.type_text_for_origin(tab_id, target, text, press_enter, None)
+        self.type_text_checked(tab_id, target, text, press_enter, None, None, None, false)
             .await
     }
 
-    /// Atomic origin-verified fill (R7 TOCTOU & cross-origin iframe defense):
-    /// Verifies `location.origin === expectedOrigin` and `el.ownerDocument === document`
-    /// in the SAME injected function that sets the field value.
+    /// Atomic origin-verified fill (R7 TOCTOU & cross-origin iframe defense for `vault_fill`).
     pub async fn type_text_for_origin(
         &self,
         tab_id: &str,
@@ -260,6 +275,32 @@ impl BrowserDriver {
         text: &str,
         press_enter: bool,
         expected_origin: Option<&str>,
+    ) -> Result<Value> {
+        self.type_text_checked(
+            tab_id,
+            target,
+            text,
+            press_enter,
+            expected_origin,
+            None,
+            None,
+            expected_origin.is_some(),
+        )
+        .await
+    }
+
+    /// G33 / G34 / G35 / G36: Verified `browser_type` passing `expected_label` and `expected_context`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn type_text_checked(
+        &self,
+        tab_id: &str,
+        target: &str,
+        text: &str,
+        press_enter: bool,
+        expected_origin: Option<&str>,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+        allow_selector_for_vault: bool,
     ) -> Result<Value> {
         if self.extension.is_connected().await {
             let mut params = json!({
@@ -271,6 +312,19 @@ impl BrowserDriver {
             if let Some(orig) = expected_origin {
                 params["expectedOrigin"] = json!(orig);
             }
+            if let Some(lbl) = expected_label
+                && !lbl.trim().is_empty()
+            {
+                params["expectedLabel"] = json!(lbl);
+            }
+            if let Some(ctx) = expected_context
+                && !ctx.trim().is_empty()
+            {
+                params["expectedContext"] = json!(ctx);
+            }
+            if allow_selector_for_vault {
+                params["allowSelectorForVault"] = json!(true);
+            }
             return self
                 .extension
                 .request("browser_type", params, Duration::from_secs(15))
@@ -278,7 +332,16 @@ impl BrowserDriver {
         }
         self.require_cdp_allowed()?;
         self.cdp
-            .type_text_for_origin(tab_id, target, text, press_enter, expected_origin)
+            .type_text_checked(
+                tab_id,
+                target,
+                text,
+                press_enter,
+                expected_origin,
+                expected_label,
+                expected_context,
+                allow_selector_for_vault,
+            )
             .await
     }
 
@@ -334,26 +397,39 @@ impl BrowserDriver {
         target: &str,
         value: &str,
     ) -> Result<Value> {
+        self.select_option_checked(tab_id, target, value, None, None)
+            .await
+    }
+
+    /// G34: Verified `browser_select_option` checking unique visible ref, label, and context.
+    pub async fn select_option_checked(
+        &self,
+        tab_id: &str,
+        target: &str,
+        value: &str,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+    ) -> Result<Value> {
         if self.extension.is_connected().await {
+            let mut params = json!({ "tabId": tab_id, "target": target, "value": value });
+            if let Some(lbl) = expected_label
+                && !lbl.trim().is_empty()
+            {
+                params["expectedLabel"] = json!(lbl);
+            }
+            if let Some(ctx) = expected_context
+                && !ctx.trim().is_empty()
+            {
+                params["expectedContext"] = json!(ctx);
+            }
             return self
                 .extension
-                .request(
-                    "browser_select_option",
-                    json!({ "tabId": tab_id, "target": target, "value": value }),
-                    Duration::from_secs(12),
-                )
+                .request("browser_select_option", params, Duration::from_secs(12))
                 .await;
         }
         self.require_cdp_allowed()?;
-        let q = serde_json::to_string(target)?;
-        let val = serde_json::to_string(value)?;
         self.cdp
-            .eval_js(
-                tab_id,
-                &format!(
-                    "(() => {{ const el = /^e\\d{{1,7}}$/.test({q}) ? document.querySelector('[data-uab-ref=\"' + {q} + '\"]') : null; if (!el || el.tagName !== 'SELECT') return {{ selected: false, error: 'Select snapshot ref not found' }}; const opt = Array.from(el.options).find(o => o.value === {val} || o.text.trim() === {val}); if (!opt) return {{ selected: false, error: 'Option not found' }}; el.value = opt.value; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ selected: true, value: opt.value, label: opt.text.trim() }}; }})()"
-                ),
-            )
+            .select_option_checked(tab_id, target, value, expected_label, expected_context)
             .await
     }
 
@@ -614,8 +690,19 @@ impl CdpBrowser {
         self.eval_js(tab_id, VISIBLE_SNAPSHOT_JS).await
     }
 
+    async fn run_dom_action(&self, tab_id: &str, action: Value) -> Result<Value> {
+        let trimmed = VISIBLE_SNAPSHOT_JS.trim().trim_end_matches(';');
+        // Wrap in `return (\n...\n);` so leading `//` comments never trigger JS ASI after `return`!
+        let js = format!(
+            "(() => {{ const __BRIDGE_ACTION__ = {}; return (\n{}\n); }})()",
+            serde_json::to_string(&action)?,
+            trimmed
+        );
+        self.eval_js(tab_id, &js).await
+    }
+
     pub async fn click(&self, tab_id: &str, selector_or_ref: &str) -> Result<Value> {
-        self.click_with_expected_label(tab_id, selector_or_ref, None)
+        self.click_with_expected_label_and_context(tab_id, selector_or_ref, None, None)
             .await
     }
 
@@ -625,36 +712,27 @@ impl CdpBrowser {
         selector_or_ref: &str,
         expected_label: Option<&str>,
     ) -> Result<Value> {
-        let escaped = serde_json::to_string(selector_or_ref)?;
-        let esc_expected = match expected_label.filter(|s| !s.trim().is_empty()) {
-            Some(lbl) => serde_json::to_string(lbl)?,
-            None => "null".to_string(),
-        };
-        let js = format!(
-            r#"(() => {{
-                const q = {escaped};
-                const expectedLabel = {esc_expected};
-                let el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
-                if (!el) {{
-                    const lower = q.toLowerCase();
-                    el = Array.from(document.querySelectorAll('a,button,[role="button"]'))
-                        .find(n => (n.innerText || n.getAttribute('aria-label') || '').toLowerCase().includes(lower));
-                }}
-                if (!el) return {{ clicked: false, error: 'Element not found: ' + q }};
-                if (expectedLabel) {{
-                    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    const cands = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('value'), el.getAttribute('title'), el.textContent].map(norm).filter(Boolean);
-                    const exp = norm(expectedLabel);
-                    if (exp && !cands.some(c => c === exp || c.includes(exp) || exp.includes(c))) {{
-                        return {{ clicked: false, blocked: true, code: 'CLICK_LABEL_MISMATCH', expectedLabel, observedLabel: cands[0] || '', error: 'CLICK_LABEL_MISMATCH: target ' + q + ' changed before click' }};
-                    }}
-                }}
-                el.scrollIntoView({{ block: 'center', inline: 'center' }});
-                el.click();
-                return {{ clicked: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 80) }};
-            }})()"#
-        );
-        self.eval_js(tab_id, &js).await
+        self.click_with_expected_label_and_context(tab_id, selector_or_ref, expected_label, None)
+            .await
+    }
+
+    pub async fn click_with_expected_label_and_context(
+        &self,
+        tab_id: &str,
+        selector_or_ref: &str,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+    ) -> Result<Value> {
+        self.run_dom_action(
+            tab_id,
+            json!({
+                "op": "click",
+                "target": selector_or_ref,
+                "expectedLabel": expected_label.filter(|s| !s.trim().is_empty()),
+                "expectedContext": expected_context.filter(|s| !s.trim().is_empty()),
+            }),
+        )
+        .await
     }
 
     pub async fn type_text(
@@ -664,7 +742,7 @@ impl CdpBrowser {
         text: &str,
         press_enter: bool,
     ) -> Result<Value> {
-        self.type_text_for_origin(tab_id, selector_or_ref, text, press_enter, None)
+        self.type_text_checked(tab_id, selector_or_ref, text, press_enter, None, None, None, false)
             .await
     }
 
@@ -676,45 +754,66 @@ impl CdpBrowser {
         press_enter: bool,
         expected_origin: Option<&str>,
     ) -> Result<Value> {
-        let esc_sel = serde_json::to_string(selector_or_ref)?;
-        let esc_txt = serde_json::to_string(text)?;
-        let esc_orig = match expected_origin {
-            Some(o) => serde_json::to_string(o)?,
-            None => "null".to_string(),
-        };
-        let js = format!(
-            r#"(() => {{
-                const expectedOrigin = {esc_orig};
-                if (expectedOrigin && location.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {{
-                    return {{ typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', actualOrigin: location.origin, expectedOrigin }};
-                }}
-                const q = {esc_sel};
-                const val = {esc_txt};
-                const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
-                if (!el) return {{ typed: false, error: 'Input not found: ' + q }};
-                if (expectedOrigin && el.ownerDocument !== document) {{
-                    return {{ typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', error: 'Target element belongs to a different frame document' }};
-                }}
-                el.scrollIntoView({{ block: 'center' }});
-                el.focus();
-                if ('value' in el) {{
-                    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                    if (setter) setter.call(el, val); else el.value = val;
-                }} else if (el.isContentEditable) {{
-                    el.textContent = val;
-                }}
-                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                if ({press_enter}) {{
-                    el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', bubbles: true }}));
-                    el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', bubbles: true }}));
-                    if (el.form) el.form.requestSubmit?.();
-                }}
-                return {{ typed: true, tag: el.tagName.toLowerCase(), length: val.length }};
-            }})()"#
-        );
-        self.eval_js(tab_id, &js).await
+        self.type_text_checked(
+            tab_id,
+            selector_or_ref,
+            text,
+            press_enter,
+            expected_origin,
+            None,
+            None,
+            expected_origin.is_some(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn type_text_checked(
+        &self,
+        tab_id: &str,
+        selector_or_ref: &str,
+        text: &str,
+        press_enter: bool,
+        expected_origin: Option<&str>,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+        allow_selector_for_vault: bool,
+    ) -> Result<Value> {
+        self.run_dom_action(
+            tab_id,
+            json!({
+                "op": "type",
+                "target": selector_or_ref,
+                "text": text,
+                "pressEnter": press_enter,
+                "expectedOrigin": expected_origin,
+                "expectedLabel": expected_label.filter(|s| !s.trim().is_empty()),
+                "expectedContext": expected_context.filter(|s| !s.trim().is_empty()),
+                "allowSelectorForVault": allow_selector_for_vault,
+            }),
+        )
+        .await
+    }
+
+    pub async fn select_option_checked(
+        &self,
+        tab_id: &str,
+        selector_or_ref: &str,
+        value: &str,
+        expected_label: Option<&str>,
+        expected_context: Option<&str>,
+    ) -> Result<Value> {
+        self.run_dom_action(
+            tab_id,
+            json!({
+                "op": "select",
+                "target": selector_or_ref,
+                "value": value,
+                "expectedLabel": expected_label.filter(|s| !s.trim().is_empty()),
+                "expectedContext": expected_context.filter(|s| !s.trim().is_empty()),
+            }),
+        )
+        .await
     }
 
     pub async fn scroll(&self, tab_id: &str, delta_y: i64) -> Result<Value> {

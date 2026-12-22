@@ -848,6 +848,8 @@ pub struct CheckoutState {
     pub action_label: String,
     #[serde(default)]
     pub target: String,
+    #[serde(default)]
+    pub context: Option<String>,
     pub amount: Option<String>,
     pub recipient: Option<String>,
 }
@@ -986,9 +988,21 @@ impl ConsequentialActionGuard {
             .trim()
             .eq_ignore_ascii_case(current.action_label.trim());
         let same_target = prev.target == current.target;
+        let same_context = prev
+            .context
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case(current.context.as_deref().unwrap_or("").trim());
         let same_amount = prev.amount == current.amount;
         let same_recipient = prev.recipient == current.recipient;
-        same_origin && same_kind && same_label && same_target && same_amount && same_recipient
+        same_origin
+            && same_kind
+            && same_label
+            && same_target
+            && same_context
+            && same_amount
+            && same_recipient
     }
 
     /// G26 + H-4: Checks whether a consequential click is covered by a valid, UNEXPIRED, unchanged

@@ -420,7 +420,12 @@ async function dispatchRpc(method, params) {
       return await snapshotTab(parseTabId(params.tabId));
     case 'browser_click':
       return await withAgentActionInFlight(parseTabId(params.tabId), () =>
-        clickInTab(parseTabId(params.tabId), params.target, params.expectedLabel ?? null)
+        clickInTab(
+          parseTabId(params.tabId),
+          params.target,
+          params.expectedLabel ?? null,
+          params.expectedContext ?? null
+        )
       );
     case 'browser_type':
       return await withAgentActionInFlight(parseTabId(params.tabId), () =>
@@ -429,7 +434,10 @@ async function dispatchRpc(method, params) {
           params.target,
           params.text || '',
           Boolean(params.pressEnter),
-          typeof params.expectedOrigin === 'string' ? params.expectedOrigin : null
+          typeof params.expectedOrigin === 'string' ? params.expectedOrigin : null,
+          params.expectedLabel ?? null,
+          params.expectedContext ?? null,
+          Boolean(params.allowSelectorForVault)
         )
       );
     case 'browser_scroll':
@@ -438,7 +446,13 @@ async function dispatchRpc(method, params) {
       return await getAttributeInTab(parseTabId(params.tabId), params.target, params.attribute);
     case 'browser_select_option':
       return await withAgentActionInFlight(parseTabId(params.tabId), () =>
-        selectOptionInTab(parseTabId(params.tabId), params.target, params.value)
+        selectOptionInTab(
+          parseTabId(params.tabId),
+          params.target,
+          params.value,
+          params.expectedLabel ?? null,
+          params.expectedContext ?? null
+        )
       );
     case 'browser_eval_js':
       return await evalInTab(parseTabId(params.tabId), params.expression);
@@ -914,105 +928,57 @@ async function snapshotTab(tabId) {
   };
 }
 
-async function clickInTab(tabId, target, expectedLabel = null) {
+async function loadSnapshotScript() {
+  if (!cachedSnapshotScript) {
+    const resp = await fetch(chrome.runtime.getURL('snapshot-dom.js'));
+    cachedSnapshotScript = await resp.text();
+  }
+  return cachedSnapshotScript;
+}
+
+// G33-G36: Execute click/type/select using the EXACT same snapshot-dom.js label, visibility,
+// unique-ref, and context functions (single source of truth, zero label drift).
+async function runVerifiedDomAction(tabId, action) {
+  const src = (await loadSnapshotScript()).trim().replace(/;+\s*$/, '');
+  // Wrap in `return (\n...\n);` so leading `//` comments in snapshot-dom.js never trigger JS ASI after `return`!
+  const expr = `(() => { const __BRIDGE_ACTION__ = ${JSON.stringify(action)}; return (\n${src}\n); })()`;
+  return await evalInTab(tabId, expr);
+}
+
+async function clickInTab(tabId, target, expectedLabel = null, expectedContext = null) {
   // E2: Mark tab leased for full duration (gate stays armed until human Take Over)
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
-
-  const q = JSON.stringify(String(target ?? ''));
-  const expLbl = expectedLabel ? JSON.stringify(String(expectedLabel)) : 'null';
-  return await evalInTab(
-    tabId,
-    `(() => {
-      const q = ${q};
-      const expectedLabel = ${expLbl};
-      let el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
-      if (!el) {
-        const lower = q.toLowerCase();
-        el = Array.from(document.querySelectorAll('a,button,[role="button"],[role="link"]'))
-          .find(n => (n.innerText || n.getAttribute('aria-label') || '').toLowerCase().includes(lower));
-      }
-      if (!el) return { clicked: false, error: 'Element not found: ' + q };
-      // H-3: Verify live element visible label right before clicking (blocks TOCTOU ref renumbering!)
-      if (expectedLabel) {
-        const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-        const cands = [
-          el.innerText,
-          el.getAttribute('aria-label'),
-          el.getAttribute('value'),
-          el.getAttribute('title'),
-          el.textContent,
-        ].map(norm).filter(Boolean);
-        const expNorm = norm(expectedLabel);
-        if (expNorm && !cands.some((c) => c === expNorm || c.includes(expNorm) || expNorm.includes(c))) {
-          return {
-            clicked: false,
-            blocked: true,
-            code: 'CLICK_LABEL_MISMATCH',
-            expectedLabel,
-            observedLabel: cands[0] || '',
-            error: 'CLICK_LABEL_MISMATCH: target ' + q + ' changed before click (expected "' + expectedLabel + '", saw "' + (cands[0] || '') + '")',
-          };
-        }
-      }
-      // R11 pre-click check: reject cross-origin form submissions before clicking
-      if (el.form) {
-        const rawAction = el.getAttribute('formaction') || el.form.getAttribute('action');
-        if (rawAction) {
-          try {
-            const abs = new URL(rawAction, location.href);
-            if (abs.origin !== location.origin) {
-              return { clicked: false, blocked: true, code: 'PROVENANCE_FORM_DENIED', formAction: abs.href, error: 'Blocked cross-origin form submission to ' + abs.href };
-            }
-          } catch {}
-        }
-      }
-      el.scrollIntoView({ block: 'center', inline: 'center' });
-      el.click();
-      return { clicked: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 80) };
-    })()`
-  );
+  return await runVerifiedDomAction(tabId, {
+    op: 'click',
+    target: String(target ?? ''),
+    expectedLabel: expectedLabel || null,
+    expectedContext: expectedContext || null,
+  });
 }
 
-async function typeInTab(tabId, target, text, pressEnter, expectedOrigin = null) {
-  const q = JSON.stringify(String(target ?? ''));
-  const val = JSON.stringify(String(text ?? ''));
-  const enter = pressEnter ? 'true' : 'false';
-  const orig = expectedOrigin ? JSON.stringify(String(expectedOrigin)) : 'null';
-  return await evalInTab(
-    tabId,
-    `(() => {
-      const expectedOrigin = ${orig};
-      // Atomic R7 TOCTOU & cross-origin iframe guard: verify live frame origin & ownerDocument BEFORE filling!
-      if (expectedOrigin && location.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {
-        return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', actualOrigin: location.origin, expectedOrigin };
-      }
-      const q = ${q};
-      const val = ${val};
-      const el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
-      if (!el) return { typed: false, error: 'Input not found: ' + q };
-      if (expectedOrigin && el.ownerDocument !== document) {
-        return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', error: 'Target element belongs to a different frame document' };
-      }
-      el.scrollIntoView({ block: 'center' });
-      el.focus();
-      if ('value' in el) {
-        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) setter.call(el, val); else el.value = val;
-      } else if (el.isContentEditable) {
-        el.textContent = val;
-      }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      if (${enter}) {
-        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
-        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
-        if (el.form) el.form.requestSubmit?.();
-      }
-      return { typed: true, tag: el.tagName.toLowerCase(), length: val.length };
-    })()`
-  );
+async function typeInTab(
+  tabId,
+  target,
+  text,
+  pressEnter,
+  expectedOrigin = null,
+  expectedLabel = null,
+  expectedContext = null,
+  allowSelectorForVault = false
+) {
+  const prov = getOrInitTabProv(tabId);
+  prov.leased = true;
+  return await runVerifiedDomAction(tabId, {
+    op: 'type',
+    target: String(target ?? ''),
+    text: String(text ?? ''),
+    pressEnter: Boolean(pressEnter),
+    expectedOrigin: expectedOrigin || null,
+    expectedLabel: expectedLabel || null,
+    expectedContext: expectedContext || null,
+    allowSelectorForVault: Boolean(allowSelectorForVault),
+  });
 }
 
 async function scrollTab(tabId, deltaY) {
@@ -1043,35 +1009,26 @@ async function getAttributeInTab(tabId, target, attribute) {
     tabId,
     `(() => {
       const q = ${q};
-      // GA-1: Only accept snapshot refs (never arbitrary CSS selectors that reach R1/R12 hidden DOM)
-      const el = /^e\\d{1,7}$/.test(q) ? document.querySelector('[data-uab-ref="' + q + '"]') : null;
+      // GA-1 + H-7: Only accept unique snapshot refs (never arbitrary CSS selectors or ambiguous refs)
+      const matches = /^e\\d{1,7}$/.test(q) ? Array.from(document.querySelectorAll('[data-uab-ref="' + q + '"]')) : [];
+      if (matches.length > 1) return { found: false, blocked: true, code: 'AMBIGUOUS_REF', error: 'AMBIGUOUS_REF: ref ' + q + ' matched ' + matches.length + ' elements' };
+      const el = matches[0] || null;
       if (!el) return { found: false, error: 'Snapshot ref not found: ' + q };
       return { found: true, tag: el.tagName.toLowerCase(), attribute: ${a}, value: el.getAttribute(${a}) };
     })()`
   );
 }
 
-async function selectOptionInTab(tabId, target, value) {
+async function selectOptionInTab(tabId, target, value, expectedLabel = null, expectedContext = null) {
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
-  const q = JSON.stringify(String(target ?? ''));
-  const v = JSON.stringify(String(value ?? ''));
-  return await evalInTab(
-    tabId,
-    `(() => {
-      const q = ${q};
-      const val = ${v};
-      // GA-1: Only accept snapshot refs (never arbitrary CSS selectors)
-      const el = /^e\\d{1,7}$/.test(q) ? document.querySelector('[data-uab-ref="' + q + '"]') : null;
-      if (!el || el.tagName !== 'SELECT') return { selected: false, error: 'Select snapshot ref not found: ' + q };
-      const opt = Array.from(el.options).find(o => o.value === val || o.text.trim() === val);
-      if (!opt) return { selected: false, error: 'Option not found: ' + val };
-      el.value = opt.value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      return { selected: true, value: opt.value, label: opt.text.trim() };
-    })()`
-  );
+  return await runVerifiedDomAction(tabId, {
+    op: 'select',
+    target: String(target ?? ''),
+    value: String(value ?? ''),
+    expectedLabel: expectedLabel || null,
+    expectedContext: expectedContext || null,
+  });
 }
 
 async function screenshotTab(tabId, fullPage) {

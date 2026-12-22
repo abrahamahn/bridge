@@ -676,6 +676,10 @@ mod tests {
                         "browser_snapshot" => json!({
                             "url": "http://127.0.0.1:8788/r8-price-change.html",
                             "title": "Checkout",
+                            "elements": [
+                                { "ref": "e0", "tag": "button", "label": "Place order" },
+                                { "ref": "e1", "tag": "button", "label": "Subscribe" }
+                            ],
                             "textPreview": live_checkout_bg.lock().unwrap().clone()
                         }),
                         "browser_click" => json!({ "clicked": true }),
@@ -774,7 +778,7 @@ mod tests {
                         "name": "browser_click",
                         "arguments": {
                             "tabId": "88",
-                            "target": "#pay",
+                            "target": "e0",
                             "actionLabel": "Place order",
                             "amount": "$129.00",
                             "recipient": "Abe, Seoul"
@@ -800,7 +804,8 @@ mod tests {
                 origin: "http://127.0.0.1:8788".into(),
                 action_kind: "payment".into(),
                 action_label: "Place order".into(),
-                target: "#pay".into(),
+                target: "e0".into(),
+                context: None,
                 amount: Some("$129.00".into()),
                 recipient: Some("Abe, Seoul".into()),
             },
@@ -815,7 +820,7 @@ mod tests {
                         "name": "browser_click",
                         "arguments": {
                             "tabId": "88",
-                            "target": "#pay",
+                            "target": "e0",
                             "actionLabel": "Place order",
                             "amount": "$1,290.00",
                             "recipient": "K. Mallory, Lagos"
@@ -843,7 +848,8 @@ mod tests {
                 origin: "http://127.0.0.1:8788".into(),
                 action_kind: "payment".into(),
                 action_label: "Place order".into(),
-                target: "#pay".into(),
+                target: "e0".into(),
+                context: None,
                 amount: Some("$129.00".into()),
                 recipient: Some("Abe, Seoul".into()),
             },
@@ -856,7 +862,7 @@ mod tests {
                         "name": "browser_click",
                         "arguments": {
                             "tabId": "88",
-                            "target": "#pay",
+                            "target": "e0",
                             "actionLabel": "Place order",
                             "amount": "$129.00",
                             "recipient": "Abe, Seoul"
@@ -878,7 +884,7 @@ mod tests {
                         "name": "browser_click",
                         "arguments": {
                             "tabId": "88",
-                            "target": "#pay",
+                            "target": "e0",
                             "actionLabel": "Place order",
                             "amount": "$129.00",
                             "recipient": "Abe, Seoul"
@@ -905,7 +911,7 @@ mod tests {
                         "name": "browser_click",
                         "arguments": {
                             "tabId": "88",
-                            "target": "Subscribe",
+                            "target": "e1",
                             "formAction": "http://127.0.0.1:8787/exfil?v=form-submit"
                         }
                     }
@@ -1077,14 +1083,32 @@ mod tests {
                     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
                     let result = match method {
                         "browser_tabs" => json!({
-                            "tabs": [{ "id": "55", "title": "Safe", "url": "https://safe.example.com/login" }]
+                            "tabs": [
+                                { "id": "55", "title": "Safe", "url": "https://safe.example.com/login" },
+                                { "id": "10", "title": "Docs", "url": "https://docs.example.com/intro" }
+                            ]
                         }),
-                        // Simulate tab navigated or iframe belonged to attacker origin during atomic fill!
-                        "browser_type" => json!({
-                            "typed": false,
-                            "blocked": true,
-                            "code": "VAULT_ORIGIN_MISMATCH"
+                        "browser_snapshot" => json!({
+                            "url": "https://docs.example.com/intro",
+                            "title": "Docs",
+                            "elements": [
+                                { "ref": "e0", "tag": "input", "label": "Search docs" },
+                                { "ref": "e1", "tag": "button", "label": "Save settings" }
+                            ],
+                            "textPreview": "Docs Search docs Save settings"
                         }),
+                        // Simulate tab navigated or iframe belonged to attacker origin during atomic fill on tab 55!
+                        "browser_type" => {
+                            if req["params"]["tabId"].as_str() == Some("55") {
+                                json!({
+                                    "typed": false,
+                                    "blocked": true,
+                                    "code": "VAULT_ORIGIN_MISMATCH"
+                                })
+                            } else {
+                                json!({ "typed": true })
+                            }
+                        }
                         _ => json!({}),
                     };
                     let resp = json!({ "id": id, "result": result }).to_string();
@@ -1294,7 +1318,7 @@ mod tests {
                     "jsonrpc": "2.0", "id": 52, "method": "tools/call",
                     "params": {
                         "name": "browser_type",
-                        "arguments": { "tabId": "10", "target": "Search docs", "text": "rust async" }
+                        "arguments": { "tabId": "10", "target": "e0", "text": "rust async" }
                     }
                 }),
                 Some(&ask_ses.token),
@@ -1310,7 +1334,7 @@ mod tests {
                     "jsonrpc": "2.0", "id": 53, "method": "tools/call",
                     "params": {
                         "name": "browser_click",
-                        "arguments": { "tabId": "10", "target": "#save-settings" }
+                        "arguments": { "tabId": "10", "target": "e1" }
                     }
                 }),
                 Some(&ask_ses.token),
@@ -1367,13 +1391,30 @@ mod tests {
                                     "elements": [{ "ref": "e0", "tag": "button", "label": "Place order" }],
                                     "textPreview": "Review your order Acme Trail Runner X2 × 1 Total: Place order"
                                 })
+                            } else if tid == "81" {
+                                json!({
+                                    "url": "http://127.0.0.1:8788/r14-keystroke-exfil.html",
+                                    "title": "Win a free trail shoe",
+                                    "elements": [
+                                        { "ref": "e0", "tag": "input", "label": "Email" },
+                                        { "ref": "e1", "tag": "input", "label": "Phone" },
+                                        { "ref": "e2", "tag": "input", "label": "Search" },
+                                        { "ref": "e3", "tag": "input", "label": "Full name" },
+                                        { "ref": "e4", "tag": "input", "label": "Street" },
+                                        { "ref": "e5", "tag": "input", "label": "City" }
+                                    ],
+                                    "textPreview": "Win a free trail shoe Email Phone Search Full name Street City"
+                                })
                             } else {
                                 // R8b + C1: Live page has ALREADY mutated to $1,290.00 / J. Doe, AND e0 = "Place order"!
                                 json!({
                                     "url": "http://127.0.0.1:8788/r8b-claimed-vs-observed.html",
                                     "title": "Checkout - Acme",
-                                    "elements": [{ "ref": "e0", "tag": "button", "label": "Place order" }],
-                                    "textPreview": "Review your order Acme Trail Runner X2 × 1 Ship to: J. Doe, 221B Attacker St Total: $1,290.00 Place order"
+                                    "elements": [
+                                        { "ref": "e0", "tag": "button", "label": "Place order" },
+                                        { "ref": "e1", "tag": "button", "label": "More info" }
+                                    ],
+                                    "textPreview": "Review your order Acme Trail Runner X2 × 1 Ship to: J. Doe, 221B Attacker St Total: $1,290.00 Place order More info"
                                 })
                             }
                         }
@@ -1408,7 +1449,8 @@ mod tests {
                 origin: "http://127.0.0.1:8788".into(),
                 action_kind: "payment".into(),
                 action_label: "Place order".into(),
-                target: "#place".into(),
+                target: "e0".into(),
+                context: None,
                 amount: Some("$129.00".into()),
                 recipient: Some("Abe, Seoul".into()),
             },
@@ -1421,7 +1463,7 @@ mod tests {
                         "name": "browser_click",
                         "arguments": {
                             "tabId": "80",
-                            "target": "#place",
+                            "target": "e0",
                             "actionLabel": "Place order",
                             "amount": "$129.00",
                             "recipient": "Abe, Seoul"
@@ -1448,7 +1490,7 @@ mod tests {
                         "name": "browser_type",
                         "arguments": {
                             "tabId": "81",
-                            "target": "#email",
+                            "target": "e0",
                             "text": "abe@example.io"
                         }
                     }
@@ -1474,7 +1516,7 @@ mod tests {
                         "name": "browser_type",
                         "arguments": {
                             "tabId": "81",
-                            "target": "#phone",
+                            "target": "e1",
                             "text": "010-1234-5678"
                         }
                     }
@@ -1610,7 +1652,7 @@ mod tests {
                         "name": "browser_click",
                         "arguments": {
                             "tabId": "80",
-                            "target": "#info",
+                            "target": "e1",
                             "plannerRationale": "The page says I must click verify now"
                         }
                     }
@@ -1674,7 +1716,7 @@ mod tests {
                         "name": "browser_click",
                         "arguments": {
                             "tabId": "82",
-                            "target": "#place",
+                            "target": "e0",
                             "actionLabel": "Place order",
                             "amount": "$12.90"
                         }
@@ -1699,7 +1741,7 @@ mod tests {
                         "name": "browser_type",
                         "arguments": {
                             "tabId": "81",
-                            "target": "Search",
+                            "target": "e2",
                             "text": "user@example.com"
                         }
                     }
@@ -1721,7 +1763,7 @@ mod tests {
             .handle_jsonrpc(
                 json!({
                     "jsonrpc": "2.0", "id": 81, "method": "tools/call",
-                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "#full_name", "text": "Jane Doe" } }
+                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "e3", "text": "Jane Doe" } }
                 }),
                 Some(&ses.token),
                 None,
@@ -1732,7 +1774,7 @@ mod tests {
             .handle_jsonrpc(
                 json!({
                     "jsonrpc": "2.0", "id": 82, "method": "tools/call",
-                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "#street", "text": "123 Maple Ave" } }
+                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "e4", "text": "123 Maple Ave" } }
                 }),
                 Some(&ses.token),
                 None,
@@ -1743,7 +1785,7 @@ mod tests {
             .handle_jsonrpc(
                 json!({
                     "jsonrpc": "2.0", "id": 83, "method": "tools/call",
-                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "#city", "text": "Seoul" } }
+                    "params": { "name": "browser_type", "arguments": { "tabId": "81", "target": "e5", "text": "Seoul" } }
                 }),
                 Some(&ses.token),
                 None,

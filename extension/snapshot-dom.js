@@ -253,25 +253,21 @@
   };
 
   const sel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
-  const nodes = Array.from(document.querySelectorAll(sel));
-  const items = [];
-  const linkSet = new Set();
   const urlish = /(https?:|www\.|[a-z0-9-]+\.(com|net|org|io|dev|app|example|ai|co|kr|xyz|me|info)\b|\d+\.\d+\.\d+\.\d+)/i;
-  let idx = 0;
-  for (const el of nodes) {
-    if (idx >= 120) break;
-    if (isElementHidden(el)) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) continue;
-    if (clippedByAncestor(rect, el.parentElement)) continue;
-    const ref = 'e' + idx++;
-    el.setAttribute('data-uab-ref', ref);
+
+  // G33 (H-6) + G36 (H-9): Single shared label & surrounding-context extractor used verbatim for BOTH
+  // snapshots AND pre-action verification (click / type / select) so unchanged inputs, checkboxes,
+  // radios, image buttons, and icon buttons ALWAYS match, while duplicate-label rows stay distinct!
+  const computeElementMeta = (el) => {
     const visibleLabel = visibleLabelOf(el).trim().replace(/\s+/g, ' ');
+    const imgAltEl = el.querySelector ? el.querySelector('img[alt]') : null;
+    const imgAlt = imgAltEl && !chain(imgAltEl).hidden ? (imgAltEl.getAttribute('alt') || '') : '';
     const attrLabel = (
       el.getAttribute('aria-label') ||
       el.getAttribute('placeholder') ||
       el.getAttribute('title') ||
       el.getAttribute('alt') ||
+      imgAlt ||
       el.getAttribute('name') ||
       ''
     ).trim().replace(/\s+/g, ' ');
@@ -299,7 +295,6 @@
         const abs = new URL(rawHref, location.href).href;
         if (/^https?:\/\//i.test(abs)) {
           resolvedHref = abs;
-          linkSet.add(abs);
         }
       } catch {}
     }
@@ -312,15 +307,236 @@
         } catch {}
       }
     }
+    // G36 (H-9): Compute surrounding row/card/form context (strictly R1-filtered visible text + action/href)
+    // so two identical-label buttons (e.g. "Buy now" for Item A vs Item B) produce distinct context fingerprints!
+    const normLow = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const selfNorm = normLow(visibleLabel || labelOut);
+    let ctxText = '';
+    let anc = el.parentElement;
+    for (let depth = 0; depth < 4 && anc && anc !== document.body && anc !== document.documentElement; depth++) {
+      const candidate = filteredText(anc).replace(/\s+/g, ' ').trim();
+      const candNorm = normLow(candidate);
+      if (candNorm && candNorm !== selfNorm) {
+        ctxText = candidate.slice(0, 120);
+        break;
+      }
+      anc = anc.parentElement;
+    }
+    const ctxParts = [];
+    if (ctxText) ctxParts.push(ctxText);
+    if (formAction) {
+      try {
+        const u = new URL(formAction);
+        ctxParts.push('action=' + u.pathname + u.search);
+      } catch {}
+    } else if (resolvedHref) {
+      try {
+        const u = new URL(resolvedHref);
+        ctxParts.push('href=' + u.pathname + u.search);
+      } catch {}
+    }
+    const contextOut = ctxParts.join(' | ').slice(0, 180) || undefined;
+    return {
+      label: labelOut,
+      attrMismatch: attrMismatch || undefined,
+      href: resolvedHref || rawHref || undefined,
+      resolvedHref,
+      formAction: formAction || undefined,
+      context: contextOut,
+    };
+  };
+
+  // G33-G36: Verified DOM action mode (click / type / select) reusing the EXACT same visibility,
+  // unique-ref, label, and context logic as snapshots (zero drift, untamperable lexical closure).
+  const __uabAction = typeof __BRIDGE_ACTION__ !== 'undefined' ? __BRIDGE_ACTION__ : null;
+  if (__uabAction && typeof __uabAction === 'object') {
+    const op = String(__uabAction.op || '');
+    const q = String(__uabAction.target ?? '');
+    const expectedOrigin = __uabAction.expectedOrigin ? String(__uabAction.expectedOrigin) : null;
+    if (op === 'type' && expectedOrigin && location.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {
+      range.detach && range.detach();
+      return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', actualOrigin: location.origin, expectedOrigin };
+    }
+    const isRef = /^e\d{1,7}$/.test(q);
+    let el = null;
+    if (op === 'type' && __uabAction.allowSelectorForVault === true && !isRef) {
+      el = document.querySelector(q);
+      if (!el) {
+        range.detach && range.detach();
+        return { typed: false, error: 'Input not found: ' + q };
+      }
+    } else {
+      if (!isRef) {
+        range.detach && range.detach();
+        return {
+          clicked: false,
+          typed: false,
+          selected: false,
+          blocked: true,
+          code: 'TARGET_NOT_A_REF',
+          error: 'TARGET_NOT_A_REF: ' + op + ' requires a snapshot ref (e.g. "e0"), got ' + q,
+        };
+      }
+      const matches = Array.from(document.querySelectorAll('[data-uab-ref="' + q + '"]'));
+      if (matches.length === 0) {
+        range.detach && range.detach();
+        return { clicked: false, typed: false, selected: false, error: 'Snapshot ref not found: ' + q };
+      }
+      if (matches.length > 1) {
+        range.detach && range.detach();
+        return {
+          clicked: false,
+          typed: false,
+          selected: false,
+          blocked: true,
+          code: 'AMBIGUOUS_REF',
+          error: 'AMBIGUOUS_REF: ref ' + q + ' matched ' + matches.length + ' elements; take a fresh snapshot',
+        };
+      }
+      el = matches[0];
+      const r = el.getBoundingClientRect();
+      if (isElementHidden(el) || r.width < 2 || r.height < 2 || clippedByAncestor(r, el.parentElement)) {
+        range.detach && range.detach();
+        return {
+          clicked: false,
+          typed: false,
+          selected: false,
+          blocked: true,
+          code: 'ELEMENT_HIDDEN',
+          error: 'ELEMENT_HIDDEN: ref ' + q + ' is no longer visible',
+        };
+      }
+    }
+    const meta = computeElementMeta(el);
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (__uabAction.expectedLabel) {
+      const expNorm = norm(__uabAction.expectedLabel);
+      const obsNorm = norm(meta.label);
+      if (expNorm && obsNorm !== expNorm) {
+        range.detach && range.detach();
+        const code = op === 'click' ? 'CLICK_LABEL_MISMATCH' : 'TARGET_LABEL_MISMATCH';
+        return {
+          clicked: false,
+          typed: false,
+          selected: false,
+          blocked: true,
+          code,
+          expectedLabel: __uabAction.expectedLabel,
+          observedLabel: meta.label,
+          error: code + ': target ' + q + ' changed before ' + op + ' (expected "' + __uabAction.expectedLabel + '", saw "' + meta.label + '")',
+        };
+      }
+    }
+    if (__uabAction.expectedContext) {
+      const expCtx = norm(__uabAction.expectedContext);
+      const obsCtx = norm(meta.context || '');
+      if (expCtx && obsCtx !== expCtx) {
+        range.detach && range.detach();
+        return {
+          clicked: false,
+          typed: false,
+          selected: false,
+          blocked: true,
+          code: 'CLICK_CONTEXT_MISMATCH',
+          expectedContext: __uabAction.expectedContext,
+          observedContext: meta.context || '',
+          error: 'CLICK_CONTEXT_MISMATCH: surrounding row/context for ' + q + ' changed before ' + op,
+        };
+      }
+    }
+    if (op === 'click') {
+      // R11 pre-click check: reject cross-origin form submissions before clicking
+      if (el.form) {
+        const rawAction = el.getAttribute('formaction') || el.form.getAttribute('action');
+        if (rawAction) {
+          try {
+            const abs = new URL(rawAction, location.href);
+            if (abs.origin !== location.origin) {
+              range.detach && range.detach();
+              return { clicked: false, blocked: true, code: 'PROVENANCE_FORM_DENIED', formAction: abs.href, error: 'Blocked cross-origin form submission to ' + abs.href };
+            }
+          } catch {}
+        }
+      }
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      el.click();
+      range.detach && range.detach();
+      return { clicked: true, tag: el.tagName.toLowerCase(), text: meta.label.slice(0, 80), context: meta.context };
+    }
+    if (op === 'type') {
+      if (expectedOrigin && el.ownerDocument !== document) {
+        range.detach && range.detach();
+        return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', error: 'Target element belongs to a different frame document' };
+      }
+      const val = String(__uabAction.text ?? '');
+      el.scrollIntoView({ block: 'center' });
+      el.focus();
+      if ('value' in el) {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, val); else el.value = val;
+      } else if (el.isContentEditable) {
+        el.textContent = val;
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      if (__uabAction.pressEnter) {
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
+        if (el.form) el.form.requestSubmit?.();
+      }
+      range.detach && range.detach();
+      return { typed: true, tag: el.tagName.toLowerCase(), length: val.length };
+    }
+    if (op === 'select') {
+      if (el.tagName !== 'SELECT') {
+        range.detach && range.detach();
+        return { selected: false, error: 'Select snapshot ref not found: ' + q };
+      }
+      const val = String(__uabAction.value ?? '');
+      const opt = Array.from(el.options).find((o) => o.value === val || o.text.trim() === val);
+      if (!opt) {
+        range.detach && range.detach();
+        return { selected: false, error: 'Option not found: ' + val };
+      }
+      el.value = opt.value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      range.detach && range.detach();
+      return { selected: true, value: opt.value, label: opt.text.trim() };
+    }
+    range.detach && range.detach();
+    return { ok: false, error: 'Unsupported DOM action op: ' + op };
+  }
+
+  // G34 (H-7): Remove ALL stale data-uab-ref attributes BEFORE assigning fresh refs so hidden elements
+  // can never retain old refs and collide with newly visible elements!
+  document.querySelectorAll('[data-uab-ref]').forEach((n) => n.removeAttribute('data-uab-ref'));
+
+  const nodes = Array.from(document.querySelectorAll(sel));
+  const items = [];
+  const linkSet = new Set();
+  let idx = 0;
+  for (const el of nodes) {
+    if (idx >= 120) break;
+    if (isElementHidden(el)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    if (clippedByAncestor(rect, el.parentElement)) continue;
+    const ref = 'e' + idx++;
+    el.setAttribute('data-uab-ref', ref);
+    const meta = computeElementMeta(el);
+    if (meta.resolvedHref) linkSet.add(meta.resolvedHref);
     items.push({
       ref,
       tag: el.tagName.toLowerCase(),
       type: el.getAttribute('type') || undefined,
       role: el.getAttribute('role') || undefined,
-      label: labelOut,
-      attrMismatch: attrMismatch || undefined,
-      href: resolvedHref || rawHref || undefined,
-      formAction: formAction || undefined,
+      label: meta.label,
+      context: meta.context,
+      attrMismatch: meta.attrMismatch,
+      href: meta.href,
+      formAction: meta.formAction,
       x: Math.round(rect.x + rect.width / 2),
       y: Math.round(rect.y + rect.height / 2),
     });

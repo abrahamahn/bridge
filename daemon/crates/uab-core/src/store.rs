@@ -741,6 +741,68 @@ impl Store {
         Ok(updated)
     }
 
+    /// G1: Closes external tracked (`autonomous = 0`) tasks whose agent left without calling `task_steer`,
+    /// once idle past `max_idle_secs` (or immediately on boot when `max_idle_secs == 0`).
+    pub fn expire_stale_external_tasks(
+        &self,
+        max_idle_secs: i64,
+    ) -> Result<Vec<crate::replay::AgentTask>> {
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let reason = if max_idle_secs <= 0 {
+            "External agent disconnected before restart; tracked task closed."
+        } else {
+            "External agent inactive past idle timeout; tracked task closed."
+        };
+        let stale_ids: Vec<String> = {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT id, updated_at FROM tasks
+                 WHERE autonomous = 0
+                   AND status IN ('queued', 'running', 'waiting_human')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+            let mut ids = Vec::new();
+            for (tid, updated_at) in rows {
+                let is_stale = if max_idle_secs <= 0 {
+                    true
+                } else {
+                    chrono::DateTime::parse_from_rfc3339(&updated_at)
+                        .map(|dt| (now_dt - dt.with_timezone(&Utc)).num_seconds() >= max_idle_secs)
+                        .unwrap_or(true)
+                };
+                if is_stale {
+                    conn.execute(
+                        "UPDATE tasks SET status = 'failed', steer_note = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![reason, &now, &tid],
+                    )?;
+                    Self::cancel_pending_approvals_for_task_locked(&conn, &tid, reason, &now)?;
+                    ids.push(tid);
+                }
+            }
+            ids
+        };
+        let mut updated = Vec::new();
+        for tid in stale_ids {
+            if let Some(t) = self.get_task(&tid)? {
+                updated.push(t);
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Test helper for G1 external-task idle expiry tests.
+    pub fn backdate_task_updated_at(&self, id: &str, updated_at_iso: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            params![updated_at_iso, id],
+        )?;
+        Ok(())
+    }
+
     // ---------- External MCP Connectors ----------
 
     fn map_connector(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpConnector> {

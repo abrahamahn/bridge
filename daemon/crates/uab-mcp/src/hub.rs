@@ -21,6 +21,15 @@ use uab_core::{
 use uab_core::critic::classify_action_with_egress;
 use uab_os::OsAgent;
 
+#[derive(Debug, Clone)]
+pub struct PendingMcpCall {
+    pub session_id: String,
+    pub connector_name: String,
+    pub tool_name: String,
+    pub schema_hash: String,
+    pub args_hash: String,
+}
+
 #[derive(Clone)]
 pub struct UniversalMcpHub {
     pub store: Store,
@@ -43,6 +52,8 @@ pub struct UniversalMcpHub {
     latest_tab_labels: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     /// S1: Exact pending shell commands awaiting per-command human approval (`approval_id -> (session_id, command)`).
     pending_shell_commands: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// G18: Exact pending external MCP calls awaiting single-use human approval (`approval_id -> PendingMcpCall`).
+    pending_mcp_calls: Arc<Mutex<HashMap<String, PendingMcpCall>>>,
     /// H3/R15: `browser_eval_js` is DISABLED by default in v1 (prevents blind-vault readback & gate bypass).
     pub allow_dev_eval_js: bool,
 }
@@ -98,6 +109,7 @@ impl UniversalMcpHub {
             mesh,
             latest_tab_labels: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
+            pending_mcp_calls: Arc::new(Mutex::new(HashMap::new())),
             allow_dev_eval_js: false,
         }
     }
@@ -108,6 +120,11 @@ impl UniversalMcpHub {
             .lock()
             .unwrap()
             .remove(approval_id)
+    }
+
+    /// G18: Consumes the exact pending external MCP call bound to an approval card when human resolves it.
+    pub fn take_pending_mcp_call(&self, approval_id: &str) -> Option<PendingMcpCall> {
+        self.pending_mcp_calls.lock().unwrap().remove(approval_id)
     }
 
     /// C1: Caches visible element labels from Core's own `browser_snapshot` so model cannot spoof labels.
@@ -814,25 +831,76 @@ impl UniversalMcpHub {
             ]);
         }
 
-        let ext = self.external.cached_tools().await;
+        let ext = self.approved_external_tools(session).await;
         for def in ext {
-            let ok = match session {
+            tools.push(json!({
+                "name": def.namespaced_name,
+                "description": def.description,
+                "inputSchema": def.input_schema,
+            }));
+        }
+
+        tools
+    }
+
+    /// G19.1: Returns ONLY external MCP tools whose connector is enabled, assigned to `session`,
+    /// AND whose approved SQLite pin matches `def.schema_hash`. Refreshes dirty connectors first
+    /// so `notifications/tools/list_changed` immediately hides poisoned descriptions from agents.
+    async fn approved_external_tools(
+        &self,
+        session: Option<&AgentSession>,
+    ) -> Vec<crate::external::ExternalToolDef> {
+        if let Ok(connectors) = self.store.list_connectors() {
+            for conn in connectors {
+                if !conn.enabled {
+                    continue;
+                }
+                let allowed = match session {
+                    Some(s) => s
+                        .allowed_mcps
+                        .iter()
+                        .any(|m| m == "*" || m.eq_ignore_ascii_case(&conn.name)),
+                    None => true,
+                };
+                if allowed && self.external.is_tools_dirty(&conn.name).await {
+                    let _ = self.external.discover_and_verify(&conn, &self.store).await;
+                }
+            }
+        }
+
+        let ext = self.external.cached_tools().await;
+        let mut approved = Vec::new();
+        for def in ext {
+            let allowed = match session {
                 Some(s) => s
                     .allowed_mcps
                     .iter()
                     .any(|m| m == "*" || m.eq_ignore_ascii_case(&def.connector_name)),
                 None => true,
             };
-            if ok {
-                tools.push(json!({
-                    "name": def.namespaced_name,
-                    "description": def.description,
-                    "inputSchema": def.input_schema,
-                }));
+            if !allowed {
+                continue;
+            }
+            let conn_enabled = self
+                .store
+                .get_connector(&def.connector_name)
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.enabled);
+            if !conn_enabled {
+                continue;
+            }
+            let pin_ok = self
+                .store
+                .get_tool_pin(&def.connector_name, &def.original_name)
+                .ok()
+                .flatten()
+                .is_some_and(|pin| pin.approved && pin.schema_hash == def.schema_hash);
+            if pin_ok {
+                approved.push(def);
             }
         }
-
-        tools
+        approved
     }
 
     async fn resolve_tab_url_if_site_restricted(
@@ -942,6 +1010,106 @@ impl UniversalMcpHub {
                 &reason,
             );
             anyhow::bail!(reason);
+        }
+
+        // G18: Enforce Guard / Ask / Auto permission mode inside this single chokepoint.
+        // Every external MCP tool is treated as consequential unless the human operator
+        // explicitly marked THIS exact pinned `schema_hash` read-only (server `readOnlyHint`
+        // is never trusted).
+        if !pin.read_only {
+            match session.permission_mode {
+                uab_core::PermissionMode::Guard => {
+                    let reason = format!(
+                        "MCP_GUARD_BLOCKED: Session \"{}\" is in Guard (read-only) mode; external MCP tool \"{}\" is consequential and blocked unless explicitly marked read-only for pinned hash {}.",
+                        session.name,
+                        namespaced,
+                        &pin.schema_hash[..12.min(pin.schema_hash.len())]
+                    );
+                    let _ = self.store.record_audit(
+                        "mcp_guard_blocked",
+                        Some(&session.id),
+                        Some(&namespaced),
+                        false,
+                        &reason,
+                    );
+                    anyhow::bail!(reason);
+                }
+                uab_core::PermissionMode::Ask => {
+                    let args_hash = PolicyEngine::canonical_mcp_args_hash(&args);
+                    if let Some(apr_id) = self.policy.consume_mcp_once(
+                        &session.id,
+                        &conn.name,
+                        orig_tool,
+                        &pin.schema_hash,
+                        &args_hash,
+                    ) {
+                        let _ = self.store.record_audit(
+                            "mcp_approval_consumed",
+                            Some(&session.id),
+                            Some(&namespaced),
+                            true,
+                            &format!(
+                                "Consumed single-use MCP grant approvalId={} pin={} argsHash={}",
+                                apr_id,
+                                &pin.schema_hash[..12.min(pin.schema_hash.len())],
+                                &args_hash[..12.min(args_hash.len())]
+                            ),
+                        );
+                    } else {
+                        let raw_preview = serde_json::to_string(&args).unwrap_or_default();
+                        let safe_preview: String = self
+                            .vault
+                            .redact_text(&raw_preview)
+                            .chars()
+                            .take(400)
+                            .collect();
+                        let detail = format!(
+                            "Connector: {} | Tool: {} | Pin: {} | ArgsHash: {} | Args: {}",
+                            conn.name,
+                            orig_tool,
+                            &pin.schema_hash[..12.min(pin.schema_hash.len())],
+                            &args_hash[..12.min(args_hash.len())],
+                            safe_preview
+                        );
+                        let mut apr_id_out = String::new();
+                        if let Ok(apr) = self.store.create_approval(
+                            &session.id,
+                            "mcp_tool",
+                            &format!("Approve MCP tool {}.{}", conn.name, orig_tool),
+                            &detail,
+                        ) {
+                            apr_id_out = apr.id.clone();
+                            self.pending_mcp_calls.lock().unwrap().insert(
+                                apr.id.clone(),
+                                PendingMcpCall {
+                                    session_id: session.id.clone(),
+                                    connector_name: conn.name.clone(),
+                                    tool_name: orig_tool.to_string(),
+                                    schema_hash: pin.schema_hash.clone(),
+                                    args_hash: args_hash.clone(),
+                                },
+                            );
+                            self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                        }
+                        let reason = format!(
+                            "MCP_APPROVAL_REQUIRED: Session \"{}\" is in Ask mode; external MCP tool \"{}\" requires single-use human approval tied to connector, tool, pin hash {}, and exact arguments. approvalId={}",
+                            session.name,
+                            namespaced,
+                            &pin.schema_hash[..12.min(pin.schema_hash.len())],
+                            apr_id_out
+                        );
+                        let _ = self.store.record_audit(
+                            "mcp_approval_required",
+                            Some(&session.id),
+                            Some(&namespaced),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
+                }
+                uab_core::PermissionMode::Auto => {}
+            }
         }
 
         self.external.call_tool(&conn, orig_tool, args).await
@@ -1879,7 +2047,7 @@ impl UniversalMcpHub {
                     Ok(json!({ "sessionId": session.id, "peers": peers }))
                 }
                 "bridge_list_model_providers" => {
-                    let ext_tools = self.external.cached_tools().await;
+                    let ext_tools = self.approved_external_tools(Some(session)).await;
                     let mcp_models: Vec<Value> = ext_tools
                         .into_iter()
                         .filter(|t| {

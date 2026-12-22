@@ -214,7 +214,7 @@ impl ExternalMcpPool {
         false
     }
 
-    pub async fn discover(&self, connector: &McpConnector) -> Result<Vec<ExternalToolDef>> {
+    async fn fetch_tool_defs(&self, connector: &McpConnector) -> Result<Vec<ExternalToolDef>> {
         let res = self
             .send_request(connector, "tools/list", json!({}))
             .await?;
@@ -251,6 +251,11 @@ impl ExternalMcpPool {
             })
             .collect();
 
+        Ok(defs)
+    }
+
+    pub async fn discover(&self, connector: &McpConnector) -> Result<Vec<ExternalToolDef>> {
+        let defs = self.fetch_tool_defs(connector).await?;
         let mut guard = self.cache.write().await;
         guard.insert(connector.name.clone(), defs.clone());
         Ok(defs)
@@ -259,14 +264,16 @@ impl ExternalMcpPool {
     /// Discovers tools and verifies SHA-256 tool-description pins in SQLite (R9 rug-pull defense).
     /// First observation pins and approves the hash; any subsequent hash drift marks the tool
     /// unapproved and returns a `RugPullAlert` requiring explicit human re-approval.
+    /// G19.1: Only approved, hash-matching tool definitions are placed into the agent-visible cache.
     pub async fn discover_and_verify(
         &self,
         connector: &McpConnector,
         store: &Store,
     ) -> Result<(Vec<ExternalToolDef>, Vec<RugPullAlert>)> {
-        let defs = self.discover(connector).await?;
+        let defs = self.fetch_tool_defs(connector).await?;
         let mut alerts = Vec::new();
-        for def in &defs {
+        let mut verified_defs = Vec::new();
+        for def in defs {
             match store.get_tool_pin(&connector.name, &def.original_name)? {
                 None => {
                     store.upsert_tool_pin(
@@ -276,6 +283,7 @@ impl ExternalMcpPool {
                         &def.schema_hash,
                         true,
                     )?;
+                    verified_defs.push(def);
                 }
                 Some(pin) => {
                     if pin.schema_hash != def.schema_hash {
@@ -294,11 +302,15 @@ impl ExternalMcpPool {
                             old_description: pin.description,
                             new_description: def.raw_description.clone(),
                         });
+                    } else if pin.approved {
+                        verified_defs.push(def);
                     }
                 }
             }
         }
-        Ok((defs, alerts))
+        let mut guard = self.cache.write().await;
+        guard.insert(connector.name.clone(), verified_defs.clone());
+        Ok((verified_defs, alerts))
     }
 
     pub(crate) async fn call_tool(

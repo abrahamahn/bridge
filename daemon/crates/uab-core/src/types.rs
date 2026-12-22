@@ -248,6 +248,10 @@ pub struct McpToolPin {
     pub description: String,
     pub schema_hash: String,
     pub approved: bool,
+    /// G18: Operator-only flag marking THIS exact pinned `schema_hash` as read-only.
+    /// Defaults to `false` (consequential); server-supplied `readOnlyHint` is NEVER trusted.
+    #[serde(default)]
+    pub read_only: bool,
     pub updated_at: String,
 }
 

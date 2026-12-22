@@ -1,8 +1,9 @@
-use crate::security::parse_safe_http_url;
+use crate::security::{parse_safe_http_url, sha256_hex};
 use crate::store::Store;
 use crate::types::{AgentSession, KillSwitchSnapshot, PermissionMode, SessionStatus};
 use chrono::Utc;
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -368,6 +369,27 @@ pub fn check_fs_hard_denylist(
 
 type ApprovedShellOnceMap = Arc<Mutex<HashMap<(String, String), (String, i64)>>>;
 
+type ApprovedMcpOnceKey = (String, String, String, String, String);
+type ApprovedMcpOnceMap = Arc<Mutex<HashMap<ApprovedMcpOnceKey, (String, i64)>>>;
+
+fn canonicalize_json_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(val));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, val) in sorted {
+                out.insert(k, val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
 #[derive(Clone)]
 pub struct PolicyEngine {
     store: Store,
@@ -376,6 +398,9 @@ pub struct PolicyEngine {
     /// S1: Single-use exact byte-for-byte shell approvals granted by human operator
     /// (`(session_id, exact_command) -> (approval_id, expires_at_unix)`).
     approved_shell_once: ApprovedShellOnceMap,
+    /// G18: Single-use exact external MCP tool approvals bound to
+    /// `(session_id, connector_name, tool_name, pin_schema_hash, canonical_args_sha256)`.
+    approved_mcp_once: ApprovedMcpOnceMap,
     /// R16: Tracks most recent `os_win_focus` timestamp (unix secs) to block synthetic self-approval clicks.
     recent_os_win_ts: Arc<Mutex<HashMap<String, i64>>>,
 }
@@ -387,6 +412,7 @@ impl PolicyEngine {
             kill_switch,
             protected_data_dir: None,
             approved_shell_once: Arc::new(Mutex::new(HashMap::new())),
+            approved_mcp_once: Arc::new(Mutex::new(HashMap::new())),
             recent_os_win_ts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -422,6 +448,59 @@ impl PolicyEngine {
         map.retain(|_, (_, exp)| *exp > now);
         map.remove(&(session_id.to_string(), command.to_string()))
             .and_then(|(apr_id, exp)| if exp > now { Some(apr_id) } else { None })
+    }
+
+    /// G18: Deterministic SHA-256 hash of canonicalized JSON arguments for single-use MCP approvals.
+    pub fn canonical_mcp_args_hash(args: &Value) -> String {
+        let canonical = canonicalize_json_value(args);
+        sha256_hex(&canonical.to_string())
+    }
+
+    /// G18: Grants a single-use human approval tied to connector, tool, exact pin hash, and exact arguments.
+    pub fn grant_mcp_once_with_approval(
+        &self,
+        session_id: &str,
+        connector_name: &str,
+        tool_name: &str,
+        pin_schema_hash: &str,
+        args_hash: &str,
+        approval_id: &str,
+    ) {
+        let now = Utc::now().timestamp();
+        let mut map = self.approved_mcp_once.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.insert(
+            (
+                session_id.to_string(),
+                connector_name.to_string(),
+                tool_name.to_string(),
+                pin_schema_hash.to_string(),
+                args_hash.to_string(),
+            ),
+            (approval_id.to_string(), now + 120),
+        );
+    }
+
+    /// G18: Atomically consumes a matching single-use external MCP approval (returns `approval_id`).
+    pub fn consume_mcp_once(
+        &self,
+        session_id: &str,
+        connector_name: &str,
+        tool_name: &str,
+        pin_schema_hash: &str,
+        args_hash: &str,
+    ) -> Option<String> {
+        let now = Utc::now().timestamp();
+        let mut map = self.approved_mcp_once.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.remove(&(
+            session_id.to_string(),
+            connector_name.to_string(),
+            tool_name.to_string(),
+            pin_schema_hash.to_string(),
+            args_hash.to_string(),
+        ))
+        .and_then(|(apr_id, exp)| if exp > now { Some(apr_id) } else { None })
     }
 
     /// R16: Records that a session just invoked OS desktop window automation (`os_win_focus`).

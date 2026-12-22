@@ -1938,10 +1938,19 @@ async fn list_connector_pins(
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApprovePinInput {
+    expected_hash: Option<String>,
+    read_only: Option<bool>,
+}
+
 async fn approve_connector_pin(
     State(state): State<AppState>,
     AxumPath((id, tool)): AxumPath<(String, String)>,
+    body: Option<Json<ApprovePinInput>>,
 ) -> impl IntoResponse {
+    let input = body.map(|b| b.0).unwrap_or_default();
     let conn_name = state
         .hub
         .store
@@ -1951,19 +1960,49 @@ async fn approve_connector_pin(
         .map(|c| c.name)
         .unwrap_or(id);
     match state.hub.store.get_tool_pin(&conn_name, &tool) {
-        Ok(Some(pin)) => match state.hub.store.upsert_tool_pin(
-            &conn_name,
-            &tool,
-            &pin.description,
-            &pin.schema_hash,
-            true,
-        ) {
-            Ok(updated) => (StatusCode::OK, Json(json!({ "ok": true, "pin": updated }))),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": e.to_string() })),
-            ),
-        },
+        Ok(Some(pin)) => {
+            if let Some(ref exp) = input.expected_hash
+                && !exp.trim().is_empty()
+                && pin.schema_hash != exp.trim()
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!(
+                            "PIN_HASH_MISMATCH: expected {}, current is {}. Reload and inspect the latest schema before approving.",
+                            exp.trim(),
+                            pin.schema_hash
+                        )
+                    })),
+                );
+            }
+            match state.hub.store.upsert_tool_pin(
+                &conn_name,
+                &tool,
+                &pin.description,
+                &pin.schema_hash,
+                true,
+            ) {
+                Ok(mut updated) => {
+                    if let Some(ro) = input.read_only
+                        && let Ok(Some(ro_pin)) = state.hub.store.set_tool_pin_read_only(
+                            &conn_name,
+                            &tool,
+                            &updated.schema_hash,
+                            ro,
+                        )
+                    {
+                        updated = ro_pin;
+                    }
+                    (StatusCode::OK, Json(json!({ "ok": true, "pin": updated })))
+                }
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                ),
+            }
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Tool pin not found" })),
@@ -2288,7 +2327,8 @@ async fn resolve_approval(
         .resolve_approval(&id, status, body.response_note)
     {
         Ok(Some(apr)) => {
-            // S1: If operator approved a pending shell command card, grant a single-use exact-command token
+            // S1 & G18: If operator approved a pending shell command or external MCP call card,
+            // grant its single-use exact token; on reject, discard it.
             if status == "approved" {
                 if let Some((ses_id, exact_cmd)) = state.hub.take_pending_shell_command(&id) {
                     state
@@ -2296,8 +2336,19 @@ async fn resolve_approval(
                         .policy
                         .grant_shell_once_with_approval(&ses_id, &exact_cmd, &apr.id);
                 }
+                if let Some(pending_mcp) = state.hub.take_pending_mcp_call(&id) {
+                    state.hub.policy.grant_mcp_once_with_approval(
+                        &pending_mcp.session_id,
+                        &pending_mcp.connector_name,
+                        &pending_mcp.tool_name,
+                        &pending_mcp.schema_hash,
+                        &pending_mcp.args_hash,
+                        &apr.id,
+                    );
+                }
             } else {
                 let _ = state.hub.take_pending_shell_command(&id);
+                let _ = state.hub.take_pending_mcp_call(&id);
             }
             state.emit("approval:resolved", serde_json::to_value(&apr).unwrap());
             (StatusCode::OK, Json(json!({ "ok": true, "approval": apr }))).into_response()

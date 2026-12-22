@@ -160,6 +160,7 @@ impl Store {
                 description TEXT NOT NULL,
                 schema_hash TEXT NOT NULL,
                 approved INTEGER NOT NULL DEFAULT 1,
+                read_only INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (connector_name, tool_name)
             );
@@ -289,6 +290,10 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN read_write_origins_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE mcp_tool_pins ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -944,6 +949,7 @@ impl Store {
                         description: r.get("description")?,
                         schema_hash: r.get("schema_hash")?,
                         approved: r.get::<_, i64>("approved")? != 0,
+                        read_only: r.get::<_, i64>("read_only").unwrap_or(0) != 0,
                         updated_at: r.get("updated_at")?,
                     })
                 },
@@ -962,13 +968,25 @@ impl Store {
     ) -> Result<crate::types::McpToolPin> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let now = now_iso();
+        // G18: Preserve operator `read_only` ONLY if `schema_hash` is unchanged;
+        // any hash drift resets `read_only` to 0 (consequential by default).
+        let existing_ro: i64 = conn
+            .query_row(
+                "SELECT schema_hash, read_only FROM mcp_tool_pins WHERE connector_name = ?1 AND tool_name = ?2",
+                params![connector_name, tool_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0))),
+            )
+            .optional()?
+            .and_then(|(old_hash, ro)| if old_hash == schema_hash { Some(ro) } else { None })
+            .unwrap_or(0);
         conn.execute(
-            "INSERT INTO mcp_tool_pins (connector_name, tool_name, description, schema_hash, approved, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO mcp_tool_pins (connector_name, tool_name, description, schema_hash, approved, read_only, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(connector_name, tool_name) DO UPDATE SET
                description = excluded.description,
                schema_hash = excluded.schema_hash,
                approved = excluded.approved,
+               read_only = excluded.read_only,
                updated_at = excluded.updated_at",
             params![
                 connector_name,
@@ -976,6 +994,7 @@ impl Store {
                 description,
                 schema_hash,
                 approved as i64,
+                existing_ro,
                 &now
             ],
         )?;
@@ -985,8 +1004,54 @@ impl Store {
             description: description.to_string(),
             schema_hash: schema_hash.to_string(),
             approved,
+            read_only: existing_ro != 0,
             updated_at: now,
         })
+    }
+
+    /// G18: Explicitly sets the operator `read_only` flag ONLY for the exact pinned `schema_hash`.
+    /// Fails closed (returns `Ok(None)`) if the tool is missing, unapproved, or its hash changed.
+    pub fn set_tool_pin_read_only(
+        &self,
+        connector_name: &str,
+        tool_name: &str,
+        expected_schema_hash: &str,
+        read_only: bool,
+    ) -> Result<Option<crate::types::McpToolPin>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let now = now_iso();
+        let updated = conn.execute(
+            "UPDATE mcp_tool_pins SET read_only = ?1, updated_at = ?2
+             WHERE connector_name = ?3 AND tool_name = ?4 AND schema_hash = ?5 AND approved = 1",
+            params![
+                read_only as i64,
+                &now,
+                connector_name,
+                tool_name,
+                expected_schema_hash
+            ],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT * FROM mcp_tool_pins WHERE connector_name = ?1 AND tool_name = ?2",
+                params![connector_name, tool_name],
+                |r| {
+                    Ok(crate::types::McpToolPin {
+                        connector_name: r.get("connector_name")?,
+                        tool_name: r.get("tool_name")?,
+                        description: r.get("description")?,
+                        schema_hash: r.get("schema_hash")?,
+                        approved: r.get::<_, i64>("approved")? != 0,
+                        read_only: r.get::<_, i64>("read_only").unwrap_or(0) != 0,
+                        updated_at: r.get("updated_at")?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     pub fn list_tool_pins(&self, connector: Option<&str>) -> Result<Vec<crate::types::McpToolPin>> {
@@ -998,6 +1063,7 @@ impl Store {
                 description: r.get("description")?,
                 schema_hash: r.get("schema_hash")?,
                 approved: r.get::<_, i64>("approved")? != 0,
+                read_only: r.get::<_, i64>("read_only").unwrap_or(0) != 0,
                 updated_at: r.get("updated_at")?,
             })
         };

@@ -14,6 +14,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -525,6 +526,9 @@ try {
     body: '{}',
   });
   assert.equal(backRes.status, 200);
+  const backBody = await backRes.json();
+  assert.equal(backBody.ok, true);
+  assert.equal(typeof backBody.extensionNotified, 'boolean');
   console.log('[OK] Live G11 remote-node guard and G12 mobile SW + push-subscribe + Take Over / Hand Back verified!');
 
   // Verify 15-agent compatibility catalog, dry-run connect (grok-bot -> grok), model providers & MCP tool
@@ -627,6 +631,156 @@ try {
   assert.equal(mcpProv.isError, false);
   assert.ok(mcpProv.content[0].text.includes('"grok"'));
   console.log('[OK] Live 15-agent compatibility catalog, grok-bot connect dry-run, subscription/BYO model providers & MCP delegation tool verified!');
+
+  // Live G1 autonomous Mission Control task run against a real local stand-in OpenAI-compatible server
+  const noteFile = path.join(workDir, 'e2e-task-note.txt');
+  fs.writeFileSync(noteFile, 'BRIDGE_E2E_AUTONOMOUS_TOKEN_42\n');
+  let standinCalls = 0;
+  let round2Body = '';
+  const standinServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      if (req.method === 'GET' && (req.url || '').includes('/models')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ object: 'list', data: [{ id: 'e2e-standin', object: 'model' }] }));
+        return;
+      }
+      standinCalls += 1;
+      if (standinCalls === 2) round2Body = body;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (standinCalls === 1) {
+        res.end(
+          JSON.stringify({
+            id: 'cmpl-e2e-1',
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'tc-e2e-1',
+                      type: 'function',
+                      function: {
+                        name: 'os_fs_read',
+                        arguments: JSON.stringify({ path: noteFile }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 45, completion_tokens: 18 },
+          }),
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            id: 'cmpl-e2e-2',
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: 'Read e2e-task-note.txt successfully: BRIDGE_E2E_AUTONOMOUS_TOKEN_42',
+                },
+              },
+            ],
+            usage: { prompt_tokens: 60, completion_tokens: 15 },
+          }),
+        );
+      }
+    });
+  });
+  await new Promise((resolve) => standinServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const standinPort = standinServer.address().port;
+    const addProvRes = await fetch(`${CORE_BASE}/api/models/providers/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        name: 'E2E Stand-In',
+        kind: 'openai_compatible',
+        baseUrl: `http://127.0.0.1:${standinPort}/v1`,
+        defaultModel: 'e2e-standin',
+      }),
+    });
+    assert.equal(addProvRes.status, 200);
+    const addedProv = (await addProvRes.json()).provider;
+    assert.ok(addedProv?.id);
+
+    const setDefRes = await fetch(`${CORE_BASE}/api/models/defaults`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        defaultModel: { providerId: addedProv.id, model: 'e2e-standin', effort: 'medium' },
+        lightModel: { providerId: addedProv.id, model: 'e2e-standin', effort: 'low' },
+        imageModel: { providerId: addedProv.id, model: 'e2e-standin', effort: 'medium' },
+        permissionMode: 'ask',
+        autoAttachTab: true,
+      }),
+    });
+    assert.equal(setDefRes.status, 200);
+
+    const startTaskRes = await fetch(`${CORE_BASE}/api/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        sessionId: ses.id,
+        goal: 'Read e2e-task-note.txt and return its token',
+        autonomyMode: 'guard',
+        budgetUsd: 0.25,
+        maxSteps: 6,
+      }),
+    });
+    assert.equal(startTaskRes.status, 201);
+    const createdTask = (await startTaskRes.json()).task;
+    assert.ok(createdTask?.id);
+    assert.equal(createdTask.autonomous, true);
+
+    let finishedTask = null;
+    let taskSteps = [];
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const tr = await fetch(`${CORE_BASE}/api/tasks`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(tr.status, 200);
+      const td = await tr.json();
+      const found = (td.tasks || []).find((t) => t.id === createdTask.id);
+      if (found && (found.status === 'completed' || found.status === 'failed')) {
+        finishedTask = found;
+        const sr = await fetch(`${CORE_BASE}/api/tasks/${encodeURIComponent(createdTask.id)}/steps`, {
+          headers: { Cookie: cookiePair },
+        });
+        assert.equal(sr.status, 200);
+        taskSteps = (await sr.json()).steps || [];
+        break;
+      }
+    }
+    assert.ok(finishedTask, 'Autonomous E2E task did not finish within 6s');
+    assert.equal(finishedTask.status, 'completed', `Expected completed, got ${JSON.stringify(finishedTask)}`);
+    assert.ok(
+      String(finishedTask.steerNote || '').includes('BRIDGE_E2E_AUTONOMOUS_TOKEN_42'),
+      `Expected steerNote final summary with file token, got: ${JSON.stringify(finishedTask)}`,
+    );
+    assert.equal(standinCalls, 2, `Expected 2 LLM rounds, got ${standinCalls}`);
+    assert.ok(
+      round2Body.includes('BRIDGE_E2E_AUTONOMOUS_TOKEN_42'),
+      `Expected real os_fs_read content fed back to LLM round 2, got: ${round2Body.slice(0, 600)} | steps=${JSON.stringify(taskSteps)}`,
+    );
+    assert.ok(finishedTask.tokensUsed > 0, `Expected real measured tokens > 0, got ${finishedTask.tokensUsed}`);
+    assert.equal(finishedTask.costUnknown, true, 'Unpriced custom provider must report costUnknown=true');
+    assert.ok(
+      taskSteps.some((s) => s.tool === 'os_fs_read' && s.resultCode === 'ok'),
+      `Expected real os_fs_read ok step, got: ${JSON.stringify(taskSteps)}`,
+    );
+    console.log(
+      `[OK] Live G1 autonomous Mission Control task completed (${taskSteps.length} steps, tokens=${finishedTask.tokensUsed}, costUnknown=${finishedTask.costUnknown})!`,
+    );
+  } finally {
+    standinServer.close();
+  }
 
   console.log('\nALL LIVE END-TO-END CHECKS PASSED!');
 } finally {

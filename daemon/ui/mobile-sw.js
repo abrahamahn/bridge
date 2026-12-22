@@ -48,13 +48,24 @@ self.addEventListener('fetch', (event) => {
 self.addEventListener('push', (event) => {
   // B4: Empty wake notification only — never display untrusted push body text
   event.waitUntil(
-    self.registration.showNotification('Bridge approval waiting', {
-      body: 'Open Bridge to inspect and sign.',
-      tag: 'bridge-approval-wake',
-      renotify: true,
-      requireInteraction: true,
-      data: { url: '/mobile.html' },
-    }),
+    Promise.all([
+      self.registration.showNotification('Bridge approval waiting', {
+        body: 'Open Bridge to inspect and sign.',
+        tag: 'bridge-approval-wake',
+        renotify: true,
+        requireInteraction: true,
+        data: { url: '/mobile.html' },
+      }),
+      self.clients
+        .matchAll({ type: 'window', includeUncontrolled: true })
+        .then((clients) => {
+          for (const client of clients) {
+            if (client.url.includes('/mobile.html')) {
+              client.postMessage({ type: 'bridge:refresh-approvals' });
+            }
+          }
+        }),
+    ]),
   );
 });
 
@@ -65,6 +76,7 @@ self.addEventListener('notificationclick', (event) => {
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
         if (client.url.includes('/mobile.html') && 'focus' in client) {
+          client.postMessage({ type: 'bridge:refresh-approvals' });
           return client.focus();
         }
       }

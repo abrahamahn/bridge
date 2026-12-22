@@ -3364,7 +3364,7 @@ async fn mobile_set_tab_takeover(
             .leases
             .update_tab_meta(&tab_id, Some(&t.url), Some(&t.title));
     }
-    let _ = state
+    let extension_notified = state
         .hub
         .browser
         .extension
@@ -3380,17 +3380,22 @@ async fn mobile_set_tab_takeover(
         Some(&tab_id),
         true,
         &format!(
-            "Mobile device {} {} tab {}",
+            "Mobile device {} {} tab {} (extensionNotified={})",
             dev.device_id,
             if active { "took over" } else { "handed back" },
-            tab_id
+            tab_id,
+            extension_notified
         ),
     );
     state.emit(
         if active { "tab:takeover" } else { "tab:handback" },
         serde_json::to_value(&lease).unwrap(),
     );
-    (StatusCode::OK, Json(json!({ "ok": true, "lease": lease }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "lease": lease, "extensionNotified": extension_notified })),
+    )
+        .into_response()
 }
 
 async fn mobile_tab_takeover(

@@ -287,7 +287,10 @@ async function refreshTabs(dev) {
           const r = await signedMobileFetch(dev, 'POST', path, {}, true);
           const d = await r.json();
           if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
-          setMsg(action === 'takeover' ? `Took over tab ${tabId}` : `Handed back tab ${tabId}`);
+          const extNote = d.extensionNotified === false ? ' (Core lease updated; browser extension offline)' : '';
+          setMsg(
+            (action === 'takeover' ? `Took over tab ${tabId}` : `Handed back tab ${tabId}`) + extNote,
+          );
           await refreshTabs(dev);
         } catch (err) {
           setMsg(`Error: ${err.message}`);
@@ -525,6 +528,26 @@ $('m-unpair-btn').addEventListener('click', async (ev) => {
   await idbClear();
   setMsg('Local key cleared.');
   await loadState();
+});
+
+async function refreshPairedView() {
+  const dev = await idbGet('device');
+  if (dev && dev.deviceId) {
+    await Promise.all([refreshCards(dev), refreshTabs(dev)]);
+  }
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (ev) => {
+    if (ev.data && ev.data.type === 'bridge:refresh-approvals') {
+      void refreshPairedView();
+    }
+  });
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    void refreshPairedView();
+  }
 });
 
 void registerServiceWorker();

@@ -2078,5 +2078,54 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(pauseBody.binding.channelToken).not.toBe(
       store.getBindingById(realBinding.id)!.channelToken,
     );
+
+    // 5. G20 leftovers: /api/handoffs/:id/resolve ignores caller-supplied resolvedBy,
+    //    and /api/mobile/shortcuts/resolve rejects omitted handoffId when >1 handoff is pending!
+    const h1 = router.createVerificationHandoff({
+      bindingId: realBinding.id,
+      requester: 'antigravity',
+      requesterSessionId: 'conv-admin',
+      category: 'github_mobile',
+      targetApp: 'GitHub Mobile',
+      title: 'Verify A',
+      instructions: 'Approve A',
+    });
+    const h2 = router.createVerificationHandoff({
+      bindingId: realBinding.id,
+      requester: 'antigravity',
+      requesterSessionId: 'conv-admin',
+      category: 'google_prompt',
+      targetApp: 'Google App',
+      title: 'Verify B',
+      instructions: 'Approve B',
+    });
+
+    // Ambiguous shortcut resolve with 2 pending and no handoffId MUST fail with 409!
+    const ambigShortcut = await fetch(`${baseUrl}/api/mobile/shortcuts/resolve`, {
+      method: 'POST',
+      headers: phoneHeaders,
+      body: JSON.stringify({ code: '123456' }),
+    });
+    expect(ambigShortcut.status).toBe(409);
+
+    // Forged resolvedBy on /api/handoffs/:id/resolve MUST be ignored in favor of auth.actor!
+    const forgedResolve = await fetch(`${baseUrl}/api/handoffs/${h1.id}/resolve`, {
+      method: 'POST',
+      headers: phoneHeaders,
+      body: JSON.stringify({ status: 'approved', resolvedBy: 'admin-impersonator' }),
+    });
+    expect(forgedResolve.status).toBe(200);
+    const resolvedH1 = store.getHandoffById(h1.id)!;
+    expect(resolvedH1.resolvedBy).not.toBe('admin-impersonator');
+    expect(resolvedH1.resolvedBy).toContain('Test Phone');
+
+    // Now only 1 pending handoff remains -> shortcut resolve without handoffId succeeds cleanly!
+    const singleShortcut = await fetch(`${baseUrl}/api/mobile/shortcuts/resolve`, {
+      method: 'POST',
+      headers: phoneHeaders,
+      body: JSON.stringify({ code: '654321' }),
+    });
+    expect(singleShortcut.status).toBe(200);
+    expect(store.getHandoffById(h2.id)!.status).toBe('completed');
   });
 });

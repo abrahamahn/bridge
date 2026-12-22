@@ -18,6 +18,13 @@ import {
 export const DELIVERY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 export const DELIVERY_GIVE_UP_MS = 10 * 60_000;
 export const IDLE_HANDOFF_TICKS_BEFORE_RESUME = 2;
+
+export function isAsideOfflineError(err?: string): boolean {
+  if (!err) return false;
+  return /econnrefused|enoent|enotfound|econnreset|etimedout|socket hang up|daemon.*not running|not running|offline|unreachable|cannot connect|failed to connect|timed out|connection refused|aside.*not found|ipc.*unavailable/i.test(
+    err,
+  );
+}
 export const MAX_COALESCE_BYTES = 24_000;
 
 interface QueuedTarget {
@@ -370,6 +377,44 @@ export class DeliveryWorker {
       return;
     }
 
+    // G23: Reset any prior failure-window clock when:
+    //  - the session is legitimately busy running a turn (`status === 'running'`), so waiting
+    //    behind a long turn never burns the 10-minute retry budget on a later hiccup, OR
+    //  - Aside was previously offline (`Aside offline`) and is now reachable again (`running`/`idle`).
+    // Do NOT clear `firstFailedAt` on repeated `idle` resume failures (e.g. broken CLI pipe),
+    // so genuine persistent resume errors still give up cleanly 10 min after the FIRST failure!
+    if (status === 'running' || status === 'idle') {
+      for (const it of activeItems) {
+        if (it.msg.deliveryState !== 'queued') continue;
+        const hasFirstFail = typeof it.msg.metadata?.firstFailedAt === 'number';
+        const hadOfflineNote =
+          typeof it.msg.deliveryDetail === 'string' &&
+          /Aside offline/i.test(it.msg.deliveryDetail);
+        if (status === 'running' || hadOfflineNote) {
+          if (hasFirstFail) {
+            const nextMeta = { ...(it.msg.metadata ?? {}) };
+            delete nextMeta.firstFailedAt;
+            this.router.store.updateMessageMetadata(it.msg.id, nextMeta);
+            it.msg.metadata = nextMeta;
+          }
+          if (hadOfflineNote || (hasFirstFail && status === 'running')) {
+            const updated = this.router.store.updateDelivery(it.msg.id, {
+              attempts: 0,
+              nextAttemptAt: null,
+              deliveryDetail:
+                status === 'running'
+                  ? 'Queued: waiting for running Aside turn to finish.'
+                  : 'Queued: Aside is back online.',
+            });
+            if (updated) {
+              it.msg = updated;
+              this.router.emitEvent('message:updated', updated);
+            }
+          }
+        }
+      }
+    }
+
     // 1. Reconcile any in-flight `handed_off` messages first (strict FIFO)
     const handed = activeItems.filter((it) => it.msg.deliveryState === 'handed_off');
     if (handed.length > 0) {
@@ -504,11 +549,10 @@ export class DeliveryWorker {
       return;
     }
 
-    this.scheduleRetry(
-      [head.msg],
-      listError ?? `Aside session status is ${status ?? 'unknown'}`,
-      now,
-    );
+    const offlineErr = listError ?? `Aside session status is ${status ?? 'unknown'}`;
+    this.scheduleRetry([head.msg], offlineErr, now, {
+      offline: isAsideOfflineError(listError) || (!status && Boolean(listError)),
+    });
   }
 
   private async resumeAside(
@@ -569,7 +613,10 @@ export class DeliveryWorker {
       return;
     }
 
-    this.scheduleRetry(msgs, r.error ?? 'Aside session resume failed', now);
+    const resumeErr = r.error ?? 'Aside session resume failed';
+    this.scheduleRetry(msgs, resumeErr, now, {
+      offline: isAsideOfflineError(resumeErr),
+    });
   }
 
   private async deliverAntigravity(
@@ -682,14 +729,48 @@ export class DeliveryWorker {
     batch: BridgeMessage[],
     err: string,
     now: number,
+    opts?: { offline?: boolean },
   ): void {
+    const isOffline = Boolean(opts?.offline);
     for (const m of batch) {
-      const attempts = (m.attempts ?? 0) + 1;
-      const queuedSince = m.queuedAt ?? Date.parse(m.createdAt);
-      const age = now - queuedSince;
+      const fresh = this.router.store.getMessageById(m.id) ?? m;
+      const attempts = (fresh.attempts ?? 0) + 1;
+
+      // G23: While Aside is offline/unreachable, keep messages safely queued without burning
+      // the give-up clock, and surface an explicit "Aside offline" status until it reconnects.
+      if (isOffline) {
+        const delayMs =
+          DELIVERY_BACKOFF_MS[
+            Math.min(attempts - 1, Math.min(2, DELIVERY_BACKOFF_MS.length - 1))
+          ];
+        const updated = this.router.store.updateDelivery(fresh.id, {
+          deliveryState: 'queued',
+          deliveryStatus: 'queued',
+          attempts,
+          nextAttemptAt: now + delayMs,
+          deliveryDetail: `Aside offline — waiting to reconnect (retry #${attempts} in ${Math.round(delayMs / 1000)}s): ${err}`,
+        });
+        if (updated) this.router.emitEvent('message:updated', updated);
+        continue;
+      }
+
+      // G23: Measure the 10-minute give-up window from the FIRST failed try, NOT `queuedAt`,
+      // so messages that waited >10 min behind a busy turn get a full retry budget.
+      const existingFirstFail =
+        typeof fresh.metadata?.firstFailedAt === 'number'
+          ? fresh.metadata.firstFailedAt
+          : null;
+      const firstFailedAt = existingFirstFail ?? now;
+      if (existingFirstFail === null) {
+        this.router.store.updateMessageMetadata(fresh.id, {
+          ...(fresh.metadata ?? {}),
+          firstFailedAt,
+        });
+      }
+      const age = now - firstFailedAt;
       if (age >= DELIVERY_GIVE_UP_MS) {
         const failDetail = err || 'Delivery failed after 10 minutes of retries.';
-        const updated = this.router.store.updateDelivery(m.id, {
+        const updated = this.router.store.updateDelivery(fresh.id, {
           deliveryState: 'failed',
           deliveryStatus: 'failed',
           attempts,
@@ -705,7 +786,7 @@ export class DeliveryWorker {
         DELIVERY_BACKOFF_MS[
           Math.min(attempts - 1, DELIVERY_BACKOFF_MS.length - 1)
         ];
-      const updated = this.router.store.updateDelivery(m.id, {
+      const updated = this.router.store.updateDelivery(fresh.id, {
         deliveryState: 'queued',
         deliveryStatus: 'queued',
         attempts,

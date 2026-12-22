@@ -1382,6 +1382,8 @@ export class BridgeStore {
   retryFailedDelivery(id: string, nowMs = Date.now()): BridgeMessage | null {
     const msg = this.getMessageById(id);
     if (!msg) return null;
+    const nextMeta = { ...(msg.metadata ?? {}) };
+    delete nextMeta.firstFailedAt;
     this.db
       .prepare(
         `UPDATE messages SET
@@ -1392,10 +1394,11 @@ export class BridgeStore {
           next_attempt_at = ?,
           handed_off_rev = NULL,
           handed_off_at = NULL,
-          delivery_detail = 'Queued for manual retry.'
+          delivery_detail = 'Queued for manual retry.',
+          metadata_json = ?
         WHERE id = ?`,
       )
-      .run(nowMs, nowMs, id);
+      .run(nowMs, nowMs, JSON.stringify(nextMeta), id);
     return this.getMessageById(id);
   }
 

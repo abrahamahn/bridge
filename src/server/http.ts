@@ -1802,10 +1802,8 @@ export function createBridgeHttpServer(
           status,
           responseNote:
             typeof body.responseNote === 'string' ? body.responseNote : null,
-          resolvedBy:
-            typeof body.resolvedBy === 'string'
-              ? body.resolvedBy
-              : auth.actor,
+          // G20: Always derive resolvedBy from authenticated session actor, never caller body.
+          resolvedBy: auth.actor,
         });
         sendJson(res, result.ok ? 200 : 400, result);
         return;
@@ -1817,16 +1815,24 @@ export function createBridgeHttpServer(
         let handoffId =
           typeof body.handoffId === 'string' ? body.handoffId.trim() : '';
         if (!handoffId) {
-          // Resolve the newest pending handoff if shortcut didn't pass an explicit id
-          const latest = router.store.listHandoffs({ status: 'pending', limit: 1 })[0];
-          if (!latest) {
+          const pending = router.store.listHandoffs({ status: 'pending', limit: 2 });
+          if (pending.length === 0) {
             sendJson(res, 404, {
               ok: false,
               error: 'No pending verification handoffs to resolve.',
             });
             return;
           }
-          handoffId = latest.id;
+          if (pending.length > 1) {
+            sendJson(res, 409, {
+              ok: false,
+              error:
+                'Multiple pending verification handoffs exist; pass handoffId explicitly to avoid routing a code to the wrong request.',
+              pendingCount: pending.length,
+            });
+            return;
+          }
+          handoffId = pending[0].id;
         }
         const result = await router.resolveVerificationHandoff(handoffId, {
           status: body.status === 'rejected' ? 'rejected' : 'completed',

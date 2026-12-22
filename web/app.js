@@ -1060,6 +1060,7 @@ function renderStream() {
         const showBriefBlock = viewMode === 'brief' && !isExpanded;
 
         const chipsHtml = (info.chips || [])
+          .filter((c) => !(c.kind === 'done' && effectiveType === 'done'))
           .map((c) => {
             if (c.kind === 'done') {
               return `<span class="detail-chip detail-chip-done" title="Exchange complete">DONE</span>`;

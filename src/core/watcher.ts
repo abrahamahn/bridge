@@ -159,6 +159,8 @@ export class VerificationAutoWatcher {
   private readonly seenVerificationFp = new Map<string, string>();
   private readonly baselines = new Map<string, SessionBaseline>();
   private readonly rejectedReplyTags = new Set<string>();
+  private readonly unmatchedIdleTicks = new Map<string, number>();
+  private readonly lastRelayFailureKey = new Map<string, string>();
 
   constructor(
     private readonly router: BridgeRouter,
@@ -380,6 +382,52 @@ export class VerificationAutoWatcher {
           )
         : [];
       const idsToMark = Array.from(new Set([dbMsg.id, ...batchIdsRaw]));
+
+      const suppressAutoRelay =
+        Boolean(dbMsg.metadata?.stopped) || hasTrailingBridgeDoneMarker(dbMsg.body);
+      const shouldRelay =
+        !suppressAutoRelay &&
+        replyBody.length > 0 &&
+        directionAllowsSendFromSide(match.binding.direction, match.side);
+
+      // G17: Send FIRST; NEVER mark answered or consume the turn if sendFromAside fails,
+      // otherwise the reply would be silently lost and never retried!
+      if (shouldRelay) {
+        const sent = await this.router.sendFromAside({
+          asideSessionId,
+          channelToken: match.binding.channelToken,
+          bindingRef: match.binding.id,
+          body: replyBody,
+          kind: 'task_result',
+          origin: 'watcher_auto',
+        });
+        if (!sent.ok) {
+          const errReason = sent.error ?? 'Unknown relay error';
+          const failKey = `${dbMsg.id}|${errReason}`;
+          if (this.lastRelayFailureKey.get(dbMsg.id) !== failKey) {
+            this.lastRelayFailureKey.set(dbMsg.id, failKey);
+            const updated = this.router.store.updateDelivery(dbMsg.id, {
+              deliveryDetail: `Reply relay failed (will retry): ${errReason}`,
+            });
+            if (updated) this.router.emitEvent('message:updated', updated);
+            this.router.store.recordAudit({
+              eventType: 'aside_reply_relay_failed',
+              actor: 'watcher',
+              sessionId: asideSessionId,
+              bindingId: dbMsg.bindingId,
+              allowed: false,
+              reason: `Failed to relay verified reply for ${dbMsg.id} (kept for retry): ${errReason}`,
+              details: { messageId: dbMsg.id, error: errReason },
+            });
+          }
+          return;
+        }
+        this.lastRelayFailureKey.delete(dbMsg.id);
+        if (!sent.held) {
+          repliesRelayed++;
+        }
+      }
+
       this.router.store.markAsideMessagesAnswered(
         idsToMark,
         asideSessionId,
@@ -391,36 +439,21 @@ export class VerificationAutoWatcher {
       ) {
         this.router.consumeBridgeInitiatedAsideTurn(asideSessionId);
       }
-      if (dbMsg.deliveryState === 'started' || dbMsg.deliveryState === 'handed_off') {
-        const updated = this.router.store.updateDelivery(dbMsg.id, {
-          deliveryState: 'delivered',
-          deliveryStatus: 'delivered',
-          deliveryDetail: 'Delivered and replied via [re] reply tag.',
-        });
-        if (updated) this.router.emitEvent('message:updated', updated);
+      this.unmatchedIdleTicks.delete(asideSessionId);
+      // Mark ALL messages in the coalesced batch as `delivered` (not only the tail message!)
+      for (const mid of idsToMark) {
+        const row = mid === dbMsg.id ? dbMsg : this.router.store.getMessageById(mid);
+        if (row && (row.deliveryState === 'started' || row.deliveryState === 'handed_off')) {
+          const updated = this.router.store.updateDelivery(row.id, {
+            deliveryState: 'delivered',
+            deliveryStatus: 'delivered',
+            deliveryDetail: 'Delivered and replied via [re] reply tag.',
+          });
+          if (updated) this.router.emitEvent('message:updated', updated);
+        }
       }
       this.baselines.set(asideSessionId, { revision, answer });
       this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
-
-      const suppressAutoRelay =
-        Boolean(dbMsg.metadata?.stopped) || hasTrailingBridgeDoneMarker(dbMsg.body);
-      if (
-        !suppressAutoRelay &&
-        replyBody.length > 0 &&
-        directionAllowsSendFromSide(match.binding.direction, match.side)
-      ) {
-        const sent = await this.router.sendFromAside({
-          asideSessionId,
-          channelToken: match.binding.channelToken,
-          bindingRef: match.binding.id,
-          body: replyBody,
-          kind: 'task_result',
-          origin: 'watcher_auto',
-        });
-        if (sent.ok && !sent.held) {
-          repliesRelayed++;
-        }
-      }
     };
 
     if (autoRelay && status !== 'running' && Boolean(answer)) {
@@ -475,37 +508,67 @@ export class VerificationAutoWatcher {
       }
 
       // G17 Fail-Closed: No `[re <msgId>]` tag and no transcript match -> NEVER relay!
-      // Private answers can never leak. If a Bridge turn was awaiting a reply and the answer
-      // changed without a matching tag, record "no matched reply" (with zero answer text) and clear owner.
-      if (
-        persistedOwner &&
-        persistedOwner.baselineAnswer !== null &&
-        answer !== persistedOwner.baselineAnswer
-      ) {
-        if (
-          persistedOwner.messageId &&
-          !this.router.store.isAsideMessageAnswered(persistedOwner.messageId)
-        ) {
-          const updated = this.router.store.updateDelivery(persistedOwner.messageId, {
-            deliveryDetail:
-              'No matched reply (Aside answer lacked [re msg_...] tag; not relayed to protect private turns).',
-          });
-          if (updated) this.router.emitEvent('message:updated', updated);
-          this.router.store.recordAudit({
-            eventType: 'aside_reply_unmatched',
-            actor: 'watcher',
-            sessionId: asideSessionId,
-            bindingId: persistedOwner.bindingId,
-            allowed: false,
-            reason: `Aside finished without a [re ${persistedOwner.messageId}] tag; skipped relay to prevent private-turn leak.`,
-            details: { messageId: persistedOwner.messageId },
-          });
+      // Private answers can never leak. Once a started Bridge turn is idle without a matching tag
+      // (including the very first reply where baselineAnswer was null, or an identical repeated
+      // untagged reply), mark it "No matched reply" (zero answer text leaked) and clear the owner.
+      if (persistedOwner) {
+        const ownerMsg = persistedOwner.messageId
+          ? this.router.store.getMessageById(persistedOwner.messageId)
+          : null;
+        const turnAlreadyStarted =
+          !ownerMsg || ownerMsg.deliveryState === 'started' || ownerMsg.deliveryState === 'delivered';
+        const answerDiffersFromBaseline = answer !== persistedOwner.baselineAnswer;
+        const ticks = turnAlreadyStarted
+          ? (this.unmatchedIdleTicks.get(asideSessionId) ?? 0) + 1
+          : 0;
+        if (turnAlreadyStarted) {
+          this.unmatchedIdleTicks.set(asideSessionId, ticks);
         }
-        this.router.consumeBridgeInitiatedAsideTurn(asideSessionId);
+        if (turnAlreadyStarted && (answerDiffersFromBaseline || ticks >= 2)) {
+          if (
+            persistedOwner.messageId &&
+            !this.router.store.isAsideMessageAnswered(persistedOwner.messageId)
+          ) {
+            const batchIdsRaw = Array.isArray(ownerMsg?.metadata?.batchMessageIds)
+              ? (ownerMsg!.metadata!.batchMessageIds as unknown[]).filter(
+                  (v): v is string => typeof v === 'string' && v.length > 0,
+                )
+              : [];
+            const idsToMark = Array.from(
+              new Set([persistedOwner.messageId, ...batchIdsRaw]),
+            );
+            for (const mid of idsToMark) {
+              const updated = this.router.store.updateDelivery(mid, {
+                deliveryState: 'delivered',
+                deliveryStatus: 'delivered',
+                deliveryDetail:
+                  'No matched reply (Aside answer lacked [re msg_...] tag; not relayed to protect private turns).',
+              });
+              if (updated) this.router.emitEvent('message:updated', updated);
+            }
+            this.router.store.recordAudit({
+              eventType: 'aside_reply_unmatched',
+              actor: 'watcher',
+              sessionId: asideSessionId,
+              bindingId: persistedOwner.bindingId,
+              allowed: false,
+              reason: `Aside finished without a [re ${persistedOwner.messageId}] tag; skipped relay to prevent private-turn leak.`,
+              details: { messageId: persistedOwner.messageId },
+            });
+          }
+          this.unmatchedIdleTicks.delete(asideSessionId);
+          this.router.consumeBridgeInitiatedAsideTurn(asideSessionId);
+        }
+      } else {
+        this.unmatchedIdleTicks.delete(asideSessionId);
       }
       this.baselines.set(asideSessionId, { revision, answer });
       this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
       return { verificationsCreated, repliesRelayed };
+    }
+
+    if (status === 'running') {
+      this.unmatchedIdleTicks.delete(asideSessionId);
     }
 
     if (!prev || status !== 'running') {

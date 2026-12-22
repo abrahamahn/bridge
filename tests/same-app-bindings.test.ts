@@ -1091,4 +1091,233 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     });
     expect(b2Inbox.messages).toHaveLength(0);
   });
+
+  it('G23: message waiting >10 min behind busy turn survives Aside offline & non-offline clock starts at first fail', async () => {
+    const { store, aside, router, worker } = createHarness({ autoAttachWorker: false });
+    const t0 = 1_800_000_000_000;
+    const binding = router.createBinding({
+      name: 'g23-long-wait',
+      antigravityConversationId: 'agy-g23',
+      asideSessionId: 'as-g23',
+      agyDeliveryMode: 'inbox',
+    });
+
+    let asideState: 'running' | 'offline' | 'idle' = 'running';
+    let resumedCount = 0;
+    aside.setBinaryPath('/fake/aside.exe');
+    aside.listSessions = async () => {
+      if (asideState === 'offline') {
+        return { sessions: [], error: 'ECONNREFUSED: Aside daemon not running' };
+      }
+      return {
+        sessions: [
+          {
+            id: 'as-g23',
+            title: 'Long Turn',
+            status: asideState,
+            incognito: false,
+            ephemeral: false,
+            createdAt: null,
+            updatedAt: null,
+            source: 'mock',
+          },
+        ],
+      };
+    };
+    aside.inspectSession = async (id) => {
+      if (asideState === 'offline') {
+        return { ok: false, error: 'ECONNREFUSED: Aside daemon not running' };
+      }
+      return {
+        ok: true,
+        session: { id, status: asideState, transcriptRevision: 0 },
+        answer: '',
+      };
+    };
+    aside.run = async (args) => {
+      if (args[0] === 'session' && args[1] === 'resume') {
+        resumedCount++;
+        return { ok: true, stdout: '{"outcome":"completed"}', stderr: '', json: { outcome: 'completed' } };
+      }
+      return { ok: true, stdout: '{}', stderr: '', json: {} };
+    };
+
+    const sent = await router.sendFromAntigravity({
+      conversationId: 'agy-g23',
+      bindingRef: binding.id,
+      body: 'Wait behind 15 min turn',
+    });
+    const msgId = sent.message!.id;
+    // Simulate message queued at t0
+    store.updateDelivery(msgId, { queuedAt: t0 });
+
+    // 1. Waits 15 minutes behind running session (> 10 min DELIVERY_GIVE_UP_MS)
+    await worker.tick(t0 + 15 * 60_000);
+    expect(store.getMessageById(msgId)!.deliveryState).toBe('queued');
+    expect(resumedCount).toBe(0);
+
+    // 2. Aside goes offline for 1 minute -> MUST remain queued with "Aside offline", NEVER fail!
+    asideState = 'offline';
+    await worker.tick(t0 + 15 * 60_000 + 5_000);
+    let row = store.getMessageById(msgId)!;
+    expect(row.deliveryState).toBe('queued');
+    expect(row.deliveryDetail).toMatch(/Aside offline/i);
+
+    await worker.tick(t0 + 16 * 60_000);
+    row = store.getMessageById(msgId)!;
+    expect(row.deliveryState).toBe('queued');
+    expect(row.deliveryDetail).toMatch(/Aside offline/i);
+
+    // 3. Aside comes back online and idle -> delivered ONCE automatically without manual retry!
+    asideState = 'idle';
+    await worker.tick(t0 + 16 * 60_000 + 20_000);
+    row = store.getMessageById(msgId)!;
+    expect(row.deliveryState).toBe('started');
+    expect(resumedCount).toBe(1);
+
+    // 4. Non-offline resume error after 15 min wait MUST start 10-min give-up clock at FIRST fail,
+    //    NOT queuedAt, and reset when reachable!
+    const sent2 = await router.sendFromAntigravity({
+      conversationId: 'agy-g23',
+      bindingRef: binding.id,
+      body: 'Wait 15 min then transient error',
+    });
+    const msg2Id = sent2.message!.id;
+    store.updateDelivery(msg2Id, { queuedAt: t0 });
+    asideState = 'idle';
+    let failResume = true;
+    aside.run = async () =>
+      failResume
+        ? { ok: false, stdout: '', stderr: 'HTTP 500 internal', error: 'HTTP 500 internal' }
+        : { ok: true, stdout: '{"outcome":"completed"}', stderr: '', json: { outcome: 'completed' } };
+
+    // First failure at t0 + 15 min -> MUST retry (queued), NOT fail immediately!
+    await worker.tick(t0 + 15 * 60_000);
+    expect(store.getMessageById(msg2Id)!.deliveryState).toBe('queued');
+
+    // Recover 1 min later -> delivers once!
+    failResume = false;
+    await worker.tick(t0 + 16 * 60_000);
+    expect(store.getMessageById(msg2Id)!.deliveryState).toBe('started');
+  });
+
+  it('G17: failed relayVerifiedAnswer retries without silent loss, untagged first/repeat reply clears started, and batch marks all delivered', async () => {
+    const { store, aside, router, worker } = createHarness({ autoAttachWorker: false });
+    const binding = router.createBinding({
+      name: 'g17-hardening',
+      antigravityConversationId: 'agy-g17',
+      asideSessionId: 'as-g17',
+      agyDeliveryMode: 'inbox',
+    });
+    aside.setBinaryPath('/fake/aside.exe');
+
+    let status: 'idle' | 'running' = 'idle';
+    let answer = '';
+    aside.listSessions = async () => ({
+      sessions: [
+        {
+          id: 'as-g17',
+          title: 'G17',
+          status,
+          incognito: false,
+          ephemeral: false,
+          createdAt: null,
+          updatedAt: null,
+          source: 'mock',
+        },
+      ],
+    });
+    aside.inspectSession = async (id) => ({
+      ok: true,
+      session: { id, status, transcriptRevision: 0 },
+      answer,
+    });
+    aside.run = async () => ({
+      ok: true,
+      stdout: '{"outcome":"completed"}',
+      stderr: '',
+      json: { outcome: 'completed' },
+    });
+
+    const watcher = new VerificationAutoWatcher(router, 60_000, {
+      seedBaselinesOnFirstPoll: true,
+      autoRelayReplies: true,
+    });
+    router.attachWatcher(watcher);
+
+    // 1. First-ever reply in a fresh session (baselineAnswer === null) lacks [re] tag ->
+    //    MUST mark "No matched reply" (not stay stuck at "started") and leak zero answer text!
+    const firstMsg = await router.sendFromAntigravity({
+      conversationId: 'agy-g17',
+      bindingRef: binding.id,
+      body: 'First question',
+    });
+    await worker.tick(Date.now());
+    expect(store.getMessageById(firstMsg.message!.id)!.deliveryState).toBe('started');
+    answer = 'Untagged secret first reply';
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+    const firstRow = store.getMessageById(firstMsg.message!.id)!;
+    expect(firstRow.deliveryState).toBe('delivered');
+    expect(firstRow.deliveryDetail).toMatch(/No matched reply/i);
+    expect(firstRow.deliveryDetail).not.toContain('secret first reply');
+
+    // 2. Repeated IDENTICAL untagged reply -> after 2 idle ticks, marked "No matched reply" too!
+    const repUntagged = await router.sendFromAntigravity({
+      conversationId: 'agy-g17',
+      bindingRef: binding.id,
+      body: 'Second question',
+    });
+    await worker.tick(Date.now() + 100);
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+    expect(store.getMessageById(repUntagged.message!.id)!.deliveryState).toBe('delivered');
+    expect(store.getMessageById(repUntagged.message!.id)!.deliveryDetail).toMatch(/No matched reply/i);
+
+    // 3. Coalesced 2-message batch + first sendFromAside FAILS -> NOT marked answered;
+    //    retries on next poll, succeeds ONCE, and marks BOTH messages delivered!
+    const b1 = await router.sendFromAntigravity({
+      conversationId: 'agy-g17',
+      bindingRef: binding.id,
+      body: 'Batch part 1',
+    });
+    const b2 = await router.sendFromAntigravity({
+      conversationId: 'agy-g17',
+      bindingRef: binding.id,
+      body: 'Batch part 2',
+    });
+    await worker.tick(Date.now() + 200);
+    expect(store.getMessageById(b1.message!.id)!.deliveryState).toBe('started');
+    expect(store.getMessageById(b2.message!.id)!.deliveryState).toBe('started');
+
+    answer = `[re ${b2.message!.id}]\nCombined batch answer`;
+    const origSendFromAside = router.sendFromAside.bind(router);
+    let failFirstSend = true;
+    router.sendFromAside = async (input) => {
+      if (failFirstSend) {
+        failFirstSend = false;
+        return { ok: false, error: 'Simulated transient store failure' };
+      }
+      return origSendFromAside(input);
+    };
+
+    // Attempt 1 fails -> MUST NOT mark answered, failure detail recorded
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+    expect(store.isAsideMessageAnswered(b2.message!.id)).toBe(false);
+    expect(store.getMessageById(b2.message!.id)!.deliveryDetail).toMatch(/Reply relay failed/i);
+
+    // Attempt 2 succeeds -> relayed ONCE, BOTH b1 and b2 marked delivered!
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(1);
+    expect(store.isAsideMessageAnswered(b2.message!.id)).toBe(true);
+    expect(store.getMessageById(b1.message!.id)!.deliveryState).toBe('delivered');
+    expect(store.getMessageById(b2.message!.id)!.deliveryState).toBe('delivered');
+
+    // Attempt 3 does NOT duplicate
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+    const inbox = router.receiveForAntigravity({
+      conversationId: 'agy-g17',
+      bindingRef: binding.id,
+      unreadOnly: true,
+    });
+    expect(inbox.messages?.map((m) => m.body)).toEqual(['Combined batch answer']);
+  });
 });

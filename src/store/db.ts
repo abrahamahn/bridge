@@ -234,6 +234,13 @@ export class BridgeStore {
         baseline_answer TEXT,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS aside_answered_messages (
+        message_id TEXT PRIMARY KEY,
+        aside_session_id TEXT NOT NULL,
+        binding_id TEXT NOT NULL,
+        answered_at TEXT NOT NULL
+      );
     `);
 
     this.migrateEndpointAppColumns();
@@ -1284,6 +1291,43 @@ export class BridgeStore {
         'DELETE FROM aside_turn_owners WHERE aside_session_id = ? AND message_id = ?',
       )
       .run(asideSessionId, messageId);
+  }
+
+  isAsideMessageAnswered(messageId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 FROM aside_answered_messages WHERE message_id = ?')
+      .get(messageId) as Record<string, unknown> | undefined;
+    return Boolean(row);
+  }
+
+  markAsideMessageAnswered(
+    messageId: string,
+    asideSessionId: string,
+    bindingId: string,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO aside_answered_messages (
+          message_id, aside_session_id, binding_id, answered_at
+        ) VALUES (?, ?, ?, ?)`,
+      )
+      .run(messageId, asideSessionId, bindingId, nowIso());
+  }
+
+  markAsideMessagesAnswered(
+    messageIds: string[],
+    asideSessionId: string,
+    bindingId: string,
+  ): void {
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO aside_answered_messages (
+        message_id, aside_session_id, binding_id, answered_at
+      ) VALUES (?, ?, ?, ?)`,
+    );
+    for (const id of messageIds) {
+      if (id) stmt.run(id, asideSessionId, bindingId, ts);
+    }
   }
 
   listHeldMessages(bindingId?: string): BridgeMessage[] {

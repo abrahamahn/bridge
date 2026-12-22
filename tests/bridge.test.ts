@@ -427,11 +427,11 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
     });
     await worker.tick(Date.now() + 100);
 
-    // New turn arrives in Aside replying to the Bridge-initiated turn (revision 11, new answer)
+    // New turn arrives in Aside replying to the Bridge-initiated turn with `[re <msgId>]` on line 1
     inspectSpy.mockResolvedValueOnce({
       ok: true,
-      session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 11 },
-      answer: 'Found 3 new links on the page and saved summary.',
+      session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 0 },
+      answer: `[re ${opRes.message!.id}]\nFound 3 new links on the page and saved summary.`,
     });
     const synced = await watcher.pollOnce();
     expect(synced.repliesRelayed).toBe(1);
@@ -441,12 +441,17 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
       'conv-gta6',
       expect.stringContaining('Found 3 new links on the page and saved summary.'),
     );
+    // Tag line `[re <msgId>]` MUST be stripped from the relayed body
+    expect(antigravity.pushMessage).toHaveBeenCalledWith(
+      'conv-gta6',
+      expect.not.stringContaining(`[re ${opRes.message!.id}]`),
+    );
 
-    // Third poll with same revision/answer does NOT duplicate
+    // Third poll with same answer does NOT duplicate (messageId already marked answered in SQLite)
     inspectSpy.mockResolvedValueOnce({
       ok: true,
-      session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 11 },
-      answer: 'Found 3 new links on the page and saved summary.',
+      session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 0 },
+      answer: `[re ${opRes.message!.id}]\nFound 3 new links on the page and saved summary.`,
     });
     expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
 
@@ -1885,5 +1890,193 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(indexHtml).toContain('id="confirm-modal"');
     expect(appJs).toContain('data-rail-delete-bridge=');
     expect(appJs).toContain('deleteBindingById');
+  });
+
+  it('G20: paired mobile devices cannot create/rename/delete/reconnect bindings or receive raw tokens, and may only pause + send', async () => {
+    // 1. Admin creates a binding -> response MUST mask channelToken
+    const createAdminRes = await fetch(`${baseUrl}/api/bindings`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'g20-chan',
+        antigravityConversationId: 'conv-g20',
+        asideSessionId: 'aside-g20',
+      }),
+    });
+    expect(createAdminRes.status).toBe(201);
+    const createdBody = (await createAdminRes.json()) as {
+      ok: boolean;
+      binding: { id: string; channelToken: string };
+    };
+    expect(createdBody.ok).toBe(true);
+    const realBinding = store.getBindingById(createdBody.binding.id)!;
+    expect(createdBody.binding.channelToken).not.toBe(realBinding.channelToken);
+    expect(createdBody.binding.channelToken).toMatch(/\.\.\.$/);
+
+    // Admin rotate-token and reconnect MUST also mask channelToken
+    const rotRes = await fetch(`${baseUrl}/api/bindings/${realBinding.id}/rotate-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(rotRes.status).toBe(200);
+    const rotJson = (await rotRes.json()) as { binding: { channelToken: string } };
+    const afterRot = store.getBindingById(realBinding.id)!;
+    expect(rotJson.binding.channelToken).not.toBe(afterRot.channelToken);
+    expect(rotJson.binding.channelToken).toMatch(/\.\.\.$/);
+
+    const reconRes = await fetch(`${baseUrl}/api/bindings/${realBinding.id}/reconnect`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ notifyAside: false }),
+    });
+    expect(reconRes.status).toBe(200);
+    const reconJson = (await reconRes.json()) as { binding: { channelToken: string } };
+    expect(reconJson.binding.channelToken).not.toBe(
+      store.getBindingById(realBinding.id)!.channelToken,
+    );
+    expect(reconJson.binding.channelToken).toMatch(/\.\.\.$/);
+
+    // 2. Pair a real mobile device (`isAdmin: false`)
+    const pairStart = (await fetch(`${baseUrl}/api/mobile/pair/start`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ label: 'Test Phone' }),
+    }).then((r) => r.json())) as { code: string };
+    const pairExchange = (await fetch(`${baseUrl}/api/mobile/pair/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: pairStart.code, label: 'Test Phone' }),
+    }).then((r) => r.json())) as { ok: boolean; token: string };
+    expect(pairExchange.ok).toBe(true);
+    const phoneHeaders = {
+      Authorization: `Bearer ${pairExchange.token}`,
+      'Content-Type': 'application/json',
+    };
+
+    // 3. Phone MUST be denied (403) on create, rename, reactivate, delete, reconnect, rotate, digest edit, and admin slash commands
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings`, {
+          method: 'POST',
+          headers: phoneHeaders,
+          body: JSON.stringify({
+            name: 'phone-rogue',
+            antigravityConversationId: 'c1',
+            asideSessionId: 'a1',
+          }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings/${realBinding.id}`, {
+          method: 'PATCH',
+          headers: phoneHeaders,
+          body: JSON.stringify({ name: 'hijacked' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings/${realBinding.id}`, {
+          method: 'PATCH',
+          headers: phoneHeaders,
+          body: JSON.stringify({ status: 'active' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings/${realBinding.id}`, {
+          method: 'PATCH',
+          headers: phoneHeaders,
+          body: JSON.stringify({ status: 'paused', name: 'sneaky' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings/${realBinding.id}`, {
+          method: 'DELETE',
+          headers: phoneHeaders,
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings/${realBinding.id}/reconnect`, {
+          method: 'POST',
+          headers: phoneHeaders,
+          body: JSON.stringify({ notifyAside: false }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings/${realBinding.id}/digest`, {
+          method: 'PATCH',
+          headers: phoneHeaders,
+          body: JSON.stringify({ goal: 'hijacked' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings/${realBinding.id}/command`, {
+          method: 'POST',
+          headers: phoneHeaders,
+          body: JSON.stringify({ command: '/continue' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bindings/${realBinding.id}/command`, {
+          method: 'POST',
+          headers: phoneHeaders,
+          body: JSON.stringify({ command: '/resume' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    // 4. Phone IS allowed to send messages and pause a channel (with masked token)
+    const phoneSend = await fetch(`${baseUrl}/api/bindings/${realBinding.id}/send`, {
+      method: 'POST',
+      headers: phoneHeaders,
+      body: JSON.stringify({ recipient: 'aside', body: 'Status update from phone' }),
+    });
+    expect(phoneSend.status).toBe(200);
+
+    const phonePause = await fetch(`${baseUrl}/api/bindings/${realBinding.id}`, {
+      method: 'PATCH',
+      headers: phoneHeaders,
+      body: JSON.stringify({ status: 'paused' }),
+    });
+    expect(phonePause.status).toBe(200);
+    const pauseBody = (await phonePause.json()) as {
+      ok: boolean;
+      binding: { status: string; channelToken: string };
+    };
+    expect(pauseBody.binding.status).toBe('paused');
+    expect(pauseBody.binding.channelToken).not.toBe(
+      store.getBindingById(realBinding.id)!.channelToken,
+    );
   });
 });

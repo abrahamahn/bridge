@@ -1269,6 +1269,10 @@ export function createBridgeHttpServer(
           return;
         }
         if (method === 'PATCH') {
+          if (!auth.isAdmin) {
+            sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+            return;
+          }
           const body = await readJsonBody(req);
           if (body.reset === true) {
             router.store.clearBindingDigestOverride(binding.id);
@@ -1349,8 +1353,9 @@ export function createBridgeHttpServer(
               : undefined,
           arg: typeof body.arg === 'string' ? body.arg : undefined,
           actor: auth.actor,
+          isAdmin: auth.isAdmin,
         });
-        sendJson(res, result.ok ? 200 : 400, result);
+        sendJson(res, result.ok ? 200 : result.forbidden ? 403 : 400, result);
         return;
       }
 
@@ -1540,6 +1545,10 @@ export function createBridgeHttpServer(
       }
 
       if (method === 'POST' && pathname === '/api/bindings') {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
         const body = (await readJsonBody(req)) as unknown as CreateBindingInput;
         const leftId = (
           body.leftSessionId ??
@@ -1561,7 +1570,13 @@ export function createBridgeHttpServer(
         }
         try {
           const binding = router.createBinding(body, auth.actor);
-          sendJson(res, 201, { ok: true, binding });
+          sendJson(res, 201, {
+            ok: true,
+            binding: {
+              ...binding,
+              channelToken: maskChannelToken(binding.channelToken),
+            },
+          });
         } catch (err) {
           sendJson(res, 400, {
             ok: false,
@@ -1576,6 +1591,17 @@ export function createBridgeHttpServer(
         const id = decodeURIComponent(bindingMatch[1]);
         if (method === 'PATCH') {
           const patch = (await readJsonBody(req)) as unknown as UpdateBindingInput;
+          if (!auth.isAdmin) {
+            const keys = Object.keys(patch ?? {});
+            const isPauseOnly = keys.length === 1 && keys[0] === 'status' && patch.status === 'paused';
+            if (!isPauseOnly) {
+              sendJson(res, 403, {
+                ok: false,
+                error: 'Admin access required. Mobile devices may only pause a channel.',
+              });
+              return;
+            }
+          }
           try {
             const updated = router.updateBinding(id, patch, auth.actor);
             if (!updated) {
@@ -1598,6 +1624,10 @@ export function createBridgeHttpServer(
           return;
         }
         if (method === 'DELETE') {
+          if (!auth.isAdmin) {
+            sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+            return;
+          }
           const ok = router.deleteBinding(id, auth.actor);
           sendJson(res, ok ? 200 : 404, { ok });
           return;
@@ -1620,7 +1650,13 @@ export function createBridgeHttpServer(
           sendJson(res, 404, { ok: false, error: 'Binding not found.' });
           return;
         }
-        sendJson(res, 200, { ok: true, binding: updated });
+        sendJson(res, 200, {
+          ok: true,
+          binding: {
+            ...updated,
+            channelToken: maskChannelToken(updated.channelToken),
+          },
+        });
         return;
       }
 
@@ -1628,13 +1664,26 @@ export function createBridgeHttpServer(
         /^\/api\/bindings\/([^/]+)\/reconnect$/,
       );
       if (method === 'POST' && reconnectMatch) {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
         const body = await readJsonBody(req);
         const result = await router.reconnectBinding(
           decodeURIComponent(reconnectMatch[1]),
           auth.actor,
           body.notifyAside !== false,
         );
-        sendJson(res, result.ok ? 200 : 404, result);
+        const safeResult = result.binding
+          ? {
+              ...result,
+              binding: {
+                ...result.binding,
+                channelToken: maskChannelToken(result.binding.channelToken),
+              },
+            }
+          : result;
+        sendJson(res, result.ok ? 200 : 404, safeResult);
         return;
       }
 

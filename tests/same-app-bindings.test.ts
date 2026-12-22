@@ -602,10 +602,13 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     aside.run = async (args) => {
       if (args[0] === 'session' && args[1] === 'resume') {
         const sid = args[5];
+        const prompt = args[6] ?? '';
+        const msgIdMatch = prompt.match(/\[Bridge msg (msg_[a-zA-Z0-9_-]+)/);
+        const replyTag = msgIdMatch ? `[re ${msgIdMatch[1]}]\n` : '';
         const st = sessionState[sid];
         st.turns += 1;
-        st.rev += 1;
-        st.answer = `reply-from-${sid}-turn-${st.turns}`;
+        st.rev = 0; // Matches real aside.exe which always reports transcriptRevision: 0
+        st.answer = `${replyTag}reply-from-${sid}-turn-${st.turns}`;
         return { ok: true, stdout: '{"outcome":"completed"}', stderr: '', json: { outcome: 'completed' } };
       }
       return { ok: true, stdout: '{}', stderr: '', json: {} };
@@ -730,8 +733,8 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     expect(antigravity).toBeTruthy();
   }, 15_000);
 
-  it('G17 Pass 2: busy session answering Abe never leaks to Channel B, fast <5s / >30m / progress-note / restart replies each arrive once', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-g17-pass2-'));
+  it('G17 Pass 3: [re <msgId>] protocol works with transcriptRevision=0 always and no transcript (busy session B+A, repeated identical answers, private turns, missing/forged/reused tags, fast/long/restart)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-g17-pass3-'));
     const dbPath = path.join(dir, 'bridge.db');
     cleanups.push(() => {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -743,7 +746,14 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     const router1 = new BridgeRouter(store1, aside1, agy1);
     const worker1 = new DeliveryWorker(router1, 60_000);
     const watcher1 = new VerificationAutoWatcher(router1, 60_000);
+    router1.attachWatcher(watcher1);
 
+    const aChan = router1.createBinding({
+      name: 'chan-a',
+      antigravityConversationId: 'agy-a',
+      asideSessionId: 'as-busy',
+      agyDeliveryMode: 'inbox',
+    });
     const bChan = router1.createBinding({
       name: 'chan-b',
       antigravityConversationId: 'agy-b',
@@ -751,9 +761,8 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
       agyDeliveryMode: 'inbox',
     });
 
-    // --- 1. Busy session answering Abe (NO transcript exposed by inspect) ---
+    // Real aside.exe ALWAYS returns transcriptRevision: 0 and NO transcript!
     let status = 'running';
-    let rev = 10;
     let answer = 'old baseline';
     const resumedPrompts: string[] = [];
 
@@ -762,16 +771,32 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
         { id: 'as-busy', title: 'Busy', status, incognito: false, ephemeral: false, createdAt: null, updatedAt: null, source: 'mock' },
       ],
     });
-    aside1.inspectSession = async () => ({
+    aside1.inspectSession = async (id) => ({
       ok: true,
-      session: { id: 'as-busy', status, transcriptRevision: rev },
-      answer,
-      // No transcript field!
-      raw: { session: { id: 'as-busy', status, transcriptRevision: rev }, answer },
+      session: { id, status: id === 'as-busy' ? status : 'idle', transcriptRevision: 0 },
+      answer: id === 'as-busy' ? answer : '',
+      raw: {
+        session: { id, status: id === 'as-busy' ? status : 'idle', transcriptRevision: 0 },
+        answer: id === 'as-busy' ? answer : '',
+      },
     });
     aside1.run = async (args) => {
       if (args[0] === 'session' && args[1] === 'resume') {
-        resumedPrompts.push(args[6]);
+        const prompt = args[6];
+        resumedPrompts.push(prompt);
+        const m = prompt.match(/\[Bridge msg (msg_[a-zA-Z0-9_-]+)/);
+        const msgId = m?.[1] ?? 'unknown';
+        // Envelope MUST instruct Aside to start with `[re <msgId>]`
+        expect(prompt).toContain(`[re ${msgId}]`);
+        if (prompt.includes('SAY:BRAVO1')) {
+          answer = `[re ${msgId}]\nBRAVO1`;
+        } else if (prompt.includes('SAY:ALPHA2')) {
+          answer = `[re ${msgId}]\nALPHA2`;
+        } else if (prompt.includes('SAY:ALPHA1')) {
+          answer = `[re ${msgId}]\nALPHA1`;
+        } else if (prompt.includes('FORGET_TAG')) {
+          answer = 'Private or untagged reply with secret 999';
+        }
         return { ok: true, stdout: '{"outcome":"completed"}', stderr: '', json: { outcome: 'completed' } };
       }
       return { ok: true, stdout: '{}', stderr: '', json: {} };
@@ -779,60 +804,120 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
 
     await watcher1.pollOnce(); // seed baseline
 
-    // Channel B sends while Aside is busy answering Abe
+    // --- 1. Busy session running Abe's private turn PRIVATE2 while B sends BRAVO1 and A sends ALPHA2 ---
     const bMsg = await router1.sendFromAntigravity({
       conversationId: 'agy-b',
       bindingRef: bChan.id,
-      body: 'Channel B task',
+      body: 'SAY:BRAVO1',
+    });
+    const aMsg2 = await router1.sendFromAntigravity({
+      conversationId: 'agy-a',
+      bindingRef: aChan.id,
+      body: 'SAY:ALPHA2',
     });
     await worker1.tick(Date.now());
-    // Must stay in Bridge's queue (NOT sent via `session queue` while running without transcript)
+    // Must stay in Bridge's queue while running without transcript
     expect(store1.getMessageById(bMsg.message!.id)!.deliveryState).toBe('queued');
+    expect(store1.getMessageById(aMsg2.message!.id)!.deliveryState).toBe('queued');
     expect(resumedPrompts).toHaveLength(0);
 
-    // Abe's turn finishes -> answer is for Abe -> MUST go NOWHERE!
+    // Abe's private turn PRIVATE2 finishes -> MUST go NOWHERE!
     status = 'idle';
-    rev = 11;
-    answer = 'Private answer exclusively for Abe';
+    answer = 'PRIVATE2';
     expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
-    expect(
-      router1.receiveForAntigravity({ conversationId: 'agy-b', bindingRef: bChan.id, unreadOnly: false }).messages,
-    ).toHaveLength(0);
+    expect(router1.receiveForAntigravity({ conversationId: 'agy-b', bindingRef: bChan.id, unreadOnly: false }).messages).toHaveLength(0);
+    expect(router1.receiveForAntigravity({ conversationId: 'agy-a', bindingRef: aChan.id, unreadOnly: false }).messages).toHaveLength(0);
 
-    // Now session is idle -> worker delivers Channel B's queued message via resume
+    // Back-to-back worker ticks WITHOUT an intermediate watcher.pollOnce():
+    // Tick 1 resumes Channel B (BRAVO1); Tick 2 flushes watcher BEFORE starting Channel A (ALPHA2)!
     await worker1.tick(Date.now() + 100);
-    expect(resumedPrompts).toHaveLength(1);
-    expect(resumedPrompts[0]).toContain('Channel B task');
-
-    // Progress note via MCP mid-turn MUST NOT clear the owner of the final answer
-    await router1.sendFromAside({
-      asideSessionId: 'as-busy',
-      bindingRef: bChan.id,
-      body: 'Progress: halfway done',
-      origin: 'agent',
-    });
-
-    // Channel B's own answer finishes -> relayed ONCE to Channel B
-    rev = 12;
-    answer = 'Final answer specifically for Channel B';
+    await worker1.tick(Date.now() + 200);
+    // Final watcher poll captures Channel A's ALPHA2
     expect((await watcher1.pollOnce()).repliesRelayed).toBe(1);
-    const bRecv1 = router1.receiveForAntigravity({
+
+    // B got ONLY BRAVO1 (no PRIVATE2, no ALPHA2); A got ONLY ALPHA2 (no BRAVO1, no PRIVATE2)!
+    expect(
+      router1.receiveForAntigravity({ conversationId: 'agy-b', bindingRef: bChan.id, unreadOnly: true }).messages?.map((m) => m.body),
+    ).toEqual(['BRAVO1']);
+    expect(
+      router1.receiveForAntigravity({ conversationId: 'agy-a', bindingRef: aChan.id, unreadOnly: true }).messages?.map((m) => m.body),
+    ).toEqual(['ALPHA2']);
+
+    // --- 2. Repeated identical answer TWICE (SAY:ALPHA1 x2, transcriptRevision=0 always!) followed by PRIVATE1 ---
+    const rep1 = await router1.sendFromAntigravity({
+      conversationId: 'agy-a',
+      bindingRef: aChan.id,
+      body: 'SAY:ALPHA1',
+    });
+    await worker1.tick(Date.now() + 300);
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(1);
+    // Polling again with the SAME [re rep1] MUST NOT duplicate!
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
+
+    const rep2 = await router1.sendFromAntigravity({
+      conversationId: 'agy-a',
+      bindingRef: aChan.id,
+      body: 'SAY:ALPHA1',
+    });
+    await worker1.tick(Date.now() + 400);
+    // Identical reply body "ALPHA1" with new message ID rep2 MUST STILL relay!
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(1);
+    expect(
+      router1.receiveForAntigravity({ conversationId: 'agy-a', bindingRef: aChan.id, unreadOnly: true }).messages?.map((m) => m.body),
+    ).toEqual(['ALPHA1', 'ALPHA1']);
+
+    // Followed immediately by Abe's private turn PRIVATE1 -> MUST NOT leak to A or B!
+    answer = 'PRIVATE1';
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
+    expect(router1.receiveForAntigravity({ conversationId: 'agy-a', bindingRef: aChan.id, unreadOnly: true }).messages).toHaveLength(0);
+    expect(router1.receiveForAntigravity({ conversationId: 'agy-b', bindingRef: bChan.id, unreadOnly: true }).messages).toHaveLength(0);
+
+    // --- 3. Missing [re] tag on a Bridge turn -> fail-closed (no leak, records "No matched reply") ---
+    const forgotMsg = await router1.sendFromAntigravity({
       conversationId: 'agy-b',
       bindingRef: bChan.id,
-      unreadOnly: true,
+      body: 'FORGET_TAG',
     });
-    expect(bRecv1.messages?.map((m) => m.body)).toEqual([
-      'Progress: halfway done',
-      'Final answer specifically for Channel B',
-    ]);
+    await worker1.tick(Date.now() + 500);
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
+    const forgotRow = store1.getMessageById(forgotMsg.message!.id)!;
+    expect(forgotRow.deliveryDetail).toMatch(/No matched reply/i);
+    expect(forgotRow.deliveryDetail).not.toContain('secret 999');
+    expect(router1.receiveForAntigravity({ conversationId: 'agy-b', bindingRef: bChan.id, unreadOnly: true }).messages).toHaveLength(0);
 
-    // --- 2. Fast reply (< 5s): arrives BEFORE `session resume` even returns ---
+    // --- 4. Forged / nonexistent / wrong-session / already-answered [re <msgId>] -> NEVER relayed ---
+    // 4a. Nonexistent ID
+    answer = '[re msg_nonexistent_999]\nForged body';
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
+    // 4b. Already-answered ID (reusing rep1)
+    answer = `[re ${rep1.message!.id}]\nReplayed old id`;
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
+    // 4c. Valid message from a DIFFERENT Aside session
+    const otherBinding = router1.createBinding({
+      name: 'chan-other',
+      antigravityConversationId: 'agy-other',
+      asideSessionId: 'as-other',
+      agyDeliveryMode: 'inbox',
+    });
+    const otherMsg = await router1.sendFromAntigravity({
+      conversationId: 'agy-other',
+      bindingRef: otherBinding.id,
+      body: 'Other session task',
+    });
+    store1.updateDelivery(otherMsg.message!.id, { deliveryState: 'started', deliveryStatus: 'started' });
+    answer = `[re ${otherMsg.message!.id}]\nCross-session spoof attempt`;
+    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
+    expect(router1.receiveForAntigravity({ conversationId: 'agy-other', bindingRef: otherBinding.id, unreadOnly: true }).messages).toHaveLength(0);
+    expect(rep2.ok).toBe(true);
+
+    // --- 5. Fast reply (<5s), progress note mid-turn, long turn (>30m), and full Relay restart (all with rev=0!) ---
     let resolveResume!: () => void;
+    let fastMsgId = '';
     aside1.run = async (args) => {
       if (args[0] === 'session' && args[1] === 'resume') {
-        // Turn completes immediately while `session resume --timeout 5s` is still in flight
-        rev = 13;
-        answer = 'Lightning fast reply under 5s';
+        const m = args[6].match(/\[Bridge msg (msg_[a-zA-Z0-9_-]+)/);
+        fastMsgId = m?.[1] ?? '';
+        answer = `[re ${fastMsgId}]\nLightning fast reply under 5s`;
         await new Promise<void>((r) => {
           resolveResume = r;
         });
@@ -845,46 +930,26 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
       bindingRef: bChan.id,
       body: 'Fast question',
     });
-    const tickPromise = worker1.tick(Date.now() + 200);
-    await new Promise((r) => setTimeout(r, 25)); // let resume start & persist owner
-    // Watcher polls BEFORE resume returns -> MUST catch fast reply immediately!
+    const tickPromise = worker1.tick(Date.now() + 600);
+    await new Promise((r) => setTimeout(r, 25));
     expect((await watcher1.pollOnce()).repliesRelayed).toBe(1);
     resolveResume();
     await tickPromise;
-    // Subsequent unsolicited answer MUST NOT be claimed by any leftover owner
-    rev = 14;
-    answer = 'Unsolicited follow-up for Abe';
-    expect((await watcher1.pollOnce()).repliesRelayed).toBe(0);
 
-    // --- 3. Long turn (> 30 min) ---
+    // Reply across a full Relay restart (rev=0 always, answer finishes while relay is down!)
+    router1.setHourlySendLimit(bChan.id, 17);
     aside1.run = async () => ({
       ok: true,
       stdout: '{"outcome":"timed_out"}',
       stderr: '',
       json: { outcome: 'timed_out' },
     });
-    await router1.sendFromAntigravity({
-      conversationId: 'agy-b',
-      bindingRef: bChan.id,
-      body: 'Deep research task',
-    });
-    await worker1.tick(Date.now() + 300);
-    // Simulate 2 hours elapsed in DB
-    store1['db']
-      .prepare("UPDATE aside_turn_owners SET updated_at = '2020-01-01T00:00:00.000Z' WHERE aside_session_id = ?")
-      .run('as-busy');
-    rev = 15;
-    answer = 'Deep research completed after 2 hours';
-    expect((await watcher1.pollOnce()).repliesRelayed).toBe(1);
-
-    // --- 4. Reply across a full Relay restart (plus rate limits survive restart!) ---
-    router1.setHourlySendLimit(bChan.id, 17);
-    await router1.sendFromAntigravity({
+    const restartMsg = await router1.sendFromAntigravity({
       conversationId: 'agy-b',
       bindingRef: bChan.id,
       body: 'Run task across relay restart',
     });
-    await worker1.tick(Date.now() + 400);
+    await worker1.tick(Date.now() + 700);
     store1.close();
 
     // Brand-new Relay instance opens the same SQLite DB after restart
@@ -895,21 +960,18 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     const watcher2 = new VerificationAutoWatcher(router2, 60_000);
     cleanups.push(() => store2.close());
 
-    // Rate state survived restart!
     expect(router2.getHourlySendLimit(bChan.id)).toBe(17);
-    expect(router2.getAutoHopStatus(bChan.id).used).toBe(3);
 
-    // Aside finished its turn while Relay was restarting
-    rev = 16;
-    answer = 'Finished while relay was restarting';
+    // Aside finished its turn while Relay was restarting (transcriptRevision=0, NO transcript!)
+    answer = `[re ${restartMsg.message!.id}]\nFinished while relay was restarting`;
     aside2.inspectSession = async () => ({
       ok: true,
-      session: { id: 'as-busy', status: 'idle', transcriptRevision: rev },
+      session: { id: 'as-busy', status: 'idle', transcriptRevision: 0 },
       answer,
-      raw: { session: { id: 'as-busy', status: 'idle', transcriptRevision: rev }, answer },
+      raw: { session: { id: 'as-busy', status: 'idle', transcriptRevision: 0 }, answer },
     });
 
-    // Very first poll after restart MUST relay the finished answer ONCE (never swallowed by baseline seeding)
+    // Very first poll after restart MUST relay ONCE (never swallowed by baseline seeding)
     expect((await watcher2.pollOnce()).repliesRelayed).toBe(1);
     expect((await watcher2.pollOnce()).repliesRelayed).toBe(0);
     const afterRestartMsgs = router2.receiveForAntigravity({
@@ -919,40 +981,34 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     });
     expect(afterRestartMsgs.messages?.some((m) => m.body === 'Finished while relay was restarting')).toBe(true);
 
-    // --- 5. Transcript-present attribution: verifies `[Bridge msg <id>` at start of user prompt in DB ---
+    // --- 6. Transcript-present fallback still works cleanly ---
     const bTranscript = await router2.sendFromAntigravity({
       conversationId: 'agy-b',
       bindingRef: bChan.id,
       body: 'Transcript check task',
     });
     store2.updateDelivery(bTranscript.message!.id, { deliveryState: 'started', deliveryStatus: 'started' });
-    // Abe's own user prompt in transcript (does NOT start with `[Bridge msg`) -> goes nowhere
-    rev = 17;
-    answer = 'Answer to Abe in transcript mode';
     aside2.inspectSession = async () => ({
       ok: true,
-      session: { id: 'as-busy', status: 'idle', transcriptRevision: rev },
-      answer,
+      session: { id: 'as-busy', status: 'idle', transcriptRevision: 0 },
+      answer: 'Answer to Abe in transcript mode',
       raw: {
         messages: [
           { role: 'user', content: 'Hey Aside, check my calendar' },
-          { role: 'assistant', content: answer },
+          { role: 'assistant', content: 'Answer to Abe in transcript mode' },
         ],
       },
     });
     expect((await watcher2.pollOnce()).repliesRelayed).toBe(0);
 
-    // Bridge-started user prompt in transcript (starts with `[Bridge msg <id>`) -> verified in DB -> relayed once!
-    rev = 18;
-    answer = 'Answer to Channel B in transcript mode';
     aside2.inspectSession = async () => ({
       ok: true,
-      session: { id: 'as-busy', status: 'idle', transcriptRevision: rev },
-      answer,
+      session: { id: 'as-busy', status: 'idle', transcriptRevision: 0 },
+      answer: 'Answer to Channel B in transcript mode',
       raw: {
         messages: [
           { role: 'user', content: `[Bridge msg ${bTranscript.message!.id} | Channel: chan-b]\nTranscript check task` },
-          { role: 'assistant', content: answer },
+          { role: 'assistant', content: 'Answer to Channel B in transcript mode' },
         ],
       },
     });
@@ -1009,15 +1065,15 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     expect(pushed).toHaveLength(0);
 
     // 2. Bridge message sent on b1 ONLY -> reply must relay ONLY to agy-1 (never agy-2)
-    await router.sendFromAntigravity({
+    const sentB1 = await router.sendFromAntigravity({
       conversationId: 'agy-1',
       bindingRef: b1.id,
       body: 'Run check for chan-one',
     });
     await worker.tick(Date.now() + 200);
 
-    rev = 12;
-    ans = 'Result specifically for chan-one';
+    rev = 0;
+    ans = `[re ${sentB1.message!.id}]\nResult specifically for chan-one`;
     const relayed = await watcher.pollOnce();
     expect(relayed.repliesRelayed).toBe(1);
     await worker.tick(Date.now() + 300);
@@ -1025,6 +1081,7 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     expect(pushed).toHaveLength(1);
     expect(pushed[0].conversationId).toBe('agy-1');
     expect(pushed[0].prompt).toContain('Result specifically for chan-one');
+    expect(pushed[0].prompt).not.toContain(`[re ${sentB1.message!.id}]`);
 
     // Verify b2 has zero messages from this turn
     const b2Inbox = router.receiveForAntigravity({

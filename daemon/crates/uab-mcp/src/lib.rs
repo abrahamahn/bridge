@@ -2980,8 +2980,10 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(ok_res["result"]["isError"], false, "got: {}", ok_res);
         let fenced_text = ok_res["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(fenced_text.contains("[UNTRUSTED_LLM_REPLY_DATA"));
-        assert!(fenced_text.contains("[/UNTRUSTED_LLM_REPLY_DATA]"));
+        assert!(fenced_text.contains("[UNTRUSTED_LLM_REPLY_DATA_"));
+        let open_tag_end = fenced_text.find(' ').unwrap();
+        let open_tag = &fenced_text[1..open_tag_end]; // UNTRUSTED_LLM_REPLY_DATA_<12hex>
+        assert!(fenced_text.ends_with(&format!("[/{}]", open_tag)));
         let steps = store.list_task_steps(&task.id).unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].cost_tokens, 55); // 40 + 15 real tokens from mock server!

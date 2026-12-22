@@ -1018,19 +1018,22 @@ function renderStream() {
     pinnedDirectiveHtml +
     list
       .map((m) => {
-        const st = m.deliveryState || m.deliveryStatus;
+        const isHeld = Boolean(m.metadata?.heldReason) && !m.deliveryState;
+        const st = isHeld ? 'held' : (m.deliveryState || m.deliveryStatus);
         const statusShort =
-          st === 'delivered_push' || st === 'delivered'
-            ? 'delivered'
-            : st === 'handed_off'
-              ? 'handed off'
-              : st === 'started'
-                ? 'started'
-                : st === 'failed'
-                  ? 'failed'
-                  : st === 'read'
-                    ? 'read'
-                    : 'queued';
+          st === 'held'
+            ? 'held'
+            : st === 'delivered_push' || st === 'delivered'
+              ? 'delivered'
+              : st === 'handed_off'
+                ? 'handed off'
+                : st === 'started'
+                  ? 'started'
+                  : st === 'failed'
+                    ? 'failed'
+                    : st === 'read'
+                      ? 'read'
+                      : 'queued';
         const retryBtn =
           st === 'failed'
             ? `<button type="button" class="btn btn-xs" data-retry-msg="${escapeHtml(m.id)}">Retry now</button>`

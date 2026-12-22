@@ -16,6 +16,7 @@ import type {
   VerificationHandoff,
 } from '../types.js';
 import type { DeliveryWorker } from './delivery.js';
+import type { VerificationAutoWatcher } from './watcher.js';
 import {
   appDisplayName,
   formatEndpointLabel,
@@ -68,11 +69,11 @@ export function hasTrailingBridgeDoneMarker(body: string): boolean {
 export class BridgeRouter extends EventEmitter {
   readonly policy: SessionPolicyEngine;
   private deliveryWorker: DeliveryWorker | null = null;
+  private watcher: VerificationAutoWatcher | null = null;
   private readonly ephemeralHandoffPayloads = new Map<
     string,
     { value: string; expiresAt: number }
   >();
-  private readonly seenAsideAnswers = new Map<string, string>();
   private readonly latestAsideBaselines = new Map<
     string,
     { revision: number | null; answer: string | null }
@@ -89,6 +90,15 @@ export class BridgeRouter extends EventEmitter {
 
   attachDeliveryWorker(worker: DeliveryWorker): void {
     this.deliveryWorker = worker;
+  }
+
+  attachWatcher(watcher: VerificationAutoWatcher): void {
+    this.watcher = watcher;
+  }
+
+  async flushWatcherForAsideSession(asideSessionId: string): Promise<void> {
+    if (!this.watcher) return;
+    await this.watcher.inspectAsideSessionById(asideSessionId);
   }
 
   alertOperatorFailedDelivery(msg: BridgeMessage, reason: string): void {
@@ -345,19 +355,6 @@ export class BridgeRouter extends EventEmitter {
       autoHopCount: next,
     });
     return { allowed: true, used: next, remaining: MAX_AUTO_HOPS_PER_BURST - next };
-  }
-
-  markAsideAnswerSeen(asideSessionId: string, answer: string): void {
-    const normalized = answer.trim();
-    if (normalized) {
-      this.seenAsideAnswers.set(asideSessionId, normalized);
-    }
-  }
-
-  hasSeenAsideAnswer(asideSessionId: string, answer: string): boolean {
-    const normalized = answer.trim();
-    if (!normalized) return true;
-    return this.seenAsideAnswers.get(asideSessionId) === normalized;
   }
 
   consumeEphemeralHandoffPayload(handoffId: string): string | null {
@@ -1105,8 +1102,10 @@ export class BridgeRouter extends EventEmitter {
       | 'verify';
     arg?: string;
     actor?: string;
+    isAdmin?: boolean;
   }): Promise<{
     ok: boolean;
+    forbidden?: boolean;
     action: string;
     summary: string;
     data?: Record<string, unknown>;
@@ -1210,6 +1209,25 @@ export class BridgeRouter extends EventEmitter {
         action: 'none',
         summary: '',
         error: 'Command action or slash command is required.',
+      };
+    }
+
+    // G20: Paired phones (non-admin) may only send messages, inspect, pause, or trigger verification
+    const adminOnlyActions = new Set([
+      'resume',
+      'continue',
+      'reset_hops',
+      'stop_aside',
+      'steer',
+      'queue',
+    ]);
+    if (opts.isAdmin === false && adminOnlyActions.has(action)) {
+      return {
+        ok: false,
+        forbidden: true,
+        action,
+        summary: '',
+        error: 'Admin access required for this command.',
       };
     }
 

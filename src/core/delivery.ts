@@ -106,6 +106,7 @@ export function formatAsideDeliveryEnvelope(
       ? ` Auto-relay hops remaining in this burst: ${autoTurnsLeft}.`
       : '';
   const idList = batch.map((m) => m.id).join(', ');
+  const replyId = lastMsg?.id ?? batch[0]?.id ?? '';
 
   let footer: string;
   if (stopped) {
@@ -114,13 +115,13 @@ export function formatAsideDeliveryEnvelope(
     const peerName = peerEp.title || peerEp.sessionId;
     footer =
       batch.length > 1
-        ? `[Cross-Communication Instructions: Complete the ${batch.length} batched messages above (${idList}) in order and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Aside session "${peerName}" (or call MCP tool \`bridge_send_to_peer\` with binding="${binding.name}", asideSessionId="${targetEp.sessionId}"; if you already handled any msg id above, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`
-        : `[Cross-Communication Instructions: Complete the task for msg ${batch[0].id} and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Aside session "${peerName}" (or call MCP tool \`bridge_send_to_peer\` with binding="${binding.name}", asideSessionId="${targetEp.sessionId}"; if you already handled msg ${batch[0].id}, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`;
+        ? `[Cross-Communication Instructions: Start your final reply with \`[re ${replyId}]\` alone on the very first line so Bridge delivers it only to channel "${binding.name}". Complete the ${batch.length} batched messages above (${idList}) in order and write your reply below that line — Bridge will automatically capture your reply and relay it back to the paired Aside session "${peerName}" (or call MCP tool \`bridge_send_to_peer\` with binding="${binding.name}", asideSessionId="${targetEp.sessionId}"; if you already handled any msg id above, ignore it). Put [BRIDGE_DONE] alone on the last line once no further back-and-forth is needed.${turnsNote}]`
+        : `[Cross-Communication Instructions: Start your final reply with \`[re ${replyId}]\` alone on the very first line so Bridge delivers it only to channel "${binding.name}". Complete the task for msg ${replyId} and write your reply below that line — Bridge will automatically capture your reply and relay it back to the paired Aside session "${peerName}" (or call MCP tool \`bridge_send_to_peer\` with binding="${binding.name}", asideSessionId="${targetEp.sessionId}"; if you already handled msg ${replyId}, ignore it). Put [BRIDGE_DONE] alone on the last line once no further back-and-forth is needed.${turnsNote}]`;
   } else {
     footer =
       batch.length > 1
-        ? `[Cross-Communication Instructions: Complete the ${batch.length} batched messages above (${idList}) in order and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Antigravity conversation (or call MCP tool \`bridge_send_to_antigravity\` with asideSessionId="${targetEp.sessionId}"; if you already handled any msg id above, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`
-        : `[Cross-Communication Instructions: Complete the task for msg ${batch[0].id} and reply normally here — Bridge will automatically capture your reply and relay it back to the paired Antigravity conversation (or call MCP tool \`bridge_send_to_antigravity\` with asideSessionId="${targetEp.sessionId}"; if you already handled msg ${batch[0].id}, ignore it). Include [BRIDGE_DONE] once no further back-and-forth is needed.${turnsNote}]`;
+        ? `[Cross-Communication Instructions: Start your final reply with \`[re ${replyId}]\` alone on the very first line so Bridge delivers it only to channel "${binding.name}". Complete the ${batch.length} batched messages above (${idList}) in order and write your reply below that line — Bridge will automatically capture your reply and relay it back to the paired Antigravity conversation (or call MCP tool \`bridge_send_to_antigravity\` with asideSessionId="${targetEp.sessionId}"; if you already handled any msg id above, ignore it). Put [BRIDGE_DONE] alone on the last line once no further back-and-forth is needed.${turnsNote}]`
+        : `[Cross-Communication Instructions: Start your final reply with \`[re ${replyId}]\` alone on the very first line so Bridge delivers it only to channel "${binding.name}". Complete the task for msg ${replyId} and write your reply below that line — Bridge will automatically capture your reply and relay it back to the paired Antigravity conversation (or call MCP tool \`bridge_send_to_antigravity\` with asideSessionId="${targetEp.sessionId}"; if you already handled msg ${replyId}, ignore it). Put [BRIDGE_DONE] alone on the last line once no further back-and-forth is needed.${turnsNote}]`;
   }
 
   // Security (Q1 #9): NEVER embed raw channelToken inside delivered chat prompts.
@@ -383,11 +384,16 @@ export class DeliveryWorker {
             sessionId,
             marker,
           );
-          if (inTranscript === true) {
+          if (
+            inTranscript === true ||
+            this.router.store.isAsideMessageAnswered(head.msg.id)
+          ) {
             this.markItemsComplete(
               handed,
               'delivered',
-              'Confirmed in Aside session transcript.',
+              inTranscript === true
+                ? 'Confirmed in Aside session transcript.'
+                : 'Confirmed answered via [re] reply tag.',
             );
           } else {
             const sameChannel = handed.filter((it) => it.binding.id === head.binding.id);
@@ -418,6 +424,7 @@ export class DeliveryWorker {
     // Explicit `push_steer` opt-in when session is running
     if (status === 'running' && head.msg.metadata?.requestedMode === 'push_steer') {
       const inspected = await this.router.aside.inspectSession(sessionId);
+      const hasTranscript = extractLastTurnPromptFromInspect(inspected).hasTranscript;
       const rev =
         inspected.ok && typeof inspected.session?.transcriptRevision === 'number'
           ? inspected.session.transcriptRevision
@@ -430,11 +437,16 @@ export class DeliveryWorker {
         20_000,
       );
       if (r.ok) {
-        this.markBatch([head.msg], 'handed_off', {
-          handedOffRev: rev,
-          handedOffAt: now,
-          detail: 'Steered running Aside session (awaiting transcript advance).',
-        });
+        if (hasTranscript) {
+          this.markBatch([head.msg], 'handed_off', {
+            handedOffRev: rev,
+            handedOffAt: now,
+            detail: 'Steered running Aside session (awaiting transcript confirmation).',
+          });
+        } else {
+          // Without transcript, never leave in handed_off or idle reconciliation will double-deliver.
+          this.markItemsComplete([head], 'started', 'Steered running Aside session.');
+        }
       } else {
         this.scheduleRetry([head.msg], r.error ?? 'Aside steer failed', now);
       }
@@ -478,6 +490,11 @@ export class DeliveryWorker {
     }
 
     if (status === 'idle') {
+      // G17: If an earlier Bridge-initiated turn on this Aside session hasn't been harvested yet,
+      // flush the watcher BEFORE starting a new turn so `inspect.answer` is never overwritten!
+      if (this.router.getBridgeInitiatedAsideTurn(sessionId) !== null) {
+        await this.router.flushWatcherForAsideSession(sessionId);
+      }
       const coalescedMsgs = coalesceMessages(
         contiguousReady.map((it) => it.msg),
         MAX_COALESCE_BYTES,
@@ -508,6 +525,15 @@ export class DeliveryWorker {
       targetSide: first.targetSide,
     });
     const lastMsg = msgs[msgs.length - 1];
+    if (msgs.length > 1) {
+      const batchIds = msgs.map((m) => m.id);
+      for (const m of msgs) {
+        this.router.store.updateMessageMetadata(m.id, {
+          ...(m.metadata ?? {}),
+          batchMessageIds: batchIds,
+        });
+      }
+    }
     const suppressAutoRelay =
       Boolean(lastMsg.metadata?.stopped) || hasTrailingBridgeDoneMarker(lastMsg.body);
 
@@ -616,10 +642,19 @@ export class DeliveryWorker {
       }
 
       this.router.store.updateMessageMetadata(fresh.id, nextMeta);
+      const effectiveState =
+        state === 'started' &&
+        (fresh.deliveryState === 'delivered' ||
+          this.router.store.isAsideMessageAnswered(fresh.id))
+          ? 'delivered'
+          : state;
       const updated = this.router.store.updateDelivery(fresh.id, {
-        deliveryState: state,
-        deliveryStatus: state,
-        deliveryDetail: detail,
+        deliveryState: effectiveState,
+        deliveryStatus: effectiveState,
+        deliveryDetail:
+          effectiveState === 'delivered' && state === 'started'
+            ? (fresh.deliveryDetail ?? detail)
+            : detail,
         nextAttemptAt: null,
       });
       if (updated) this.router.emitEvent('message:updated', updated);

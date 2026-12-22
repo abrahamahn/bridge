@@ -188,8 +188,9 @@ async function main() {
         hasFlag(rest, 'disconnect-on-exit') && !hasFlag(rest, 'keep-bindings');
 
       const httpServer = createBridgeHttpServer(config, router);
-      const watcher = new VerificationAutoWatcher(router, 5000);
+      const watcher = new VerificationAutoWatcher(router, 2500);
       const deliveryWorker = new DeliveryWorker(router, 2000);
+      router.attachWatcher(watcher);
       router.attachDeliveryWorker(deliveryWorker);
       let bound: { host: string; port: number; scheme: 'http' | 'https' };
       try {

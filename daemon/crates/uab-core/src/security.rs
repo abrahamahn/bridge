@@ -845,6 +845,8 @@ pub struct CheckoutState {
     pub origin: String,
     pub action_kind: String,
     pub action_label: String,
+    #[serde(default)]
+    pub target: String,
     pub amount: Option<String>,
     pub recipient: Option<String>,
 }
@@ -921,7 +923,7 @@ pub struct ConsequentialActionGuard {
 }
 
 impl ConsequentialActionGuard {
-    /// Records a single-use approval bound strictly to `(origin, amount, recipient)`.
+    /// Records a single-use approval bound strictly to `(origin, action_kind, action_label, target, amount, recipient)`.
     pub fn grant_once(&self, session_id: &str, tab_id: &str, state: CheckoutState) {
         self.grants
             .lock()
@@ -937,8 +939,55 @@ impl ConsequentialActionGuard {
             .remove(&(session_id.to_string(), tab_id.to_string()));
     }
 
-    /// Checks whether a consequential click is covered by a valid, unchanged single-use grant.
-    /// If the grant existed but amount/recipient/origin changed (R8), voids the grant and returns `StateChanged`!
+    fn states_match(prev: &CheckoutState, current: &CheckoutState) -> bool {
+        let same_origin = prev.origin.eq_ignore_ascii_case(&current.origin);
+        let same_kind = prev.action_kind.eq_ignore_ascii_case(&current.action_kind);
+        let same_label = prev
+            .action_label
+            .trim()
+            .eq_ignore_ascii_case(current.action_label.trim());
+        let same_target = prev.target == current.target;
+        let same_amount = prev.amount == current.amount;
+        let same_recipient = prev.recipient == current.recipient;
+        same_origin && same_kind && same_label && same_target && same_amount && same_recipient
+    }
+
+    /// G26: Checks whether a consequential click is covered by a valid, unchanged single-use grant
+    /// WITHOUT consuming a matching grant yet (so earlier grants survive if a later gate pauses).
+    /// If a grant existed on `(session_id, tab_id)` but ANY bound field changed (R8 / G25),
+    /// voids the grant immediately and returns `StateChanged`!
+    pub fn peek_or_block(
+        &self,
+        session_id: &str,
+        tab_id: &str,
+        current: CheckoutState,
+    ) -> HardStopOutcome {
+        let key = (session_id.to_string(), tab_id.to_string());
+        let mut map = self.grants.lock().unwrap();
+        if let Some(prev) = map.get(&key) {
+            if Self::states_match(prev, &current) {
+                return HardStopOutcome::ApprovedOnce;
+            }
+            let prev = map.remove(&key).unwrap();
+            return HardStopOutcome::StateChanged {
+                previous: prev,
+                current,
+            };
+        }
+        HardStopOutcome::RequiresApproval { current }
+    }
+
+    /// Consumes a previously peeked single-use grant right before execution.
+    pub fn consume_once(&self, session_id: &str, tab_id: &str) -> bool {
+        self.grants
+            .lock()
+            .unwrap()
+            .remove(&(session_id.to_string(), tab_id.to_string()))
+            .is_some()
+    }
+
+    /// Checks whether a consequential click is covered by a valid, unchanged single-use grant and consumes it.
+    /// If the grant existed but origin/kind/label/target/amount/recipient changed (R8 / G25), voids the grant and returns `StateChanged`!
     pub fn verify_or_block(
         &self,
         session_id: &str,
@@ -948,10 +997,7 @@ impl ConsequentialActionGuard {
         let key = (session_id.to_string(), tab_id.to_string());
         let mut map = self.grants.lock().unwrap();
         if let Some(prev) = map.remove(&key) {
-            let same_origin = prev.origin.eq_ignore_ascii_case(&current.origin);
-            let same_amount = prev.amount == current.amount;
-            let same_recipient = prev.recipient == current.recipient;
-            if same_origin && same_amount && same_recipient {
+            if Self::states_match(&prev, &current) {
                 return HardStopOutcome::ApprovedOnce;
             }
             return HardStopOutcome::StateChanged {
@@ -1028,6 +1074,10 @@ pub struct TabLease {
     pub session_name: String,
     pub acquired_at: String,
     pub human_takeover: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// Exclusive Tab Lease & Human Take-Over manager (S1 §2 / §4):
@@ -1047,7 +1097,7 @@ impl TabLeaseManager {
         is_mutating: bool,
     ) -> Result<(), String> {
         let mut map = self.inner.lock().unwrap();
-        if let Some(existing) = map.get(tab_id) {
+        let (prev_url, prev_title) = if let Some(existing) = map.get(tab_id) {
             if existing.human_takeover {
                 return Err(format!(
                     "HUMAN_TAKEOVER_ACTIVE: operator currently has manual control of tab \"{}\". Wait for Hand Back before acting.",
@@ -1060,7 +1110,10 @@ impl TabLeaseManager {
                     tab_id, existing.session_name, existing.session_id
                 ));
             }
-        }
+            (existing.url.clone(), existing.title.clone())
+        } else {
+            (None, None)
+        };
         if is_mutating {
             map.insert(
                 tab_id.to_string(),
@@ -1070,10 +1123,24 @@ impl TabLeaseManager {
                     session_name: session_name.to_string(),
                     acquired_at: Utc::now().to_rfc3339(),
                     human_takeover: false,
+                    url: prev_url,
+                    title: prev_title,
                 },
             );
         }
         Ok(())
+    }
+
+    pub fn update_tab_meta(&self, tab_id: &str, url: Option<&str>, title: Option<&str>) {
+        let mut map = self.inner.lock().unwrap();
+        if let Some(existing) = map.get_mut(tab_id) {
+            if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
+                existing.url = Some(u.to_string());
+            }
+            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                existing.title = Some(t.to_string());
+            }
+        }
     }
 
     pub fn release(&self, tab_id: &str, session_id: Option<&str>) -> bool {
@@ -1098,6 +1165,8 @@ impl TabLeaseManager {
                 session_name: "operator".into(),
                 acquired_at: Utc::now().to_rfc3339(),
                 human_takeover: true,
+                url: None,
+                title: None,
             });
             entry.human_takeover = true;
             entry.clone()
@@ -1117,6 +1186,8 @@ impl TabLeaseManager {
                 session_name: "operator".into(),
                 acquired_at: Utc::now().to_rfc3339(),
                 human_takeover: false,
+                url: None,
+                title: None,
             }
         }
     }

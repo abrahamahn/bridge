@@ -391,6 +391,26 @@ pub struct PendingMcpCallRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PendingConsequentialGrantRecord {
+    pub session_id: String,
+    pub tab_id: String,
+    pub state_json: String,
+    #[serde(default)]
+    pub ask_tool_name: Option<String>,
+    #[serde(default)]
+    pub ask_args_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTakeoverHandoffRecord {
+    pub session_id: String,
+    pub tab_id: String,
+    pub host: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingRugpullPinRecord {
     pub connector_name: String,
     pub tool_name: String,

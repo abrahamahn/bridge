@@ -52,6 +52,9 @@ pub struct AgentTask {
     pub cost_estimate_usd: f64,
     pub cost_cap_usd: f64,
     pub spent_usd: f64,
+    /// G5: True whenever at least one step ran on an unpriced or unknown-usage model/provider.
+    #[serde(default)]
+    pub cost_unknown: bool,
     pub tokens_used: u64,
     pub step_count: u32,
     pub max_steps: u32,

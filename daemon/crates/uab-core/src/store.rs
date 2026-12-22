@@ -1,8 +1,9 @@
 use crate::types::{
     AgentSession, ApprovalField, ApprovalRequest, AuditEvent, BridgeMessage, ChatThread,
     CreateConnectorInput, CreateSessionInput, McpConnector, McpTransportKind,
-    MobilePushSubscriptionRecord, ModelDefaults, PendingMcpCallRecord, PendingRugpullPinRecord,
-    PermissionMode, SavedModelProvider, SessionStatus, StoredChatMessage, TaskPendingActionRecord,
+    MobilePushSubscriptionRecord, ModelDefaults, PendingConsequentialGrantRecord,
+    PendingMcpCallRecord, PendingRugpullPinRecord, PendingTakeoverHandoffRecord, PermissionMode,
+    SavedModelProvider, SessionStatus, StoredChatMessage, TaskPendingActionRecord,
     UpdateSessionInput, UpsertModelProviderInput,
 };
 use anyhow::{Context, Result};
@@ -163,6 +164,35 @@ impl Store {
                 tool_name TEXT NOT NULL,
                 expected_hash TEXT NOT NULL,
                 description TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_consequential_grants (
+                approval_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                tab_id TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                ask_tool_name TEXT,
+                ask_args_hash TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_takeover_handoffs (
+                approval_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                tab_id TEXT NOT NULL,
+                host TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_extra_grants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                approval_id TEXT NOT NULL REFERENCES approvals(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                connector_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                schema_hash TEXT NOT NULL,
+                args_hash TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
 
@@ -360,6 +390,10 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE approvals ADD COLUMN full_args TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN cost_unknown INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -639,16 +673,75 @@ impl Store {
                 params![new_token(), &now, &s.id],
             )?;
         }
+        drop(conn);
+        for s in &active {
+            let _ = self.stop_tasks_for_session(
+                &s.id,
+                "SESSION_INACTIVE: bound session revoked; task stopped.",
+            );
+        }
         Ok(active.len())
     }
 
     pub fn delete_session(&self, id: &str) -> Result<bool> {
+        let target_ids: Vec<String> = {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            let mut stmt =
+                conn.prepare("SELECT id FROM sessions WHERE id = ?1 OR name = ?1")?;
+            stmt.query_map(params![id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        for sid in &target_ids {
+            let _ = self.stop_tasks_for_session(
+                sid,
+                "SESSION_NOT_FOUND: bound session deleted; task stopped.",
+            );
+        }
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let changed = conn.execute(
             "DELETE FROM sessions WHERE id = ?1 OR name = ?1",
             params![id],
         )?;
         Ok(changed > 0)
+    }
+
+    /// G1: Transitions any non-terminal tasks (both autonomous and external-tracked) for a
+    /// deleted/revoked session to `failed` and clears pending approvals so they never stick as `running`.
+    pub fn stop_tasks_for_session(
+        &self,
+        session_id: &str,
+        reason: &str,
+    ) -> Result<Vec<crate::replay::AgentTask>> {
+        let now = now_iso();
+        let affected_ids: Vec<String> = {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT id FROM tasks
+                 WHERE session_id = ?1
+                   AND status IN ('queued', 'running', 'waiting_human', 'paused')",
+            )?;
+            let ids = stmt
+                .query_map(params![session_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            for tid in &ids {
+                conn.execute(
+                    "UPDATE tasks SET status = 'failed', steer_note = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![reason, &now, tid],
+                )?;
+                conn.execute(
+                    "DELETE FROM task_pending_actions WHERE task_id = ?1",
+                    params![tid],
+                )?;
+            }
+            ids
+        };
+        let mut updated = Vec::new();
+        for tid in affected_ids {
+            if let Some(t) = self.get_task(&tid)? {
+                updated.push(t);
+            }
+        }
+        Ok(updated)
     }
 
     // ---------- External MCP Connectors ----------
@@ -1085,6 +1178,219 @@ impl Store {
         Ok(rec)
     }
 
+    // ---------- G25/G26: Consequential, Takeover & Multi-Gate Pending Grants ----------
+
+    pub fn save_pending_consequential_grant(
+        &self,
+        approval_id: &str,
+        rec: &PendingConsequentialGrantRecord,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_consequential_grants (
+                approval_id, session_id, tab_id, state_json, ask_tool_name, ask_args_hash, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                approval_id,
+                &rec.session_id,
+                &rec.tab_id,
+                &rec.state_json,
+                &rec.ask_tool_name,
+                &rec.ask_args_hash,
+                now_iso(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn take_pending_consequential_grant(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<PendingConsequentialGrantRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let rec = conn
+            .query_row(
+                "SELECT session_id, tab_id, state_json, ask_tool_name, ask_args_hash
+                 FROM pending_consequential_grants WHERE approval_id = ?1",
+                params![approval_id],
+                |r| {
+                    Ok(PendingConsequentialGrantRecord {
+                        session_id: r.get(0)?,
+                        tab_id: r.get(1)?,
+                        state_json: r.get(2)?,
+                        ask_tool_name: r.get(3)?,
+                        ask_args_hash: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        if rec.is_some() {
+            conn.execute(
+                "DELETE FROM pending_consequential_grants WHERE approval_id = ?1",
+                params![approval_id],
+            )?;
+        }
+        Ok(rec)
+    }
+
+    pub fn find_open_pending_consequential_grant(
+        &self,
+        session_id: &str,
+        tab_id: &str,
+        state_json: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<String>> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(max_age_secs)).to_rfc3339();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT p.approval_id
+                 FROM pending_consequential_grants p
+                 JOIN approvals a ON a.id = p.approval_id
+                 WHERE a.status = 'pending'
+                   AND p.session_id = ?1
+                   AND p.tab_id = ?2
+                   AND p.state_json = ?3
+                   AND a.created_at >= ?4
+                 ORDER BY a.created_at DESC
+                 LIMIT 1",
+                params![session_id, tab_id, state_json, cutoff],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn save_pending_takeover_handoff(
+        &self,
+        approval_id: &str,
+        rec: &PendingTakeoverHandoffRecord,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_takeover_handoffs (
+                approval_id, session_id, tab_id, host, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![approval_id, &rec.session_id, &rec.tab_id, &rec.host, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn take_pending_takeover_handoff(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<PendingTakeoverHandoffRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let rec = conn
+            .query_row(
+                "SELECT session_id, tab_id, host
+                 FROM pending_takeover_handoffs WHERE approval_id = ?1",
+                params![approval_id],
+                |r| {
+                    Ok(PendingTakeoverHandoffRecord {
+                        session_id: r.get(0)?,
+                        tab_id: r.get(1)?,
+                        host: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        if rec.is_some() {
+            conn.execute(
+                "DELETE FROM pending_takeover_handoffs WHERE approval_id = ?1",
+                params![approval_id],
+            )?;
+        }
+        Ok(rec)
+    }
+
+    pub fn add_pending_extra_grant(
+        &self,
+        approval_id: &str,
+        rec: &PendingMcpCallRecord,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO pending_extra_grants (
+                approval_id, session_id, connector_name, tool_name, schema_hash, args_hash, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                approval_id,
+                &rec.session_id,
+                &rec.connector_name,
+                &rec.tool_name,
+                &rec.schema_hash,
+                &rec.args_hash,
+                now_iso(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn take_pending_extra_grants(
+        &self,
+        approval_id: &str,
+    ) -> Result<Vec<PendingMcpCallRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT session_id, connector_name, tool_name, schema_hash, args_hash
+             FROM pending_extra_grants WHERE approval_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![approval_id], |r| {
+                Ok(PendingMcpCallRecord {
+                    session_id: r.get(0)?,
+                    connector_name: r.get(1)?,
+                    tool_name: r.get(2)?,
+                    schema_hash: r.get(3)?,
+                    args_hash: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !rows.is_empty() {
+            conn.execute(
+                "DELETE FROM pending_extra_grants WHERE approval_id = ?1",
+                params![approval_id],
+            )?;
+        }
+        Ok(rows)
+    }
+
+    /// G28: Expires ALL pending approvals (regardless of category) older than `ttl_secs`
+    /// and cleans up their pending grant records so stale cards never survive.
+    pub fn expire_stale_approvals(&self, ttl_secs: i64) -> Result<Vec<ApprovalRequest>> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(ttl_secs.max(1))).to_rfc3339();
+        let now = now_iso();
+        let expired_ids: Vec<String> = {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT id FROM approvals WHERE status = 'pending' AND created_at < ?1",
+            )?;
+            let ids = stmt
+                .query_map(params![&cutoff], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            for id in &ids {
+                conn.execute(
+                    "UPDATE approvals SET status = 'expired', response_note = ?1, resolved_at = ?2 WHERE id = ?3 AND status = 'pending'",
+                    params!["Approval card expired after 15 minutes", &now, id],
+                )?;
+                conn.execute("DELETE FROM pending_mcp_calls WHERE approval_id = ?1", params![id])?;
+                conn.execute("DELETE FROM pending_rugpull_pins WHERE approval_id = ?1", params![id])?;
+                conn.execute("DELETE FROM pending_consequential_grants WHERE approval_id = ?1", params![id])?;
+                conn.execute("DELETE FROM pending_takeover_handoffs WHERE approval_id = ?1", params![id])?;
+                conn.execute("DELETE FROM pending_extra_grants WHERE approval_id = ?1", params![id])?;
+            }
+            ids
+        };
+        let mut out = Vec::new();
+        for id in expired_ids {
+            if let Some(a) = self.get_approval(&id)? {
+                out.push(a);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn resolve_approval(
         &self,
         id: &str,
@@ -1346,6 +1652,7 @@ impl Store {
             cost_estimate_usd: r.get("cost_estimate_usd")?,
             cost_cap_usd: r.get("cost_cap_usd")?,
             spent_usd: r.get("spent_usd")?,
+            cost_unknown: r.get::<_, i64>("cost_unknown").unwrap_or(0) != 0,
             tokens_used: r.get::<_, i64>("tokens_used")? as u64,
             step_count: r.get::<_, i64>("step_count")? as u32,
             max_steps: r.get::<_, i64>("max_steps")? as u32,
@@ -1596,8 +1903,91 @@ impl Store {
             "UPDATE tasks SET status = ?1, steer_note = ?2, operator_note = ?3, operator_note_seq = ?4, updated_at = ?5 WHERE id = ?6",
             params![next_status, next_display, next_op_note, next_seq, &now, id],
         )?;
+        // G27: Clear any pending approval linkage when operator stops, pauses, completes, or fails a task
+        if matches!(next_status, "paused" | "completed" | "failed" | "cancelled") {
+            conn.execute(
+                "DELETE FROM task_pending_actions WHERE task_id = ?1",
+                params![id],
+            )?;
+        }
         drop(conn);
         self.get_task(id)
+    }
+
+    /// G27: Atomic compare-and-set transition from `waiting_human` -> `running` ONLY when the task is
+    /// still `waiting_human`, autonomous, and still linked to `approval_id`. Prevents approving an
+    /// old card from restarting a paused or stopped task.
+    pub fn resume_task_from_waiting_human(
+        &self,
+        task_id: &str,
+        approval_id: &str,
+        note: &str,
+    ) -> Result<Option<crate::replay::AgentTask>> {
+        let now = now_iso();
+        let changed = {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            conn.execute(
+                "UPDATE tasks
+                 SET status = 'running', steer_note = ?1, updated_at = ?2
+                 WHERE id = ?3
+                   AND status = 'waiting_human'
+                   AND autonomous = 1
+                   AND EXISTS (
+                       SELECT 1 FROM task_pending_actions
+                       WHERE task_id = ?3 AND approval_id = ?4
+                   )",
+                params![note, &now, task_id, approval_id],
+            )?
+        };
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task(task_id)
+    }
+
+    /// G27: Atomic compare-and-set transition from `waiting_human` -> `failed` when an approval card
+    /// is denied or expired, clearing `task_pending_actions` without overwriting paused/completed tasks.
+    pub fn fail_task_from_waiting_human(
+        &self,
+        task_id: &str,
+        approval_id: &str,
+        note: &str,
+    ) -> Result<Option<crate::replay::AgentTask>> {
+        let now = now_iso();
+        let changed = {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            let n = conn.execute(
+                "UPDATE tasks
+                 SET status = 'failed', steer_note = ?1, updated_at = ?2
+                 WHERE id = ?3
+                   AND status = 'waiting_human'
+                   AND EXISTS (
+                       SELECT 1 FROM task_pending_actions
+                       WHERE task_id = ?3 AND approval_id = ?4
+                   )",
+                params![note, &now, task_id, approval_id],
+            )?;
+            conn.execute(
+                "DELETE FROM task_pending_actions WHERE task_id = ?1 AND approval_id = ?2",
+                params![task_id, approval_id],
+            )?;
+            n
+        };
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task(task_id)
+    }
+
+    /// G5: Marks a task as having at least one unpriced / unknown-usage step so Mission Control
+    /// displays `unknown` instead of a misleading `$0.00`.
+    pub fn mark_task_cost_unknown(&self, task_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE tasks SET cost_unknown = 1, updated_at = ?1 WHERE id = ?2",
+            params![now_iso(), task_id],
+        )?;
+        Ok(())
     }
 
     pub fn steer_task(

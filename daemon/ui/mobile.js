@@ -229,9 +229,9 @@ async function togglePushAlerts(ev) {
       await updatePushButtonState();
       setMsg('Empty-wake Web Push enabled.');
     } else {
-      await idbPut('push_subscribed', true);
+      await idbPut('push_subscribed', false);
       await updatePushButtonState();
-      setMsg('Local browser alerts enabled (Web Push requires HTTPS).');
+      setMsg('Web Push requires HTTPS and a supporting browser.');
     }
   } catch (err) {
     setMsg(`Alerts error: ${err.message}`);
@@ -257,18 +257,24 @@ async function refreshTabs(dev) {
       return;
     }
     listEl.innerHTML = leases
-      .map(
-        (l) => `
+      .map((l) => {
+        const heading = l.title || l.site || `Tab ${l.tabId}`;
+        const subParts = [];
+        if (l.site && l.site !== heading) subParts.push(l.site);
+        subParts.push(`Tab ${l.tabId}`);
+        subParts.push(l.sessionName || 'agent');
+        subParts.push(l.humanTakeover ? 'Human control' : 'Agent driving');
+        return `
         <div class="m-card" style="background:#0c0c0e;padding:10px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-            <div>
-              <strong style="font-size:13px">Tab ${esc(l.tabId)}</strong>
-              <div class="m-meta">${esc(l.sessionName || 'agent')} · ${l.humanTakeover ? 'Human control' : 'Agent driving'}</div>
+            <div style="min-width:0">
+              <strong style="font-size:13px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(heading)}</strong>
+              <div class="m-meta">${esc(subParts.join(' · '))}</div>
             </div>
             <button class="m-btn ${l.humanTakeover ? '' : 'm-btn-primary'}" data-tab-action="${l.humanTakeover ? 'handback' : 'takeover'}" data-tab-id="${esc(l.tabId)}">${l.humanTakeover ? 'Hand back' : 'Take over'}</button>
           </div>
-        </div>`,
-      )
+        </div>`;
+      })
       .join('');
     listEl.querySelectorAll('[data-tab-action]').forEach((btn) => {
       btn.addEventListener('click', async (ev) => {

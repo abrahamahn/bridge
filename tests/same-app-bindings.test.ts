@@ -1319,5 +1319,126 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
       unreadOnly: true,
     });
     expect(inbox.messages?.map((m) => m.body)).toEqual(['Combined batch answer']);
+
+    // 4. G17 (reply persistence across subsequent turns): if sendFromAside fails on Turn 1
+    //    AND Turn 2 immediately finishes with a new answer before retry, Turn 1's saved reply
+    //    MUST NOT be lost — BOTH Turn 1 and Turn 2 are relayed!
+    const t1 = await router.sendFromAntigravity({
+      conversationId: 'agy-g17',
+      bindingRef: binding.id,
+      body: 'Turn 1 question',
+    });
+    await worker.tick(Date.now() + 300);
+    const t2 = await router.sendFromAntigravity({
+      conversationId: 'agy-g17',
+      bindingRef: binding.id,
+      body: 'Turn 2 question',
+    });
+    store.updateDelivery(t2.message!.id, { deliveryState: 'started', deliveryStatus: 'started' });
+
+    answer = `[re ${t1.message!.id}]\nTurn 1 important answer`;
+    let failOnce = true;
+    router.sendFromAside = async (input) => {
+      if (failOnce) {
+        failOnce = false;
+        return { ok: false, error: 'Temporary failure on Turn 1' };
+      }
+      return origSendFromAside(input);
+    };
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+    expect(store.getMessageById(t1.message!.id)!.metadata?.pendingAsideReply).toBe(
+      'Turn 1 important answer',
+    );
+
+    // Turn 2 completes BEFORE the next watcher poll, overwriting inspect.answer!
+    answer = `[re ${t2.message!.id}]\nTurn 2 follow-up answer`;
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(2);
+    const bothInbox = router.receiveForAntigravity({
+      conversationId: 'agy-g17',
+      bindingRef: binding.id,
+      unreadOnly: true,
+    });
+    expect(bothInbox.messages?.map((m) => m.body)).toEqual([
+      'Turn 1 important answer',
+      'Turn 2 follow-up answer',
+    ]);
+  });
+
+  it('G23 (parts a & b): nonexistent Aside session fails immediately, and resume timeout marks outcome unknown without blind resend', async () => {
+    const { store, aside, router, worker } = createHarness({ autoAttachWorker: false });
+    const missingBinding = router.createBinding({
+      name: 'g23-missing',
+      antigravityConversationId: 'agy-missing',
+      asideSessionId: 'as-does-not-exist',
+      agyDeliveryMode: 'inbox',
+    });
+    aside.setBinaryPath('/fake/aside.exe');
+
+    // (a) Aside daemon IS reachable (`listSessions` ok), but `inspectSession` returns "Session not found"
+    aside.listSessions = async () => ({ sessions: [] });
+    aside.inspectSession = async () => ({
+      ok: false,
+      error: 'Session not found: as-does-not-exist',
+    });
+    const m1 = await router.sendFromAntigravity({
+      conversationId: 'agy-missing',
+      bindingRef: missingBinding.id,
+      body: 'Hello missing session',
+    });
+    await worker.tick(Date.now());
+    const row1 = store.getMessageById(m1.message!.id)!;
+    expect(row1.deliveryState).toBe('failed');
+    expect(row1.deliveryDetail).toMatch(/Aside session not found/i);
+    expect(row1.deliveryDetail).not.toMatch(/Aside offline/i);
+    expect(row1.attempts).toBe(1);
+
+    // (b) Outer 25s CLI timeout on `session resume` MUST mark outcome unknown (`failed`, no nextAttemptAt)
+    //     and NEVER blindly resend on subsequent ticks!
+    const timeoutBinding = router.createBinding({
+      name: 'g23-timeout',
+      antigravityConversationId: 'agy-timeout',
+      asideSessionId: 'as-slow-cli',
+      agyDeliveryMode: 'inbox',
+    });
+    aside.listSessions = async () => ({
+      sessions: [
+        {
+          id: 'as-slow-cli',
+          title: 'Slow CLI',
+          status: 'idle',
+          incognito: false,
+          ephemeral: false,
+          createdAt: null,
+          updatedAt: null,
+          source: 'mock',
+        },
+      ],
+    });
+    let resumeCalls = 0;
+    aside.run = async () => {
+      resumeCalls += 1;
+      return {
+        ok: false,
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        error: 'Aside CLI timed out after 25s',
+      };
+    };
+    const m2 = await router.sendFromAntigravity({
+      conversationId: 'agy-timeout',
+      bindingRef: timeoutBinding.id,
+      body: 'Run once only',
+    });
+    const t0 = Date.now();
+    await worker.tick(t0);
+    await worker.tick(t0 + 20_000);
+    await worker.tick(t0 + 60_000);
+    const row2 = store.getMessageById(m2.message!.id)!;
+    expect(resumeCalls).toBe(1);
+    expect(row2.deliveryState).toBe('failed');
+    expect(row2.deliveryDetail).toMatch(/Delivery result unknown/i);
+    expect(row2.deliveryDetail).not.toMatch(/Aside offline/i);
+    expect(row2.nextAttemptAt).toBeNull();
   });
 });

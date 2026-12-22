@@ -2301,21 +2301,49 @@ async fn run_agent_chat_with_cli_dir(
 
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
+            // G6a: Stream stdout/stderr into shared capped buffers so bytes ALREADY received before
+            // a lingering grandchild holds the pipe open past 1.5s are preserved instead of discarded!
+            let stdout_buf = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+            let stderr_buf = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+            let stdout_buf_w = stdout_buf.clone();
             let mut stdout_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(p) = stdout_pipe.take() {
-                    let mut limited = tokio::io::AsyncReadExt::take(p, 4 * 1024 * 1024);
-                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf).await;
+                if let Some(mut p) = stdout_pipe.take() {
+                    let mut chunk = [0u8; 8192];
+                    const MAX_BYTES: usize = 4 * 1024 * 1024;
+                    loop {
+                        match tokio::io::AsyncReadExt::read(&mut p, &mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut g = stdout_buf_w.lock().await;
+                                let rem = MAX_BYTES.saturating_sub(g.len());
+                                if rem == 0 {
+                                    break;
+                                }
+                                g.extend_from_slice(&chunk[..n.min(rem)]);
+                            }
+                        }
+                    }
                 }
-                buf
             });
+            let stderr_buf_w = stderr_buf.clone();
             let mut stderr_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(p) = stderr_pipe.take() {
-                    let mut limited = tokio::io::AsyncReadExt::take(p, 4 * 1024 * 1024);
-                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf).await;
+                if let Some(mut p) = stderr_pipe.take() {
+                    let mut chunk = [0u8; 8192];
+                    const MAX_BYTES: usize = 4 * 1024 * 1024;
+                    loop {
+                        match tokio::io::AsyncReadExt::read(&mut p, &mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut g = stderr_buf_w.lock().await;
+                                let rem = MAX_BYTES.saturating_sub(g.len());
+                                if rem == 0 {
+                                    break;
+                                }
+                                g.extend_from_slice(&chunk[..n.min(rem)]);
+                            }
+                        }
+                    }
                 }
-                buf
             });
 
             // G6: Race child completion against live KillSwitch watch AND timeout!
@@ -2358,16 +2386,19 @@ async fn run_agent_chat_with_cli_dir(
 
             // G6a: Bound post-exit pipe drain against KillSwitch AND a short grace timeout!
             // If a background grandchild inherited stdout/stderr FD and outlived the parent child,
-            // kill the process group & abort pipe tasks instead of hanging forever.
+            // kill the process group & abort pipe tasks while KEEPING all bytes already read.
             stdin_task.abort();
             let drain_deadline = tokio::time::sleep(Duration::from_millis(1500));
             tokio::pin!(drain_deadline);
             let (out_bytes, err_bytes) = tokio::select! {
-                res = async {
-                    let o = (&mut stdout_task).await.unwrap_or_default();
-                    let e = (&mut stderr_task).await.unwrap_or_default();
+                _ = async {
+                    let _ = (&mut stdout_task).await;
+                    let _ = (&mut stderr_task).await;
+                } => {
+                    let o = stdout_buf.lock().await.clone();
+                    let e = stderr_buf.lock().await.clone();
                     (o, e)
-                } => res,
+                }
                 _ = wait_for_kill_switch(&mut ks_rx) => {
                     stdout_task.abort();
                     stderr_task.abort();
@@ -2383,7 +2414,12 @@ async fn run_agent_chat_with_cli_dir(
                     stdout_task.abort();
                     stderr_task.abort();
                     terminate_cli_process_tree(child_pid).await;
-                    (Vec::new(), b"CLI exited while a child process still held stdout/stderr open; terminated lingering process tree.".to_vec())
+                    let o = stdout_buf.lock().await.clone();
+                    let mut e = stderr_buf.lock().await.clone();
+                    if e.is_empty() && o.is_empty() {
+                        e = b"CLI exited while a child process still held stdout/stderr open; terminated lingering process tree.".to_vec();
+                    }
+                    (o, e)
                 }
             };
             drop(mcp_guard);
@@ -3529,14 +3565,14 @@ time.sleep(30)
         assert!(grok_err.to_string().contains("CLI_LOCKDOWN_UNSUPPORTED"));
 
         // 4. G6a: CLI child spawns a background grandchild holding stdout open and exits immediately ->
-        //    MUST NOT hang forever on stdout_task.await (completes in < 4s)!
+        //    MUST NOT hang forever on stdout_task.await (completes in < 4s) AND MUST preserve the reply!
         write_executable_script(
             &tmp,
             "grok",
             "#!/usr/bin/env python3\nimport sys, subprocess\nif '--help' in sys.argv:\n    print('grok --tools --prompt-file')\n    sys.exit(0)\nsubprocess.Popen(['sleep', '30'])\nprint('{\"response\":\"parent exited\"}', flush=True)\n",
         );
         let t0 = Instant::now();
-        let _ = run_agent_chat_with_cli_dir(
+        let drain_res = run_agent_chat_with_cli_dir(
             &hub,
             4890,
             AgentChatRequest {
@@ -3565,6 +3601,13 @@ time.sleep(30)
             t0.elapsed() < Duration::from_secs(4),
             "G6a VIOLATION: stdout_task hung after child exited ({:?})",
             t0.elapsed()
+        );
+        let drain_out = drain_res
+            .expect("G6a VIOLATION: already-received CLI reply was discarded on drain timeout");
+        assert!(
+            drain_out.reply.contains("parent exited"),
+            "expected preserved reply text 'parent exited', got: {}",
+            drain_out.reply
         );
 
         // 5. G6c: KillSwitch trips while a slow Bridge tool call (`os_shell_run` sleeping 20s) is running

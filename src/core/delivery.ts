@@ -19,9 +19,24 @@ export const DELIVERY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 export const DELIVERY_GIVE_UP_MS = 10 * 60_000;
 export const IDLE_HANDOFF_TICKS_BEFORE_RESUME = 2;
 
+export function isAsideSessionNotFoundError(err?: string): boolean {
+  if (!err) return false;
+  return /session\b[^.\n]*not found|not found[^.\n]*\bsession|no such session|unknown session|invalid session|session[^.\n]*does not exist|session[^.\n]*(?:deleted|archived)|\b404\b/i.test(
+    err,
+  );
+}
+
+export function isAsideTimeoutError(err?: string): boolean {
+  if (!err) return false;
+  return /timed out|etimedout/i.test(err);
+}
+
 export function isAsideOfflineError(err?: string): boolean {
   if (!err) return false;
-  return /econnrefused|enoent|enotfound|econnreset|etimedout|socket hang up|daemon.*not running|not running|offline|unreachable|cannot connect|failed to connect|timed out|connection refused|aside.*not found|ipc.*unavailable/i.test(
+  if (isAsideSessionNotFoundError(err) || isAsideTimeoutError(err)) {
+    return false;
+  }
+  return /econnrefused|enoent|enotfound|econnreset|socket hang up|daemon.*not running|not running|offline|unreachable|cannot connect|failed to connect|connection refused|aside cli binary not found|ipc.*unavailable/i.test(
     err,
   );
 }
@@ -336,6 +351,7 @@ export class DeliveryWorker {
             batch.items,
             sessionStatus,
             sessionError,
+            !listed.error,
             nowMs,
           );
           processed += 1;
@@ -357,6 +373,7 @@ export class DeliveryWorker {
     items: QueuedTarget[],
     status: string | undefined,
     listError: string | undefined,
+    asideDaemonReachable: boolean,
     now: number,
   ): Promise<void> {
     // 0. Short-circuit any messages already pulled through Aside MCP (`readAt` or `readBySessions`)
@@ -550,8 +567,22 @@ export class DeliveryWorker {
     }
 
     const offlineErr = listError ?? `Aside session status is ${status ?? 'unknown'}`;
+    // G23a: A nonexistent / deleted / archived Aside session MUST fail immediately with a clear
+    // error instead of showing "Aside offline" and retrying forever!
+    const isDeletedOrArchived = status === 'archived' || status === 'deleted';
+    if (
+      isDeletedOrArchived ||
+      isAsideSessionNotFoundError(listError) ||
+      (asideDaemonReachable && !status && !isAsideOfflineError(listError) && !isAsideTimeoutError(listError))
+    ) {
+      this.failImmediately(
+        [head.msg],
+        `Aside session not found (${sessionId}): ${offlineErr}`,
+      );
+      return;
+    }
     this.scheduleRetry([head.msg], offlineErr, now, {
-      offline: isAsideOfflineError(listError) || (!status && Boolean(listError)),
+      offline: isAsideOfflineError(listError),
     });
   }
 
@@ -605,18 +636,58 @@ export class DeliveryWorker {
       return;
     }
 
-    // Roll back persisted owner if resume failed before starting a turn
+    // G23b: If `aside session resume` hit the outer CLI timeout (25s), the turn may ALREADY have
+    // started inside Aside. Treat it as "delivery outcome unknown": NEVER resend blindly (avoiding
+    // duplicate turns!), and keep the persisted turn owner intact so if Aside replies with `[re msg_...]`
+    // the watcher still relays and marks it delivered!
+    const resumeErr = r.error ?? 'Aside session resume failed';
+    if (isAsideTimeoutError(resumeErr)) {
+      this.failImmediately(
+        msgs,
+        `Delivery result unknown (Aside resume timed out) — not resent automatically to avoid duplicates; check Aside or click Retry: ${resumeErr}`,
+      );
+      return;
+    }
+
+    // Roll back persisted owner ONLY when resume definitively failed before starting a turn
     this.router.clearBridgeInitiatedAsideTurnIfMessage(sessionId, lastMsg.id);
 
-    const errLower = (r.error ?? '').toLowerCase();
+    const errLower = resumeErr.toLowerCase();
     if (/running|busy|active|in progress/.test(errLower)) {
       return;
     }
 
-    const resumeErr = r.error ?? 'Aside session resume failed';
+    if (isAsideSessionNotFoundError(resumeErr)) {
+      this.failImmediately(msgs, `Aside session not found (${sessionId}): ${resumeErr}`);
+      return;
+    }
+
     this.scheduleRetry(msgs, resumeErr, now, {
       offline: isAsideOfflineError(resumeErr),
     });
+  }
+
+  private failImmediately(batch: BridgeMessage[], detail: string): void {
+    for (const m of batch) {
+      const fresh = this.router.store.getMessageById(m.id) ?? m;
+      const attempts = (fresh.attempts ?? 0) + 1;
+      const updated = this.router.store.updateDelivery(fresh.id, {
+        deliveryState: 'failed',
+        deliveryStatus: 'failed',
+        attempts,
+        nextAttemptAt: null,
+        deliveryDetail: detail,
+      });
+      if (updated) this.router.emitEvent('message:updated', updated);
+      this.router.store.recordAudit({
+        eventType: 'delivery_failed',
+        actor: 'delivery_worker',
+        bindingId: fresh.bindingId,
+        allowed: false,
+        reason: `Delivery of ${fresh.id} failed immediately: ${detail}`,
+        details: { messageId: fresh.id, attempts, detail },
+      });
+    }
   }
 
   private async deliverAntigravity(

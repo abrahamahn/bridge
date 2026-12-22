@@ -477,7 +477,29 @@ try {
     body: JSON.stringify({ endpoint: 'https://fcm.googleapis.com/fcm/send/e2e-sub' }),
   });
   assert.equal(subRes.status, 200);
-  const ts6 = ts5 + 1;
+  // G12: Nonexistent tab takeover MUST fail with 404 TAB_NOT_FOUND
+  const ts6Missing = ts5 + 1;
+  const missingTakeRes = await fetch(`${CORE_BASE}/api/mobile/tabs/e2e-nonexistent-tab/takeover`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bridge-Mobile-Device': device.deviceId,
+      'X-Bridge-Mobile-Ts': String(ts6Missing),
+      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts6Missing}|POST|/api/mobile/tabs/e2e-nonexistent-tab/takeover`),
+      'X-Bridge-User-Gesture': 'trusted',
+    },
+    body: '{}',
+  });
+  assert.equal(missingTakeRes.status, 404);
+
+  // Create a leased tab on desktop first, then verify mobile signed Take Over & Hand Back succeed!
+  const seedLeaseRes = await fetch(`${CORE_BASE}/api/browser/tabs/e2e-tab-1/takeover`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair, 'X-Bridge-User-Gesture': 'trusted' },
+    body: '{}',
+  });
+  assert.equal(seedLeaseRes.status, 200);
+  const ts6 = ts6Missing + 1;
   const takeRes = await fetch(`${CORE_BASE}/api/mobile/tabs/e2e-tab-1/takeover`, {
     method: 'POST',
     headers: {

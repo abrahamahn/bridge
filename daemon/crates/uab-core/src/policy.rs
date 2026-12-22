@@ -481,6 +481,28 @@ impl PolicyEngine {
         );
     }
 
+    /// G26: Non-consuming check for a valid single-use approval grant (consumed only once all gates pass).
+    pub fn peek_mcp_once(
+        &self,
+        session_id: &str,
+        connector_name: &str,
+        tool_name: &str,
+        pin_schema_hash: &str,
+        args_hash: &str,
+    ) -> Option<String> {
+        let now = Utc::now().timestamp();
+        let mut map = self.approved_mcp_once.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.get(&(
+            session_id.to_string(),
+            connector_name.to_string(),
+            tool_name.to_string(),
+            pin_schema_hash.to_string(),
+            args_hash.to_string(),
+        ))
+        .and_then(|(apr_id, exp)| if *exp > now { Some(apr_id.clone()) } else { None })
+    }
+
     /// G18: Atomically consumes a matching single-use external MCP approval (returns `approval_id`).
     pub fn consume_mcp_once(
         &self,

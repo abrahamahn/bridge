@@ -161,6 +161,11 @@ export class VerificationAutoWatcher {
   private readonly rejectedReplyTags = new Set<string>();
   private readonly unmatchedIdleTicks = new Map<string, number>();
   private readonly lastRelayFailureKey = new Map<string, string>();
+  /** G17: Saved verified replies whose `sendFromAside` failed, so a subsequent Aside turn never overwrites them. */
+  private readonly pendingFailedReplies = new Map<
+    string,
+    { messageId: string; asideSessionId: string; bindingId: string; replyBody: string }
+  >();
 
   constructor(
     private readonly router: BridgeRouter,
@@ -390,8 +395,9 @@ export class VerificationAutoWatcher {
         replyBody.length > 0 &&
         directionAllowsSendFromSide(match.binding.direction, match.side);
 
-      // G17: Send FIRST; NEVER mark answered or consume the turn if sendFromAside fails,
-      // otherwise the reply would be silently lost and never retried!
+      // G17: Send FIRST; NEVER mark answered or consume the turn if sendFromAside fails.
+      // Save the verified reply body in memory + SQLite metadata so even if a subsequent Aside turn
+      // completes (or the relay restarts) before retry, the reply text is NEVER lost!
       if (shouldRelay) {
         const sent = await this.router.sendFromAside({
           asideSessionId,
@@ -403,11 +409,25 @@ export class VerificationAutoWatcher {
         });
         if (!sent.ok) {
           const errReason = sent.error ?? 'Unknown relay error';
+          this.pendingFailedReplies.set(dbMsg.id, {
+            messageId: dbMsg.id,
+            asideSessionId,
+            bindingId: dbMsg.bindingId,
+            replyBody,
+          });
+          if (dbMsg.metadata?.pendingAsideReply !== replyBody) {
+            const nextMeta = {
+              ...(dbMsg.metadata ?? {}),
+              pendingAsideReply: replyBody,
+            };
+            this.router.store.updateMessageMetadata(dbMsg.id, nextMeta);
+            dbMsg.metadata = nextMeta;
+          }
           const failKey = `${dbMsg.id}|${errReason}`;
           if (this.lastRelayFailureKey.get(dbMsg.id) !== failKey) {
             this.lastRelayFailureKey.set(dbMsg.id, failKey);
             const updated = this.router.store.updateDelivery(dbMsg.id, {
-              deliveryDetail: `Reply relay failed (will retry): ${errReason}`,
+              deliveryDetail: `Reply relay failed (saved for retry): ${errReason}`,
             });
             if (updated) this.router.emitEvent('message:updated', updated);
             this.router.store.recordAudit({
@@ -416,11 +436,18 @@ export class VerificationAutoWatcher {
               sessionId: asideSessionId,
               bindingId: dbMsg.bindingId,
               allowed: false,
-              reason: `Failed to relay verified reply for ${dbMsg.id} (kept for retry): ${errReason}`,
+              reason: `Failed to relay verified reply for ${dbMsg.id} (saved for retry): ${errReason}`,
               details: { messageId: dbMsg.id, error: errReason },
             });
           }
           return;
+        }
+        this.pendingFailedReplies.delete(dbMsg.id);
+        if (dbMsg.metadata?.pendingAsideReply !== undefined) {
+          const nextMeta = { ...(dbMsg.metadata ?? {}) };
+          delete nextMeta.pendingAsideReply;
+          this.router.store.updateMessageMetadata(dbMsg.id, nextMeta);
+          dbMsg.metadata = nextMeta;
         }
         this.lastRelayFailureKey.delete(dbMsg.id);
         if (!sent.held) {
@@ -455,6 +482,44 @@ export class VerificationAutoWatcher {
       this.baselines.set(asideSessionId, { revision, answer });
       this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
     };
+
+    // G17: Retry any previously saved verified replies for this session BEFORE inspecting
+    // the latest answer, so a newer Aside turn never causes an earlier failed reply to be lost!
+    if (autoRelay) {
+      // Also recover any saved `pendingAsideReply` rows from SQLite after a relay restart
+      for (const entry of entries) {
+        const recent = this.router.store.listMessages({
+          bindingId: entry.binding.id,
+          limit: 25,
+        });
+        for (const m of recent) {
+          if (
+            typeof m.metadata?.pendingAsideReply === 'string' &&
+            m.metadata.pendingAsideReply.length > 0 &&
+            !this.router.store.isAsideMessageAnswered(m.id) &&
+            !this.pendingFailedReplies.has(m.id)
+          ) {
+            this.pendingFailedReplies.set(m.id, {
+              messageId: m.id,
+              asideSessionId,
+              bindingId: m.bindingId,
+              replyBody: m.metadata.pendingAsideReply,
+            });
+          }
+        }
+      }
+      const savedForSession = Array.from(this.pendingFailedReplies.values()).filter(
+        (p) => p.asideSessionId === asideSessionId,
+      );
+      for (const saved of savedForSession) {
+        const verified = resolveVerifiedDbMessage(saved.messageId);
+        if (verified.status === 'valid') {
+          await relayVerifiedAnswer(verified.dbMsg, verified.match, saved.replyBody);
+        } else if (verified.status === 'already_answered') {
+          this.pendingFailedReplies.delete(saved.messageId);
+        }
+      }
+    }
 
     if (autoRelay && status !== 'running' && Boolean(answer)) {
       const replyTag = extractAsideReplyTag(answer);

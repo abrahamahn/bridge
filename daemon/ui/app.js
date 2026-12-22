@@ -85,6 +85,92 @@ function setDrawerOpen(formEl, triggerBtn, open, focusEl) {
   if (open && focusEl) focusEl.focus();
 }
 
+let activeSignInPromise = null;
+
+function openSignInModal() {
+  if (activeSignInPromise) return activeSignInPromise;
+  const backdrop = $('signin-modal-backdrop');
+  const form = $('signin-form');
+  const input = $('signin-code');
+  const errEl = $('signin-error');
+  const cancelBtn = $('signin-cancel-btn');
+  const closeBtn = $('signin-close-btn');
+  const submitBtn = $('signin-submit-btn');
+  if (!backdrop || !form || !input) {
+    return Promise.resolve(false);
+  }
+  activeSignInPromise = new Promise((resolve) => {
+    input.value = '';
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+    backdrop.classList.remove('hidden');
+    input.focus();
+
+    const finish = (ok) => {
+      backdrop.classList.add('hidden');
+      form.removeEventListener('submit', onSubmit);
+      cancelBtn?.removeEventListener('click', onCancel);
+      closeBtn?.removeEventListener('click', onCancel);
+      backdrop.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKey);
+      activeSignInPromise = null;
+      resolve(ok);
+    };
+    const onCancel = () => finish(false);
+    const onBackdrop = (ev) => {
+      if (ev.target === backdrop) finish(false);
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') finish(false);
+    };
+    const onSubmit = async (ev) => {
+      ev.preventDefault();
+      const trimmed = input.value.trim();
+      if (!trimmed) return;
+      if (submitBtn) submitBtn.disabled = true;
+      if (errEl) {
+        errEl.textContent = '';
+        errEl.classList.add('hidden');
+      }
+      try {
+        const loginPayload = trimmed.length >= 24 ? { adminToken: trimmed } : { code: trimmed };
+        const lr = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(loginPayload),
+        });
+        const ldata = await lr.json().catch(() => ({}));
+        if (lr.ok) {
+          finish(true);
+          location.reload();
+          return;
+        }
+        if (errEl) {
+          errEl.textContent = ldata.error || 'Invalid login code or token';
+          errEl.classList.remove('hidden');
+        }
+        input.select();
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err?.message || 'Sign-in failed';
+          errEl.classList.remove('hidden');
+        }
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    };
+    form.addEventListener('submit', onSubmit);
+    cancelBtn?.addEventListener('click', onCancel);
+    closeBtn?.addEventListener('click', onCancel);
+    backdrop.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey);
+  });
+  return activeSignInPromise;
+}
+
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
   const res = await fetch(path, {
@@ -94,23 +180,8 @@ async function api(path, opts = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
-    const code = window.prompt(
-      'Bridge Core Sign-In: paste your one-time UI login code (printed on daemon startup) or admin token from ~/.uab/admin.token',
-    );
-    if (code && code.trim()) {
-      const trimmed = code.trim();
-      const loginPayload = trimmed.length >= 24 ? { adminToken: trimmed } : { code: trimmed };
-      const lr = await fetch('/api/auth/login', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(loginPayload),
-      });
-      if (lr.ok) {
-        location.reload();
-        return {};
-      }
-    }
+    const signedIn = await openSignInModal();
+    if (signedIn) return {};
     throw new Error(data.error || 'Authentication required');
   }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -612,10 +683,14 @@ function renderMissionControl() {
               ? 'amber'
               : '';
       const isTerminal = t.status === 'completed' || t.status === 'failed';
-      const meta = [
-        `${t.stepCount}/${t.maxSteps} steps`,
-        `$${Number(t.spentUsd || 0).toFixed(2)} / $${Number(t.costCapUsd || 1).toFixed(2)}`,
-      ];
+      const spentVal = Number(t.spentUsd || 0);
+      const capLabel = `$${Number(t.costCapUsd || 1).toFixed(2)}`;
+      const costText = t.costUnknown
+        ? spentVal > 0
+          ? `$${spentVal.toFixed(2)} + unknown / ${capLabel}`
+          : `Cost unknown / ${capLabel}`
+        : `$${spentVal.toFixed(2)} / ${capLabel}`;
+      const meta = [`${t.stepCount}/${t.maxSteps} steps`, costText];
       if (t.recordReplay) meta.push('Recording');
       if (t.steerNote) meta.push(t.steerNote);
       return `

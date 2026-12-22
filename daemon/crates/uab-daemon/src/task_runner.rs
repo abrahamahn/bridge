@@ -79,32 +79,33 @@ impl TaskRunner {
     }
 
     /// Called by `resolve_approval` and `mobile_signed_approval` whenever an approval card is resolved.
+    /// G27: Uses atomic compare-and-set strictly from `waiting_human` -> `running`/`failed` so
+    /// approving or denying a stale card can NEVER restart a paused or stopped task.
     pub fn on_approval_resolved(&self, approval_id: &str, status: &str) {
         let Ok(Some(pending)) = self.hub.store.find_task_pending_action_by_approval(approval_id)
         else {
             return;
         };
         if status == "approved" {
-            if let Ok(Some(updated)) = self.hub.store.steer_task(
+            if let Ok(Some(updated)) = self.hub.store.resume_task_from_waiting_human(
                 &pending.task_id,
-                Some("running"),
-                Some("Approval granted; resuming task"),
+                approval_id,
+                "Approval granted; resuming task",
             ) {
                 self.hub
                     .emit("task:updated", serde_json::to_value(&updated).unwrap());
                 self.wake(&pending.task_id);
             }
         } else {
-            let _ = self.hub.store.clear_task_pending_action(&pending.task_id);
             let note = if status == "expired" {
                 "Approval card expired; task failed"
             } else {
                 "Operator denied approval; task stopped"
             };
-            if let Ok(Some(updated)) = self.hub.store.steer_task(
+            if let Ok(Some(updated)) = self.hub.store.fail_task_from_waiting_human(
                 &pending.task_id,
-                Some("failed"),
-                Some(note),
+                approval_id,
+                note,
             ) {
                 self.hub
                     .emit("task:updated", serde_json::to_value(&updated).unwrap());
@@ -256,7 +257,9 @@ async fn resolve_runnable_task_llm(
 
     // 2. No explicit runnable BYO/local default was configured (e.g. default is unset or a
     //    subscription CLI that cannot run headless task loops): use ONLY an explicitly saved &
-    //    enabled local/API provider if exactly one is ready, NEVER silently picking an env cloud key!
+    //    enabled local/API provider if EXACTLY ONE is ready, NEVER silently guessing across multiple!
+    let mut ready_saved: Vec<(String, LlmProviderKind, String, String, Option<String>)> =
+        Vec::new();
     for sp in saved_providers.iter().filter(|p| p.enabled) {
         let kind = saved_kind_to_llm(&sp.kind);
         let base_url = sp
@@ -274,15 +277,26 @@ async fn resolve_runnable_task_llm(
             api_key.is_some() || sp.kind == "openai_compatible"
         };
         if ready {
-            let client = ByoLlmClient::new(LlmConfig {
-                provider: kind,
-                model: model.clone(),
-                api_key,
-                base_url: Some(base_url.clone()),
-                timeout_ms: 60_000,
-            })?;
-            return Ok((client, model, base_url));
+            ready_saved.push((sp.name.clone(), kind, base_url, model, api_key));
         }
+    }
+    if ready_saved.len() == 1 {
+        let (_name, kind, base_url, model, api_key) = ready_saved.remove(0);
+        let client = ByoLlmClient::new(LlmConfig {
+            provider: kind,
+            model: model.clone(),
+            api_key,
+            base_url: Some(base_url.clone()),
+            timeout_ms: 60_000,
+        })?;
+        return Ok((client, model, base_url));
+    }
+    if ready_saved.len() > 1 {
+        let names: Vec<String> = ready_saved.into_iter().map(|(n, ..)| n).collect();
+        return Err(anyhow!(
+            "Multiple runnable model providers are configured ({}) and no default model is selected. Choose a default model in Settings -> Models.",
+            names.join(", ")
+        ));
     }
 
     // 3. Local Ollama only if actually reachable on localhost (zero external spend)
@@ -471,6 +485,10 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
     let Ok(Some(mut task)) = hub.store.get_task(task_id) else {
         return;
     };
+    // G1: Never wake Bridge's autonomous runner on external MCP-tracked (`autonomous == false`) tasks!
+    if !task.autonomous {
+        return;
+    }
     if !matches!(task.status.as_str(), "queued" | "running" | "waiting_human") {
         return;
     }
@@ -593,70 +611,89 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
             "approved" => {
                 let parsed_args: Value =
                     serde_json::from_str(&pending.arguments_json).unwrap_or_else(|_| json!({}));
+                let apr_record = hub.store.get_approval(&pending.approval_id).ok().flatten();
+                let is_takeover_handoff = apr_record
+                    .as_ref()
+                    .is_some_and(|a| a.title.starts_with("Human takeover required"));
                 let _ = hub.store.clear_task_pending_action(task_id);
-                let (is_err, tool_out, new_apr_id) = match execute_task_tool_call(
-                    hub,
-                    &task,
-                    &session,
-                    effective_mode,
-                    &pending.tool_name,
-                    &parsed_args,
-                    &mut ks_rx,
-                )
-                .await
-                {
-                    TaskToolOutcome::Done {
-                        is_err,
-                        safe_out,
-                        approval_id,
-                    } => (is_err, safe_out, approval_id),
-                    TaskToolOutcome::Killed => {
+                if is_takeover_handoff {
+                    // G25: Never replay a forbidden never-drive navigation; human completed takeover
+                    // and handed the tab back — let planner continue from the current page.
+                    messages.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: format!(
+                            "Operator completed human takeover ({}) and handed back control of the tab. Inspect the current page and continue without driving never-drive auth/banking hosts.",
+                            apr_record
+                                .as_ref()
+                                .map(|a| a.title.as_str())
+                                .unwrap_or("site takeover")
+                        ),
+                    });
+                } else {
+                    let (is_err, tool_out, new_apr_id) = match execute_task_tool_call(
+                        hub,
+                        &task,
+                        &session,
+                        effective_mode,
+                        &pending.tool_name,
+                        &parsed_args,
+                        &mut ks_rx,
+                    )
+                    .await
+                    {
+                        TaskToolOutcome::Done {
+                            is_err,
+                            safe_out,
+                            approval_id,
+                        } => (is_err, safe_out, approval_id),
+                        TaskToolOutcome::Killed => {
+                            if let Ok(Some(u)) = hub.store.steer_task(
+                                task_id,
+                                Some("paused"),
+                                Some(&format!(
+                                    "Paused by kill switch while {} was running (outcome unknown — not retried)",
+                                    pending.tool_name
+                                )),
+                            ) {
+                                hub.emit("task:updated", serde_json::to_value(&u).unwrap());
+                            }
+                            return;
+                        }
+                    };
+                    if let Some(apr_id) = new_apr_id {
+                        let _ = hub.store.save_task_pending_action(
+                            task_id,
+                            &apr_id,
+                            &pending.tool_name,
+                            &parsed_args,
+                        );
                         if let Ok(Some(u)) = hub.store.steer_task(
                             task_id,
-                            Some("paused"),
+                            Some("waiting_human"),
                             Some(&format!(
-                                "Paused by kill switch while {} was running (outcome unknown — not retried)",
-                                pending.tool_name
+                                "Awaiting approval {} for {}",
+                                apr_id, pending.tool_name
                             )),
                         ) {
                             hub.emit("task:updated", serde_json::to_value(&u).unwrap());
                         }
                         return;
                     }
-                };
-                if let Some(apr_id) = new_apr_id {
-                    let _ = hub.store.save_task_pending_action(
-                        task_id,
-                        &apr_id,
-                        &pending.tool_name,
-                        &parsed_args,
-                    );
-                    if let Ok(Some(u)) = hub.store.steer_task(
-                        task_id,
-                        Some("waiting_human"),
-                        Some(&format!(
-                            "Awaiting approval {} for {}",
-                            apr_id, pending.tool_name
-                        )),
-                    ) {
-                        hub.emit("task:updated", serde_json::to_value(&u).unwrap());
-                    }
-                    return;
+                    messages.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: format!(
+                            "Executed approved tool `{}` (args: {}).",
+                            pending.tool_name, pending.arguments_json
+                        ),
+                    });
+                    messages.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: format!(
+                            "Tool `{}` result (ok={}):\n{}",
+                            pending.tool_name, !is_err, tool_out
+                        ),
+                    });
                 }
-                messages.push(ChatMessage {
-                    role: "assistant".to_string(),
-                    content: format!(
-                        "Executed approved tool `{}` (args: {}).",
-                        pending.tool_name, pending.arguments_json
-                    ),
-                });
-                messages.push(ChatMessage {
-                    role: "user".to_string(),
-                    content: format!(
-                        "Tool `{}` result (ok={}):\n{}",
-                        pending.tool_name, !is_err, tool_out
-                    ),
-                });
             }
             _ => {
                 let _ = hub.store.clear_task_pending_action(task_id);
@@ -818,13 +855,16 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
             }
         };
 
-        // Record REAL planner token usage, USD cost, and latency directly to THIS task_id (G1a)
+        // Record REAL planner token usage, USD cost, and latency directly to THIS task_id (G1a + G5)
         let tokens = step.usage.input_tokens + step.usage.output_tokens;
         let result_code = if step.tool_calls.is_empty() {
             "completed"
         } else {
             "planned"
         };
+        if !step.usage.usage_measured || !step.usage.price_known {
+            let _ = hub.store.mark_task_cost_unknown(task_id);
+        }
         hub.record_live_step_with_cost_for_task(
             &session,
             Some(task_id),

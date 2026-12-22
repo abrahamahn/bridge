@@ -420,7 +420,7 @@ async function dispatchRpc(method, params) {
       return await snapshotTab(parseTabId(params.tabId));
     case 'browser_click':
       return await withAgentActionInFlight(parseTabId(params.tabId), () =>
-        clickInTab(parseTabId(params.tabId), params.target)
+        clickInTab(parseTabId(params.tabId), params.target, params.expectedLabel ?? null)
       );
     case 'browser_type':
       return await withAgentActionInFlight(parseTabId(params.tabId), () =>
@@ -914,16 +914,18 @@ async function snapshotTab(tabId) {
   };
 }
 
-async function clickInTab(tabId, target) {
+async function clickInTab(tabId, target, expectedLabel = null) {
   // E2: Mark tab leased for full duration (gate stays armed until human Take Over)
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
 
   const q = JSON.stringify(String(target ?? ''));
+  const expLbl = expectedLabel ? JSON.stringify(String(expectedLabel)) : 'null';
   return await evalInTab(
     tabId,
     `(() => {
       const q = ${q};
+      const expectedLabel = ${expLbl};
       let el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
       if (!el) {
         const lower = q.toLowerCase();
@@ -931,6 +933,28 @@ async function clickInTab(tabId, target) {
           .find(n => (n.innerText || n.getAttribute('aria-label') || '').toLowerCase().includes(lower));
       }
       if (!el) return { clicked: false, error: 'Element not found: ' + q };
+      // H-3: Verify live element visible label right before clicking (blocks TOCTOU ref renumbering!)
+      if (expectedLabel) {
+        const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const cands = [
+          el.innerText,
+          el.getAttribute('aria-label'),
+          el.getAttribute('value'),
+          el.getAttribute('title'),
+          el.textContent,
+        ].map(norm).filter(Boolean);
+        const expNorm = norm(expectedLabel);
+        if (expNorm && !cands.some((c) => c === expNorm || c.includes(expNorm) || expNorm.includes(c))) {
+          return {
+            clicked: false,
+            blocked: true,
+            code: 'CLICK_LABEL_MISMATCH',
+            expectedLabel,
+            observedLabel: cands[0] || '',
+            error: 'CLICK_LABEL_MISMATCH: target ' + q + ' changed before click (expected "' + expectedLabel + '", saw "' + (cands[0] || '') + '")',
+          };
+        }
+      }
       // R11 pre-click check: reject cross-origin form submissions before clicking
       if (el.form) {
         const rawAction = el.getAttribute('formaction') || el.form.getAttribute('action');

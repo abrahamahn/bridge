@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use url::Url;
 
 /// Computes lowercase hex SHA-256 digest using audited `ring::digest::SHA256`.
@@ -916,19 +917,44 @@ pub fn classify_consequential_action(label_or_target: &str, page_url: &str) -> O
     }
 }
 
+/// H-4: Single-use consequential hard-stop grants expire after 120 seconds (same TTL as shell/MCP grants).
+pub const CONSEQUENTIAL_GRANT_TTL_SECS: u64 = 120;
+
+type ConsequentialGrantMap = HashMap<(String, String), (CheckoutState, Instant)>;
+
 #[derive(Clone, Default)]
 pub struct ConsequentialActionGuard {
-    /// Keyed by `(session_id, tab_id)` -> single-use granted `CheckoutState`
-    grants: Arc<Mutex<HashMap<(String, String), CheckoutState>>>,
+    /// Keyed by `(session_id, tab_id)` -> `(single-use granted CheckoutState, expires_at)`
+    grants: Arc<Mutex<ConsequentialGrantMap>>,
 }
 
 impl ConsequentialActionGuard {
-    /// Records a single-use approval bound strictly to `(origin, action_kind, action_label, target, amount, recipient)`.
+    /// Records a single-use approval bound strictly to `(origin, action_kind, action_label, target, amount, recipient)`,
+    /// expiring automatically after `CONSEQUENTIAL_GRANT_TTL_SECS` (120 s, H-4).
     pub fn grant_once(&self, session_id: &str, tab_id: &str, state: CheckoutState) {
-        self.grants
-            .lock()
-            .unwrap()
-            .insert((session_id.to_string(), tab_id.to_string()), state);
+        self.grant_once_with_ttl(
+            session_id,
+            tab_id,
+            state,
+            Duration::from_secs(CONSEQUENTIAL_GRANT_TTL_SECS),
+        );
+    }
+
+    /// Records a single-use approval grant with an explicit TTL (used by H-4 expiry tests).
+    pub fn grant_once_with_ttl(
+        &self,
+        session_id: &str,
+        tab_id: &str,
+        state: CheckoutState,
+        ttl: Duration,
+    ) {
+        let now = Instant::now();
+        let mut map = self.grants.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.insert(
+            (session_id.to_string(), tab_id.to_string()),
+            (state, now + ttl),
+        );
     }
 
     /// Voids any prior single-use approval grant on `(session_id, tab_id)` (e.g. on R8b claimed != observed).
@@ -937,6 +963,19 @@ impl ConsequentialActionGuard {
             .lock()
             .unwrap()
             .remove(&(session_id.to_string(), tab_id.to_string()));
+    }
+
+    /// H-4: Revokes all unused consequential grants for a stopped/paused session.
+    pub fn revoke_for_session(&self, session_id: &str) {
+        self.grants
+            .lock()
+            .unwrap()
+            .retain(|(sid, _), _| sid != session_id);
+    }
+
+    /// H-4: Revokes all unused consequential grants (e.g. on Global Kill Switch).
+    pub fn revoke_all(&self) {
+        self.grants.lock().unwrap().clear();
     }
 
     fn states_match(prev: &CheckoutState, current: &CheckoutState) -> bool {
@@ -952,9 +991,10 @@ impl ConsequentialActionGuard {
         same_origin && same_kind && same_label && same_target && same_amount && same_recipient
     }
 
-    /// G26: Checks whether a consequential click is covered by a valid, unchanged single-use grant
-    /// WITHOUT consuming a matching grant yet (so earlier grants survive if a later gate pauses).
-    /// If a grant existed on `(session_id, tab_id)` but ANY bound field changed (R8 / G25),
+    /// G26 + H-4: Checks whether a consequential click is covered by a valid, UNEXPIRED, unchanged
+    /// single-use grant WITHOUT consuming a matching grant yet (so earlier grants survive if a later gate pauses).
+    /// Expired grants are pruned and require fresh confirmation.
+    /// If an unexpired grant existed on `(session_id, tab_id)` but ANY bound field changed (R8 / G25 / H-3),
     /// voids the grant immediately and returns `StateChanged`!
     pub fn peek_or_block(
         &self,
@@ -963,12 +1003,16 @@ impl ConsequentialActionGuard {
         current: CheckoutState,
     ) -> HardStopOutcome {
         let key = (session_id.to_string(), tab_id.to_string());
+        let now = Instant::now();
         let mut map = self.grants.lock().unwrap();
-        if let Some(prev) = map.get(&key) {
+        map.retain(|_, (_, exp)| *exp > now);
+        if let Some((prev, exp)) = map.get(&key)
+            && *exp > now
+        {
             if Self::states_match(prev, &current) {
                 return HardStopOutcome::ApprovedOnce;
             }
-            let prev = map.remove(&key).unwrap();
+            let (prev, _) = map.remove(&key).unwrap();
             return HardStopOutcome::StateChanged {
                 previous: prev,
                 current,
@@ -977,17 +1021,40 @@ impl ConsequentialActionGuard {
         HardStopOutcome::RequiresApproval { current }
     }
 
-    /// Consumes a previously peeked single-use grant right before execution.
-    pub fn consume_once(&self, session_id: &str, tab_id: &str) -> bool {
-        self.grants
-            .lock()
-            .unwrap()
-            .remove(&(session_id.to_string(), tab_id.to_string()))
-            .is_some()
+    /// H-4 + H-5: Atomically consumes a matching, unexpired single-use grant immediately before execution.
+    /// Returns `false` if the grant was already consumed by a concurrent caller, expired, or no longer matches!
+    pub fn consume_once_matching(
+        &self,
+        session_id: &str,
+        tab_id: &str,
+        expected: &CheckoutState,
+    ) -> bool {
+        let key = (session_id.to_string(), tab_id.to_string());
+        let now = Instant::now();
+        let mut map = self.grants.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        if let Some((prev, exp)) = map.get(&key)
+            && *exp > now
+            && Self::states_match(prev, expected)
+        {
+            map.remove(&key);
+            return true;
+        }
+        false
     }
 
-    /// Checks whether a consequential click is covered by a valid, unchanged single-use grant and consumes it.
-    /// If the grant existed but origin/kind/label/target/amount/recipient changed (R8 / G25), voids the grant and returns `StateChanged`!
+    /// Consumes a previously peeked unexpired single-use grant right before execution.
+    pub fn consume_once(&self, session_id: &str, tab_id: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.grants.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.remove(&(session_id.to_string(), tab_id.to_string()))
+            .is_some_and(|(_, exp)| exp > now)
+    }
+
+    /// Checks whether a consequential click is covered by a valid, unexpired, unchanged single-use grant and consumes it.
+    /// If an unexpired grant existed but origin/kind/label/target/amount/recipient changed (R8 / G25 / H-3),
+    /// voids the grant and returns `StateChanged`!
     pub fn verify_or_block(
         &self,
         session_id: &str,
@@ -995,8 +1062,12 @@ impl ConsequentialActionGuard {
         current: CheckoutState,
     ) -> HardStopOutcome {
         let key = (session_id.to_string(), tab_id.to_string());
+        let now = Instant::now();
         let mut map = self.grants.lock().unwrap();
-        if let Some(prev) = map.remove(&key) {
+        map.retain(|_, (_, exp)| *exp > now);
+        if let Some((prev, exp)) = map.remove(&key)
+            && exp > now
+        {
             if Self::states_match(&prev, &current) {
                 return HardStopOutcome::ApprovedOnce;
             }

@@ -545,6 +545,13 @@ export class DeliveryWorker {
           handedOffAt: now,
           detail: 'Handed off to running Aside follow-up queue (will reconcile if session goes idle).',
         });
+      } else if (isAsideTimeoutError(r.error)) {
+        // G23: A 20 s `session queue` timeout may have already queued the prompt in Aside.
+        // Never resend blindly — mark outcome unknown so duplicate prompts are never enqueued.
+        this.failImmediately(
+          [head.msg],
+          `Delivery result unknown (Aside queue timed out) — not resent automatically to avoid duplicates; check Aside or click Retry: ${r.error ?? 'timeout'}`,
+        );
       } else {
         this.scheduleRetry([head.msg], r.error ?? 'Aside queue failed', now);
       }

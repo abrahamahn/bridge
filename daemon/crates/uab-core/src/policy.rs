@@ -525,6 +525,24 @@ impl PolicyEngine {
         .and_then(|(apr_id, exp)| if exp > now { Some(apr_id) } else { None })
     }
 
+    /// H-4: Revokes all unused shell and MCP single-use grants for a paused/stopped session.
+    pub fn revoke_grants_for_session(&self, session_id: &str) {
+        self.approved_shell_once
+            .lock()
+            .unwrap()
+            .retain(|(sid, _), _| sid != session_id);
+        self.approved_mcp_once
+            .lock()
+            .unwrap()
+            .retain(|(sid, _, _, _, _), _| sid != session_id);
+    }
+
+    /// H-4: Revokes all unused shell and MCP single-use grants (e.g. on Global Kill Switch).
+    pub fn revoke_all_grants(&self) {
+        self.approved_shell_once.lock().unwrap().clear();
+        self.approved_mcp_once.lock().unwrap().clear();
+    }
+
     /// R16: Records that a session just invoked OS desktop window automation (`os_win_focus`).
     pub fn record_os_win_activity(&self, session_id: &str) {
         let now = Utc::now().timestamp();

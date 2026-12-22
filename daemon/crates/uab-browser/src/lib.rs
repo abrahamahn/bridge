@@ -210,18 +210,33 @@ impl BrowserDriver {
     }
 
     pub async fn click(&self, tab_id: &str, target: &str) -> Result<Value> {
+        self.click_with_expected_label(tab_id, target, None).await
+    }
+
+    /// H-3: Clicks `target`, passing `expected_label` so the browser verifies the live DOM element
+    /// label immediately before clicking (preventing TOCTOU element-renumbering clicks).
+    pub async fn click_with_expected_label(
+        &self,
+        tab_id: &str,
+        target: &str,
+        expected_label: Option<&str>,
+    ) -> Result<Value> {
         if self.extension.is_connected().await {
+            let mut params = json!({ "tabId": tab_id, "target": target });
+            if let Some(lbl) = expected_label
+                && !lbl.trim().is_empty()
+            {
+                params["expectedLabel"] = json!(lbl);
+            }
             return self
                 .extension
-                .request(
-                    "browser_click",
-                    json!({ "tabId": tab_id, "target": target }),
-                    Duration::from_secs(15),
-                )
+                .request("browser_click", params, Duration::from_secs(15))
                 .await;
         }
         self.require_cdp_allowed()?;
-        self.cdp.click(tab_id, target).await
+        self.cdp
+            .click_with_expected_label(tab_id, target, expected_label)
+            .await
     }
 
     pub async fn type_text(
@@ -600,10 +615,25 @@ impl CdpBrowser {
     }
 
     pub async fn click(&self, tab_id: &str, selector_or_ref: &str) -> Result<Value> {
+        self.click_with_expected_label(tab_id, selector_or_ref, None)
+            .await
+    }
+
+    pub async fn click_with_expected_label(
+        &self,
+        tab_id: &str,
+        selector_or_ref: &str,
+        expected_label: Option<&str>,
+    ) -> Result<Value> {
         let escaped = serde_json::to_string(selector_or_ref)?;
+        let esc_expected = match expected_label.filter(|s| !s.trim().is_empty()) {
+            Some(lbl) => serde_json::to_string(lbl)?,
+            None => "null".to_string(),
+        };
         let js = format!(
             r#"(() => {{
                 const q = {escaped};
+                const expectedLabel = {esc_expected};
                 let el = document.querySelector('[data-uab-ref="' + q + '"]') || document.querySelector(q);
                 if (!el) {{
                     const lower = q.toLowerCase();
@@ -611,6 +641,14 @@ impl CdpBrowser {
                         .find(n => (n.innerText || n.getAttribute('aria-label') || '').toLowerCase().includes(lower));
                 }}
                 if (!el) return {{ clicked: false, error: 'Element not found: ' + q }};
+                if (expectedLabel) {{
+                    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    const cands = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('value'), el.getAttribute('title'), el.textContent].map(norm).filter(Boolean);
+                    const exp = norm(expectedLabel);
+                    if (exp && !cands.some(c => c === exp || c.includes(exp) || exp.includes(c))) {{
+                        return {{ clicked: false, blocked: true, code: 'CLICK_LABEL_MISMATCH', expectedLabel, observedLabel: cands[0] || '', error: 'CLICK_LABEL_MISMATCH: target ' + q + ' changed before click' }};
+                    }}
+                }}
                 el.scrollIntoView({{ block: 'center', inline: 'center' }});
                 el.click();
                 return {{ clicked: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 80) }};

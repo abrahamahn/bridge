@@ -728,10 +728,7 @@ impl Store {
                     "UPDATE tasks SET status = 'failed', steer_note = ?1, updated_at = ?2 WHERE id = ?3",
                     params![reason, &now, tid],
                 )?;
-                conn.execute(
-                    "DELETE FROM task_pending_actions WHERE task_id = ?1",
-                    params![tid],
-                )?;
+                Self::cancel_pending_approvals_for_task_locked(&conn, tid, reason, &now)?;
             }
             ids
         };
@@ -1400,7 +1397,7 @@ impl Store {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let now = now_iso();
         let changed = conn.execute(
-            "UPDATE approvals SET status = ?1, response_note = ?2, resolved_at = ?3 WHERE id = ?4",
+            "UPDATE approvals SET status = ?1, response_note = ?2, resolved_at = ?3 WHERE id = ?4 AND status = 'pending'",
             params![status, response_note, &now, id],
         )?;
         if changed == 0 {
@@ -1414,6 +1411,97 @@ impl Store {
             )
             .optional()?;
         Ok(row)
+    }
+
+    fn cancel_approval_locked(
+        conn: &rusqlite::Connection,
+        approval_id: &str,
+        reason: &str,
+        now: &str,
+    ) -> Result<bool> {
+        let changed = conn.execute(
+            "UPDATE approvals SET status = 'cancelled', response_note = ?1, resolved_at = ?2 WHERE id = ?3 AND status = 'pending'",
+            params![reason, now, approval_id],
+        )?;
+        conn.execute(
+            "DELETE FROM pending_mcp_calls WHERE approval_id = ?1",
+            params![approval_id],
+        )?;
+        conn.execute(
+            "DELETE FROM pending_extra_grants WHERE approval_id = ?1",
+            params![approval_id],
+        )?;
+        conn.execute(
+            "DELETE FROM pending_consequential_grants WHERE approval_id = ?1",
+            params![approval_id],
+        )?;
+        conn.execute(
+            "DELETE FROM pending_takeover_handoffs WHERE approval_id = ?1",
+            params![approval_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    fn cancel_pending_approvals_for_task_locked(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        reason: &str,
+        now: &str,
+    ) -> Result<usize> {
+        let apr_ids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT approval_id FROM task_pending_actions WHERE task_id = ?1",
+            )?;
+            stmt.query_map(params![task_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        let mut cancelled = 0usize;
+        for aid in apr_ids {
+            if Self::cancel_approval_locked(conn, &aid, reason, now)? {
+                cancelled += 1;
+            }
+        }
+        conn.execute(
+            "DELETE FROM task_pending_actions WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(cancelled)
+    }
+
+    /// H-4 / G27: Cancels a single pending approval card and removes its persisted pending grants.
+    pub fn cancel_approval_if_pending(&self, approval_id: &str, reason: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let now = now_iso();
+        Self::cancel_approval_locked(&conn, approval_id, reason, &now)
+    }
+
+    /// G28 helper for expiry tests: updates an approval's `created_at` timestamp.
+    pub fn backdate_approval_created_at(&self, id: &str, created_at_iso: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE approvals SET created_at = ?1 WHERE id = ?2",
+            params![created_at_iso, id],
+        )?;
+        Ok(())
+    }
+
+    /// H-4: Cancels all pending approval cards and wipes their persisted pending grants (used on Global Kill Switch).
+    pub fn cancel_all_pending_approvals(&self, reason: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let now = now_iso();
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM approvals WHERE status = 'pending'")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        let mut cancelled = 0usize;
+        for aid in ids {
+            if Self::cancel_approval_locked(&conn, &aid, reason, &now)? {
+                cancelled += 1;
+            }
+        }
+        conn.execute("DELETE FROM task_pending_actions", [])?;
+        Ok(cancelled)
     }
 
     // ---------- Audit Events ----------
@@ -1903,15 +1991,62 @@ impl Store {
             "UPDATE tasks SET status = ?1, steer_note = ?2, operator_note = ?3, operator_note_seq = ?4, updated_at = ?5 WHERE id = ?6",
             params![next_status, next_display, next_op_note, next_seq, &now, id],
         )?;
-        // G27: Clear any pending approval linkage when operator stops, pauses, completes, or fails a task
+        // G27 + H-4: Cancel pending approval cards and wipe pending grants when operator pauses/stops/completes/fails a task
         if matches!(next_status, "paused" | "completed" | "failed" | "cancelled") {
-            conn.execute(
-                "DELETE FROM task_pending_actions WHERE task_id = ?1",
-                params![id],
-            )?;
+            let cancel_reason = format!("Task {} transitioned to {}", id, next_status);
+            Self::cancel_pending_approvals_for_task_locked(&conn, id, &cancel_reason, &now)?;
         }
         drop(conn);
         self.get_task(id)
+    }
+
+    /// G27: Atomic compare-and-set transition from `running` -> `waiting_human` ONLY when the task is
+    /// still `running` and `autonomous = 1`. If the operator paused/stopped/cancelled the task while
+    /// the tool call was in flight, refuses to overwrite the status AND cancels `approval_id` immediately
+    /// so approving that stale card can never restart a paused task or leave a live grant!
+    pub fn transition_task_to_waiting_human(
+        &self,
+        task_id: &str,
+        approval_id: &str,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        note: &str,
+    ) -> Result<Option<crate::replay::AgentTask>> {
+        let now = now_iso();
+        let args_json = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string());
+        let changed = {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            let n = conn.execute(
+                "UPDATE tasks
+                 SET status = 'waiting_human', steer_note = ?1, updated_at = ?2
+                 WHERE id = ?3 AND status = 'running' AND autonomous = 1",
+                params![note, &now, task_id],
+            )?;
+            if n == 1 {
+                conn.execute(
+                    "INSERT INTO task_pending_actions (task_id, approval_id, tool_name, arguments_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(task_id) DO UPDATE SET
+                       approval_id = excluded.approval_id,
+                       tool_name = excluded.tool_name,
+                       arguments_json = excluded.arguments_json,
+                       created_at = excluded.created_at",
+                    params![task_id, approval_id, tool_name, args_json, &now],
+                )?;
+            } else {
+                let _ = Self::cancel_approval_locked(
+                    &conn,
+                    approval_id,
+                    "Task was paused or stopped before entering waiting_human",
+                    &now,
+                );
+            }
+            n
+        };
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task(task_id)
     }
 
     /// G27: Atomic compare-and-set transition from `waiting_human` -> `running` ONLY when the task is

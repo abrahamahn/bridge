@@ -1678,7 +1678,11 @@ async fn trip_kill_switch(
         .and_then(|b| b.0.reason)
         .unwrap_or_else(|| "Emergency halt triggered by operator".into());
     let snap = state.hub.policy.kill_switch().trip(reason.clone());
-    // Per UAB §3.2: global kill switch pauses every active session AND detaches CDP
+    // Per UAB §3.2 + H-4: global kill switch pauses every active session, revokes all unused grants,
+    // cancels pending approval cards, AND detaches CDP.
+    state.hub.hard_stops.revoke_all();
+    state.hub.policy.revoke_all_grants();
+    let _ = state.hub.store.cancel_all_pending_approvals(&reason);
     let paused = state
         .hub
         .store
@@ -1804,14 +1808,16 @@ async fn update_session(
     }
     match state.hub.store.update_session(&id, patch) {
         Ok(Some(session)) => {
-            if session.status == uab_core::SessionStatus::Revoked
-                && let Ok(stopped) = state.hub.store.stop_tasks_for_session(
+            if session.status == uab_core::SessionStatus::Revoked {
+                state.hub.hard_stops.revoke_for_session(&session.id);
+                state.hub.policy.revoke_grants_for_session(&session.id);
+                if let Ok(stopped) = state.hub.store.stop_tasks_for_session(
                     &session.id,
                     "SESSION_INACTIVE: bound session revoked; task stopped.",
-                )
-            {
-                for t in stopped {
-                    state.emit("task:updated", serde_json::to_value(&t).unwrap());
+                ) {
+                    for t in stopped {
+                        state.emit("task:updated", serde_json::to_value(&t).unwrap());
+                    }
                 }
             }
             let masked = masked_session_json(&session);
@@ -1861,6 +1867,10 @@ async fn delete_session(
                 .ok()
         })
         .unwrap_or_default();
+    if let Some(sid) = existing_sid.as_deref() {
+        state.hub.hard_stops.revoke_for_session(sid);
+        state.hub.policy.revoke_grants_for_session(sid);
+    }
     let ok = state.hub.store.delete_session(&id).unwrap_or(false);
     if ok {
         for t in stopped_tasks {
@@ -2481,30 +2491,49 @@ async fn resolve_approval(
         .map(|v| v.eq_ignore_ascii_case("trusted"))
         .unwrap_or(false);
 
-    // G18c + G28: Enforce 15-minute expiry TTL across ALL pending approval categories
-    // (ask_mode, approve, site_policy, shell_command, payment, send, delete, mcp_*, llm_egress, etc.)!
-    if status == "approved"
-        && let Ok(Some(existing_apr)) = state.hub.store.get_approval(&id)
-        && is_approval_expired(&existing_apr)
-    {
-        let _ = state
-            .hub
-            .store
-            .resolve_approval(&id, "expired", Some("Approval card expired after 15 minutes".into()));
-        let _ = state.hub.take_pending_shell_command(&id);
-        let _ = state.hub.take_pending_mcp_call(&id);
-        let _ = state.hub.take_pending_extra_grants(&id);
-        let _ = state.hub.take_pending_consequential_grant(&id);
-        let _ = state.hub.take_pending_takeover_handoff(&id);
-        let _ = state.hub.take_pending_rugpull_pin(&id);
-        state.task_runner.on_approval_resolved(&id, "expired");
-        if let Ok(Some(exp_apr)) = state.hub.store.get_approval(&id) {
-            state.emit("approval:resolved", serde_json::to_value(&exp_apr).unwrap());
+    // G18c + G28 + H-4: Reject already-resolved/cancelled/expired cards AND enforce 15-minute expiry TTL
+    // across ALL pending approval categories!
+    match state.hub.store.get_approval(&id) {
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "Approval not found"),
+        Ok(Some(existing_apr)) => {
+            if existing_apr.status == "expired" {
+                return json_err(
+                    StatusCode::GONE,
+                    "APPROVAL_EXPIRED: Approval card expired after 15 minutes. Trigger the action again to review fresh arguments.",
+                );
+            }
+            if existing_apr.status != "pending" {
+                return json_err(
+                    StatusCode::CONFLICT,
+                    &format!(
+                        "APPROVAL_NOT_PENDING: Approval card is already {}.",
+                        existing_apr.status
+                    ),
+                );
+            }
+            if status == "approved" && is_approval_expired(&existing_apr) {
+                let _ = state.hub.store.resolve_approval(
+                    &id,
+                    "expired",
+                    Some("Approval card expired after 15 minutes".into()),
+                );
+                let _ = state.hub.take_pending_shell_command(&id);
+                let _ = state.hub.take_pending_mcp_call(&id);
+                let _ = state.hub.take_pending_extra_grants(&id);
+                let _ = state.hub.take_pending_consequential_grant(&id);
+                let _ = state.hub.take_pending_takeover_handoff(&id);
+                let _ = state.hub.take_pending_rugpull_pin(&id);
+                state.task_runner.on_approval_resolved(&id, "expired");
+                if let Ok(Some(exp_apr)) = state.hub.store.get_approval(&id) {
+                    state.emit("approval:resolved", serde_json::to_value(&exp_apr).unwrap());
+                }
+                return json_err(
+                    StatusCode::GONE,
+                    "APPROVAL_EXPIRED: Approval card expired after 15 minutes. Trigger the action again to review fresh arguments.",
+                );
+            }
         }
-        return json_err(
-            StatusCode::GONE,
-            "APPROVAL_EXPIRED: Approval card expired after 15 minutes. Trigger the action again to review fresh arguments.",
-        );
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 
     match state
@@ -2617,7 +2646,10 @@ async fn resolve_approval(
             state.emit("approval:resolved", serde_json::to_value(&apr).unwrap());
             (StatusCode::OK, Json(json!({ "ok": true, "approval": apr }))).into_response()
         }
-        Ok(None) => json_err(StatusCode::NOT_FOUND, "Approval not found"),
+        Ok(None) => json_err(
+            StatusCode::CONFLICT,
+            "APPROVAL_NOT_PENDING: Approval card is no longer pending.",
+        ),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -2900,7 +2932,8 @@ async fn mobile_signed_approval(
     State(state): State<AppState>,
     Json(submission): Json<uab_core::SignedMobileApproval>,
 ) -> Response {
-    // Defense-in-depth (MB-3 + G28): verify category eligibility and 15m TTL BEFORE resolving!
+    // Defense-in-depth (MB-3 + G28): verify category eligibility and 15m TTL BEFORE signature verification;
+    // keep nonce-replay (`403`) verified before non-pending conflict (`409`) so replayed signatures always return 403.
     if let Ok(Some(existing)) = state.hub.store.get_approval(&submission.approval_id) {
         if !uab_core::mobile_eligible_category(&existing.category) {
             return json_err(
@@ -2908,7 +2941,13 @@ async fn mobile_signed_approval(
                 "MOBILE_NOT_ELIGIBLE: this approval category is desktop-only",
             );
         }
-        if is_approval_expired(&existing) {
+        if existing.status == "expired" {
+            return json_err(
+                StatusCode::GONE,
+                "APPROVAL_EXPIRED: Approval card expired after 15 minutes.",
+            );
+        }
+        if existing.status == "pending" && is_approval_expired(&existing) {
             let _ = state.hub.store.resolve_approval(
                 &existing.id,
                 "expired",
@@ -2982,7 +3021,10 @@ async fn mobile_signed_approval(
                     state.emit("approval:resolved", serde_json::to_value(&apr).unwrap());
                     (StatusCode::OK, Json(json!({ "ok": true, "approval": apr }))).into_response()
                 }
-                Ok(None) => json_err(StatusCode::NOT_FOUND, "Approval record not found"),
+                Ok(None) => json_err(
+                    StatusCode::CONFLICT,
+                    "APPROVAL_NOT_PENDING: Approval card is no longer pending.",
+                ),
                 Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -3338,19 +3380,28 @@ async fn mobile_set_tab_takeover(
         Ok(d) => d,
         Err(reason) => return json_err(StatusCode::FORBIDDEN, &reason),
     };
-    // G12: Verify the target tab actually exists (leased or currently open in browser) before taking over!
-    let has_lease = state.hub.leases.get(&tab_id).is_some();
-    let live_tab = if has_lease {
-        None
+    // G12: Verify the target tab is genuinely open in the live browser when extension is connected
+    // (evicting stale leases for closed tabs -> 404 TAB_NOT_FOUND); fall back to lease only when offline.
+    let ext_connected = state.hub.browser.extension.is_connected().await;
+    let live_tab = if ext_connected {
+        match state.hub.browser.list_tabs().await {
+            Ok(tabs) => {
+                let found = tabs.into_iter().find(|t| t.id == tab_id);
+                if found.is_none() {
+                    state.hub.leases.release(&tab_id, None);
+                    return json_err(
+                        StatusCode::NOT_FOUND,
+                        &format!("TAB_NOT_FOUND: Tab \"{}\" is closed or does not exist.", tab_id),
+                    );
+                }
+                found
+            }
+            Err(_) => None,
+        }
     } else {
-        state
-            .hub
-            .browser
-            .list_tabs()
-            .await
-            .ok()
-            .and_then(|tabs| tabs.into_iter().find(|t| t.id == tab_id))
+        None
     };
+    let has_lease = state.hub.leases.get(&tab_id).is_some();
     if !has_lease && live_tab.is_none() {
         return json_err(
             StatusCode::NOT_FOUND,
@@ -3605,6 +3656,13 @@ async fn steer_task_api(
         Ok(Some(task)) => {
             if task.status == "running" && task.autonomous {
                 state.task_runner.wake(&task.id);
+            } else if matches!(
+                task.status.as_str(),
+                "paused" | "completed" | "failed" | "cancelled"
+            ) {
+                // H-4: Revoke unused live grants for this session when pausing/stopping a task!
+                state.hub.hard_stops.revoke_for_session(&task.session_id);
+                state.hub.policy.revoke_grants_for_session(&task.session_id);
             }
             state.emit("task:updated", serde_json::to_value(&task).unwrap());
             Json(json!({ "ok": true, "task": task }))
@@ -5189,5 +5247,412 @@ mod tests {
             "failed",
             "G1 VIOLATION: deleting session left external task stuck as running!"
         );
+    }
+
+    #[tokio::test]
+    async fn h3_h4_h5_g25_g27_g28_g12_toctou_expiry_parallel_cas_and_closed_tab() {
+        use base64::Engine as _;
+        use futures_util::{SinkExt, StreamExt};
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let tmp_dir = std::env::temp_dir().join(format!("bridge-h345-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("uab.db");
+        let work_dir = tmp_dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let store = Store::open(&db_path).unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let admin_token = "test_h345_admin_token_1234567890".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner: task_runner.clone(),
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: tmp_dir.clone(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let client = reqwest::Client::new();
+
+        // Mutable mock page state controlled by test stages (H-3 element renumbering & G25 wrong claim!)
+        let mock_snapshot = std::sync::Arc::new(std::sync::Mutex::new(json!({
+            "url": "https://mail.example/compose",
+            "title": "Mail",
+            "textPreview": "To: boss@example.com Send email",
+            "elements": [
+                { "ref": "e0", "label": "Send email" },
+                { "ref": "e1", "label": "Delete account" }
+            ]
+        })));
+        let clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_expected_label = std::sync::Arc::new(std::sync::Mutex::new(Option::<String>::None));
+        let force_click_mismatch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let snap_bg = mock_snapshot.clone();
+        let clicks_bg = clicks.clone();
+        let expected_bg = last_expected_label.clone();
+        let mismatch_bg = force_click_mismatch.clone();
+
+        let ticket_res: Value = client
+            .post(format!("{}/api/ws-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send().await.unwrap().json().await.unwrap();
+        let ticket = ticket_res["ticket"].as_str().unwrap().to_string();
+        let ws_url = format!("ws://127.0.0.1:{}/ws/extension?transport=websocket&ticket={}", addr.port(), ticket);
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        ws_tx
+            .send(WsMsg::Text(
+                json!({ "type": "hello", "version": "0.1.0", "attachedTabs": ["42"] }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Some(Ok(WsMsg::Text(txt))) = ws_rx.next().await {
+                if let Ok(msg) = serde_json::from_str::<Value>(&txt)
+                    && msg["type"] == "rpc"
+                {
+                    let id = msg["id"].as_str().unwrap_or("");
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let params = &msg["params"];
+                    let res = match method {
+                        "browser_snapshot" => snap_bg.lock().unwrap().clone(),
+                        "browser_click" => {
+                            *expected_bg.lock().unwrap() = params
+                                .get("expectedLabel")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            if mismatch_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                                json!({
+                                    "clicked": false,
+                                    "blocked": true,
+                                    "code": "CLICK_LABEL_MISMATCH",
+                                    "error": "CLICK_LABEL_MISMATCH: target e0 changed before click"
+                                })
+                            } else {
+                                clicks_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                json!({ "clicked": true })
+                            }
+                        }
+                        "browser_tabs" => json!({
+                            "tabs": [{ "id": "42", "url": "https://mail.example/compose", "title": "Mail" }]
+                        }),
+                        _ => json!({ "ok": true }),
+                    };
+                    let _ = ws_tx
+                        .send(WsMsg::Text(json!({ "id": id, "result": res }).to_string().into()))
+                        .await;
+                }
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "qa-h345".into(),
+                permission_mode: Some(PermissionMode::Ask),
+                allow_browser: Some(true),
+                allow_os_fs: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                allowed_paths: Some(vec![work_dir.display().to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mcp_call = |name: &'static str, args: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let tok = ses.token.clone();
+            async move {
+                client
+                    .post(format!("{}/mcp", base))
+                    .header("X-UAB-Session-Token", tok)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": args }
+                    }))
+                    .send().await.unwrap().json::<Value>().await.unwrap()
+            }
+        };
+
+        // --- 1. H-3: Approve `Send email` (e0), insert `Delete account` above it so e0 renumbers -> MUST REFUSE & 0 CLICKS ---
+        let s1 = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0", "pageUrl": "https://mail.example/compose" })).await;
+        assert_eq!(s1["result"]["isError"], true);
+        let send_apr = store.list_approvals(true, 20).unwrap().into_iter().find(|a| a.status == "pending" && a.category == "send").unwrap();
+        let appr_res = client
+            .post(format!("{}/api/approvals/{}/resolve", base, send_apr.id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .header("X-Bridge-User-Gesture", "trusted")
+            .json(&json!({ "status": "approved" }))
+            .send().await.unwrap();
+        assert_eq!(appr_res.status(), StatusCode::OK);
+
+        // Mutate the page DOM: insert Delete account above Send email -> e0 is now Delete account!
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://mail.example/compose",
+            "title": "Mail",
+            "textPreview": "To: boss@example.com Delete account Send email",
+            "elements": [
+                { "ref": "e0", "label": "Delete account" },
+                { "ref": "e1", "label": "Send email" }
+            ]
+        });
+        let s_shifted = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0", "pageUrl": "https://mail.example/compose" })).await;
+        assert_eq!(s_shifted["result"]["isError"], true, "H-3 VIOLATION: renumbered e0 (now Delete) was allowed!");
+        assert!(
+            s_shifted["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"),
+            "Expected APPROVAL_STATE_CHANGED on renumbered e0, got: {}",
+            s_shifted["result"]["content"][0]["text"]
+        );
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0, "H-3 VIOLATION: click executed on wrong element!");
+
+        // Also verify pre-click extension `CLICK_LABEL_MISMATCH` blocks if DOM changes between snapshot & click!
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://shop.example/checkout",
+            "title": "Checkout",
+            "textPreview": "Ship to: Abe Total: $49.00 Pay now",
+            "elements": [{ "ref": "e0", "label": "Pay now" }]
+        });
+        let p_req = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0", "pageUrl": "https://shop.example/checkout" })).await;
+        assert_eq!(p_req["result"]["isError"], true);
+        let pay_apr_m = store.list_approvals(true, 20).unwrap().into_iter().find(|a| a.status == "pending" && a.category == "payment").unwrap();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, pay_apr_m.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        force_click_mismatch.store(true, std::sync::atomic::Ordering::SeqCst);
+        let p_mismatch = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0", "pageUrl": "https://shop.example/checkout" })).await;
+        assert_eq!(p_mismatch["result"]["isError"], true);
+        assert!(p_mismatch["result"]["content"][0]["text"].as_str().unwrap().contains("CLICK_LABEL_MISMATCH"));
+        assert_eq!(last_expected_label.lock().unwrap().as_deref(), Some("Pay now"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+        force_click_mismatch.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // --- 2. H-4: Consequential grant expires after TTL (120 s; verified with 1ms TTL) ---
+        hub.hard_stops.grant_once_with_ttl(
+            &ses.id,
+            "42",
+            uab_core::CheckoutState {
+                origin: "https://shop.example".into(),
+                action_kind: "payment".into(),
+                action_label: "Pay now".into(),
+                target: "e0".into(),
+                amount: Some("$49.00".into()),
+                recipient: Some("Abe".into()),
+            },
+            std::time::Duration::from_millis(1),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        assert!(
+            !hub.hard_stops.consume_once(&ses.id, "42"),
+            "H-4 VIOLATION: expired consequential grant was still consumable!"
+        );
+
+        // --- 3. H-5: Two concurrent browser_click calls after ONE approval -> EXACTLY ONE click! ---
+        let p_par_req = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0", "pageUrl": "https://shop.example/checkout" })).await;
+        assert_eq!(p_par_req["result"]["isError"], true);
+        let par_apr = store.list_approvals(true, 20).unwrap().into_iter().find(|a| a.status == "pending" && a.category == "payment").unwrap();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, par_apr.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        let (r_a, r_b) = tokio::join!(
+            mcp_call("browser_click", json!({ "tabId": "42", "target": "e0", "pageUrl": "https://shop.example/checkout" })),
+            mcp_call("browser_click", json!({ "tabId": "42", "target": "e0", "pageUrl": "https://shop.example/checkout" })),
+        );
+        let ok_count = [r_a["result"]["isError"].as_bool(), r_b["result"]["isError"].as_bool()]
+            .into_iter()
+            .filter(|e| *e == Some(false))
+            .count();
+        assert_eq!(ok_count, 1, "H-5 VIOLATION: concurrent double-spend allowed {} clicks!", ok_count);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1, "H-5 VIOLATION: expected exactly 1 click!");
+
+        // H-5: Failed `os_fs_write` MUST consume its single-use Ask grant BEFORE writing (no reuse on failure!)
+        // Target an existing directory inside `work_dir` so Ask-mode prompts first, then `fs::write` fails with EISDIR!
+        let dir_target = work_dir.join("cannot-write-dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let bad_write_args = json!({ "path": dir_target.display().to_string(), "content": "x" });
+        let w1 = mcp_call("os_fs_write", bad_write_args.clone()).await;
+        assert_eq!(w1["result"]["isError"], true);
+        let w_apr = store.list_approvals(true, 20).unwrap().into_iter().find(|a| a.status == "pending" && a.category == "ask_mode").unwrap();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, w_apr.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        // Retry executes with grant -> fails on FS policy/denylist -> grant MUST already be consumed!
+        let w2 = mcp_call("os_fs_write", bad_write_args.clone()).await;
+        assert_eq!(w2["result"]["isError"], true);
+        assert!(
+            hub.policy
+                .peek_mcp_once(
+                    &ses.id,
+                    "__builtin__",
+                    "os_fs_write",
+                    "ask_mode",
+                    &PolicyEngine::canonical_mcp_args_hash(&bad_write_args),
+                )
+                .is_none(),
+            "H-5 VIOLATION: failed os_fs_write kept its single-use grant!"
+        );
+
+        // --- 4. G25 Wrong-Claim Retry: agent claims $49 while live DOM shows $499 -> approve $499 card -> succeeds ONCE ---
+        *mock_snapshot.lock().unwrap() = json!({
+            "url": "https://shop.example/checkout",
+            "title": "Checkout",
+            "textPreview": "Ship to: Abe Total: $499.00 Pay now",
+            "elements": [{ "ref": "e0", "label": "Pay now" }]
+        });
+        let wrong_claim_args = json!({
+            "tabId": "42",
+            "target": "e0",
+            "pageUrl": "https://shop.example/checkout",
+            "amount": "$49.00"
+        });
+        let wc1 = mcp_call("browser_click", wrong_claim_args.clone()).await;
+        assert_eq!(wc1["result"]["isError"], true);
+        assert!(wc1["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"));
+        let wc_apr = store.list_approvals(true, 20).unwrap().into_iter().find(|a| a.status == "pending" && a.category == "price_change").unwrap();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, wc_apr.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        let wc2 = mcp_call("browser_click", wrong_claim_args.clone()).await;
+        assert_eq!(wc2["result"]["isError"], false, "G25 wrong-claim retry failed after approving real $499 card: {}", wc2);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Replay MUST be blocked again
+        let wc3 = mcp_call("browser_click", wrong_claim_args).await;
+        assert_eq!(wc3["result"]["isError"], true);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // --- 5. G27 Pause Race + H-4 Pause Cancels Card & Revokes Grant ---
+        let task = store
+            .create_task(uab_core::CreateTaskInput {
+                session_id: ses.id.clone(),
+                goal: "Pause race test".into(),
+                autonomous: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        // Pause the task first (simulating operator pausing while a tool is creating an approval card)
+        let pause_res = client
+            .post(format!("{}/api/tasks/{}/steer", base, task.id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "status": "paused" }))
+            .send().await.unwrap();
+        assert_eq!(pause_res.status(), StatusCode::OK);
+        let race_apr = store.create_approval(&ses.id, "ask_mode", "Race card", "Race").unwrap();
+        // Atomic CAS running -> waiting_human MUST fail AND cancel `race_apr`!
+        let cas_out = store
+            .transition_task_to_waiting_human(&task.id, &race_apr.id, "browser_click", &json!({}), "awaiting")
+            .unwrap();
+        assert!(cas_out.is_none(), "G27 VIOLATION: transition_task_to_waiting_human overwrote paused task!");
+        assert_eq!(store.get_task(&task.id).unwrap().unwrap().status, "paused");
+        assert_eq!(store.get_approval(&race_apr.id).unwrap().unwrap().status, "cancelled");
+        // Resolving that cancelled card over HTTP MUST return 409 CONFLICT!
+        let cancelled_res = client
+            .post(format!("{}/api/approvals/{}/resolve", base, race_apr.id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "status": "approved" }))
+            .send().await.unwrap();
+        assert_eq!(cancelled_res.status(), StatusCode::CONFLICT);
+
+        // --- 6. G28 HTTP 410 GONE on pending 16-minute-old `ask_mode` card ---
+        let old_ask = store.create_approval(&ses.id, "ask_mode", "Old ask", "Expired").unwrap();
+        store
+            .backdate_approval_created_at(&old_ask.id, "2020-01-01T00:00:00+00:00")
+            .unwrap();
+        let exp_http = client
+            .post(format!("{}/api/approvals/{}/resolve", base, old_ask.id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "status": "approved" }))
+            .send().await.unwrap();
+        assert_eq!(exp_http.status(), StatusCode::GONE, "G28 VIOLATION: expected HTTP 410 GONE on expired ask_mode card!");
+        assert_eq!(store.get_approval(&old_ask.id).unwrap().unwrap().status, "expired");
+
+        // --- 7. G12 Closed Tab With Stale Lease -> 404 TAB_NOT_FOUND & lease evicted ---
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+        let pstart: Value = client
+            .post(format!("{}/api/mobile/pair/b1/start", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({}))
+            .send().await.unwrap().json().await.unwrap();
+        let pcode = pstart["pairing"]["code"].as_str().unwrap().to_string();
+        let red_res: Value = client
+            .post(format!("{}/api/mobile/pair/b1/redeem", base))
+            .json(&json!({
+                "expectedCodeId": pcode, "submittedCode": pcode,
+                "deviceName": "H345 Phone", "algo": "ecdsa_p256", "publicKeyB64": pub_b64
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        let dev_id = red_res["device"]["deviceId"].as_str().unwrap().to_string();
+        let confirm_res = client
+            .post(format!("{}/api/mobile/pair/b1/confirm", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "deviceId": dev_id }))
+            .send().await.unwrap();
+        assert_eq!(confirm_res.status(), StatusCode::OK);
+        hub.leases.check_and_acquire("99", &ses.id, &ses.name, true).unwrap(); // Stale lease for a closed tab not in browser_tabs!
+        assert!(hub.leases.get("99").is_some());
+        let ts_now = chrono::Utc::now().timestamp();
+        let view_msg = format!("view|{}|{}|POST|/api/mobile/tabs/99/takeover", dev_id, ts_now);
+        let view_sig = base64::engine::general_purpose::STANDARD.encode(kp.sign(&rng, view_msg.as_bytes()).unwrap().as_ref());
+        let closed_takeover = client
+            .post(format!("{}/api/mobile/tabs/99/takeover", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts_now.to_string())
+            .header("X-Bridge-Mobile-Sig", view_sig)
+            .header("X-Bridge-User-Gesture", "trusted")
+            .send().await.unwrap();
+        assert_eq!(closed_takeover.status(), StatusCode::NOT_FOUND, "G12 VIOLATION: closed tab with stale lease should return 404!");
+        assert!(hub.leases.get("99").is_none(), "Stale lease for closed tab should be evicted!");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

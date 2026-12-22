@@ -1440,5 +1440,62 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     expect(row2.deliveryDetail).toMatch(/Delivery result unknown/i);
     expect(row2.deliveryDetail).not.toMatch(/Aside offline/i);
     expect(row2.nextAttemptAt).toBeNull();
+
+    // Part (c): `session queue` 20s timeout on a running session MUST ALSO mark "Delivery result unknown"
+    // without calling scheduleRetry (never double-queueing the prompt!).
+    const busyBinding = router.createBinding({
+      name: 'g23-queue-timeout',
+      antigravityConversationId: 'agy-q-timeout',
+      asideSessionId: 'as-busy-q-timeout',
+      agyDeliveryMode: 'inbox',
+    });
+    aside.listSessions = async () => ({
+      sessions: [
+        {
+          id: 'as-busy-q-timeout',
+          title: 'Busy Q Timeout',
+          status: 'running',
+          incognito: false,
+          ephemeral: false,
+          createdAt: null,
+          updatedAt: null,
+          source: 'mock',
+        },
+      ],
+    });
+    aside.inspectSession = async () => ({
+      ok: true,
+      session: {
+        id: 'as-busy-q-timeout',
+        status: 'running',
+        transcriptRevision: 3,
+        messages: [{ role: 'user', content: 'prior prompt' }],
+      },
+    });
+    let queueCalls = 0;
+    aside.run = async () => {
+      queueCalls += 1;
+      return {
+        ok: false,
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        error: 'Aside CLI timed out after 20s',
+      };
+    };
+    const m3 = await router.sendFromAntigravity({
+      conversationId: 'agy-q-timeout',
+      bindingRef: busyBinding.id,
+      body: 'Queue once only',
+    });
+    const tq = Date.now();
+    await worker.tick(tq);
+    await worker.tick(tq + 20_000);
+    await worker.tick(tq + 60_000);
+    const row3 = store.getMessageById(m3.message!.id)!;
+    expect(queueCalls).toBe(1);
+    expect(row3.deliveryState).toBe('failed');
+    expect(row3.deliveryDetail).toMatch(/Delivery result unknown/i);
+    expect(row3.nextAttemptAt).toBeNull();
   });
 });

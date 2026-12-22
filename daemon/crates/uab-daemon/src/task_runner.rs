@@ -596,13 +596,15 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
             .unwrap_or_else(|| "pending".to_string());
         match apr_status.as_str() {
             "pending" => {
-                if let Ok(Some(u)) = hub.store.steer_task(
+                let parsed_args: Value =
+                    serde_json::from_str(&pending.arguments_json).unwrap_or_else(|_| json!({}));
+                // G27: Atomic CAS running -> waiting_human so a concurrent pause/stop is never overwritten
+                if let Ok(Some(u)) = hub.store.transition_task_to_waiting_human(
                     task_id,
-                    Some("waiting_human"),
-                    Some(&format!(
-                        "Awaiting approval {} for {}",
-                        pending.approval_id, pending.tool_name
-                    )),
+                    &pending.approval_id,
+                    &pending.tool_name,
+                    &parsed_args,
+                    &format!("Awaiting approval {} for {}", pending.approval_id, pending.tool_name),
                 ) {
                     hub.emit("task:updated", serde_json::to_value(&u).unwrap());
                 }
@@ -661,19 +663,14 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
                         }
                     };
                     if let Some(apr_id) = new_apr_id {
-                        let _ = hub.store.save_task_pending_action(
+                        // G27: Atomic CAS running -> waiting_human; if Abe paused/stopped the task while
+                        // the tool was in flight, this refuses to overwrite `paused` and cancels `apr_id`.
+                        if let Ok(Some(u)) = hub.store.transition_task_to_waiting_human(
                             task_id,
                             &apr_id,
                             &pending.tool_name,
                             &parsed_args,
-                        );
-                        if let Ok(Some(u)) = hub.store.steer_task(
-                            task_id,
-                            Some("waiting_human"),
-                            Some(&format!(
-                                "Awaiting approval {} for {}",
-                                apr_id, pending.tool_name
-                            )),
+                            &format!("Awaiting approval {} for {}", apr_id, pending.tool_name),
                         ) {
                             hub.emit("task:updated", serde_json::to_value(&u).unwrap());
                         }
@@ -978,16 +975,14 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
                 }
             };
             if let Some(apr_id) = approval_id {
-                let _ = hub.store.save_task_pending_action(
+                // G27: Atomic CAS running -> waiting_human; if Abe paused/stopped the task while
+                // the tool was in flight, refuses to overwrite `paused` and cancels `apr_id`.
+                if let Ok(Some(u)) = hub.store.transition_task_to_waiting_human(
                     task_id,
                     &apr_id,
                     &call.name,
                     &call.arguments,
-                );
-                if let Ok(Some(u)) = hub.store.steer_task(
-                    task_id,
-                    Some("waiting_human"),
-                    Some(&format!("Awaiting approval {} for {}", apr_id, call.name)),
+                    &format!("Awaiting approval {} for {}", apr_id, call.name),
                 ) {
                     hub.emit("task:updated", serde_json::to_value(&u).unwrap());
                 }

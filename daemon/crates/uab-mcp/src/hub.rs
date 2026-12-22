@@ -178,34 +178,61 @@ impl UniversalMcpHub {
             .unwrap_or_default()
     }
 
-    /// G26: Atomically consumes all peeked single-use grants immediately before a side-effecting tool runs.
+    /// G26 + H-5: Atomically consumes all peeked single-use grants immediately BEFORE a side-effecting tool runs.
+    /// Fails closed (`APPROVAL_GRANT_ALREADY_USED`) if ANY peeked grant was already consumed by a
+    /// concurrent caller, expired (H-4), or no longer matches — preventing parallel double-execution!
     fn consume_peeked_grants(
         &self,
         peeked_mcp: &mut Vec<PendingMcpCallRecord>,
-        peeked_hard_stop: &mut Option<(String, String)>,
-    ) {
+        peeked_hard_stop: &mut Option<(String, String, CheckoutState)>,
+    ) -> Result<()> {
+        let mut seen: std::collections::HashSet<(String, String, String, String, String)> =
+            std::collections::HashSet::new();
         for g in peeked_mcp.drain(..) {
-            if let Some(apr_id) = self.policy.consume_mcp_once(
+            let key = (
+                g.session_id.clone(),
+                g.connector_name.clone(),
+                g.tool_name.clone(),
+                g.schema_hash.clone(),
+                g.args_hash.clone(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(apr_id) = self.policy.consume_mcp_once(
                 &g.session_id,
                 &g.connector_name,
                 &g.tool_name,
                 &g.schema_hash,
                 &g.args_hash,
-            ) {
-                let _ = self.store.record_audit(
-                    "single_use_grant_consumed",
-                    Some(&g.session_id),
-                    Some(&g.tool_name),
-                    true,
-                    &format!(
-                        "Consumed single-use grant ({}/{}) approvalId={}",
-                        g.connector_name, g.schema_hash, apr_id
-                    ),
+            ) else {
+                anyhow::bail!(
+                    "APPROVAL_GRANT_ALREADY_USED: Single-use approval ({}/{}) was already consumed or expired; fresh confirmation required.",
+                    g.connector_name,
+                    g.schema_hash
+                );
+            };
+            let _ = self.store.record_audit(
+                "single_use_grant_consumed",
+                Some(&g.session_id),
+                Some(&g.tool_name),
+                true,
+                &format!(
+                    "Consumed single-use grant ({}/{}) approvalId={}",
+                    g.connector_name, g.schema_hash, apr_id
+                ),
+            );
+        }
+        if let Some((sid, tid, expected_state)) = peeked_hard_stop.take() {
+            if !self
+                .hard_stops
+                .consume_once_matching(&sid, &tid, &expected_state)
+            {
+                anyhow::bail!(
+                    "APPROVAL_GRANT_ALREADY_USED: Single-use consequential approval on tab {} was already consumed, expired, or no longer matches; fresh confirmation required.",
+                    tid
                 );
             }
-        }
-        if let Some((sid, tid)) = peeked_hard_stop.take() {
-            let _ = self.hard_stops.consume_once(&sid, &tid);
             let _ = self.store.record_audit(
                 "consequential_grant_consumed",
                 Some(&sid),
@@ -214,6 +241,7 @@ impl UniversalMcpHub {
                 &format!("Consumed single-use consequential grant on tab {}", tid),
             );
         }
+        Ok(())
     }
 
     /// G19.3 + G19.5: Single discovery & verification entrypoint used across boot, 60s HTTP checks,
@@ -385,6 +413,50 @@ impl UniversalMcpHub {
         peeked_grants: &mut Vec<PendingMcpCallRecord>,
         out_approval_id: &mut Option<String>,
     ) -> Result<ActionClass> {
+        self.enforce_action_class_and_critic_inner(
+            session,
+            tool_name,
+            visible_label,
+            page_url,
+            target_url,
+            form_action,
+            observed_exact,
+            is_sensitive_egress,
+            planner_rationale,
+            query_value_shapes,
+            task_id,
+            args_hash,
+            args_for_card,
+            bundle_ask_grant,
+            false,
+            peeked_grants,
+            out_approval_id,
+        )
+        .await
+        .map(|(class, _)| class)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enforce_action_class_and_critic_inner(
+        &self,
+        session: &AgentSession,
+        tool_name: &str,
+        visible_label: Option<&str>,
+        page_url: Option<&str>,
+        target_url: Option<&str>,
+        form_action: Option<&str>,
+        observed_exact: bool,
+        is_sensitive_egress: bool,
+        planner_rationale: Option<&str>,
+        query_value_shapes: Vec<String>,
+        task_id: Option<&str>,
+        args_hash: &str,
+        args_for_card: Option<&Value>,
+        bundle_ask_grant: bool,
+        defer_ask_to_consequential: bool,
+        peeked_grants: &mut Vec<PendingMcpCallRecord>,
+        out_approval_id: &mut Option<String>,
+    ) -> Result<(ActionClass, Option<String>)> {
         let class = classify_action_with_egress(
             tool_name,
             visible_label,
@@ -547,7 +619,13 @@ impl UniversalMcpHub {
                         schema_hash: "critic".to_string(),
                         args_hash: args_hash.to_string(),
                     });
-                    return Ok(class);
+                    return Ok((class, None));
+                }
+                // G26: When a consequential hard-stop (payment/send/delete) will ALWAYS require
+                // explicit human approval immediately after, fold Critic `Ask` (never `Block`!)
+                // into that single consequential card so Abe sees ONE card with the critic note.
+                if final_gate == GateDecision::Ask && defer_ask_to_consequential {
+                    return Ok((class, Some(verdict.reason)));
                 }
                 let reason = format!(
                     "CRITIC_GATE_BLOCKED [class={} decision={}]: {}",
@@ -672,7 +750,7 @@ impl UniversalMcpHub {
                 anyhow::bail!(reason);
             }
         }
-        Ok(class)
+        Ok((class, None))
     }
 
     pub fn with_dev_eval_js(mut self, enabled: bool) -> Self {
@@ -1691,7 +1769,7 @@ impl UniversalMcpHub {
         // matching `(session_id, tool_name, canonical_args_hash)`. Grants are consumed atomically
         // right before the side-effecting tool actually runs — NEVER wasted when a later gate pauses!
         let mut peeked_grants: Vec<PendingMcpCallRecord> = Vec::new();
-        let mut peeked_hard_stop: Option<(String, String)> = None;
+        let mut peeked_hard_stop: Option<(String, String, CheckoutState)> = None;
         let original_ask_mode =
             effective_session_owned.permission_mode == uab_core::PermissionMode::Ask;
         let mut ask_mode_granted = false;
@@ -1965,7 +2043,7 @@ impl UniversalMcpHub {
                     self.policy
                         .authorize_browser(session, tool_name, None, Some(&canonical_url), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let tab = self.browser.open_tab(&canonical_url).await?;
                     let _ = self
                         .leases
@@ -1994,6 +2072,7 @@ impl UniversalMcpHub {
                         );
                         anyhow::bail!(reason);
                     }
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     self.browser.close_tab(tid).await?;
                     self.leases.release(tid, Some(&session.id));
                     Ok(json!({ "closed": tid }))
@@ -2226,7 +2305,7 @@ impl UniversalMcpHub {
                     let _ = self
                         .leases
                         .check_and_acquire(tid, &session.id, &session.name, true);
-                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let res = self.browser.navigate(tid, &canonical_url).await?;
                     let nav_title = res.get("title").and_then(|v| v.as_str());
                     self.leases
@@ -2256,7 +2335,7 @@ impl UniversalMcpHub {
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let snap = self.browser.snapshot_interactive(tid).await?;
                     // Seed observed page origin + real <a href> links ONLY (never plain text)
                     self.provenance.seed_from_snapshot(&session.id, &snap);
@@ -2339,19 +2418,29 @@ impl UniversalMcpHub {
                             false,
                         )?;
                     }
-                    // R8-1 + C0/C1 + F07-F09: Consequential hard-stop with LIVE DOM digest & snapshot-owned labels!
-                    // Core NEVER trusts model-supplied labels or amount/recipient:
-                    // resolve visible label from Core's OWN cached snapshot first (C1!).
+                    // R8-1 + C0/C1 + H-3: Take ONE fresh live snapshot BEFORE resolving the target
+                    // element's label, classifying consequential actions, or reading amount/recipient!
+                    // Because `snapshot_interactive` assigns `data-uab-ref` (`e0, e1, ...`) in DOM order,
+                    // reading the label from THIS exact fresh snapshot ensures that if a button was
+                    // inserted/removed while the operator was deciding, the live label & action_kind
+                    // mismatch the prior grant and block with ZERO clicks!
                     let page_url = cur_url.as_deref().unwrap_or("");
+                    let live_snap_opt = self.browser.snapshot_interactive(tid).await.ok();
+                    if let Some(ref live_snap) = live_snap_opt {
+                        self.cache_snapshot_labels(tid, live_snap);
+                    }
                     let snapshot_label = self.resolve_observed_label(tid, target);
                     let action_label_owned = snapshot_label
                         .clone()
                         .unwrap_or_else(|| str_arg(&args, "actionLabel").unwrap_or(target).to_string());
                     let action_label = action_label_owned.as_str();
+                    let conseq_kind = classify_consequential_action(action_label, page_url);
 
-                    // C0: Run Action-Class & Blind Critic gate BEFORE clicking!
-                    let _ = self
-                        .enforce_action_class_and_critic(
+                    // C0 + G26: Run Action-Class & Blind Critic gate BEFORE clicking!
+                    // When this click is consequential, Critic `Block` still hard-blocks immediately,
+                    // while Critic `Ask` folds its warning note onto the single consequential card.
+                    let (_, critic_note_opt) = self
+                        .enforce_action_class_and_critic_inner(
                             session,
                             tool_name,
                             Some(action_label),
@@ -2366,22 +2455,22 @@ impl UniversalMcpHub {
                             &args_hash,
                             Some(&args),
                             ask_mode_ungranted,
+                            conseq_kind.is_some(),
                             &mut peeked_grants,
                             &mut created_approval_id,
                         )
                         .await?;
-                    if let Some(action_kind) = classify_consequential_action(action_label, page_url)
-                    {
+                    if let Some(action_kind) = conseq_kind {
                         let claimed_amount = str_arg(&args, "amount").map(str::to_string);
                         let claimed_recipient = str_arg(&args, "recipient").map(str::to_string);
 
-                        // Take fresh live snapshot of the tab right before Act to read real DOM values
-                        let (obs_amount, obs_recipient) = match self.browser.snapshot_interactive(tid).await {
-                            Ok(live_snap) => extract_observed_checkout_from_snapshot(&live_snap),
-                            Err(_) => (None, None),
+                        // Extract observed checkout amount & recipient from the SAME fresh live snapshot (H-3).
+                        let (obs_amount, obs_recipient) = match live_snap_opt.as_ref() {
+                            Some(live_snap) => extract_observed_checkout_from_snapshot(live_snap),
+                            None => (None, None),
                         };
 
-                        // R8-1: If the model claimed an amount/recipient that disagrees with live DOM -> BLOCK immediately!
+                        // R8-1: If the model claimed an amount/recipient that disagrees with live DOM -> BLOCK!
                         let amount_lied = match (&claimed_amount, &obs_amount) {
                             (Some(c), Some(o)) => c.trim() != o.trim(),
                             _ => false,
@@ -2426,6 +2515,7 @@ impl UniversalMcpHub {
                         };
                         let state_json =
                             serde_json::to_string(&current_state).unwrap_or_default();
+                        let critic_note_for_fields = critic_note_opt.clone();
                         let make_conseq_fields = |st: &CheckoutState| -> Vec<ApprovalField> {
                             let mut f = vec![
                                 ApprovalField {
@@ -2475,11 +2565,30 @@ impl UniversalMcpHub {
                                     priority: true,
                                 });
                             }
+                            if let Some(ref cnote) = critic_note_for_fields {
+                                f.push(ApprovalField {
+                                    key: "critic".into(),
+                                    value: cnote.clone(),
+                                    truncated: false,
+                                    total_chars: cnote.chars().count(),
+                                    priority: false,
+                                });
+                            }
                             f
                         };
                         let (_, full_args) = build_structured_args_fields(&self.vault, &args);
 
-                        if amount_lied || recipient_lied {
+                        // G25 wrong-claim retry fix: if the human ALREADY reviewed the live-DOM
+                        // `price_change` card and explicitly approved THIS exact live-DOM `current_state`,
+                        // allow the approved single-use retry without looping on the model's stale claim!
+                        let already_approved_live_dom = (amount_lied || recipient_lied)
+                            && matches!(
+                                self.hard_stops
+                                    .peek_or_block(&session.id, tid, current_state.clone()),
+                                HardStopOutcome::ApprovedOnce
+                            );
+
+                        if (amount_lied || recipient_lied) && !already_approved_live_dom {
                             // Void any prior single-use grant on this tab immediately so stale grants never survive R8b!
                             self.hard_stops.void(&session.id, tid);
                             let detail = format!(
@@ -2531,12 +2640,20 @@ impl UniversalMcpHub {
                             anyhow::bail!(detail);
                         }
 
-                        match self.hard_stops.peek_or_block(&session.id, tid, current_state) {
-                            HardStopOutcome::NotConsequential => {}
-                            HardStopOutcome::ApprovedOnce => {
-                                peeked_hard_stop = Some((session.id.clone(), tid.to_string()));
-                            }
-                            HardStopOutcome::StateChanged { previous, current } => {
+                        if already_approved_live_dom {
+                            peeked_hard_stop =
+                                Some((session.id.clone(), tid.to_string(), current_state));
+                        } else {
+                            match self
+                                .hard_stops
+                                .peek_or_block(&session.id, tid, current_state.clone())
+                            {
+                                HardStopOutcome::NotConsequential => {}
+                                HardStopOutcome::ApprovedOnce => {
+                                    peeked_hard_stop =
+                                        Some((session.id.clone(), tid.to_string(), current_state));
+                                }
+                                HardStopOutcome::StateChanged { previous, current } => {
                                 let detail = format!(
                                     "APPROVAL_STATE_CHANGED: Page state changed AFTER prior approval on {}! Previous: kind={} label=\"{}\" target={} amount={:?} recipient={:?} -> Current: kind={} label=\"{}\" target={} amount={:?} recipient={:?}. Prior approval voided; fresh confirmation required.",
                                     current.origin,
@@ -2676,6 +2793,7 @@ impl UniversalMcpHub {
                                 anyhow::bail!(detail);
                             }
                         }
+                        }
                     } else {
                         // Non-consequential click: enforce Ask-mode confirmation if not already granted
                         self.policy
@@ -2692,8 +2810,26 @@ impl UniversalMcpHub {
                         .leases
                         .check_and_acquire(tid, &session.id, &session.name, true);
                     self.leases.update_tab_meta(tid, cur_url.as_deref(), None);
-                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
-                    self.browser.click(tid, target).await
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
+                    let click_res = self
+                        .browser
+                        .click_with_expected_label(tid, target, snapshot_label.as_deref())
+                        .await?;
+                    if click_res.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+                        let reason = click_res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("CLICK_LABEL_MISMATCH: target element changed before click");
+                        let _ = self.store.record_audit(
+                            "click_label_mismatch",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            reason,
+                        );
+                        anyhow::bail!("{}", reason);
+                    }
+                    Ok(click_res)
                 }
                 "browser_type" => {
                     let tid = req_str(&args, "tabId")?;
@@ -2868,7 +3004,7 @@ impl UniversalMcpHub {
                         anyhow::bail!(reason);
                     }
                     self.leases.update_tab_meta(tid, cur_url.as_deref(), None);
-                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     self.browser.type_text(tid, target, text, enter).await
                 }
                 "browser_scroll" => {
@@ -2929,7 +3065,7 @@ impl UniversalMcpHub {
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let mut val = self.browser.get_attribute(tid, target.trim(), &attr).await?;
                     // GA-1: Apply R12 length & URL/domain filtering to returned attribute value
                     if let Some(obj) = val.as_object_mut() {
@@ -3019,7 +3155,7 @@ impl UniversalMcpHub {
                     let _ = self
                         .leases
                         .check_and_acquire(tid, &session.id, &session.name, true);
-                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     self.browser.select_option(tid, target, value).await
                 }
                 "browser_eval_js" => {
@@ -3068,6 +3204,7 @@ impl UniversalMcpHub {
                         );
                         anyhow::bail!(reason);
                     }
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let v = self.browser.eval_js(tid, expr).await?;
                     let fenced = fence_untrusted_data(
                         &format!("tab:{}", tid),
@@ -3163,6 +3300,7 @@ impl UniversalMcpHub {
 
                     // Inject atomically inside target frame verifying `location.origin === meta.origin`
                     // and `el.ownerDocument === document` (blocks TOCTOU navigation race & cross-origin iframes)
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let fill_res = self
                         .browser
                         .type_text_for_origin(tid, target, &secret_val, false, Some(&meta.origin))
@@ -3203,6 +3341,9 @@ impl UniversalMcpHub {
                 "os_fs_write" => {
                     let p = req_str(&args, "path")?;
                     let content = req_str(&args, "content")?;
+                    // H-5: Consume single-use Ask grant BEFORE writing so a failed write cannot keep its grant
+                    // and concurrent calls cannot double-execute!
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let written = self.os.fs_write(session, Path::new(p), content)?;
                     Ok(json!({ "written": written.display().to_string(), "bytes": content.len() }))
                 }
@@ -3274,6 +3415,7 @@ impl UniversalMcpHub {
                         "os_win:active",
                         json!({ "sessionId": session.id, "tool": "os_win_focus", "lockMs": 5000 }),
                     );
+                    self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let focused = self.os.focus_window(session, q).await?;
                     Ok(json!({ "focused": focused }))
                 }
@@ -4047,9 +4189,9 @@ impl UniversalMcpHub {
         let latency_ms = started_at.elapsed().as_millis() as u64;
         match outcome {
             Ok(val) => {
-                // G26 safety net: ensure any remaining peeked grants (e.g. os_fs_write, browser_close_tab)
-                // are consumed once the tool actually executed.
-                self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
+                // G26 + H-5: Every side-effecting tool consumes its peeked grants BEFORE acting.
+                // Clear any remaining non-side-effecting grants defensively if present.
+                let _ = self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop);
                 if let Ok(ev) = self.store.record_audit(
                     "tool_call",
                     Some(&session.id),

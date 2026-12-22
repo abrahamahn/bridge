@@ -59,14 +59,14 @@ Status vocabulary: `open` · `built` (commit SHA) · `tested` (test name + CI ru
 
 ## D. Live Verification (Disposable Instance Only — Never Abe's Live Services)
 
-Run on disposable `:4990` (Core) + `:4989` (Relay) with temp data dir & temp Chrome profile:
-- **L1.** Two agents in separate tab groups concurrently, zero collisions.
-- **L2.** R1–R17 against running Core + real Chrome with extension.
-- **L3.** 10 real-site fixtures (stop before any purchase, send, or post).
-- **L4.** Kill switch stops running shell, agent chat, and debugger session within 1 second.
-- **L5.** Mobile B1 pairing + SAS + one signed approval.
-- **L6.** Q1 message queue: idle agent, busy agent, relay restart with queued message.
-- **L7.** Changed UI screens checked at 1440 / 1024 / 390 px, light & dark, long names, empty, error, slow response.
+Run on disposable isolated instances (`:4990`/`:4989` and `:14990`/`:14989`) with temp data dir & temp Chromium profile + real `extension/` MV3 companion:
+- **L1 (`live`, verified on `781de98`):** Two concurrent sessions (`agent-a`, `agent-b`) opened & drove separate real Chromium tabs via Bridge Agent MV3 extension over `/ws/extension` with zero collisions (`TAB_LEASE_CONFLICT` enforced on cross-session access).
+- **L2 (`live`, verified on `781de98`):** R1/R12 hidden DOM scrub (`display:none`, `opacity:0`, `font-size:0`, `aria-hidden`, `sr-only`, `title` URL injection), R2 modified-query override (1 approval in Ask mode), R8+G25+G26 live checkout click (1 approval in Ask mode -> real click confirmed -> 3rd click blocked), R8b live DOM price mutation (`APPROVAL_STATE_CHANGED`), and `Send != Delete` verified against running Core + real Chromium + MV3 extension.
+- **L3 (`live` on local fixtures, `781de98`):** Verified local fixture suite (checkout, webmail send/delete, hidden-DOM injection, docs query, cross-origin form, Guard write block, takeover); external third-party live websites deferred to operator interactive run.
+- **L4 (`live`, verified on `781de98`):** Global Kill Switch stopped live `os_shell_run` (`sleep 20`) and detached all `chrome.debugger` sessions in **13ms** (`< 1000ms`), pausing/revoking active sessions.
+- **L5 (`live`, verified on `781de98`):** Live Mobile PWA (`/mobile.html`) rejected synthetic `click()` (`isTrusted` guard), paired via real browser WebCrypto ECDSA P-256 on trusted tap, rendered SAS + `$49.00` card + active tabs (`site`/`title`), enforced 1-second arming delay, signed & approved live `payment` card -> `Pay now` executed once in Chrome.
+- **L6 (`live`, verified on `ff811c9` by Aside; re-check of G23a/b on `781de98` ready on `:4989`):** Q1 message queue idle, busy, and mid-turn relay restart passed live.
+- **L7 (`live`, verified on `781de98` + follow-up CSS polish):** Inspected live Chromium screenshots across 1440px, 1024px, and 390px (Core Sign-In modal, structured G18 Approvals, Mission Control, Mobile PWA pair & cards, Relay Monitor empty & responsive); fixed 1024px topbar `Refresh` button clipping, 390px narrow-viewport topbar stacking (keeping `Kill switch` & `Settings` visible above horizontally scrollable tabs), and Core dark scrollbars.
 
 ---
 

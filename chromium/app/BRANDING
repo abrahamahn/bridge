@@ -1,0 +1,12 @@
+COMPANY_FULLNAME=Bridge Browser
+COMPANY_SHORTNAME=Bridge
+PRODUCT_FULLNAME=Bridge
+PRODUCT_SHORTNAME=Bridge
+PRODUCT_INSTALLER_FULLNAME=Bridge Installer
+PRODUCT_INSTALLER_SHORTNAME=Bridge Installer
+COPYRIGHT=Copyright 2026 Bridge Contributors. All rights reserved.
+MAC_BUNDLE_ID=dev.bridgebrowser.Bridge
+MAC_CREATOR_CODE=Brdg
+MAC_TEAM_ID=
+PRODUCT_MAC_BUNDLE_ID=dev.bridgebrowser.Bridge
+USER_DATA_DIR_NAME=Bridge

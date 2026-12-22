@@ -1,0 +1,15 @@
+# chromium/patches/series — Explicit quilt-style patch order for upstream Chromium
+#
+# Rules:
+# 1. Prefer compile-time overrides in ../chromium_src/ before adding a patch here.
+# 2. One concern per patch, named by intent (e.g. 0001-wire-bridge-gn-target.patch).
+# 3. Every patch must start with a `Bridge-Intent: <one-line summary>` header and
+#    have an automated verification test.
+# 4. BSD-3 / MIT compatible code only. Never include GPL-2.0 / GPL-3.0 / AGPL diffs.
+#
+# Planned M1 patches (added after M0 vanilla Chromium 159 build is verified green):
+#   0001-wire-bridge-gn-target.patch
+#   0002-separate-bridge-user-data-dir.patch
+#   0003-register-bridge-component-extension.patch
+#
+# Intentionally empty for M0 (vanilla Chromium dev build).

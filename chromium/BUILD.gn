@@ -1,0 +1,45 @@
+# Copyright 2026 Bridge Contributors. All rights reserved.
+# Use of this source code is governed by a BSD-style license.
+#
+# Bridge (Universal Agent Browser) — GN build definitions.
+# Synced into Chromium upstream at: //bridge/ (chromium/src/bridge/).
+# Wired into Chromium's root BUILD.gn via a minimal M1 patch in patches/series.
+
+group("bridge") {
+  deps = [
+    ":bridge_branding_assets",
+    ":bridge_component_extension_resources",
+  ]
+}
+
+# Stages Bridge branding metadata and app icons alongside the build output.
+copy("bridge_branding_assets") {
+  sources = [
+    "app/BRANDING",
+    "extension/icons/icon128.png",
+    "extension/icons/icon16.png",
+    "extension/icons/icon48.png",
+  ]
+  outputs = [ "$root_out_dir/resources/bridge_branding/{{source_file_part}}" ]
+}
+
+# Packages the MV3 agent extension so Chromium loads it as a bundled,
+# non-removable component extension in M1 (chrome/browser/extensions/component_loader.cc).
+# Keep this list in exact sync with ../extension/ (enforced by `pnpm chromium:validate`).
+copy("bridge_component_extension_resources") {
+  sources = [
+    "extension/background.js",
+    "extension/icons/icon128.png",
+    "extension/icons/icon16.png",
+    "extension/icons/icon48.png",
+    "extension/manifest.json",
+    "extension/options.css",
+    "extension/options.html",
+    "extension/options.js",
+    "extension/sidepanel.css",
+    "extension/sidepanel.html",
+    "extension/sidepanel.js",
+    "extension/snapshot-dom.js",
+  ]
+  outputs = [ "$root_out_dir/resources/bridge_agent_extension/{{source_target_relative}}" ]
+}

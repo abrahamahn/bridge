@@ -1,6 +1,6 @@
 # ADR-0001: Tauri + CEF Window Ownership, Windows Native Build (O1), and PWA Gateway (O2)
 
-- **Status:** Accepted (v1.1 amended 2026-12-22 per `docs/cef-derisk-memo.md`)
+- **Status:** Partially Superseded by [`ADR-0002`](0002-full-chromium-fork.md) (2026-12-22: Decision 1 desktop CEF runtime superseded by Thin Full Chromium Fork; Decisions 2 & 3 remain active)
 - **Date:** 2026-12-22
 - **Owners:** Antigravity (engineering), Aside (product/security QA)
 - **References:** `docs/MASTER_PROMPT.md` §1, §5, §7, §10; `docs/cef-derisk-memo.md`

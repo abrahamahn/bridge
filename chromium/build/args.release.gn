@@ -1,0 +1,15 @@
+# Bridge Chromium release build args template (M6 — run on dedicated build host / CI)
+# Installed to: out\Release\args.gn
+
+is_debug = false
+is_official_build = true
+is_component_build = false
+symbol_level = 1
+blink_symbol_level = 0
+enable_nacl = false
+enable_remoting = false
+use_thin_lto = true
+chrome_pgo_phase = 0
+# Proprietary codecs (H.264/AAC) require explicit patent/license clearance before public distribution:
+# proprietary_codecs = true
+# ffmpeg_branding = "Chrome"

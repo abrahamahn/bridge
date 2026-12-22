@@ -1,8 +1,8 @@
 # Bridge — Universal Agent Browser
 
-> Local-first Universal Agent Browser platform: 6-crate Rust Core daemon (`:4890`), Chrome/Edge/Brave MV3 Companion Extension, Tauri 2 + CEF desktop shell (`apps/shell/`), cryptographic mobile approvals, and the session-scoped Antigravity ⇄ Aside Relay (`:4789`).
+> Local-first Universal Agent Browser platform: Thin Chromium desktop fork (`chromium/`), 6-crate Rust Core daemon (`:4890`), Chrome/Edge/Brave MV3 Companion Extension (`extension/`), cryptographic mobile approvals (Tauri 2 Mobile target), and the session-scoped Antigravity ⇄ Aside Relay (`:4789`).
 >
-> Architecture & Specs: [`docs/MASTER_PROMPT.md`](docs/MASTER_PROMPT.md) (v1.1) · [`docs/adr/0001-tauri-cef-window-ownership.md`](docs/adr/0001-tauri-cef-window-ownership.md) · [`docs/security-ledger.md`](docs/security-ledger.md)
+> Architecture & Specs: [`docs/adr/0002-full-chromium-fork.md`](docs/adr/0002-full-chromium-fork.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MASTER_PROMPT.md`](docs/MASTER_PROMPT.md) · [`docs/security-ledger.md`](docs/security-ledger.md)
 
 ---
 
@@ -19,13 +19,14 @@ bridge/
                          #   uab-daemon      — HTTP/WS/MCP/Relay-proxy server, Native Host, `connect`, `doctor`
                          #   bridge-cef-core — Per-session CEF DevToolsRouter, `bridge://ui` isolation, sandbox gate
   extension/             # Chrome/Edge/Brave MV3 companion: Side Panel, `snapshot-dom.js` rev 3, R11/R13 Fetch/Target gate
-  apps/shell/            # Tauri 2 + CEF (`cef-rs 158.1.1`) desktop shell scaffold & trusted internal UI
+  chromium/              # Thin Brave-style Chromium fork (M159/Extended Stable): branding, GN targets,
+                         #   bridgePrivate C++ IDL, chromium_src overrides, patches/series, Windows build scripts
+  apps/shell/            # Shared internal UI & Tauri 2 shell (mobile iOS/Android target; CEF desktop superseded by ADR-0002)
   src/ & web/            # TypeScript Antigravity ⇄ Aside relay daemon + Control Center & Mobile PWA (:4789)
   integrations/          # Antigravity hooks, skills & sidecar config
   tests/redteam/         # Red-team security regression suite (R1–R16, A1 DOM runner, A3 adversarial agent)
-  docs/                  # Frozen specs, ADRs, CEF de-risk memo, UX references, and live security ledger
-  scripts/               # Windows Native Messaging installer & S1 Windows toolchain dry-run helper
-  archive/chromium-fork/ # Archived Brave-style Chromium fork skeleton (superseded by Tauri 2 + CEF)
+  docs/                  # Frozen specs, ADRs (ADR-0001, ADR-0002), UX references, and live security ledger
+  scripts/               # Windows Native Messaging installer & legacy toolchain helper
 ```
 
 ---

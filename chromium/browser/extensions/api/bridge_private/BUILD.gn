@@ -1,0 +1,19 @@
+# Copyright 2026 Bridge Contributors. All rights reserved.
+# Use of this source code is governed by a BSD-style license.
+#
+# GN schema target for chrome.bridgePrivate.* (wired in Milestone M4).
+# Activated inside a Chromium checkout once //tools/json_schema_compiler is present.
+
+import("//tools/json_schema_compiler/json_schema_api.gni")
+
+generated_types("bridge_private_api_types") {
+  sources = [ "bridge_private.idl" ]
+  root_namespace = "bridge::api::%(namespace)s"
+}
+
+function_registration("bridge_private_api_registration") {
+  sources = [ "bridge_private.idl" ]
+  impl_dir = "//bridge/browser/extensions/api/bridge_private"
+  bundle_name = "BridgePrivate"
+  root_namespace = "bridge::api::%(namespace)s"
+}

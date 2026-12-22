@@ -1,0 +1,66 @@
+// Copyright 2026 Bridge Contributors. All rights reserved.
+// Use of this source code is governed by a BSD-style license.
+
+// Private extension APIs exposed exclusively to the bundled Bridge component
+// extension (enforced in chrome/common/extensions/api/_api_features.json).
+namespace bridgePrivate {
+  enum CaptureFormat {
+    png,
+    jpeg
+  };
+
+  dictionary CaptureOptions {
+    CaptureFormat? format;
+    // JPEG quality in [1, 100]. Ignored for png.
+    long? quality;
+  };
+
+  dictionary CreateIsolatedTabOptions {
+    DOMString url;
+    DOMString sessionId;
+    DOMString? groupTitle;
+    boolean? active;
+  };
+
+  dictionary IsolatedTabResult {
+    long tabId;
+    long groupId;
+  };
+
+  dictionary DaemonEndpointInfo {
+    DOMString nativeHostName;
+    boolean nativeHostRegistered;
+    DOMString browserVersion;
+  };
+
+  callback CaptureCallback = void(DOMString dataUrl);
+  callback IsolatedTabCallback = void(IsolatedTabResult result);
+  callback VoidCallback = void();
+  callback DaemonEndpointCallback = void(DaemonEndpointInfo info);
+
+  interface Functions {
+    // Captures the visible viewport of `tabId` without focusing its window or
+    // requiring a fresh activeTab user gesture. Blocked on restricted auth/bank
+    // origins by Bridge Core policy.
+    [supportsPromises] static void captureTabSilent(
+        long tabId,
+        optional CaptureOptions options,
+        CaptureCallback callback);
+
+    // Opens a URL inside an agent-scoped tab group bound to `sessionId`.
+    [supportsPromises] static void createIsolatedAgentTab(
+        CreateIsolatedTabOptions options,
+        IsolatedTabCallback callback);
+
+    // Toggles the native Bridge agent-active badge on a tab.
+    [supportsPromises] static void setAgentBadge(
+        long tabId,
+        boolean active,
+        optional DOMString label,
+        optional VoidCallback callback);
+
+    // Returns the bundled Bridge Native Messaging host metadata.
+    [supportsPromises] static void getDaemonEndpoint(
+        DaemonEndpointCallback callback);
+  };
+};

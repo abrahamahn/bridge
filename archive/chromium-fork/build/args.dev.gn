@@ -1,8 +1,0 @@
-# Fast development Chromium build args (UAB M0 / M1)
-# Copy to C:\src\chromium\src\out\Dev\args.gn
-
-is_debug = false
-is_component_build = true
-symbol_level = 0
-blink_symbol_level = 0
-enable_nacl = false

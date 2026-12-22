@@ -1,9 +1,0 @@
-# patches/series — Explicit quilt-style patch order for Chromium upstream
-#
-# Rules:
-# 1. Prefer compile-time overrides in ../chromium_src/ before adding a patch here.
-# 2. One concern per patch, named by intent (e.g. 0001-add-uab-gn-root-dep.patch).
-# 3. Every patch must carry a one-line intent header and at least one verification test.
-# 4. BSD-3 / MIT compatible code only (never copy GPL-3.0 patches).
-#
-# (Empty until M1 branding & component-extension registration begins.)

@@ -47,6 +47,7 @@ $manifestPath = Join-Path $installDir "$hostName.json"
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
 
 $regKeys = @(
+  "HKCU:\Software\Bridge\NativeMessagingHosts\$hostName",
   "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName",
   "HKCU:\Software\Chromium\NativeMessagingHosts\$hostName",
   "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName"

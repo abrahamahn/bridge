@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Bridge — Local-first Universal Agent Browser platform (Rust Core daemon + MV3 Chrome Extension + Tauri/CEF shell + session-scoped relay)",
+  "description": "Bridge — Local-first Universal Agent Browser platform (Thin Chromium fork + Rust Core daemon + MV3 Extension + Tauri 2 Mobile + session-scoped relay)",
   "bin": {
     "bridge": "./dist/cli.js",
     "darii": "./dist/cli.js",
@@ -22,6 +22,7 @@
     "test": "vitest run",
     "test:e2e": "node tests/e2e-live-smoke.mjs",
     "typecheck": "tsc --noEmit",
+    "chromium:validate": "node chromium/build/apply-patches.mjs --validate",
     "daemon:dev": "cargo run --manifest-path daemon/Cargo.toml -p uab-daemon -- --port 4890",
     "daemon:build": "cargo build --manifest-path daemon/Cargo.toml -p uab-daemon",
     "daemon:test": "cargo test --manifest-path daemon/Cargo.toml --workspace"

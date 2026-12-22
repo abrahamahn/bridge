@@ -1,7 +1,7 @@
-# Universal Agent Browser: Architecture and Build Plan
+# Bridge (Universal Agent Browser): Architecture and Build Plan
 
-Working codename: **UAB** (final name still open; `darii` shortlisted and postponed).
-Status: draft v0.1, 2026-12-18. Owner: Abe.
+Product name: **Bridge** (internal crate/host prefix `uab`).
+Status: Active v0.2, 2026-12-22 (per [`ADR-0002`](adr/0002-full-chromium-fork.md)). Owner: Abe.
 
 ## 1. Goal
 
@@ -78,48 +78,42 @@ Reference: Aside itself is built this way (inspected on this PC):
 
 ## 4. Repo layout (Brave-style, unified under `bridge/`)
 
-Everything lives under the single **`bridge`** repository (which can be checked out inside Chromium at `chromium/src/bridge/`):
+Everything lives under the single **`bridge`** repository. All Chromium fork sources live under `chromium/` (mounted/synced into a Windows/macOS Chromium checkout at `chromium/src/bridge/`):
 
 ```text
 bridge/                      # unified product repo (git)
-  BUILD.gn                   # GN targets for browser code & component extension
-  app/                       # branding: icons, strings, product name
-  browser/                   # new C++ browser code (private APIs, UI hooks)
-  chromium_src/              # compile-time overrides of upstream Chromium files
-  patches/                   # minimal quilt-style patches, explicit series file
-    series
-  components/                # shared C++ components
-  extension/                 # MV3 agent extension (runs in stock Chrome & bundled)
-  daemon/                    # Rust workspace (uab-core, uab-browser, uab-os, uab-mcp, uab-daemon)
-  build/                     # scripts: Windows M0 setup, args.dev.gn, apply-patches, native host
-  installer/                 # Windows installer + updater config
-  docs/                      # architecture and runbooks
-  src/ & web/                # Node/TS Antigravity ⇄ Aside session bridge + Mobile Verification PWA
+  chromium/                  # thin Chromium fork tree (synced to chromium/src/bridge/)
+    VERSION.json             # pinned Chromium stable/Extended Stable tag (M159)
+    BUILD.gn                 # GN targets for branding, component extension & private APIs
+    app/                     # BRANDING file, icons, strings, separate User Data dir
+    browser/                 # C++ browser code & chrome.bridgePrivate.* IDL (M4)
+    chromium_src/            # compile-time overrides of upstream Chromium files
+    patches/                 # minimal quilt-style patches + explicit patches/series
+    components/              # shared C++ constants & Mojo interfaces
+    build/                   # preflight.ps1, bootstrap.ps1, build.ps1, apply-patches.mjs, args.*.gn
+    installer/               # Windows/macOS installer & auto-updater config
+  extension/                 # MV3 agent extension (runs in stock Chrome & bundled in Bridge)
+  daemon/                    # 6-crate Rust Core workspace (:4890)
+  apps/shell/                # shared internal UI & Tauri 2 Mobile (iOS/Android) target
+  docs/                      # architecture, ADRs (ADR-0001, ADR-0002) and security ledger
+  src/ & web/                # Node/TS Antigravity ⇄ Aside session relay + Mobile Verification PWA (:4789)
 ```
 
 ### Patch hygiene
 
-- Avoid modifying Chromium source directly; prefer `chromium_src/` compile-time overrides over patches.
-- One concern per patch, named by intent, explicit `patches/series` order.
-- Every patch has a one-line intent note and at least one test so rebases verify behavior, not only patch application.
-- **Licensing**: BSD-3 / MIT compatible only. Do not copy GPL-3.0 code (such as Helium-original patches).
+- Avoid modifying Chromium source directly; prefer `chromium/chromium_src/` compile-time overrides over patches.
+- One concern per patch, named by intent, explicit `chromium/patches/series` order.
+- Every patch must carry a `Bridge-Intent:` header and at least one automated verification test.
+- **Licensing**: BSD-3 / MIT compatible only. Never copy GPL-2.0/GPL-3.0/AGPL patches (validated in CI via `pnpm chromium:validate`).
 
-## 5. Build environment (verified 2026-12-18)
+## 5. Build environment (verified 2026-12-22)
 
 - **CPU**: AMD Ryzen 9 8945HS, 16 threads. **RAM**: 31 GB.
-- **Disk**: `C:\` has **506 GB free** (1.9 TB total) — well above the 100+ GB NTFS requirement for `C:\src\chromium`. WSL2 `/` has **800 GB free**.
-- **Installed**: Windows SDK `10.0.26100`, Git `2.53`, Rust `1.94.0` (WSL2), Node `24.21.0` (WSL2).
-- **Still needed on Windows for M0**: Visual Studio (Community) with "Desktop development with C++" + MFC/ATL components, Debugging Tools for Windows, and `depot_tools` with `DEPOT_TOOLS_WIN_TOOLCHAIN=0`.
+- **Disk**: `C:\` has **465 GB free** — well above the 120 GB NTFS requirement for `C:\src\chromium`.
+- **Installed on Windows**: Visual Studio 2022 BuildTools (`17.14.27`) with `VCTools`, `VC.Tools.x86.x64`, Windows 11 SDK `10.0.26100.0`, Git `2.53`, Node.js, pnpm, CMake, and `LongPathsEnabled = 1`.
+- **Needed for M0**: VS 2022 `VC.ATLMFC` component, Debugging Tools for Windows (x64) in SDK `10.0.26100.0`, and `depot_tools` with `DEPOT_TOOLS_WIN_TOOLCHAIN=0`. Run `chromium/build/preflight.ps1` for exact one-line install commands.
 
-Fast dev build args live in [`build/args.dev.gn`](../build/args.dev.gn):
-
-```gn
-is_debug = false
-is_component_build = true
-symbol_level = 0
-blink_symbol_level = 0
-enable_nacl = false
-```
+Fast dev build args live in [`chromium/build/args.dev.gn`](../chromium/build/args.dev.gn).
 
 ## 6. Milestones
 
@@ -135,7 +129,7 @@ enable_nacl = false
 
 ## 7. Ongoing costs & risks
 
-- **Rebase cadence**: Chromium ships a major release roughly every 4 weeks. Keep patch count minimal.
+- **Rebase cadence**: Regular Chrome Stable shifted to a 2-week cycle in Sept 2026; Bridge tracks **Extended Stable** (8-week cadence with security backports, starting with M160 after M159 M0/M1) and keeps the patch count minimal.
 - **Build compute**: Official release builds (`is_official_build = true`, `is_component_build = false`) are heavy; plan a cloud build machine before public distribution.
 - **Google services**: Chrome Sync and some Google browser APIs are unavailable to third-party builds; Google OAuth sign-in on websites works normally.
 - **DRM**: Widevine requires a Google license agreement; optional for v1.

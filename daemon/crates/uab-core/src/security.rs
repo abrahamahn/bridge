@@ -143,11 +143,13 @@ fn neutralize_fence_markers(text: &str) -> String {
 }
 
 /// Generates a random 12-hex-char cryptographic per-call nonce for data fences (G21).
+/// Fails closed if the OS CSPRNG returns an error (never emits a predictable all-zero nonce).
 fn generate_fence_nonce() -> String {
     use ring::rand::{SecureRandom, SystemRandom};
     let rng = SystemRandom::new();
     let mut buf = [0u8; 6];
-    let _ = rng.fill(&mut buf);
+    rng.fill(&mut buf)
+        .expect("OS CSPRNG failed while generating untrusted-data fence nonce");
     format!(
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]

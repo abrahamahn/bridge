@@ -2794,22 +2794,10 @@ async fn mobile_signed_approval(
             let note = format!("Signed by mobile device {}", submission.device_id);
             match state.hub.store.resolve_approval(&card.approval_id, status, Some(note)) {
                 Ok(Some(apr)) => {
-                    // MB-3: Never grant os_shell_run from mobile; clean up any stale shell entry defensively.
+                    // MB-3 + G18: Never grant os_shell_run, os_fs_write, or external MCP/LLM calls
+                    // from mobile; clean up any stale entries defensively.
                     let _ = state.hub.take_pending_shell_command(&card.approval_id);
-                    if status == "approved" {
-                        if let Some(pending_mcp) = state.hub.take_pending_mcp_call(&card.approval_id) {
-                            state.hub.policy.grant_mcp_once_with_approval(
-                                &pending_mcp.session_id,
-                                &pending_mcp.connector_name,
-                                &pending_mcp.tool_name,
-                                &pending_mcp.schema_hash,
-                                &pending_mcp.args_hash,
-                                &apr.id,
-                            );
-                        }
-                    } else {
-                        let _ = state.hub.take_pending_mcp_call(&card.approval_id);
-                    }
+                    let _ = state.hub.take_pending_mcp_call(&card.approval_id);
                     state.task_runner.on_approval_resolved(&apr.id, status);
                     let _ = state.hub.store.record_audit(
                         "mobile_signed_approval_ok",
@@ -3315,6 +3303,29 @@ async fn create_task_api(
         );
     }
     input.node_name = Some("local".to_string());
+    // G24: Require an existing active session — NEVER allow orphan tasks that would fabricate wide fallback sessions!
+    match state.hub.store.get_session_by_id(&input.session_id) {
+        Ok(Some(ses)) if ses.status == uab_core::SessionStatus::Active => {}
+        Ok(Some(ses)) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "SESSION_INACTIVE: Session \"{}\" is {:?}; activate it before launching a task.",
+                    ses.name, ses.status
+                ),
+            );
+        }
+        Ok(None) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "SESSION_NOT_FOUND: Session \"{}\" does not exist. Create or select a session first.",
+                    input.session_id
+                ),
+            );
+        }
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
     match state.hub.store.create_task(input) {
         Ok(task) => {
             state.emit("task:created", serde_json::to_value(&task).unwrap());
@@ -3349,7 +3360,7 @@ async fn steer_task_api(
     match state
         .hub
         .store
-        .steer_task(&id, body.status.as_deref(), body.note.as_deref())
+        .record_operator_steer(&id, body.status.as_deref(), body.note.as_deref())
     {
         Ok(Some(task)) => {
             if task.status == "running" {

@@ -36,7 +36,8 @@ pub use store::{Store, slugify_name};
 pub use types::*;
 pub use llm::{
     ByoLlmClient, ChatMessage, ChatStepOutput, LlmConfig, LlmProviderKind, LlmUsage,
-    ToolCallRequest, estimate_cost_usd, evaluate_critic_monotonic, parse_critic_verdict_json,
+    ToolCallRequest, estimate_cost_usd, estimate_cost_usd_checked, evaluate_critic_monotonic,
+    is_canonical_provider_origin, parse_critic_verdict_json,
 };
 pub use vault::{BlindVault, VaultCredentialMeta, VaultError, VaultKeyBackend, redact_token_prefixes};
 

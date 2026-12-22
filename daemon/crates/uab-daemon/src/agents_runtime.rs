@@ -479,6 +479,11 @@ pub(crate) fn resolve_byo_api_key(
             return Some(secret);
         }
     }
+    // G22: NEVER send an environment API key to any custom URL whose origin differs from
+    // that provider's canonical default origin!
+    if !uab_core::is_canonical_provider_origin(kind, base_url) {
+        return None;
+    }
     kind.env_key_name()
         .and_then(|env_k| std::env::var(env_k).ok())
         .filter(|v| !v.trim().is_empty())
@@ -1574,8 +1579,9 @@ async fn run_agent_chat_with_cli_dir(
                 tool_args["model"] = json!(m);
             }
             let t0 = Instant::now();
-            let rpc_res = hub
-                .handle_jsonrpc(
+            let mut ks_rx_mcp = hub.policy.kill_switch().subscribe();
+            let rpc_res = tokio::select! {
+                res = hub.handle_jsonrpc(
                     json!({
                         "jsonrpc": "2.0",
                         "id": "agent-mcp-chat",
@@ -1584,9 +1590,14 @@ async fn run_agent_chat_with_cli_dir(
                     }),
                     Some(&session.token),
                     None,
-                )
-                .await
-                .ok_or_else(|| anyhow!("MCP hub returned empty JSON-RPC response"))?;
+                ) => res.ok_or_else(|| anyhow!("MCP hub returned empty JSON-RPC response"))?,
+                _ = wait_for_kill_switch(&mut ks_rx_mcp) => {
+                    return Err(anyhow!(
+                        "KILL_SWITCH_ACTIVE: running MCP tool `{}` cancelled by operator kill switch (outcome unknown — do not retry automatically)",
+                        namespaced
+                    ));
+                }
+            };
             let is_err = rpc_res["result"]["isError"].as_bool().unwrap_or(false);
             let text = rpc_res["result"]["content"][0]["text"]
                 .as_str()
@@ -1713,6 +1724,9 @@ async fn run_agent_chat_with_cli_dir(
             let mut total_in = 0u64;
             let mut total_out = 0u64;
             let mut total_usd = 0.0f64;
+            let mut all_usage_measured = true;
+            let mut all_price_known = true;
+            let mut unpriced_calls: u32 = 0;
             let mut final_reply = String::new();
             let mut ks_rx = hub.policy.kill_switch().subscribe();
 
@@ -1724,6 +1738,17 @@ async fn run_agent_chat_with_cli_dir(
                     ));
                 }
                 check_session_spend_cap(hub, &session.id, total_usd, effective_turn_cap)?;
+                if total_in + total_out >= 100_000 {
+                    return Err(anyhow!(
+                        "TOKEN_CAP_EXCEEDED: agent chat reached per-turn token cap ({} / 100000).",
+                        total_in + total_out
+                    ));
+                }
+                if unpriced_calls >= 12 {
+                    return Err(anyhow!(
+                        "CALL_CAP_EXCEEDED: unpriced model call cap reached (12 calls)."
+                    ));
+                }
 
                 let step = tokio::select! {
                     res = client.complete_chat_with_tools(sys, &msgs, &mcp_tools, max_tokens) => res?,
@@ -1733,6 +1758,13 @@ async fn run_agent_chat_with_cli_dir(
                         ));
                     }
                 };
+                if !step.usage.usage_measured {
+                    all_usage_measured = false;
+                }
+                if !step.usage.price_known {
+                    all_price_known = false;
+                    unpriced_calls += 1;
+                }
                 total_in += step.usage.input_tokens;
                 total_out += step.usage.output_tokens;
                 total_usd += step.usage.estimated_usd;
@@ -1773,8 +1805,9 @@ async fn run_agent_chat_with_cli_dir(
                         ));
                     }
                     let t0 = Instant::now();
-                    let rpc = hub
-                        .handle_jsonrpc(
+                    // G6: Race running Bridge tool call against live KillSwitch (< 1s abort)!
+                    let rpc = tokio::select! {
+                        res = hub.handle_jsonrpc(
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": tc.id,
@@ -1783,8 +1816,21 @@ async fn run_agent_chat_with_cli_dir(
                             }),
                             Some(&session.token),
                             None,
-                        )
-                        .await;
+                        ) => res,
+                        _ = wait_for_kill_switch(&mut ks_rx) => {
+                            let _ = hub.store.record_audit(
+                                "chat_tool_killed",
+                                Some(&session.id),
+                                Some(&tc.name),
+                                false,
+                                "Kill switch tripped while Bridge tool call was running inside chat (outcome unknown; not retried)",
+                            );
+                            return Err(anyhow!(
+                                "KILL_SWITCH_ACTIVE: running tool `{}` interrupted by operator kill switch (outcome unknown — do not retry automatically)",
+                                tc.name
+                            ));
+                        }
+                    };
                     let (ok, out_text) = match rpc {
                         Some(v) => {
                             let is_err = v["result"]["isError"].as_bool().unwrap_or(false);
@@ -1826,6 +1872,12 @@ async fn run_agent_chat_with_cli_dir(
                         ));
                     }
                 };
+                if !u.usage_measured {
+                    all_usage_measured = false;
+                }
+                if !u.price_known {
+                    all_price_known = false;
+                }
                 total_in += u.input_tokens;
                 total_out += u.output_tokens;
                 total_usd += u.estimated_usd;
@@ -1844,11 +1896,18 @@ async fn run_agent_chat_with_cli_dir(
             }
 
             let reply = hub.vault.redact_text(&final_reply);
+            let usage_status = if all_usage_measured && all_price_known {
+                "measured".to_string()
+            } else {
+                "unknown".to_string()
+            };
             let usage = LlmUsage {
                 input_tokens: total_in,
                 output_tokens: total_out,
                 estimated_usd: (total_usd * 1_000_000.0).round() / 1_000_000.0,
                 latency_ms: started.elapsed().as_millis() as u64,
+                usage_measured: all_usage_measured,
+                price_known: all_price_known,
             };
             let _ = hub.store.record_audit(
                 "agent_chat",
@@ -1856,10 +1915,11 @@ async fn run_agent_chat_with_cli_dir(
                 Some(&format!("{}:{}", backend_kind, model)),
                 true,
                 &format!(
-                    "Chat via {}/{} (${:.5}, tools={}, tab={})",
+                    "Chat via {}/{} (${:.5}, usage={}, tools={}, tab={})",
                     kind.as_str(),
                     model,
                     usage.estimated_usd,
+                    usage_status,
                     tool_trace.len(),
                     tab_attached
                 ),
@@ -1878,7 +1938,7 @@ async fn run_agent_chat_with_cli_dir(
                 tool_trace: tool_trace.clone(),
                 latency_ms: started.elapsed().as_millis() as u64,
                 usage: Some(usage),
-                usage_status: "measured".to_string(),
+                usage_status,
             }
         }
         _ => {
@@ -2087,11 +2147,33 @@ async fn run_agent_chat_with_cli_dir(
                     args.push("-".into());
                 }
                 "grok" => {
-                    // G2d + G8 + G9: Real `grok` requires `<PROMPT>` on `-p` but supports `--prompt-file <PATH>`
-                    // plus built-in tool disablement (`--tools ""`, `--disable-web-search`, `--no-subagents`).
-                    let help_txt = probe_cli_help(&bin_path, None, &work_dir.0)
-                        .await
-                        .unwrap_or_default();
+                    // G2d + G8 + G9: Fail closed if `grok --help` cannot be inspected so Grok
+                    // NEVER starts without its built-in tool lockdown flags!
+                    let help_txt = probe_cli_help(&bin_path, None, &work_dir.0).await.map_err(|err| {
+                        let _ = hub.store.record_audit(
+                            "cli_lockdown_refused",
+                            Some(&session.id),
+                            Some("cli:grok"),
+                            false,
+                            &format!("Failed to inspect `grok --help`: {}", err),
+                        );
+                        anyhow!(
+                            "CLI_LOCKDOWN_UNSUPPORTED: Could not inspect `grok --help` to verify lockdown flags ({}). Refusing to launch Grok unlocked.",
+                            err
+                        )
+                    })?;
+                    if !help_txt.contains("--tools") {
+                        let _ = hub.store.record_audit(
+                            "cli_lockdown_refused",
+                            Some(&session.id),
+                            Some("cli:grok"),
+                            false,
+                            "Installed `grok` CLI does not advertise `--tools` lockdown flag",
+                        );
+                        return Err(anyhow!(
+                            "CLI_LOCKDOWN_UNSUPPORTED: Installed `grok` CLI does not support `--tools` lockdown flag. Update Grok CLI before running inside Bridge."
+                        ));
+                    }
                     if help_txt.contains("--prompt-file") {
                         let prompt_file = work_dir.0.join("prompt.txt");
                         std::fs::write(&prompt_file, combined_prompt.as_bytes())?;
@@ -2109,10 +2191,8 @@ async fn run_agent_chat_with_cli_dir(
                     } else {
                         args.push("-p".into());
                     }
-                    if help_txt.contains("--tools") {
-                        args.push("--tools".into());
-                        args.push(String::new());
-                    }
+                    args.push("--tools".into());
+                    args.push(String::new());
                     if help_txt.contains("--disable-web-search") {
                         args.push("--disable-web-search".into());
                     }
@@ -2221,17 +2301,19 @@ async fn run_agent_chat_with_cli_dir(
 
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
-            let stdout_task = tokio::spawn(async move {
+            let mut stdout_task = tokio::spawn(async move {
                 let mut buf = Vec::new();
-                if let Some(mut p) = stdout_pipe.take() {
-                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut buf).await;
+                if let Some(p) = stdout_pipe.take() {
+                    let mut limited = tokio::io::AsyncReadExt::take(p, 4 * 1024 * 1024);
+                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf).await;
                 }
                 buf
             });
-            let stderr_task = tokio::spawn(async move {
+            let mut stderr_task = tokio::spawn(async move {
                 let mut buf = Vec::new();
-                if let Some(mut p) = stderr_pipe.take() {
-                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut buf).await;
+                if let Some(p) = stderr_pipe.take() {
+                    let mut limited = tokio::io::AsyncReadExt::take(p, 4 * 1024 * 1024);
+                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf).await;
                 }
                 buf
             });
@@ -2274,9 +2356,36 @@ async fn run_agent_chat_with_cli_dir(
                 }
             };
 
-            let _ = stdin_task.await;
-            let out_bytes = stdout_task.await.unwrap_or_default();
-            let err_bytes = stderr_task.await.unwrap_or_default();
+            // G6a: Bound post-exit pipe drain against KillSwitch AND a short grace timeout!
+            // If a background grandchild inherited stdout/stderr FD and outlived the parent child,
+            // kill the process group & abort pipe tasks instead of hanging forever.
+            stdin_task.abort();
+            let drain_deadline = tokio::time::sleep(Duration::from_millis(1500));
+            tokio::pin!(drain_deadline);
+            let (out_bytes, err_bytes) = tokio::select! {
+                res = async {
+                    let o = (&mut stdout_task).await.unwrap_or_default();
+                    let e = (&mut stderr_task).await.unwrap_or_default();
+                    (o, e)
+                } => res,
+                _ = wait_for_kill_switch(&mut ks_rx) => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    terminate_cli_process_tree(child_pid).await;
+                    drop(mcp_guard);
+                    drop(work_dir);
+                    return Err(anyhow!(
+                        "KILL_SWITCH_ACTIVE: lingering CLI `{}` output drain terminated immediately by operator kill switch",
+                        bin_name
+                    ));
+                }
+                _ = &mut drain_deadline => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    terminate_cli_process_tree(child_pid).await;
+                    (Vec::new(), b"CLI exited while a child process still held stdout/stderr open; terminated lingering process tree.".to_vec())
+                }
+            };
             drop(mcp_guard);
             drop(work_dir);
 
@@ -3264,7 +3373,7 @@ time.sleep(30)
         write_executable_script(
             &tmp,
             "grok",
-            "#!/usr/bin/env python3\nimport sys, json\n_ = sys.stdin.read()\nprint(json.dumps({'response':'Sub CLI ok'}))\n",
+            "#!/usr/bin/env python3\nimport sys, json\nif '--help' in sys.argv:\n    print('grok --tools --prompt-file')\n    sys.exit(0)\nif '--prompt-file' not in sys.argv:\n    _ = sys.stdin.read()\nprint(json.dumps({'response':'Sub CLI ok'}))\n",
         );
         let cli_res = run_agent_chat_with_cli_dir(
             &hub,
@@ -3294,6 +3403,244 @@ time.sleep(30)
         .unwrap();
         assert!(cli_res.usage.is_none());
         assert_eq!(cli_res.usage_status, "unknown");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn g22_g5_g6_g2_hardening_env_key_origin_unknown_usage_stdout_hang_tool_kill_and_grok_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (store, hub) = make_test_hub();
+
+        // 1. G22 leftover: resolve_byo_api_key MUST NOT send OPENAI_API_KEY to a custom non-canonical origin!
+        // SAFETY: isolated test-only env check with unique dummy value
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY", "sk-env-leak-sentinel-g22");
+        }
+        assert!(
+            resolve_byo_api_key(&hub, LlmProviderKind::OpenAi, "https://evil.example/v1", None).is_none(),
+            "G22 VIOLATION: env OPENAI_API_KEY leaked to custom non-canonical URL!"
+        );
+        assert_eq!(
+            resolve_byo_api_key(&hub, LlmProviderKind::OpenAi, "https://api.openai.com/v1", None).as_deref(),
+            Some("sk-env-leak-sentinel-g22")
+        );
+        unsafe {
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+
+        // 2. G5: Custom OpenAI-compatible provider omitting `usage` MUST report `usage_status: "unknown"`
+        //    with `input_tokens: 0`, `output_tokens: 0` (NEVER fake 280/40 or "measured"!).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Unpriced reply" } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+        let sess = store
+            .create_session(uab_core::CreateSessionInput {
+                name: "g5-unknown".into(),
+                permission_mode: Some(uab_core::PermissionMode::Auto),
+                allow_browser: Some(false),
+                allow_os_fs: Some(false),
+                allow_os_shell: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let res = run_agent_chat(
+            &hub,
+            4890,
+            AgentChatRequest {
+                provider_id: "api:openai_compatible".into(),
+                backend_kind: Some("byo_api".into()),
+                model: Some("kimi-k2".into()),
+                effort: Some("low".into()),
+                prompt: "Hi".into(),
+                history: vec![],
+                session_id: Some(sess.id.clone()),
+                thread_id: None,
+                chat_thread_id: None,
+                attach_active_tab: false,
+                tab_id: None,
+                enable_mcp_tools: false,
+                mcp_connector: None,
+                mcp_tool: None,
+                base_url: Some(base_url),
+                timeout_secs: Some(15),
+                cost_cap_usd: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.usage_status, "unknown");
+        let u = res.usage.unwrap();
+        assert_eq!(u.input_tokens, 0);
+        assert_eq!(u.output_tokens, 0);
+        assert!(!u.usage_measured);
+        assert!(!u.price_known);
+
+        // 3. G2 Grok fail-closed: Grok binary whose `--help` fails (exit 1) MUST be refused!
+        let tmp = std::env::temp_dir().join(format!("uab-g6a-g2-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        write_executable_script(
+            &tmp,
+            "grok",
+            "#!/usr/bin/env python3\nimport sys\nif '--help' in sys.argv:\n    sys.exit(1)\nprint('{\"response\":\"SHOULD NEVER RUN\"}')\n",
+        );
+        let grok_err = run_agent_chat_with_cli_dir(
+            &hub,
+            4890,
+            AgentChatRequest {
+                provider_id: "grok".into(),
+                backend_kind: Some("subscription_cli".into()),
+                model: None,
+                effort: Some("high".into()),
+                prompt: "Hi".into(),
+                history: vec![],
+                session_id: Some(sess.id.clone()),
+                thread_id: None,
+                chat_thread_id: None,
+                attach_active_tab: false,
+                tab_id: None,
+                enable_mcp_tools: false,
+                mcp_connector: None,
+                mcp_tool: None,
+                base_url: None,
+                timeout_secs: Some(10),
+                cost_cap_usd: None,
+            },
+            Some(&tmp),
+        )
+        .await
+        .unwrap_err();
+        assert!(grok_err.to_string().contains("CLI_LOCKDOWN_UNSUPPORTED"));
+
+        // 4. G6a: CLI child spawns a background grandchild holding stdout open and exits immediately ->
+        //    MUST NOT hang forever on stdout_task.await (completes in < 4s)!
+        write_executable_script(
+            &tmp,
+            "grok",
+            "#!/usr/bin/env python3\nimport sys, subprocess\nif '--help' in sys.argv:\n    print('grok --tools --prompt-file')\n    sys.exit(0)\nsubprocess.Popen(['sleep', '30'])\nprint('{\"response\":\"parent exited\"}', flush=True)\n",
+        );
+        let t0 = Instant::now();
+        let _ = run_agent_chat_with_cli_dir(
+            &hub,
+            4890,
+            AgentChatRequest {
+                provider_id: "grok".into(),
+                backend_kind: Some("subscription_cli".into()),
+                model: None,
+                effort: Some("high".into()),
+                prompt: "Hi".into(),
+                history: vec![],
+                session_id: Some(sess.id.clone()),
+                thread_id: None,
+                chat_thread_id: None,
+                attach_active_tab: false,
+                tab_id: None,
+                enable_mcp_tools: false,
+                mcp_connector: None,
+                mcp_tool: None,
+                base_url: None,
+                timeout_secs: Some(15),
+                cost_cap_usd: None,
+            },
+            Some(&tmp),
+        )
+        .await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "G6a VIOLATION: stdout_task hung after child exited ({:?})",
+            t0.elapsed()
+        );
+
+        // 5. G6c: KillSwitch trips while a slow Bridge tool call (`os_shell_run` sleeping 20s) is running
+        //    inside BYO chat -> chat aborts in < 1s with KILL_SWITCH_ACTIVE & outcome unknown!
+        let slow_cmd = "sleep 20";
+        hub.policy.grant_shell_once(&sess.id, slow_cmd);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener2.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "choices": [{ "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_slow_tool",
+                            "type": "function",
+                            "function": {
+                                "name": "os_shell_run",
+                                "arguments": json!({ "command": slow_cmd, "target": "wsl" }).to_string()
+                            }
+                        }]
+                    }}],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base_url2 = format!("http://127.0.0.1:{}/v1", addr2.port());
+        let hub_kill = hub.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            hub_kill.policy.kill_switch().trip("G6c tool kill test");
+        });
+        let tk = Instant::now();
+        let tool_kill_err = run_agent_chat(
+            &hub,
+            4890,
+            AgentChatRequest {
+                provider_id: "api:openai_compatible".into(),
+                backend_kind: Some("byo_api".into()),
+                model: Some("local-test".into()),
+                effort: Some("low".into()),
+                prompt: "Run slow shell tool".into(),
+                history: vec![],
+                session_id: Some(sess.id.clone()),
+                thread_id: None,
+                chat_thread_id: None,
+                attach_active_tab: false,
+                tab_id: None,
+                enable_mcp_tools: true,
+                mcp_connector: None,
+                mcp_tool: None,
+                base_url: Some(base_url2),
+                timeout_secs: Some(25),
+                cost_cap_usd: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            tk.elapsed() < Duration::from_secs(2),
+            "G6c VIOLATION: running tool inside chat did not abort promptly ({:?})",
+            tk.elapsed()
+        );
+        assert!(tool_kill_err.to_string().contains("KILL_SWITCH_ACTIVE"));
+        assert!(tool_kill_err.to_string().contains("outcome unknown"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,8 +1,8 @@
 use crate::types::{
-    AgentSession, ApprovalRequest, AuditEvent, BridgeMessage, ChatThread, CreateConnectorInput,
-    CreateSessionInput, McpConnector, McpTransportKind, MobilePushSubscriptionRecord,
-    ModelDefaults, PendingMcpCallRecord, PendingRugpullPinRecord, PermissionMode,
-    SavedModelProvider, SessionStatus, StoredChatMessage, TaskPendingActionRecord,
+    AgentSession, ApprovalField, ApprovalRequest, AuditEvent, BridgeMessage, ChatThread,
+    CreateConnectorInput, CreateSessionInput, McpConnector, McpTransportKind,
+    MobilePushSubscriptionRecord, ModelDefaults, PendingMcpCallRecord, PendingRugpullPinRecord,
+    PermissionMode, SavedModelProvider, SessionStatus, StoredChatMessage, TaskPendingActionRecord,
     UpdateSessionInput, UpsertModelProviderInput,
 };
 use anyhow::{Context, Result};
@@ -344,6 +344,22 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN operator_note TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN operator_note_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE approvals ADD COLUMN fields_json TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE approvals ADD COLUMN full_args TEXT",
             [],
         );
 
@@ -816,6 +832,27 @@ impl Store {
 
     // ---------- Approvals / Verifications ----------
 
+    fn map_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest> {
+        let fields_json: Option<String> = r.get("fields_json").unwrap_or(None);
+        let fields = fields_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<ApprovalField>>(raw).ok());
+        let full_args: Option<String> = r.get("full_args").unwrap_or(None);
+        Ok(ApprovalRequest {
+            id: r.get("id")?,
+            session_id: r.get("session_id")?,
+            category: r.get("category")?,
+            title: r.get("title")?,
+            detail: r.get("detail")?,
+            fields,
+            full_args,
+            status: r.get("status")?,
+            response_note: r.get("response_note")?,
+            created_at: r.get("created_at")?,
+            resolved_at: r.get("resolved_at")?,
+        })
+    }
+
     pub fn create_approval(
         &self,
         session_id: &str,
@@ -823,13 +860,28 @@ impl Store {
         title: &str,
         detail: &str,
     ) -> Result<ApprovalRequest> {
+        self.create_approval_structured(session_id, category, title, detail, None, None)
+    }
+
+    pub fn create_approval_structured(
+        &self,
+        session_id: &str,
+        category: &str,
+        title: &str,
+        detail: &str,
+        fields: Option<Vec<ApprovalField>>,
+        full_args: Option<String>,
+    ) -> Result<ApprovalRequest> {
         let id = new_id("apr");
         let now = now_iso();
+        let fields_json = fields
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok());
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
-            "INSERT INTO approvals (id, session_id, category, title, detail, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-            params![&id, session_id, category, title, detail, &now],
+            "INSERT INTO approvals (id, session_id, category, title, detail, fields_json, full_args, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+            params![&id, session_id, category, title, detail, &fields_json, &full_args, &now],
         )?;
         Ok(ApprovalRequest {
             id,
@@ -837,6 +889,8 @@ impl Store {
             category: category.to_string(),
             title: title.to_string(),
             detail: detail.to_string(),
+            fields,
+            full_args,
             status: "pending".to_string(),
             response_note: None,
             created_at: now,
@@ -853,19 +907,7 @@ impl Store {
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
-                Ok(ApprovalRequest {
-                    id: r.get("id")?,
-                    session_id: r.get("session_id")?,
-                    category: r.get("category")?,
-                    title: r.get("title")?,
-                    detail: r.get("detail")?,
-                    status: r.get("status")?,
-                    response_note: r.get("response_note")?,
-                    created_at: r.get("created_at")?,
-                    resolved_at: r.get("resolved_at")?,
-                })
-            })?
+            .query_map(params![limit as i64], Self::map_approval)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -873,19 +915,11 @@ impl Store {
     pub fn get_approval(&self, id: &str) -> Result<Option<ApprovalRequest>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let row = conn
-            .query_row("SELECT * FROM approvals WHERE id = ?1", params![id], |r| {
-                Ok(ApprovalRequest {
-                    id: r.get("id")?,
-                    session_id: r.get("session_id")?,
-                    category: r.get("category")?,
-                    title: r.get("title")?,
-                    detail: r.get("detail")?,
-                    status: r.get("status")?,
-                    response_note: r.get("response_note")?,
-                    created_at: r.get("created_at")?,
-                    resolved_at: r.get("resolved_at")?,
-                })
-            })
+            .query_row(
+                "SELECT * FROM approvals WHERE id = ?1",
+                params![id],
+                Self::map_approval,
+            )
             .optional()?;
         Ok(row)
     }
@@ -1067,19 +1101,11 @@ impl Store {
             return Ok(None);
         }
         let row = conn
-            .query_row("SELECT * FROM approvals WHERE id = ?1", params![id], |r| {
-                Ok(ApprovalRequest {
-                    id: r.get("id")?,
-                    session_id: r.get("session_id")?,
-                    category: r.get("category")?,
-                    title: r.get("title")?,
-                    detail: r.get("detail")?,
-                    status: r.get("status")?,
-                    response_note: r.get("response_note")?,
-                    created_at: r.get("created_at")?,
-                    resolved_at: r.get("resolved_at")?,
-                })
-            })
+            .query_row(
+                "SELECT * FROM approvals WHERE id = ?1",
+                params![id],
+                Self::map_approval,
+            )
             .optional()?;
         Ok(row)
     }
@@ -1326,6 +1352,8 @@ impl Store {
             record_replay: r.get::<_, i64>("record_replay").unwrap_or(0) != 0,
             autonomous: r.get::<_, i64>("autonomous").unwrap_or(1) != 0,
             steer_note: r.get("steer_note")?,
+            operator_note: r.get("operator_note").unwrap_or(None),
+            operator_note_seq: r.get::<_, i64>("operator_note_seq").unwrap_or(0),
             created_at: r.get("created_at")?,
             updated_at: r.get("updated_at")?,
         })
@@ -1540,6 +1568,36 @@ impl Store {
             .query_map(params![limit.clamp(1, 200) as i64], Self::map_task)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// G1: Records genuine human/operator steering guidance (incrementing `operator_note_seq`)
+    /// separately from runner status text so status transitions & model output never loop back as operator notes.
+    pub fn record_operator_steer(
+        &self,
+        id: &str,
+        status: Option<&str>,
+        operator_note: Option<&str>,
+    ) -> Result<Option<crate::replay::AgentTask>> {
+        let Some(cur) = self.get_task(id)? else {
+            return Ok(None);
+        };
+        let next_status = status.unwrap_or(&cur.status);
+        let clean_note = operator_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (next_op_note, next_seq, next_display) = match clean_note {
+            Some(n) => (Some(n.clone()), cur.operator_note_seq + 1, Some(n)),
+            None => (cur.operator_note, cur.operator_note_seq, cur.steer_note),
+        };
+        let now = now_iso();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE tasks SET status = ?1, steer_note = ?2, operator_note = ?3, operator_note_seq = ?4, updated_at = ?5 WHERE id = ?6",
+            params![next_status, next_display, next_op_note, next_seq, &now, id],
+        )?;
+        drop(conn);
+        self.get_task(id)
     }
 
     pub fn steer_task(

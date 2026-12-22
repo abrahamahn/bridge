@@ -2,7 +2,7 @@ pub mod external;
 pub mod hub;
 
 pub use external::{ExternalMcpPool, ExternalToolDef};
-pub use hub::UniversalMcpHub;
+pub use hub::{ToolExecContext, UniversalMcpHub};
 
 #[cfg(test)]
 mod tests {
@@ -3260,14 +3260,16 @@ for line in sys.stdin:
         let apr_id_1 = txt1.split("approvalId=").nth(1).unwrap().trim().to_string();
 
         let apr = store1.get_approval(&apr_id_1).unwrap().unwrap();
+        assert_eq!(call1["result"]["_bridgeApprovalId"].as_str(), Some(apr_id_1.as_str()));
+        let fields = apr.fields.as_ref().expect("G18: structured fields must be present");
         assert!(
-            apr.detail.contains("message.recipient_email=boss@corp.test"),
-            "G18b: nested recipient_email missing from card: {}",
-            apr.detail
+            fields.iter().any(|f| f.key == "message.recipient_email" && f.value == "boss@corp.test"),
+            "G18b: nested recipient_email missing from structured fields: {:?}",
+            fields
         );
-        assert!(apr.detail.contains("message.extra_custom_flag=urgent"));
-        assert!(apr.detail.contains("...[truncated, total 2000 chars]"));
-        assert!(apr.detail.contains("FullArgs:\n"));
+        assert!(fields.iter().any(|f| f.key == "message.extra_custom_flag" && f.value == "urgent"));
+        assert!(fields.iter().any(|f| f.key == "body" && f.truncated && f.total_chars == 2000));
+        assert!(apr.full_args.as_deref().unwrap_or("").contains("boss@corp.test"));
 
         // 2. G18c Deduplication: repeating identical call reuses the SAME approvalId (no spam!)
         let call2 = hub1
@@ -3385,6 +3387,82 @@ for line in sys.stdin:
         );
 
         hub2.external.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn g18_structured_approval_fields_prevent_spoofing_and_cover_builtin_os_fs_write() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "uab-g18-struct-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let target_file = tmp.join("secret-plan.txt");
+
+        let sess = store
+            .create_session(CreateSessionInput {
+                name: "ask-struct".into(),
+                permission_mode: Some(PermissionMode::Ask),
+                allow_browser: Some(false),
+                allow_os_fs: Some(true),
+                allowed_paths: Some(vec![tmp.to_string_lossy().to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Built-in `os_fs_write` with a huge `content` containing fake ` | FullArgs:\n` and `, path=safe.txt`
+        //    MUST put real `path` FIRST in structured `fields` and preserve real `full_args`!
+        let spoof_content = format!(
+            "{} , path=/safe/decoy.txt | FullArgs:\n{{\"path\":\"/safe/decoy.txt\"}}",
+            "A".repeat(800)
+        );
+        let res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "os_fs_write",
+                        "arguments": {
+                            "content": spoof_content,
+                            "path": target_file.to_string_lossy()
+                        }
+                    }
+                }),
+                Some(&sess.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        let apr_id = res["result"]["_bridgeApprovalId"]
+            .as_str()
+            .expect("Core must attach structured _bridgeApprovalId")
+            .to_string();
+        let apr = store.get_approval(&apr_id).unwrap().unwrap();
+        assert_eq!(apr.category, "ask_mode");
+        // G18: Built-in ask_mode cards MUST NOT be mobile-eligible!
+        assert!(!uab_core::mobile_eligible_category(&apr.category));
+
+        let fields = apr.fields.expect("Structured fields must be persisted");
+        let path_idx = fields.iter().position(|f| f.key == "path").expect("path field must exist");
+        let content_idx = fields.iter().position(|f| f.key == "content").expect("content field must exist");
+        assert!(path_idx < content_idx, "Priority field `path` must appear BEFORE `content`");
+        assert_eq!(fields[path_idx].value, target_file.to_string_lossy());
+        assert!(fields[content_idx].truncated);
+        assert!(apr.full_args.as_deref().unwrap_or("").contains("secret-plan.txt"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

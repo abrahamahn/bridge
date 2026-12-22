@@ -20,18 +20,23 @@ pub struct ApprovalDigest {
     pub recipient: Option<String>,
 }
 
-/// MB-3: Categories a paired phone may resolve. Shell commands, MCP rug-pull re-approvals,
-/// site-terms notices, takeovers, vault and OAuth/authority grants are strictly desktop-only.
+/// MB-3 + G18: Categories a paired phone may resolve. Strictly limited to explicit browser
+/// actions with a visible origin/target. Built-in `ask_mode` (e.g. `os_fs_write`), `approve`,
+/// shell commands, MCP rug-pull re-approvals, site-terms notices, takeovers, vault, and OAuth
+/// authority grants are strictly desktop-only.
 pub fn mobile_eligible_category(category: &str) -> bool {
     matches!(
         category,
-        "payment" | "send" | "delete" | "calendar_save" | "price_change" | "approve" | "ask_mode"
+        "payment" | "send" | "delete" | "calendar_save" | "price_change"
     )
 }
 
-/// MB-1: Categories whose card is meaningless without an observed origin/amount digest.
+/// MB-1: Categories whose card is meaningless without an observed browser origin/amount digest.
 pub fn category_requires_digest(category: &str) -> bool {
-    matches!(category, "payment" | "send" | "delete" | "price_change")
+    matches!(
+        category,
+        "payment" | "send" | "delete" | "price_change" | "calendar_save"
+    )
 }
 
 /// MB-4: 6-digit short authentication string (SAS) shown on BOTH phone and desktop confirm dialog.
@@ -1085,11 +1090,21 @@ mod tests {
         let pk_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_pk);
         assert_eq!(pairing_sas(&pk_b64).unwrap(), "418590");
 
-        // MB-3 desktop-only categories
-        for c in ["shell_command", "mcp_rugpull", "site_policy", "takeover", "vault", "authority"] {
+        // MB-3 + G18 desktop-only categories (including ask_mode & generic approve!)
+        for c in [
+            "shell_command",
+            "mcp_rugpull",
+            "mcp_tool",
+            "site_policy",
+            "takeover",
+            "vault",
+            "authority",
+            "ask_mode",
+            "approve",
+        ] {
             assert!(!mobile_eligible_category(c), "{}", c);
         }
-        for c in ["payment", "send", "price_change", "ask_mode"] {
+        for c in ["payment", "send", "delete", "calendar_save", "price_change"] {
             assert!(mobile_eligible_category(c), "{}", c);
         }
 

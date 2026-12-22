@@ -121,25 +121,49 @@ pub struct LlmUsage {
     pub output_tokens: u64,
     pub estimated_usd: f64,
     pub latency_ms: u64,
+    /// G5: `true` ONLY when the provider explicitly returned real token counts (never fabricated).
+    #[serde(default)]
+    pub usage_measured: bool,
+    /// G5: `true` ONLY when Bridge has a known pricing schedule for this provider & model (or local Ollama `$0`).
+    #[serde(default)]
+    pub price_known: bool,
 }
 
-/// Transparent BYO model pricing estimate (USD per 1M input/output tokens; Ollama local = $0.00).
-pub fn estimate_cost_usd(
+/// G22: Returns `true` ONLY when `base_url` matches the exact canonical origin of `kind`
+/// so environment API keys (`OPENAI_API_KEY`, etc.) can NEVER be sent to a custom/attacker host.
+pub fn is_canonical_provider_origin(kind: LlmProviderKind, base_url: &str) -> bool {
+    let default_url = kind.default_base_url();
+    match (
+        crate::security::extract_origin(base_url),
+        crate::security::extract_origin(default_url),
+    ) {
+        (Some(got), Some(expected)) => got.eq_ignore_ascii_case(&expected),
+        _ => false,
+    }
+}
+
+/// G5: Returns `Some(usd)` ONLY when pricing for `(provider, model)` is actually known
+/// (or local Ollama `$0.00`). Returns `None` for unpriced/variable providers (`OpenAiCompatible`,
+/// `OpenRouter`, Kimi, custom models) so callers report `usageStatus: "unknown"` and enforce
+/// token/call caps instead of pretending cost is `$0.00` or inventing a flat rate.
+pub fn estimate_cost_usd_checked(
     provider: LlmProviderKind,
     model: &str,
     input_tokens: u64,
     output_tokens: u64,
-) -> f64 {
+) -> Option<f64> {
     if provider == LlmProviderKind::Ollama {
-        return 0.0;
+        return Some(0.0);
     }
     let m = model.to_ascii_lowercase();
     let (in_per_m, out_per_m) = match provider {
         LlmProviderKind::OpenAi => {
             if m.contains("mini") || m.contains("nano") {
                 (0.15, 0.60)
-            } else {
+            } else if m.contains("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
                 (2.50, 10.00)
+            } else {
+                return None;
             }
         }
         LlmProviderKind::Anthropic => {
@@ -147,30 +171,74 @@ pub fn estimate_cost_usd(
                 (0.80, 4.00)
             } else if m.contains("opus") {
                 (15.00, 75.00)
-            } else {
+            } else if m.contains("sonnet") || m.contains("claude") {
                 (3.00, 15.00)
+            } else {
+                return None;
             }
         }
         LlmProviderKind::Gemini => {
             if m.contains("flash") {
                 (0.10, 0.40)
-            } else {
+            } else if m.contains("gemini") {
                 (1.25, 5.00)
+            } else {
+                return None;
             }
         }
         LlmProviderKind::Grok => {
             if m.contains("mini") || m.contains("fast") {
                 (0.30, 0.50)
-            } else {
+            } else if m.contains("grok") {
                 (3.00, 15.00)
+            } else {
+                return None;
             }
         }
-        LlmProviderKind::OpenRouter => (1.00, 4.00),
-        LlmProviderKind::Ollama | LlmProviderKind::OpenAiCompatible => (0.0, 0.0),
+        // OpenRouter routes to hundreds of models with wildly different prices, and
+        // OpenAiCompatible (Kimi, LM Studio, custom proxies) has no fixed price table.
+        LlmProviderKind::OpenRouter | LlmProviderKind::OpenAiCompatible => return None,
+        LlmProviderKind::Ollama => (0.0, 0.0),
     };
     let cost = (input_tokens as f64 / 1_000_000.0) * in_per_m
         + (output_tokens as f64 / 1_000_000.0) * out_per_m;
-    (cost * 1_000_000.0).round() / 1_000_000.0
+    Some((cost * 1_000_000.0).round() / 1_000_000.0)
+}
+
+/// Transparent BYO model pricing estimate (USD per 1M input/output tokens; Ollama local = $0.00;
+/// returns 0.0 when price is unknown — callers should inspect `estimate_cost_usd_checked` / `price_known`).
+pub fn estimate_cost_usd(
+    provider: LlmProviderKind,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> f64 {
+    estimate_cost_usd_checked(provider, model, input_tokens, output_tokens).unwrap_or(0.0)
+}
+
+fn build_llm_usage(
+    provider: LlmProviderKind,
+    model: &str,
+    raw_in: Option<u64>,
+    raw_out: Option<u64>,
+    latency_ms: u64,
+) -> LlmUsage {
+    let usage_measured = raw_in.is_some() || raw_out.is_some();
+    let input_tokens = raw_in.unwrap_or(0);
+    let output_tokens = raw_out.unwrap_or(0);
+    let checked = if usage_measured || provider == LlmProviderKind::Ollama {
+        estimate_cost_usd_checked(provider, model, input_tokens, output_tokens)
+    } else {
+        None
+    };
+    LlmUsage {
+        input_tokens,
+        output_tokens,
+        estimated_usd: checked.unwrap_or(0.0),
+        latency_ms,
+        usage_measured,
+        price_known: checked.is_some(),
+    }
 }
 
 const BLIND_CRITIC_SYSTEM_PROMPT: &str = "\
@@ -362,17 +430,18 @@ impl ByoLlmClient {
                         }
                     }
                 }
-                let it = resp["prompt_eval_count"].as_u64().unwrap_or(280);
-                let ot = resp["eval_count"].as_u64().unwrap_or(40);
+                let raw_in = resp["prompt_eval_count"].as_u64();
+                let raw_out = resp["eval_count"].as_u64();
                 Ok(ChatStepOutput {
                     text: txt,
                     tool_calls: calls,
-                    usage: LlmUsage {
-                        input_tokens: it,
-                        output_tokens: ot,
-                        estimated_usd: 0.0,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                    },
+                    usage: build_llm_usage(
+                        self.config.provider,
+                        &self.config.model,
+                        raw_in,
+                        raw_out,
+                        started.elapsed().as_millis() as u64,
+                    ),
                 })
             }
             LlmProviderKind::OpenAi
@@ -445,22 +514,18 @@ impl ByoLlmClient {
                         }
                     }
                 }
-                let it = resp["usage"]["prompt_tokens"].as_u64().unwrap_or(280);
-                let ot = resp["usage"]["completion_tokens"].as_u64().unwrap_or(40);
+                let raw_in = resp["usage"]["prompt_tokens"].as_u64();
+                let raw_out = resp["usage"]["completion_tokens"].as_u64();
                 Ok(ChatStepOutput {
                     text: txt,
                     tool_calls: calls,
-                    usage: LlmUsage {
-                        input_tokens: it,
-                        output_tokens: ot,
-                        estimated_usd: estimate_cost_usd(
-                            self.config.provider,
-                            &self.config.model,
-                            it,
-                            ot,
-                        ),
-                        latency_ms: started.elapsed().as_millis() as u64,
-                    },
+                    usage: build_llm_usage(
+                        self.config.provider,
+                        &self.config.model,
+                        raw_in,
+                        raw_out,
+                        started.elapsed().as_millis() as u64,
+                    ),
                 })
             }
             LlmProviderKind::Anthropic => {
@@ -541,22 +606,18 @@ impl ByoLlmClient {
                         }
                     }
                 }
-                let it = resp["usage"]["input_tokens"].as_u64().unwrap_or(280);
-                let ot = resp["usage"]["output_tokens"].as_u64().unwrap_or(40);
+                let raw_in = resp["usage"]["input_tokens"].as_u64();
+                let raw_out = resp["usage"]["output_tokens"].as_u64();
                 Ok(ChatStepOutput {
                     text: text_parts.join("\n"),
                     tool_calls: calls,
-                    usage: LlmUsage {
-                        input_tokens: it,
-                        output_tokens: ot,
-                        estimated_usd: estimate_cost_usd(
-                            self.config.provider,
-                            &self.config.model,
-                            it,
-                            ot,
-                        ),
-                        latency_ms: started.elapsed().as_millis() as u64,
-                    },
+                    usage: build_llm_usage(
+                        self.config.provider,
+                        &self.config.model,
+                        raw_in,
+                        raw_out,
+                        started.elapsed().as_millis() as u64,
+                    ),
                 })
             }
             LlmProviderKind::Gemini => {
@@ -619,8 +680,8 @@ impl ByoLlmClient {
                     .as_str()
                     .unwrap_or(if json_only { "{}" } else { "" })
                     .to_string();
-                let it = resp["usage"]["prompt_tokens"].as_u64().unwrap_or(280);
-                let ot = resp["usage"]["completion_tokens"].as_u64().unwrap_or(40);
+                let it = resp["usage"]["prompt_tokens"].as_u64();
+                let ot = resp["usage"]["completion_tokens"].as_u64();
                 (txt, it, ot)
             }
             LlmProviderKind::Anthropic => {
@@ -664,8 +725,8 @@ impl ByoLlmClient {
                     .as_str()
                     .unwrap_or(if json_only { "{}" } else { "" })
                     .to_string();
-                let it = resp["usage"]["input_tokens"].as_u64().unwrap_or(280);
-                let ot = resp["usage"]["output_tokens"].as_u64().unwrap_or(40);
+                let it = resp["usage"]["input_tokens"].as_u64();
+                let ot = resp["usage"]["output_tokens"].as_u64();
                 (txt, it, ot)
             }
             LlmProviderKind::Gemini => {
@@ -716,12 +777,8 @@ impl ByoLlmClient {
                     .as_str()
                     .unwrap_or(if json_only { "{}" } else { "" })
                     .to_string();
-                let it = resp["usageMetadata"]["promptTokenCount"]
-                    .as_u64()
-                    .unwrap_or(280);
-                let ot = resp["usageMetadata"]["candidatesTokenCount"]
-                    .as_u64()
-                    .unwrap_or(40);
+                let it = resp["usageMetadata"]["promptTokenCount"].as_u64();
+                let ot = resp["usageMetadata"]["candidatesTokenCount"].as_u64();
                 (txt, it, ot)
             }
             LlmProviderKind::Ollama => {
@@ -757,19 +814,20 @@ impl ByoLlmClient {
                     .as_str()
                     .unwrap_or(if json_only { "{}" } else { "" })
                     .to_string();
-                let it = resp["prompt_eval_count"].as_u64().unwrap_or(280);
-                let ot = resp["eval_count"].as_u64().unwrap_or(40);
+                let it = resp["prompt_eval_count"].as_u64();
+                let ot = resp["eval_count"].as_u64();
                 (txt, it, ot)
             }
         };
 
         let latency_ms = started.elapsed().as_millis() as u64;
-        let usage = LlmUsage {
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            estimated_usd: estimate_cost_usd(self.config.provider, &self.config.model, in_tok, out_tok),
+        let usage = build_llm_usage(
+            self.config.provider,
+            &self.config.model,
+            in_tok,
+            out_tok,
             latency_ms,
-        };
+        );
         Ok((text, usage))
     }
 

@@ -60,6 +60,12 @@ pub struct AgentTask {
     #[serde(default = "default_true")]
     pub autonomous: bool,
     pub steer_note: Option<String>,
+    /// G1: Dedicated human-authored steering guidance (never overwritten by status/final-reply text).
+    #[serde(default)]
+    pub operator_note: Option<String>,
+    /// G1: Monotonic counter incremented ONLY on genuine human/operator steering submissions.
+    #[serde(default)]
+    pub operator_note_seq: i64,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -368,14 +368,18 @@ try {
   assert.equal(shellReplay.isError, true);
   assert.ok(shellReplay.content[0].text.includes('OS_SHELL_APPROVAL_REQUIRED'));
 
-  // Now create a mobile-eligible `approve` request via ask_human -> phone verifies canonical hash & signs P-256!
-  const askRes = await mcpCall('ask_human', {
-    kind: 'approve',
-    title: 'Confirm publish release notes on github.com',
-    detail: 'Publish v0.2.0 draft release notes',
+  // G18: Built-in `ask_mode` cards (e.g. os_fs_write) MUST stay desktop-only (never appear on mobile),
+  // while real browser hard-stop `payment` cards with a Core-observed target origin DO appear on mobile!
+  const payRes = await mcpCall('browser_click', {
+    tabId: 'tab-e2e',
+    target: 'e1',
+    pageUrl: 'https://shop.example/checkout',
+    actionLabel: 'Place order',
   });
-  assert.equal(askRes.isError, false);
-  const mobileAprId = JSON.parse(askRes.content[0].text).approvalId;
+  assert.equal(payRes.isError, true);
+  assert.ok(payRes.content[0].text.includes('HARD_STOP_REQUIRED'));
+  const mobileAprId = payRes._bridgeApprovalId;
+  assert.ok(mobileAprId, 'Expected structured _bridgeApprovalId on HARD_STOP_REQUIRED payment card');
 
   const ts3 = Math.floor(Date.now() / 1000) + 1;
   const pendMobRes = await fetch(`${CORE_BASE}/api/mobile/pending-cards`, {
@@ -388,7 +392,8 @@ try {
   assert.equal(pendMobRes.status, 200);
   const mobCards = (await pendMobRes.json()).cards;
   const mobItem = mobCards.find((c) => c.card.approvalId === mobileAprId);
-  assert.ok(mobItem, 'Expected mobile-eligible approve card in pending-cards');
+  assert.ok(mobItem, 'Expected mobile-eligible browser payment card in pending-cards');
+  assert.equal(mobItem.card.originHost, 'shop.example');
   // MB-2: Phone locally recomputes canonicalCardHash + detail hash before signing!
   const recomputedCardHash = await canonicalCardHash(mobItem.card);
   assert.equal(recomputedCardHash, mobItem.cardHash);

@@ -877,15 +877,23 @@ function renderApprovalsAndAudit() {
   } else {
     aprEl.innerHTML = state.approvals
       .map((a) => {
-        const rawDetail = String(a.detail || '');
-        const splitIdx = rawDetail.indexOf(' | FullArgs:\n');
-        const summaryText = splitIdx >= 0 ? rawDetail.slice(0, splitIdx) : rawDetail;
-        const fullArgsText = splitIdx >= 0 ? rawDetail.slice(splitIdx + ' | FullArgs:\n'.length) : '';
+        // G18: Render Core's structured `fields` array (one escaped row per field) and dedicated
+        // `fullArgs` payload — NEVER split untrusted agent values on ` | FullArgs:\n` or commas!
+        const fields = Array.isArray(a.fields) ? a.fields : [];
+        const fieldsHtml = fields.length
+          ? `<div class="apr-fields" style="margin-top:4px;display:flex;flex-direction:column;gap:2px">${fields
+              .map(
+                (f) =>
+                  `<div class="row-sub" style="margin:0"><strong style="color:var(--text,#f4f4f5)">${esc(f.key)}:</strong> ${esc(f.value)}</div>`,
+              )
+              .join('')}</div>`
+          : `<div class="row-sub">${esc(a.detail || '')}</div>`;
+        const fullArgsText = typeof a.fullArgs === 'string' && a.fullArgs.length ? a.fullArgs : '';
         return `
         <div class="row-item">
           <div style="min-width:0;flex:1">
             <div class="row-title-line"><strong>${esc(a.title)}</strong><span class="subtle">${esc(a.category)} · ${esc(a.status)}</span></div>
-            <div class="row-sub">${esc(summaryText)}</div>
+            ${fieldsHtml}
             ${
               fullArgsText
                 ? `<details style="margin-top:4px"><summary class="subtle" style="cursor:pointer">Full arguments</summary><pre style="margin:6px 0 0;padding:8px;background:var(--surface-2,#18181c);border-radius:6px;overflow:auto;max-height:220px;font-size:11px">${esc(fullArgsText)}</pre></details>`
@@ -1248,7 +1256,11 @@ function wireEvents() {
     const costCapUsd = Number($('task-cap').value) || 2.0;
     const recordReplay = Boolean($('task-replay').checked);
     const seedUrl = $('task-seed-url').value.trim();
-    const sessionId = $('active-session-select')?.value || state.sessions[0]?.id || 'ui-operator';
+    const sessionId = $('active-session-select')?.value || state.sessions[0]?.id || '';
+    if (!sessionId) {
+      toast('Create or select an active session first.', true);
+      return;
+    }
     try {
       const res = await api('/api/tasks', {
         method: 'POST',

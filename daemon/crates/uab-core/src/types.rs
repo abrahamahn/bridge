@@ -31,6 +31,15 @@ impl PermissionMode {
             _ => Self::Guard,
         }
     }
+
+    /// G24: Returns the stricter of two permission modes (`Guard` > `Ask` > `Auto`).
+    pub fn strictest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Guard, _) | (_, Self::Guard) => Self::Guard,
+            (Self::Ask, _) | (_, Self::Ask) => Self::Ask,
+            (Self::Auto, Self::Auto) => Self::Auto,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +207,21 @@ pub struct BridgeMessage {
     pub created_at: String,
 }
 
+/// G18: Structured approval field rendered on its own UI row so agent-supplied values
+/// containing commas, pipes, or `FullArgs:` can never spoof sibling fields or the full-args block.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalField {
+    pub key: String,
+    pub value: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_chars: usize,
+    #[serde(default)]
+    pub priority: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
@@ -206,6 +230,10 @@ pub struct ApprovalRequest {
     pub category: String,
     pub title: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<ApprovalField>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_args: Option<String>,
     pub status: String,
     pub response_note: Option<String>,
     pub created_at: String,

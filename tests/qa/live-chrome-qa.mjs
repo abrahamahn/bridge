@@ -653,20 +653,35 @@ const optCdp = new CdpClient(optCreated.webSocketDebuggerUrl);
 await optCdp.connect();
 await optCdp.send('Page.enable');
 await optCdp.send('Page.navigate', { url: `chrome-extension://${extId}/options.html` });
-await sleep(900);
-const cfgRes = await optCdp.send('Runtime.evaluate', {
-  awaitPromise: true,
-  returnByValue: true,
-  expression: `new Promise((resolve) => {
-    chrome.runtime.sendMessage({
-      type: 'uab:setConfig',
-      daemonUrl: ${JSON.stringify(CORE_URL)},
-      adminToken: ${JSON.stringify(coreAdminToken)},
-      transportMode: 'websocket'
-    }, (resp) => resolve({ resp, lastErr: chrome.runtime.lastError?.message || null }));
-  })`,
-});
-assert.equal(Boolean(cfgRes.result?.value?.resp?.ok), true, 'Extension setConfig failed');
+let cfgRes = null;
+for (let i = 0; i < 20; i++) {
+  await sleep(300);
+  try {
+    cfgRes = await optCdp.send('Runtime.evaluate', {
+      awaitPromise: true,
+      returnByValue: true,
+      expression: `new Promise((resolve) => {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+          return resolve({ notReady: true, href: location.href });
+        }
+        chrome.runtime.sendMessage({
+          type: 'uab:setConfig',
+          daemonUrl: ${JSON.stringify(CORE_URL)},
+          adminToken: ${JSON.stringify(coreAdminToken)},
+          transportMode: 'websocket'
+        }, (resp) => resolve({ resp, lastErr: chrome.runtime.lastError?.message || null, href: location.href }));
+      })`,
+    });
+    if (cfgRes.result?.value?.resp?.ok) break;
+  } catch (err) {
+    cfgRes = { error: err.message };
+  }
+}
+assert.equal(
+  Boolean(cfgRes?.result?.value?.resp?.ok),
+  true,
+  `Extension setConfig failed: ${JSON.stringify(cfgRes)}`,
+);
 
 let extConnected = false;
 for (let i = 0; i < 40; i++) {
@@ -1388,14 +1403,26 @@ async function trustedTap(cdp, selector) {
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
 }
 
+async function waitForExpr(cdp, expr, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastVal = null;
+  while (Date.now() < deadline) {
+    try {
+      const r = await cdp.send('Runtime.evaluate', { returnByValue: true, expression: expr });
+      lastVal = r.result?.value;
+      if (lastVal) return lastVal;
+    } catch {}
+    await sleep(150);
+  }
+  return lastVal;
+}
+
 // Core single-flight Sign-In modal + G18 structured card
 const corePage = await openPageAt(CORE_URL, 1440, 900, 'dark');
-const modalVisible = (
-  await corePage.cdp.send('Runtime.evaluate', {
-    returnByValue: true,
-    expression: `!document.getElementById('signin-modal-backdrop').classList.contains('hidden')`,
-  })
-).result?.value;
+const modalVisible = await waitForExpr(
+  corePage.cdp,
+  `Boolean(document.getElementById('signin-modal-backdrop') && !document.getElementById('signin-modal-backdrop').classList.contains('hidden'))`,
+);
 assert.equal(modalVisible, true, 'G28 FAIL: Sign-in modal did not open on 401');
 await snapPng(corePage.cdp, '01-core-signin-modal-1440-dark.png');
 await corePage.cdp.send('Runtime.evaluate', {
@@ -1477,11 +1504,15 @@ assert.ok(dev?.deviceId);
 await apiCore('/api/mobile/pair/b1/confirm', { method: 'POST', body: JSON.stringify({ deviceId: dev.deviceId }) });
 
 await mobPage.cdp.send('Page.reload');
-await sleep(1200);
+const mobReady = await waitForExpr(
+  mobPage.cdp,
+  `document.body.innerText.includes('Verification code') && document.body.innerText.includes('$49.00')`,
+  10000,
+);
 const mobText = (
   await mobPage.cdp.send('Runtime.evaluate', { returnByValue: true, expression: `document.body.innerText` })
 ).result.value;
-assert.ok(mobText.includes('Verification code'));
+assert.ok(mobReady && mobText.includes('Verification code'), `Mobile PWA missing Verification code: ${mobText}`);
 assert.ok(mobText.includes('$49.00'));
 await snapPng(mobPage.cdp, '07-mobile-paired-cards-tabs-390-dark.png');
 if (SHOT_DIR) {
@@ -1489,7 +1520,11 @@ if (SHOT_DIR) {
   await sleep(250);
   await snapPng(mobPage.cdp, '08-mobile-paired-390-light.png');
 }
-await sleep(1100);
+await waitForExpr(
+  mobPage.cdp,
+  `Boolean(document.querySelector('[data-dec="approved"]') && !document.querySelector('[data-dec="approved"]').disabled)`,
+  5000,
+);
 await trustedTap(mobPage.cdp, '[data-dec="approved"]');
 await sleep(800);
 const afterMobPay = await mcpCall(mobAgent.token, 'browser_click', {

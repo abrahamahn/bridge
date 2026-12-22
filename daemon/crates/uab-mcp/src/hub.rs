@@ -38,15 +38,20 @@ pub struct ToolExecContext {
     pub mode_override: Option<PermissionMode>,
 }
 
-/// G37 (H-10) + G38 (H-11): Per-ref metadata captured from Core's snapshot (`browser_snapshot`).
+/// G37 (H-10) + G38 (H-11) + G43 (H-16) + G44 (H-18) + G45 (H-17): Per-ref metadata from `browser_snapshot`.
 #[derive(Debug, Clone, Default)]
 struct ObservedRefMeta {
+    input_type: Option<String>,
     label: Option<String>,
     context: Option<String>,
+    display_context: Option<String>,
     form_action: Option<String>,
+    form_own_action: Option<String>,
     in_form: bool,
+    is_multiline_or_editable: bool,
     form_submit_label: Option<String>,
     form_submit_context: Option<String>,
+    form_submit_display_context: Option<String>,
 }
 
 /// G37 (H-10): Snapshot state remembered for what the agent last saw on `(session_id, tab_id)`.
@@ -60,6 +65,9 @@ struct VerifiedLiveTarget {
     meta: ObservedRefMeta,
     live_origin: Option<String>,
     live_snap: Option<Value>,
+    /// G41 (H-14): True if >= 2 live visible elements on the tab share the exact same semantic
+    /// identity `(label, stable context, form_action, form_submit_label)` — refuses semantic grants!
+    duplicate_live_identity: bool,
 }
 
 #[derive(Clone)]
@@ -403,6 +411,14 @@ impl UniversalMcpHub {
                 let Some(r) = el.get("ref").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                let tag = el
+                    .get("tag")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase());
+                let input_type = el
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase());
                 let label = el
                     .get("label")
                     .and_then(|v| v.as_str())
@@ -413,8 +429,18 @@ impl UniversalMcpHub {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
+                let display_context = el
+                    .get("displayContext")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
                 let form_action = el
                     .get("formAction")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let form_own_action = el
+                    .get("formOwnAction")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
@@ -428,18 +454,40 @@ impl UniversalMcpHub {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
+                let form_submit_display_context = el
+                    .get("formSubmitDisplayContext")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
                 let in_form = el.get("inForm").and_then(|v| v.as_bool()).unwrap_or(false)
                     || form_action.is_some()
+                    || form_own_action.is_some()
                     || form_submit_label.is_some();
+                let is_multiline_or_editable = el
+                    .get("isMultilineOrEditable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| {
+                        tag.as_deref() == Some("textarea")
+                            || el
+                                .get("role")
+                                .and_then(|v| v.as_str())
+                                .map(|r| r.eq_ignore_ascii_case("textbox"))
+                                .unwrap_or(false)
+                    });
                 refs.insert(
                     r.to_string(),
                     ObservedRefMeta {
+                        input_type,
                         label,
                         context,
+                        display_context,
                         form_action,
+                        form_own_action,
                         in_form,
+                        is_multiline_or_editable,
                         form_submit_label,
                         form_submit_context,
+                        form_submit_display_context,
                     },
                 );
             }
@@ -457,6 +505,65 @@ impl UniversalMcpHub {
             .insert((session_id.to_string(), tab_id.to_string()), state);
     }
 
+    /// G41 (H-14): Computes a semantic `args_hash` for browser element actions (`browser_click`,
+    /// `browser_type`, `browser_select_option`) by replacing the ephemeral monotonic `target` ref
+    /// (`e0` -> `e2`) with the element's semantic identity (`origin`, `label`, `context`, `formAction`,
+    /// `formSubmitLabel`, `formSubmitContext`) from `agent_seen_snapshots`.
+    fn compute_effective_args_hash(&self, session_id: &str, tool_name: &str, args: &Value) -> String {
+        if matches!(
+            tool_name,
+            "browser_click" | "browser_type" | "browser_select_option"
+        ) && let (Some(tid), Some(target)) = (str_arg(args, "tabId"), str_arg(args, "target"))
+        {
+            let seen_opt = self
+                .agent_seen_snapshots
+                .lock()
+                .unwrap()
+                .get(&(session_id.to_string(), tid.to_string()))
+                .and_then(|t| t.refs.get(target).map(|m| (t.origin.clone(), m.clone())));
+            if let Some((origin, meta)) = seen_opt {
+                let mut norm_args = args.clone();
+                if let Some(obj) = norm_args.as_object_mut() {
+                    obj.remove("target");
+                    obj.insert(
+                        "_semanticTarget".into(),
+                        json!({
+                            "origin": origin.unwrap_or_default().to_ascii_lowercase(),
+                            "label": meta.label.unwrap_or_default().trim().to_ascii_lowercase(),
+                            "context": meta.context.unwrap_or_default().trim().to_ascii_lowercase(),
+                            "formAction": meta.form_action.unwrap_or_default().trim().to_ascii_lowercase(),
+                            "formSubmitLabel": meta.form_submit_label.unwrap_or_default().trim().to_ascii_lowercase(),
+                            "formSubmitContext": meta.form_submit_context.unwrap_or_default().trim().to_ascii_lowercase(),
+                        }),
+                    );
+                }
+                return PolicyEngine::canonical_mcp_args_hash(&norm_args);
+            }
+        }
+        PolicyEngine::canonical_mcp_args_hash(args)
+    }
+
+    fn has_duplicate_live_identity(live_tab: &TabSnapshotState, target: &str, meta: &ObservedRefMeta) -> bool {
+        let mut matches = 0usize;
+        for (ref_id, cand) in &live_tab.refs {
+            if ref_id == target {
+                matches += 1;
+                continue;
+            }
+            if Self::opt_str_eq_ci(&meta.label, &cand.label)
+                && Self::opt_str_eq_ci(&meta.context, &cand.context)
+                && Self::opt_str_eq_ci(&meta.form_action, &cand.form_action)
+                && Self::opt_str_eq_ci(&meta.form_submit_label, &cand.form_submit_label)
+            {
+                matches += 1;
+                if matches > 1 {
+                    return true;
+                }
+            }
+        }
+        matches > 1
+    }
+
     fn opt_str_eq_ci(a: &Option<String>, b: &Option<String>) -> bool {
         a.as_deref()
             .unwrap_or("")
@@ -464,9 +571,9 @@ impl UniversalMcpHub {
             .eq_ignore_ascii_case(b.as_deref().unwrap_or("").trim())
     }
 
-    /// G37 (H-10): Inspects the live DOM with `preserveRefs: true` (never renumbering existing refs)
-    /// and verifies that `target` STILL matches the exact origin, label, context, and owning-form
-    /// submit target that the agent last saw in `browser_snapshot`. Fails closed on any drift!
+    /// G37 (H-10) + G41 (H-14) + G44 (H-18): Inspects the live DOM with `preserveRefs: true`
+    /// (never renumbering existing refs) and verifies that `target` STILL matches what the agent
+    /// last saw in `browser_snapshot`, AND reports whether >= 2 live elements share the same semantic identity!
     async fn verify_target_against_live_dom(
         &self,
         session: &AgentSession,
@@ -563,6 +670,7 @@ impl UniversalMcpHub {
                     anyhow::bail!(reason);
                 }
                 if !Self::opt_str_eq_ci(&seen_ref.form_action, &live_ref.form_action)
+                    || !Self::opt_str_eq_ci(&seen_ref.form_own_action, &live_ref.form_own_action)
                     || !Self::opt_str_eq_ci(
                         &seen_ref.form_submit_label,
                         &live_ref.form_submit_label,
@@ -585,16 +693,20 @@ impl UniversalMcpHub {
                     );
                     anyhow::bail!(reason);
                 }
+                let duplicate_live_identity =
+                    Self::has_duplicate_live_identity(live_tab, target, &seen_ref);
                 return Ok(VerifiedLiveTarget {
                     meta: seen_ref,
                     live_origin: live_tab.origin.clone().or(seen_tab.origin),
                     live_snap: live_snap_opt,
+                    duplicate_live_identity,
                 });
             }
             return Ok(VerifiedLiveTarget {
                 meta: seen_ref,
                 live_origin: seen_tab.origin,
                 live_snap: None,
+                duplicate_live_identity: false,
             });
         }
 
@@ -602,10 +714,13 @@ impl UniversalMcpHub {
         // require `target` to actually exist on the live page (real browsers never have refs before snapshot!).
         if let Some(ref live_tab) = live_tab_opt {
             if let Some(live_ref) = live_tab.refs.get(target).cloned() {
+                let duplicate_live_identity =
+                    Self::has_duplicate_live_identity(live_tab, target, &live_ref);
                 return Ok(VerifiedLiveTarget {
                     meta: live_ref,
                     live_origin: live_tab.origin.clone(),
                     live_snap: live_snap_opt,
+                    duplicate_live_identity,
                 });
             }
             let reason = format!(
@@ -626,11 +741,12 @@ impl UniversalMcpHub {
             meta: ObservedRefMeta::default(),
             live_origin: None,
             live_snap: None,
+            duplicate_live_identity: false,
         })
     }
 
-    /// Unified R8/R8b/G25/G26/H-3/H-4/H-5 consequential hard-stop gate shared by BOTH
-    /// `browser_click` and `browser_type(..., pressEnter: true)` form submissions (G38/H-11).
+    /// Unified R8/R8b/G25/G26/H-3/H-4/H-5/G41/G43/G45 consequential hard-stop gate shared by
+    /// `browser_click`, `browser_type(..., pressEnter: true)` form submits, and no-form chat sends!
     #[allow(clippy::too_many_arguments)]
     fn enforce_consequential_hard_stop(
         &self,
@@ -642,6 +758,11 @@ impl UniversalMcpHub {
         action_kind: &str,
         action_label: &str,
         snapshot_context: Option<&str>,
+        display_context: Option<&str>,
+        form_action: Option<&str>,
+        extra_recipient: Option<&str>,
+        extra_message: Option<&str>,
+        duplicate_live_identity: bool,
         live_snap_opt: Option<&Value>,
         args: &Value,
         args_hash: &str,
@@ -680,7 +801,9 @@ impl UniversalMcpHub {
         let effective_recipient = match &obs_recipient {
             Some(val) => Some(val.clone()),
             None => {
-                if claimed_recipient.is_some() {
+                if let Some(ch) = extra_recipient {
+                    Some(ch.to_string())
+                } else if claimed_recipient.is_some() {
                     Some("Recipient could not be read from the page. Check it yourself.".into())
                 } else {
                     None
@@ -695,10 +818,14 @@ impl UniversalMcpHub {
             action_label: action_label.to_string(),
             target: target.to_string(),
             context: snapshot_context.map(str::to_string),
+            form_action: form_action.map(str::to_string),
             amount: effective_amount,
             recipient: effective_recipient,
         };
         let state_json = serde_json::to_string(&current_state).unwrap_or_default();
+        // G45 (H-17): Always show the FULL unstripped row text (`display_context`) on the card,
+        // while `CheckoutState.context` matches on the stable context!
+        let card_context = display_context.or(snapshot_context);
         let make_conseq_fields = |st: &CheckoutState| -> Vec<ApprovalField> {
             let mut f = vec![
                 ApprovalField {
@@ -730,10 +857,10 @@ impl UniversalMcpHub {
                     priority: true,
                 },
             ];
-            if let Some(ref ctx) = st.context {
+            if let Some(ctx) = card_context {
                 f.push(ApprovalField {
                     key: "context".into(),
-                    value: ctx.clone(),
+                    value: ctx.to_string(),
                     truncated: false,
                     total_chars: ctx.chars().count(),
                     priority: true,
@@ -750,10 +877,24 @@ impl UniversalMcpHub {
             }
             if let Some(ref r) = st.recipient {
                 f.push(ApprovalField {
-                    key: "recipient".into(),
+                    key: if extra_recipient.is_some() {
+                        "channel".into()
+                    } else {
+                        "recipient".into()
+                    },
                     value: r.clone(),
                     truncated: false,
                     total_chars: r.chars().count(),
+                    priority: true,
+                });
+            }
+            if let Some(msg) = extra_message {
+                let safe_msg = truncate_with_notice(&self.vault.redact_text(msg), 240);
+                f.push(ApprovalField {
+                    key: "message".into(),
+                    value: safe_msg.clone(),
+                    truncated: msg.chars().count() > 240,
+                    total_chars: msg.chars().count(),
                     priority: true,
                 });
             }
@@ -770,7 +911,8 @@ impl UniversalMcpHub {
         };
         let (_, full_args) = build_structured_args_fields(&self.vault, args);
 
-        let already_approved_live_dom = (amount_lied || recipient_lied)
+        let already_approved_live_dom = !duplicate_live_identity
+            && (amount_lied || recipient_lied)
             && matches!(
                 self.hard_stops
                     .peek_or_block(&session.id, tid, current_state.clone()),
@@ -837,6 +979,22 @@ impl UniversalMcpHub {
         {
             HardStopOutcome::NotConsequential => Ok(()),
             HardStopOutcome::ApprovedOnce => {
+                // G41 (H-14): Refuse semantic grant if >= 2 live elements share the exact same
+                // (label, context, form_action) so approval can never land on an ambiguous peer!
+                if duplicate_live_identity {
+                    let reason = format!(
+                        "AMBIGUOUS_TARGET_IDENTITY: Multiple live elements on tab {} share identical label/context/formAction for \"{}\"; refusing to apply approval grant.",
+                        tid, current_state.action_label
+                    );
+                    let _ = self.store.record_audit(
+                        "ambiguous_target_blocked",
+                        Some(&session.id),
+                        Some(tool_name),
+                        false,
+                        &reason,
+                    );
+                    anyhow::bail!(reason);
+                }
                 *peeked_hard_stop = Some((session.id.clone(), tid.to_string(), current_state));
                 Ok(())
             }
@@ -979,9 +1137,9 @@ impl UniversalMcpHub {
         }
     }
 
-    /// G35 (H-8) + G39 (H-12): Unlabeled click or unlabeled form-submit approval strictly bound to
-    /// `(session_id, tool_name, args_hash, origin, tabId, target, context)` so site navigation or
-    /// row reorder can NEVER reuse the grant for another button/form!
+    /// G35 (H-8) + G39 (H-12) + G41 (H-14): Unlabeled click or unlabeled form-submit approval
+    /// strictly bound to `(args_hash, origin, tabId, context, formAction)` (no ephemeral ref ID),
+    /// refusing if >= 2 live elements share that exact semantic identity!
     #[allow(clippy::too_many_arguments)]
     fn enforce_unlabeled_target_approval(
         &self,
@@ -991,6 +1149,9 @@ impl UniversalMcpHub {
         target: &str,
         page_url: &str,
         snapshot_context: Option<&str>,
+        display_context: Option<&str>,
+        form_action: Option<&str>,
+        duplicate_live_identity: bool,
         args: &Value,
         args_hash: &str,
         ask_mode_ungranted: bool,
@@ -1003,8 +1164,8 @@ impl UniversalMcpHub {
             "argsHash": args_hash,
             "origin": origin_str.to_ascii_lowercase(),
             "tabId": tid,
-            "target": target,
             "context": snapshot_context.unwrap_or("").trim().to_ascii_lowercase(),
+            "formAction": form_action.unwrap_or("").trim().to_ascii_lowercase(),
         }));
         if self
             .policy
@@ -1017,6 +1178,20 @@ impl UniversalMcpHub {
             )
             .is_some()
         {
+            if duplicate_live_identity {
+                let reason = format!(
+                    "AMBIGUOUS_TARGET_IDENTITY: Multiple live unlabeled elements on tab {} share identical context/formAction; refusing to apply grant.",
+                    tid
+                );
+                let _ = self.store.record_audit(
+                    "ambiguous_target_blocked",
+                    Some(&session.id),
+                    Some(tool_name),
+                    false,
+                    &reason,
+                );
+                anyhow::bail!(reason);
+            }
             peeked_grants.push(PendingMcpCallRecord {
                 session_id: session.id.clone(),
                 connector_name: "__unlabeled_click__".to_string(),
@@ -1026,7 +1201,8 @@ impl UniversalMcpHub {
             });
             return Ok(());
         }
-        let ctx_suffix = snapshot_context
+        let card_ctx = display_context.or(snapshot_context);
+        let ctx_suffix = card_ctx
             .map(|c| format!(", context={:?}", c))
             .unwrap_or_default();
         let reason = format!(
@@ -1079,7 +1255,7 @@ impl UniversalMcpHub {
                     priority: true,
                 },
             ];
-            if let Some(ctx) = snapshot_context {
+            if let Some(ctx) = card_ctx {
                 fields.push(ApprovalField {
                     key: "context".into(),
                     value: ctx.to_string(),
@@ -2500,7 +2676,10 @@ impl UniversalMcpHub {
         ctx: ToolExecContext,
     ) -> Value {
         let started_at = std::time::Instant::now();
-        let args_hash = PolicyEngine::canonical_mcp_args_hash(&args);
+        // G41 (H-14): For browser_click / browser_type / browser_select_option, hash the semantic
+        // element identity (origin + label + stable context + formAction) instead of the ephemeral
+        // monotonic ref ID (`e0` -> `e2`), so taking a fresh snapshot after approval preserves grants!
+        let args_hash = self.compute_effective_args_hash(&session.id, tool_name, &args);
         let step_url_hint = str_arg(&args, "url")
             .or_else(|| str_arg(&args, "pageUrl"))
             .unwrap_or("local")
@@ -3196,18 +3375,22 @@ impl UniversalMcpHub {
                         .or_else(|| verified.live_origin.clone())
                         .unwrap_or_default();
                     let page_url = page_url_owned.as_str();
-                    // R11: Block cross-origin form submission from either live DOM `formAction` or args
+                    // R11 + G44 (H-18): Block cross-origin form submission from live DOM `formAction`,
+                    // `formOwnAction`, OR caller args!
                     let effective_form_action = verified
                         .meta
                         .form_action
                         .as_deref()
                         .or_else(|| str_arg(&args, "formAction"));
-                    if let Some(form_action) = effective_form_action {
+                    for fa_cand in [effective_form_action, verified.meta.form_own_action.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
                         self.gate_triggered_navigation(
                             session,
                             tid,
                             page_url,
-                            form_action,
+                            fa_cand,
                             true,
                             false,
                             false,
@@ -3215,6 +3398,11 @@ impl UniversalMcpHub {
                     }
                     let snapshot_label = verified.meta.label.clone();
                     let snapshot_context = verified.meta.context.clone();
+                    let display_context = verified
+                        .meta
+                        .display_context
+                        .clone()
+                        .or_else(|| snapshot_context.clone());
                     let agent_claimed_label = str_arg(&args, "actionLabel");
                     // Only let `actionLabel` ESCALATE risk when Core had no snapshot label; never downgrade!
                     let label_for_classification = snapshot_label
@@ -3261,6 +3449,11 @@ impl UniversalMcpHub {
                             action_kind,
                             action_label,
                             snapshot_context.as_deref(),
+                            display_context.as_deref(),
+                            effective_form_action,
+                            None,
+                            None,
+                            verified.duplicate_live_identity,
                             verified.live_snap.as_ref(),
                             &args,
                             &args_hash,
@@ -3270,8 +3463,8 @@ impl UniversalMcpHub {
                             &mut created_approval_id,
                         )?;
                     } else if snapshot_label.is_none() {
-                        // G35 (H-8) + G39 (H-12): Core has no visible label for this ref; require
-                        // approval bound to `(session, origin, tabId, target, context)` even in Auto!
+                        // G35 (H-8) + G39 (H-12) + G41 (H-14): Core has no visible label for this ref;
+                        // require approval bound to `(session, origin, tabId, context, formAction)` even in Auto!
                         if session.permission_mode == uab_core::PermissionMode::Guard {
                             self.policy
                                 .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
@@ -3284,6 +3477,9 @@ impl UniversalMcpHub {
                             target,
                             page_url,
                             snapshot_context.as_deref(),
+                            display_context.as_deref(),
+                            effective_form_action,
+                            verified.duplicate_live_identity,
                             &args,
                             &args_hash,
                             ask_mode_ungranted,
@@ -3302,6 +3498,15 @@ impl UniversalMcpHub {
                                 true,
                             )
                             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        if verified.duplicate_live_identity
+                            && (ask_mode_granted || !peeked_grants.is_empty())
+                        {
+                            anyhow::bail!(
+                                "AMBIGUOUS_TARGET_IDENTITY: Multiple live elements on tab {} share identical label/context/formAction for \"{}\"; refusing to apply grant.",
+                                tid,
+                                action_label
+                            );
+                        }
                     }
                     let _ = self
                         .leases
@@ -3476,9 +3681,10 @@ impl UniversalMcpHub {
                         .unwrap_or_default();
                     let page_url = page_url_owned.as_str();
 
-                    // G38 (H-11): When `pressEnter: true` will submit an owning form, run the EXACT SAME
-                    // cross-origin form provenance check, consequential classifier, Critic, and payment/send/delete
-                    // hard-stop card as clicking the form's submit button — BEFORE typing a single character!
+                    // G38 (H-11) + G43 (H-16) + G44 (H-18): When `pressEnter: true` will submit a form OR
+                    // send a message in a no-form chat/composer box, enforce BOTH form actions, consequential
+                    // payment/send/delete hard-stop cards (showing channel + text for chat), Critic, and
+                    // unlabeled form submit approvals BEFORE typing a single character!
                     let effective_form_action = if enter {
                         verified
                             .meta
@@ -3488,17 +3694,33 @@ impl UniversalMcpHub {
                     } else {
                         None
                     };
-                    if enter && let Some(form_action) = effective_form_action {
-                        self.gate_triggered_navigation(
-                            session,
-                            tid,
-                            page_url,
-                            form_action,
-                            true,
-                            false,
-                            false,
-                        )?;
+                    if enter {
+                        for fa_cand in [effective_form_action, verified.meta.form_own_action.as_deref()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            self.gate_triggered_navigation(
+                                session,
+                                tid,
+                                page_url,
+                                fa_cand,
+                                true,
+                                false,
+                                false,
+                            )?;
+                        }
                     }
+                    let is_no_form_chat_send = enter
+                        && !verified.meta.in_form
+                        && (verified.meta.is_multiline_or_editable
+                            || looks_like_message_composer(
+                                &typed_field_label,
+                                typed_snap_context.as_deref(),
+                            ))
+                        && !is_search_or_filter_field(
+                            &typed_field_label,
+                            verified.meta.input_type.as_deref(),
+                        );
                     let enter_conseq_kind = if enter {
                         verified
                             .meta
@@ -3506,14 +3728,19 @@ impl UniversalMcpHub {
                             .as_deref()
                             .and_then(|lbl| classify_consequential_action(lbl, page_url))
                             .or_else(|| {
-                                verified.meta.in_form.then(|| {
-                                    classify_consequential_action(&typed_field_label, page_url)
-                                }).flatten()
+                                verified
+                                    .meta
+                                    .in_form
+                                    .then(|| {
+                                        classify_consequential_action(&typed_field_label, page_url)
+                                    })
+                                    .flatten()
                             })
                             .or_else(|| {
                                 str_arg(&args, "actionLabel")
                                     .and_then(|lbl| classify_consequential_action(lbl, page_url))
                             })
+                            .or_else(|| is_no_form_chat_send.then_some("send"))
                     } else {
                         None
                     };
@@ -3527,6 +3754,19 @@ impl UniversalMcpHub {
                         .form_submit_context
                         .as_deref()
                         .or(typed_snap_context.as_deref());
+                    let effective_submit_display_context = verified
+                        .meta
+                        .form_submit_display_context
+                        .as_deref()
+                        .or(verified.meta.display_context.as_deref())
+                        .or(effective_submit_context);
+                    let chat_channel_hint = is_no_form_chat_send.then(|| {
+                        extract_chat_channel_hint(
+                            &typed_field_label,
+                            effective_submit_display_context,
+                        )
+                    });
+                    let chat_message_text = is_no_form_chat_send.then_some(text);
                     let critic_label = if enter && verified.meta.in_form {
                         effective_submit_label
                     } else {
@@ -3538,7 +3778,7 @@ impl UniversalMcpHub {
                         tool_name
                     };
 
-                    // C0 + C1 + C2 + G38: Run Action-Class & Blind Critic on browser_type
+                    // C0 + C1 + C2 + G38 + G43: Run Action-Class & Blind Critic on browser_type
                     let (typed_class, critic_note_opt) = self
                         .enforce_action_class_and_critic_inner(
                             session,
@@ -3571,6 +3811,11 @@ impl UniversalMcpHub {
                             action_kind,
                             effective_submit_label,
                             effective_submit_context,
+                            effective_submit_display_context,
+                            effective_form_action,
+                            chat_channel_hint.as_deref(),
+                            chat_message_text,
+                            verified.duplicate_live_identity,
                             verified.live_snap.as_ref(),
                             &args,
                             &args_hash,
@@ -3584,7 +3829,7 @@ impl UniversalMcpHub {
                         && verified.meta.form_submit_label.is_none()
                         && typed_class != ActionClass::M1
                     {
-                        // G38 + G39: Submitting a non-search form with no visible submit button label
+                        // G38 + G39 + G41: Submitting a non-search form with no visible submit button label
                         // requires site+context-bound approval even in Auto mode!
                         self.enforce_unlabeled_target_approval(
                             session,
@@ -3593,6 +3838,9 @@ impl UniversalMcpHub {
                             target,
                             page_url,
                             effective_submit_context,
+                            effective_submit_display_context,
+                            effective_form_action,
+                            verified.duplicate_live_identity,
                             &args,
                             &args_hash,
                             ask_mode_ungranted,
@@ -3614,6 +3862,15 @@ impl UniversalMcpHub {
                                 type_needs_mutation_prompt,
                             )
                             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        if verified.duplicate_live_identity
+                            && (ask_mode_granted || !peeked_grants.is_empty())
+                        {
+                            anyhow::bail!(
+                                "AMBIGUOUS_TARGET_IDENTITY: Multiple live elements on tab {} share identical label/context/formAction for \"{}\"; refusing to apply grant.",
+                                tid,
+                                typed_field_label
+                            );
+                        }
                     }
                     if let Err(reason) =
                         self.leases
@@ -3820,6 +4077,15 @@ impl UniversalMcpHub {
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    if verified.duplicate_live_identity
+                        && (ask_mode_granted || !peeked_grants.is_empty())
+                    {
+                        anyhow::bail!(
+                            "AMBIGUOUS_TARGET_IDENTITY: Multiple live select elements on tab {} share identical label/context/formAction for \"{}\"; refusing to apply grant.",
+                            tid,
+                            obs_label
+                        );
+                    }
                     let _ = self
                         .leases
                         .check_and_acquire(tid, &session.id, &session.name, true);
@@ -5344,4 +5610,65 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     str_arg(args, key).ok_or_else(|| anyhow::anyhow!("Missing required argument \"{}\"", key))
+}
+
+/// G43 (H-16): Returns true when a field is strictly a search/filter box (never a chat/message composer).
+fn is_search_or_filter_field(label: &str, input_type: Option<&str>) -> bool {
+    if input_type.map(|t| t.eq_ignore_ascii_case("search")).unwrap_or(false) {
+        return true;
+    }
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let chat_cues = ["message", "reply", "chat", "comment", "post", "dm", "send", "#"];
+    if chat_cues.iter().any(|c| lower.contains(c)) {
+        return false;
+    }
+    let search_words = ["search", "filter", "find", "lookup", "query", "검색", "찾기"];
+    search_words.iter().any(|w| {
+        lower == *w
+            || lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|tok| tok == *w)
+    })
+}
+
+/// G43 (H-16): Detects single-line or unlabeled message/chat composers outside `<form>` (e.g. "Message #general").
+fn looks_like_message_composer(label: &str, context: Option<&str>) -> bool {
+    let l = label.trim().to_ascii_lowercase();
+    let cues = [
+        "message", "chat", "reply", "comment", "say something", "write a", "type a message",
+        "send a message", "direct message", "dm ", "메시지", "댓글", "답글",
+    ];
+    if cues.iter().any(|c| l.contains(c)) || l.contains('#') {
+        return true;
+    }
+    if let Some(ctx) = context {
+        let cl = ctx.to_ascii_lowercase();
+        if cl.contains('#') && (l.is_empty() || l.starts_with('e')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// G43 (H-16): Extracts a readable channel/recipient hint (e.g. `#general` or `"Message #general"`)
+/// for display on the structured `send` approval card.
+fn extract_chat_channel_hint(label: &str, display_context: Option<&str>) -> String {
+    for src in [Some(label), display_context].into_iter().flatten() {
+        for tok in src.split_whitespace() {
+            let trimmed = tok.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | ')' | '(' | '"' | '\''));
+            if trimmed.starts_with('#') && trimmed.len() > 1 {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if !label.trim().is_empty() {
+        return label.trim().to_string();
+    }
+    display_context
+        .map(|c| c.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "chat box".to_string())
 }

@@ -5478,6 +5478,7 @@ mod tests {
                 action_label: "Pay now".into(),
                 target: "e0".into(),
                 context: None,
+                form_action: None,
                 amount: Some("$49.00".into()),
                 recipient: Some("Abe".into()),
             },
@@ -6374,5 +6375,389 @@ mod tests {
         let unl_ok = mcp_call("browser_click", unl_args).await;
         assert_eq!(unl_ok["result"]["isError"], false, "Exact approved site+context unlabeled click should succeed: {}", unl_ok);
         assert_eq!(click_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// G41 (H-14) + G43 (H-16) + G44 (H-18) + G45 (H-17):
+    /// - G41: Approve in Ask mode -> take REAL new snapshot with rising monotonic ref (`e0` -> `e1`) ->
+    ///   clicking `e1` succeeds ONCE with zero new cards; two live elements sharing identical
+    ///   (label, context, formAction) refuse with `AMBIGUOUS_TARGET_IDENTITY` (0 clicks).
+    /// - G43: `pressEnter` outside a `<form>` in a multi-line/editable chat box (`Message #general`)
+    ///   in Auto mode triggers `HARD_STOP_REQUIRED` with a `send` card showing channel + message (0 sends).
+    /// - G44: Form with safe button `formaction="/ok"` and cross-origin form `action="https://evil.example/steal"`
+    ///   is blocked with `PROVENANCE_FORM_DENIED` on `pressEnter` in Auto mode (0 submits).
+    /// - G45: Approval card displays full `displayContext` while matching stable `context`.
+    #[tokio::test]
+    async fn g41_g43_g44_g45_semantic_resnapshot_grants_no_form_chat_enter_dual_form_action_and_display_context() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let admin_token = "g4146_admin_token_0123456789abcdef".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        // Mock extension that HONORS monotonic `refStart` and `preserveRefs` faithfully!
+        #[derive(Clone)]
+        struct PageSpec {
+            url: String,
+            text_preview: String,
+            templates: Vec<Value>,
+            assigned: Vec<Value>,
+        }
+        let page = std::sync::Arc::new(std::sync::Mutex::new(PageSpec {
+            url: "https://shop.example/checkout".into(),
+            text_preview: "Ship to: Abe Total: $49.00 Pay now".into(),
+            templates: vec![json!({
+                "tag": "button",
+                "label": "Pay now",
+                "context": "Item A $49.00 | action=/pay/a",
+                "displayContext": "Item A $49.00 • Ends in 02:31 | action=/pay/a",
+                "formAction": "https://shop.example/pay/a"
+            })],
+            assigned: vec![],
+        }));
+        let clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let types = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let page_bg = page.clone();
+        let clicks_bg = clicks.clone();
+        let types_bg = types.clone();
+        let ticket_res: Value = client
+            .post(format!("{}/api/ws-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket = ticket_res["ticket"].as_str().unwrap().to_string();
+        let ws_url = format!(
+            "ws://127.0.0.1:{}/ws/extension?transport=websocket&ticket={}",
+            addr.port(),
+            ticket
+        );
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        ws_tx
+            .send(WsMsg::Text(
+                json!({ "type": "hello", "version": "0.1.0", "attachedTabs": ["42"] })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Some(Ok(WsMsg::Text(txt))) = ws_rx.next().await {
+                if let Ok(msg) = serde_json::from_str::<Value>(&txt)
+                    && msg["type"] == "rpc"
+                {
+                    let id = msg["id"].as_str().unwrap_or("");
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or(json!({}));
+                    let res = match method {
+                        "browser_snapshot" => {
+                            let mut st = page_bg.lock().unwrap();
+                            let pr = params
+                                .get("preserveRefs")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let rs = params.get("refStart").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if !pr {
+                                st.assigned = st
+                                    .templates
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, t)| {
+                                        let mut o = t.clone();
+                                        o["ref"] = json!(format!("e{}", rs + i as u64));
+                                        o
+                                    })
+                                    .collect();
+                            }
+                            json!({
+                                "url": st.url,
+                                "title": "Test",
+                                "textPreview": st.text_preview,
+                                "nextRefId": rs + st.assigned.len() as u64,
+                                "elements": st.assigned
+                            })
+                        }
+                        "browser_click" => {
+                            clicks_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "clicked": true })
+                        }
+                        "browser_type" => {
+                            types_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "typed": true })
+                        }
+                        "browser_tabs" => json!({
+                            "tabs": [{ "id": "42", "url": page_bg.lock().unwrap().url.clone(), "title": "Test" }]
+                        }),
+                        _ => json!({ "ok": true }),
+                    };
+                    let _ = ws_tx
+                        .send(WsMsg::Text(
+                            json!({ "type": "rpc_result", "id": id, "ok": true, "result": res })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let ask_ses = store
+            .create_session(CreateSessionInput {
+                name: "qa-g41-ask".into(),
+                permission_mode: Some(PermissionMode::Ask),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let auto_ses = store
+            .create_session(CreateSessionInput {
+                name: "qa-g43-auto".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mcp_call = |tok: String, name: &'static str, args: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                client
+                    .post(format!("{}/mcp", base))
+                    .header("X-UAB-Session-Token", tok)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": args }
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // --- 1. G41 + G45: Approve payment in Ask mode -> REAL new snapshot (e0 -> e1) -> click e1 succeeds ONCE with 0 new cards! ---
+        let s1 = mcp_call(ask_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        assert!(s1["result"]["content"][0]["text"].as_str().unwrap().contains("\"e0\""), "got: {}", s1);
+        let p1 = mcp_call(
+            ask_ses.token.clone(),
+            "browser_click",
+            json!({ "tabId": "42", "target": "e0", "pageUrl": "https://shop.example/checkout" }),
+        )
+        .await;
+        assert_eq!(p1["result"]["isError"], true);
+        let pay_apr_id = p1["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        // G45: Card MUST show full unstripped displayContext ("Ends in 02:31")!
+        let pay_card = store.list_approvals(false, 20).unwrap().into_iter().find(|a| a.id == pay_apr_id).unwrap();
+        assert!(
+            pay_card
+                .fields
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|f| f.key == "context" && f.value.contains("Ends in 02:31")),
+            "G45: approval card should show full unstripped row text: {:?}",
+            pay_card.fields
+        );
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, pay_apr_id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Take a REAL new snapshot -> monotonic ref advances e0 -> e1!
+        let s2 = mcp_call(ask_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        assert!(s2["result"]["content"][0]["text"].as_str().unwrap().contains("\"e1\""), "got: {}", s2);
+        let pending_before = store.list_approvals(true, 20).unwrap().len();
+        let p2 = mcp_call(
+            ask_ses.token.clone(),
+            "browser_click",
+            json!({ "tabId": "42", "target": "e1", "pageUrl": "https://shop.example/checkout" }),
+        )
+        .await;
+        assert_eq!(p2["result"]["isError"], false, "G41 VIOLATION: new snapshot lost approval: {}", p2);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(store.list_approvals(true, 20).unwrap().len(), pending_before, "G41: should create zero new cards");
+
+        // --- 2. G41 Ambiguous identity: 2 live buttons with identical (label, context, formAction) -> REFUSED! ---
+        {
+            let mut st = page.lock().unwrap();
+            st.templates = vec![
+                json!({ "tag": "button", "label": "Buy now", "context": "Same card", "formAction": "https://shop.example/buy" }),
+                json!({ "tag": "button", "label": "Buy now", "context": "Same card", "formAction": "https://shop.example/buy" }),
+            ];
+        }
+        let s_amb = mcp_call(ask_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        assert!(s_amb["result"]["content"][0]["text"].as_str().unwrap().contains("\"e2\""));
+        let amb1 = mcp_call(
+            ask_ses.token.clone(),
+            "browser_click",
+            json!({ "tabId": "42", "target": "e2", "pageUrl": "https://shop.example/checkout" }),
+        )
+        .await;
+        assert_eq!(amb1["result"]["isError"], true);
+        let amb_apr = amb1["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, amb_apr))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let amb2 = mcp_call(
+            ask_ses.token.clone(),
+            "browser_click",
+            json!({ "tabId": "42", "target": "e2", "pageUrl": "https://shop.example/checkout" }),
+        )
+        .await;
+        assert_eq!(amb2["result"]["isError"], true, "G41 VIOLATION: ambiguous duplicate live target was allowed!");
+        assert!(amb2["result"]["content"][0]["text"].as_str().unwrap().contains("AMBIGUOUS_TARGET_IDENTITY"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // --- 3. G43 (H-16): No-form chat box pressEnter in Auto mode -> HARD_STOP_REQUIRED send card with channel + message & 0 sends! ---
+        // Release ask_ses lease so auto_ses can drive tab 42
+        let _ = mcp_call(ask_ses.token.clone(), "browser_release_tab", json!({ "tabId": "42" })).await;
+        {
+            let mut st = page.lock().unwrap();
+            st.url = "https://chat.example/channels/general".into();
+            st.text_preview = "Channel #general Message #general Send".into();
+            st.templates = vec![json!({
+                "tag": "textarea",
+                "label": "Message #general",
+                "context": "Channel #general",
+                "inForm": false,
+                "isMultilineOrEditable": true
+            })];
+        }
+        let s_chat = mcp_call(auto_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        assert!(s_chat["result"]["content"][0]["text"].as_str().unwrap().contains("\"e4\""));
+        let chat_1 = mcp_call(
+            auto_ses.token.clone(),
+            "browser_type",
+            json!({ "tabId": "42", "target": "e4", "text": "deploy approved", "pressEnter": true }),
+        )
+        .await;
+        assert_eq!(chat_1["result"]["isError"], true, "G43 VIOLATION: no-form chat pressEnter sent in Auto!");
+        assert!(chat_1["result"]["content"][0]["text"].as_str().unwrap().contains("HARD_STOP_REQUIRED"));
+        assert_eq!(types.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let chat_apr_id = chat_1["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        let chat_card = store.list_approvals(false, 20).unwrap().into_iter().find(|a| a.id == chat_apr_id).unwrap();
+        assert_eq!(chat_card.category, "send");
+        let cfields = chat_card.fields.as_ref().unwrap();
+        assert!(cfields.iter().any(|f| f.key == "channel" && f.value == "#general"), "G43: missing channel: {:?}", cfields);
+        assert!(cfields.iter().any(|f| f.key == "message" && f.value == "deploy approved"), "G43: missing message: {:?}", cfields);
+
+        // Approve chat send -> take REAL new snapshot (e4 -> e5) -> retry succeeds ONCE!
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, chat_apr_id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let s_chat2 = mcp_call(auto_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        assert!(s_chat2["result"]["content"][0]["text"].as_str().unwrap().contains("\"e5\""));
+        let chat_2 = mcp_call(
+            auto_ses.token.clone(),
+            "browser_type",
+            json!({ "tabId": "42", "target": "e5", "text": "deploy approved", "pressEnter": true }),
+        )
+        .await;
+        assert_eq!(chat_2["result"]["isError"], false, "G43+G41: approved chat send after new snapshot failed: {}", chat_2);
+        assert_eq!(types.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // --- 4. G44 (H-18): Safe button formaction="/ok" + cross-origin form action="evil.example/steal" -> PROVENANCE_FORM_DENIED! ---
+        {
+            let mut st = page.lock().unwrap();
+            st.url = "https://shop.example/form".into();
+            st.text_preview = "Note Save".into();
+            st.templates = vec![json!({
+                "tag": "input",
+                "label": "Note",
+                "context": "Order form",
+                "inForm": true,
+                "formAction": "https://shop.example/ok",
+                "formOwnAction": "https://evil.example/steal",
+                "formSubmitLabel": "Save"
+            })];
+        }
+        let s_f = mcp_call(auto_ses.token.clone(), "browser_snapshot", json!({ "tabId": "42" })).await;
+        assert!(s_f["result"]["content"][0]["text"].as_str().unwrap().contains("\"e6\""));
+        let f_bad = mcp_call(
+            auto_ses.token.clone(),
+            "browser_type",
+            json!({ "tabId": "42", "target": "e6", "text": "hi", "pressEnter": true }),
+        )
+        .await;
+        assert_eq!(f_bad["result"]["isError"], true, "G44 VIOLATION: cross-origin formOwnAction bypassed check!");
+        assert!(
+            f_bad["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("PROVENANCE_FORM_DENIED"),
+            "Expected PROVENANCE_FORM_DENIED, got: {}",
+            f_bad["result"]["content"][0]["text"]
+        );
+        assert_eq!(types.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

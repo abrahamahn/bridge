@@ -439,7 +439,7 @@ impl BrowserDriver {
         let q = serde_json::to_string(target)?;
         let attr = serde_json::to_string(attribute)?;
         self.cdp
-            .eval_js(
+            .eval_js_isolated(
                 tab_id,
                 &format!(
                     "(() => {{ const el = /^e\\d{{1,7}}$/.test({q}) ? document.querySelector('[data-uab-ref=\"' + {q} + '\"]') : null; if (!el) return {{ found: false }}; return {{ found: true, tag: el.tagName.toLowerCase(), attribute: {attr}, value: el.getAttribute({attr}) }}; }})()"
@@ -744,6 +744,103 @@ impl CdpBrowser {
             .unwrap_or(Value::Null))
     }
 
+    /// G46 (H-19): Evaluates `expression` inside a fresh CDP isolated world over a single WS
+    /// session so hostile page scripts cannot override `getComputedStyle` or DOM prototypes.
+    pub async fn eval_js_isolated(&self, tab_id: &str, expression: &str) -> Result<Value> {
+        let ws_url = self.resolve_ws_url(tab_id).await?;
+        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(6), connect_async(&ws_url))
+            .await
+            .context("CDP websocket connect timeout")?
+            .with_context(|| format!("failed to connect CDP ws {}", ws_url))?;
+
+        let next_id = || async {
+            let mut seq = self.cmd_seq.lock().await;
+            let cur = *seq;
+            *seq += 1;
+            cur
+        };
+
+        async fn rpc(
+            ws: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            id: u64,
+            method: &str,
+            params: Value,
+        ) -> Result<Value> {
+            ws.send(Message::Text(
+                json!({ "id": id, "method": method, "params": params })
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                let Some(msg_res) = tokio::time::timeout(Duration::from_secs(15), ws.next())
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    break;
+                };
+                if let Message::Text(text) = msg_res?
+                    && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+                    && parsed.get("id").and_then(|v| v.as_u64()) == Some(id)
+                {
+                    if let Some(err) = parsed.get("error") {
+                        return Err(anyhow!("CDP error ({}): {}", method, err));
+                    }
+                    return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+            Err(anyhow!("CDP command \"{}\" timed out", method))
+        }
+
+        let id1 = next_id().await;
+        let tree = rpc(&mut ws, id1, "Page.getFrameTree", json!({})).await?;
+        let frame_id = tree
+            .pointer("/frameTree/frame/id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("ISOLATED_WORLD_UNAVAILABLE: missing main frameId"))?
+            .to_string();
+
+        let id2 = next_id().await;
+        let world = rpc(
+            &mut ws,
+            id2,
+            "Page.createIsolatedWorld",
+            json!({ "frameId": frame_id, "worldName": "uab_bridge_isolated" }),
+        )
+        .await?;
+        let context_id = world
+            .get("executionContextId")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| anyhow!("ISOLATED_WORLD_UNAVAILABLE: missing executionContextId"))?;
+
+        let id3 = next_id().await;
+        let res = rpc(
+            &mut ws,
+            id3,
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true,
+                "awaitPromise": true
+            }),
+        )
+        .await?;
+        let _ = ws.close(None).await;
+        if let Some(exc) = res.get("exceptionDetails") {
+            return Err(anyhow!("JS exception: {}", exc));
+        }
+        Ok(res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
     pub async fn snapshot_interactive(&self, tab_id: &str) -> Result<Value> {
         self.snapshot_interactive_opts(tab_id, 0, false).await
     }
@@ -755,7 +852,7 @@ impl CdpBrowser {
         preserve_refs: bool,
     ) -> Result<Value> {
         if ref_start == 0 && !preserve_refs {
-            return self.eval_js(tab_id, VISIBLE_SNAPSHOT_JS).await;
+            return self.eval_js_isolated(tab_id, VISIBLE_SNAPSHOT_JS).await;
         }
         let trimmed = VISIBLE_SNAPSHOT_JS.trim().trim_end_matches(';');
         let opts = json!({ "refStart": ref_start, "preserveRefs": preserve_refs });
@@ -764,7 +861,7 @@ impl CdpBrowser {
             serde_json::to_string(&opts)?,
             trimmed
         );
-        self.eval_js(tab_id, &js).await
+        self.eval_js_isolated(tab_id, &js).await
     }
 
     async fn run_dom_action(&self, tab_id: &str, action: Value) -> Result<Value> {
@@ -775,7 +872,7 @@ impl CdpBrowser {
             serde_json::to_string(&action)?,
             trimmed
         );
-        self.eval_js(tab_id, &js).await
+        self.eval_js_isolated(tab_id, &js).await
     }
 
     pub async fn click(&self, tab_id: &str, selector_or_ref: &str) -> Result<Value> {

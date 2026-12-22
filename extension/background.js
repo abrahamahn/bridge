@@ -850,6 +850,39 @@ async function evalInTab(tabId, expression) {
   return res?.result?.value ?? null;
 }
 
+// G46 (H-19): Run ALL snapshots (1st, 2nd+, refStart > 0, preserveRefs), pre-action checks,
+// and DOM actions inside a clean CDP isolated execution world so hostile page scripts cannot
+// override window.getComputedStyle, getBoundingClientRect, or prototypes to tamper with R1/actions!
+async function evalInIsolatedWorld(tabId, expression) {
+  const tree = await sendCdp(tabId, 'Page.getFrameTree', {});
+  const frameId = tree?.frameTree?.frame?.id;
+  if (!frameId) {
+    throw new Error('ISOLATED_WORLD_UNAVAILABLE: could not resolve main frameId');
+  }
+  const world = await sendCdp(tabId, 'Page.createIsolatedWorld', {
+    frameId,
+    worldName: 'uab_bridge_isolated',
+  });
+  const contextId = world?.executionContextId;
+  if (!contextId) {
+    throw new Error('ISOLATED_WORLD_UNAVAILABLE: createIsolatedWorld returned no contextId');
+  }
+  const res = await sendCdp(tabId, 'Runtime.evaluate', {
+    expression,
+    contextId,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  if (res?.exceptionDetails) {
+    throw new Error(
+      res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        'JavaScript evaluation exception'
+    );
+  }
+  return res?.result?.value ?? null;
+}
+
 function compactAxTree(nodes, maxNodes = 160) {
   if (!Array.isArray(nodes)) return [];
   const skipRoles = new Set(['none', 'generic', 'InlineTextBox', 'StaticText', 'LineBreak']);
@@ -879,15 +912,16 @@ async function snapshotTab(tabId, opts = null) {
   const preserveRefs = Boolean(opts && opts.preserveRefs);
   let domSnap = null;
   if (!preserveRefs && refStart === 0 && chrome.scripting?.executeScript) {
-    // Inject standalone R1+R12 hardened snapshot-dom.js via chrome.scripting (no template-literal double-escaping)
+    // Inject standalone R1+R12 hardened snapshot-dom.js in Chrome's ISOLATED extension world
     try {
       const results = await chrome.scripting.executeScript({
         target: { tabId },
+        world: 'ISOLATED',
         files: ['snapshot-dom.js'],
       });
       domSnap = results?.[0]?.result ?? null;
     } catch {
-      // Fall back to CDP Runtime.evaluate below (e.g. restricted frames or DevTools contexts)
+      // Fall back to CDP isolated world below (NEVER page main world!)
     }
   }
   if (!domSnap) {
@@ -896,7 +930,7 @@ async function snapshotTab(tabId, opts = null) {
       preserveRefs || refStart > 0
         ? `(() => { const __BRIDGE_SNAPSHOT_OPTS__ = ${JSON.stringify({ refStart, preserveRefs })}; return (\n${src}\n); })()`
         : src;
-    domSnap = await evalInTab(tabId, expr);
+    domSnap = await evalInIsolatedWorld(tabId, expr);
   }
 
   // Filter AXTree nodes so R1 hidden/offscreen/tiny/same-color text cannot leak back via accessibility labels.
@@ -947,13 +981,13 @@ async function loadSnapshotScript() {
   return cachedSnapshotScript;
 }
 
-// G33-G36: Execute click/type/select using the EXACT same snapshot-dom.js label, visibility,
-// unique-ref, and context functions (single source of truth, zero label drift).
+// G33-G36 + G46: Execute click/type/select inside a clean CDP ISOLATED world using the EXACT
+// same snapshot-dom.js label, visibility, unique-ref, and context functions (zero main-world tamper).
 async function runVerifiedDomAction(tabId, action) {
   const src = (await loadSnapshotScript()).trim().replace(/;+\s*$/, '');
   // Wrap in `return (\n...\n);` so leading `//` comments in snapshot-dom.js never trigger JS ASI after `return`!
   const expr = `(() => { const __BRIDGE_ACTION__ = ${JSON.stringify(action)}; return (\n${src}\n); })()`;
-  return await evalInTab(tabId, expr);
+  return await evalInIsolatedWorld(tabId, expr);
 }
 
 async function clickInTab(tabId, target, expectedLabel = null, expectedContext = null) {
@@ -997,7 +1031,7 @@ async function typeInTab(
 }
 
 async function scrollTab(tabId, deltaY) {
-  return await evalInTab(
+  return await evalInIsolatedWorld(
     tabId,
     `(() => {
       window.scrollBy(0, ${Math.trunc(deltaY)});
@@ -1020,7 +1054,7 @@ async function getAttributeInTab(tabId, target, attribute) {
   }
   const q = JSON.stringify(String(target ?? ''));
   const a = JSON.stringify(attrNorm);
-  return await evalInTab(
+  return await evalInIsolatedWorld(
     tabId,
     `(() => {
       const q = ${q};

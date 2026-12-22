@@ -850,6 +850,8 @@ pub struct CheckoutState {
     pub target: String,
     #[serde(default)]
     pub context: Option<String>,
+    #[serde(default)]
+    pub form_action: Option<String>,
     pub amount: Option<String>,
     pub recipient: Option<String>,
 }
@@ -981,26 +983,35 @@ impl ConsequentialActionGuard {
     }
 
     fn states_match(prev: &CheckoutState, current: &CheckoutState) -> bool {
+        // G41 (H-14): Bind consequential grants to semantic element identity (origin, action_kind,
+        // action_label, stable row context, form_action, amount, recipient) rather than the
+        // ephemeral monotonic snapshot ref (`target`), so taking a fresh snapshot after approval
+        // keeps the approval valid while rejecting changed rows/forms/prices/ambiguous peers!
         let same_origin = prev.origin.eq_ignore_ascii_case(&current.origin);
         let same_kind = prev.action_kind.eq_ignore_ascii_case(&current.action_kind);
         let same_label = prev
             .action_label
             .trim()
             .eq_ignore_ascii_case(current.action_label.trim());
-        let same_target = prev.target == current.target;
         let same_context = prev
             .context
             .as_deref()
             .unwrap_or("")
             .trim()
             .eq_ignore_ascii_case(current.context.as_deref().unwrap_or("").trim());
+        let same_form_action = prev
+            .form_action
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case(current.form_action.as_deref().unwrap_or("").trim());
         let same_amount = prev.amount == current.amount;
         let same_recipient = prev.recipient == current.recipient;
         same_origin
             && same_kind
             && same_label
-            && same_target
             && same_context
+            && same_form_action
             && same_amount
             && same_recipient
     }

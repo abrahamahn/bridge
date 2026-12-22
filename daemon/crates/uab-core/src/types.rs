@@ -369,3 +369,13 @@ pub struct PendingRugpullPinRecord {
     pub expected_hash: String,
     pub description: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPendingActionRecord {
+    pub task_id: String,
+    pub approval_id: String,
+    pub tool_name: String,
+    pub arguments_json: String,
+    pub created_at: String,
+}

@@ -594,10 +594,24 @@ function renderMissionControl() {
     });
     return;
   }
+  const statusLabel = (s) =>
+    s === 'waiting_human'
+      ? 'Waiting approval'
+      : s
+        ? s.charAt(0).toUpperCase() + s.slice(1)
+        : '';
   const capWord = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
   el.innerHTML = state.tasks
     .map((t) => {
-      const dot = t.status === 'running' ? 'green' : t.status === 'paused' ? 'amber' : '';
+      const dot =
+        t.status === 'running'
+          ? 'green'
+          : t.status === 'failed'
+            ? 'red'
+            : t.status === 'paused' || t.status === 'waiting_human' || t.status === 'queued'
+              ? 'amber'
+              : '';
+      const isTerminal = t.status === 'completed' || t.status === 'failed';
       const meta = [
         `${t.stepCount}/${t.maxSteps} steps`,
         `$${Number(t.spentUsd || 0).toFixed(2)} / $${Number(t.costCapUsd || 1).toFixed(2)}`,
@@ -610,14 +624,18 @@ function renderMissionControl() {
           <div class="row-title-line">
             <i class="dot ${dot}"></i>
             <strong>${esc(t.goal)}</strong>
-            <span class="subtle">${esc(capWord(t.status))} · ${esc(capWord(t.autonomyMode || 'ask'))}</span>
+            <span class="subtle">${esc(statusLabel(t.status))} · ${esc(capWord(t.autonomyMode || 'ask'))}</span>
           </div>
           <div class="row-sub">${esc(meta.join(' · '))}</div>
         </div>
         <div class="row-actions">
           <button type="button" class="btn btn-xs" data-inspect-task="${esc(t.id)}">Steps</button>
-          <button type="button" class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="${t.status === 'paused' ? 'running' : 'paused'}">${t.status === 'paused' ? 'Resume' : 'Pause'}</button>
-          <button type="button" class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="completed">Finish</button>
+          ${
+            !isTerminal
+              ? `<button type="button" class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="${t.status === 'paused' ? 'running' : 'paused'}">${t.status === 'paused' ? 'Resume' : 'Pause'}</button>
+                 <button type="button" class="btn btn-xs" data-steer-task="${esc(t.id)}" data-steer-st="completed">Finish</button>`
+              : ''
+          }
         </div>
       </div>`;
     })

@@ -2,6 +2,7 @@ mod agents_runtime;
 mod cli;
 mod connect;
 mod native_host;
+mod task_runner;
 
 use anyhow::Result;
 use axum::{
@@ -144,6 +145,7 @@ impl AuthRuntime {
 #[derive(Clone)]
 struct AppState {
     hub: UniversalMcpHub,
+    task_runner: task_runner::TaskRunner,
     events: broadcast::Sender<LiveEvent>,
     cdp_endpoint: String,
     port: u16,
@@ -877,11 +879,13 @@ async fn main() -> Result<()> {
         }
     });
 
+    let task_runner = task_runner::TaskRunner::start(hub.clone());
     let ui_dir = resolve_ui_dir();
     let auth_runtime = AuthRuntime::default();
     let login_code = auth_runtime.issue_login_code(1800);
     let state = AppState {
         hub: hub.clone(),
+        task_runner,
         events: tx,
         cdp_endpoint: cdp_endpoint.clone(),
         port,
@@ -2472,6 +2476,7 @@ async fn resolve_approval(
                 let _ = state.hub.take_pending_mcp_call(&id);
                 let _ = state.hub.take_pending_rugpull_pin(&id);
             }
+            state.task_runner.on_approval_resolved(&id, status);
             state.emit("approval:resolved", serde_json::to_value(&apr).unwrap());
             (StatusCode::OK, Json(json!({ "ok": true, "approval": apr }))).into_response()
         }
@@ -2778,6 +2783,21 @@ async fn mobile_signed_approval(
                 Ok(Some(apr)) => {
                     // MB-3: Never grant os_shell_run from mobile; clean up any stale shell entry defensively.
                     let _ = state.hub.take_pending_shell_command(&card.approval_id);
+                    if status == "approved" {
+                        if let Some(pending_mcp) = state.hub.take_pending_mcp_call(&card.approval_id) {
+                            state.hub.policy.grant_mcp_once_with_approval(
+                                &pending_mcp.session_id,
+                                &pending_mcp.connector_name,
+                                &pending_mcp.tool_name,
+                                &pending_mcp.schema_hash,
+                                &pending_mcp.args_hash,
+                                &apr.id,
+                            );
+                        }
+                    } else {
+                        let _ = state.hub.take_pending_mcp_call(&card.approval_id);
+                    }
+                    state.task_runner.on_approval_resolved(&apr.id, status);
                     let _ = state.hub.store.record_audit(
                         "mobile_signed_approval_ok",
                         Some(&apr.session_id),
@@ -2912,14 +2932,36 @@ async fn list_tasks(State(state): State<AppState>) -> Json<Value> {
 
 async fn create_task_api(
     State(state): State<AppState>,
-    Json(input): Json<uab_core::CreateTaskInput>,
-) -> Json<Value> {
+    Json(mut input): Json<uab_core::CreateTaskInput>,
+) -> Response {
+    // G11: Reject non-local remote nodes explicitly until iroh remote execution transport is enabled
+    let requested_node = input
+        .node_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    let local_id = state.hub.mesh.local_node_id();
+    if !requested_node.eq_ignore_ascii_case("local")
+        && !requested_node.eq_ignore_ascii_case(local_id)
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "REMOTE_NODE_UNSUPPORTED: Remote node execution (\"{}\") over iroh is not enabled yet; use node \"local\".",
+                requested_node
+            ),
+        );
+    }
+    input.node_name = Some("local".to_string());
     match state.hub.store.create_task(input) {
         Ok(task) => {
             state.emit("task:created", serde_json::to_value(&task).unwrap());
-            Json(json!({ "ok": true, "task": task }))
+            // G1: Wake the real background TaskRunner to claim & execute the queued task!
+            state.task_runner.wake(&task.id);
+            (StatusCode::CREATED, Json(json!({ "ok": true, "task": task }))).into_response()
         }
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e.to_string()),
     }
 }
 
@@ -2949,6 +2991,9 @@ async fn steer_task_api(
         .steer_task(&id, body.status.as_deref(), body.note.as_deref())
     {
         Ok(Some(task)) => {
+            if task.status == "running" {
+                state.task_runner.wake(&task.id);
+            }
             state.emit("task:updated", serde_json::to_value(&task).unwrap());
             Json(json!({ "ok": true, "task": task }))
         }
@@ -3063,8 +3108,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mesh = hub.mesh.clone();
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
         let state = AppState {
             hub,
+            task_runner,
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port,
@@ -3592,8 +3639,10 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
         let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
         let admin_token = "test_g18d_admin_token_1234567890".to_string();
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
         let state = AppState {
             hub: hub.clone(),
+            task_runner,
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port: 0,
@@ -3699,5 +3748,24 @@ mod tests {
             store.list_tool_pins(Some("my-mail")).unwrap().is_empty(),
             "G19.4 regression: editing 'My Mail' by display name failed to wipe 'my-mail' pins!"
         );
+
+        // G11: POST /api/tasks MUST reject non-local remote nodes with 400 REMOTE_NODE_UNSUPPORTED
+        let remote_task = client
+            .post(format!("{}/api/tasks", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({
+                "sessionId": "ui-operator",
+                "goal": "Remote work",
+                "nodeName": "remote-macbook"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remote_task.status(), 400);
+        let remote_body: Value = remote_task.json().await.unwrap();
+        assert!(remote_body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("REMOTE_NODE_UNSUPPORTED"));
     }
 }

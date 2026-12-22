@@ -52,6 +52,8 @@ pub struct UniversalMcpHub {
     pending_shell_commands: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// G7: Captures the most recent CriticInput for audit/testing inspection.
     last_critic_input: Arc<Mutex<Option<CriticInput>>>,
+    /// G1: Optional channel to wake the real background `TaskRunner` when `task_run` creates a task.
+    task_wake_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
     /// H3/R15: `browser_eval_js` is DISABLED by default in v1 (prevents blind-vault readback & gate bypass).
     pub allow_dev_eval_js: bool,
 }
@@ -108,6 +110,7 @@ impl UniversalMcpHub {
             latest_tab_labels: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
             last_critic_input: Arc::new(Mutex::new(None)),
+            task_wake_tx: Arc::new(Mutex::new(None)),
             allow_dev_eval_js: false,
         }
     }
@@ -242,6 +245,18 @@ impl UniversalMcpHub {
     /// G7: Returns the last `CriticInput` sent to the Blind Critic (useful for audit/tests).
     pub fn last_critic_input(&self) -> Option<CriticInput> {
         self.last_critic_input.lock().unwrap().clone()
+    }
+
+    /// G1: Attaches the real background `TaskRunner` wake channel.
+    pub fn set_task_wake_sender(&self, tx: tokio::sync::mpsc::UnboundedSender<String>) {
+        *self.task_wake_tx.lock().unwrap() = Some(tx);
+    }
+
+    /// G1: Signals the background `TaskRunner` to pick up a newly queued or resumed task.
+    pub fn wake_task_runner(&self, task_id: &str) {
+        if let Some(ref tx) = *self.task_wake_tx.lock().unwrap() {
+            let _ = tx.send(task_id.to_string());
+        }
     }
 
     /// C1: Caches visible element labels from Core's own `browser_snapshot` so model cannot spoof labels.
@@ -1284,10 +1299,37 @@ impl UniversalMcpHub {
     ) -> Value {
         let started_at = std::time::Instant::now();
         let args_preview = serde_json::to_string(&args).unwrap_or_default();
+        let args_hash = PolicyEngine::canonical_mcp_args_hash(&args);
         let step_url_hint = str_arg(&args, "url")
             .or_else(|| str_arg(&args, "pageUrl"))
             .unwrap_or("local")
             .to_string();
+        // G1: Consume a single-use human approval grant for an Ask-mode built-in tool
+        // strictly matching `(session_id, tool_name, canonical_args_hash)` without relaxing
+        // Guard, Blind Critic, Provenance, Blind Vault, Site Terms, or Class X hard stops.
+        let mut effective_session_owned = session.clone();
+        if session.permission_mode == uab_core::PermissionMode::Ask
+            && !tool_name.starts_with("mcp__")
+            && tool_name != "os_shell_run"
+            && tool_name != "bridge_ask_model"
+            && let Some(apr_id) = self.policy.consume_mcp_once(
+                &session.id,
+                "__builtin__",
+                tool_name,
+                "ask_mode",
+                &args_hash,
+            )
+        {
+            let _ = self.store.record_audit(
+                "ask_approval_consumed",
+                Some(&session.id),
+                Some(tool_name),
+                true,
+                &format!("Consumed single-use Ask-mode approvalId={}", apr_id),
+            );
+            effective_session_owned.permission_mode = uab_core::PermissionMode::Auto;
+        }
+        let session = &effective_session_owned;
         let outcome: Result<Value> = async {
             // 1. External MCP dispatch (`mcp__<connector>__<tool>`) with R9 Rug-Pull Pinning
             if let Some(rest) = tool_name.strip_prefix("mcp__") {
@@ -2726,7 +2768,17 @@ impl UniversalMcpHub {
                     let autonomy = str_arg(&args, "autonomyMode")
                         .unwrap_or(session.permission_mode.as_str())
                         .to_string();
-                    let node_name = str_arg(&args, "node").unwrap_or("local").to_string();
+                    let node_name = str_arg(&args, "node").unwrap_or("local").trim().to_string();
+                    // G11: Reject remote nodes honestly until iroh remote execution transport is enabled
+                    let local_id = self.mesh.local_node_id();
+                    if !node_name.eq_ignore_ascii_case("local")
+                        && !node_name.eq_ignore_ascii_case(local_id)
+                    {
+                        anyhow::bail!(
+                            "REMOTE_NODE_UNSUPPORTED: Remote node execution (\"{}\") over iroh is not enabled yet; use node \"local\".",
+                            node_name
+                        );
+                    }
                     let cost_cap = args.get("costCapUsd").and_then(|v| v.as_f64());
                     let max_steps = args
                         .get("maxSteps")
@@ -2740,7 +2792,7 @@ impl UniversalMcpHub {
                         session_id: session.id.clone(),
                         goal: goal.to_string(),
                         autonomy_mode: Some(autonomy),
-                        node_name: Some(node_name),
+                        node_name: Some("local".to_string()),
                         cost_cap_usd: cost_cap,
                         max_steps,
                         record_replay,
@@ -2751,33 +2803,8 @@ impl UniversalMcpHub {
                     }
                     let origin = extract_origin(seed_url).unwrap_or_else(|| "local".to_string());
                     let path_shape = infer_path_shape(seed_url);
-                    let step = self.store.append_task_step(TaskStepRecord {
-                        id: String::new(),
-                        task_id: task.id.clone(),
-                        step_index: 1,
-                        ts: String::new(),
-                        session_id: session.id.clone(),
-                        agent: session.name.clone(),
-                        action_class: "R0".to_string(),
-                        ladder_rung: LadderRung::DomAx.as_str().to_string(),
-                        tool: "task_run".to_string(),
-                        origin: origin.clone(),
-                        path_shape: path_shape.clone(),
-                        provenance: if seed_url != "about:blank" {
-                            "operator_seeded".to_string()
-                        } else {
-                            "local".to_string()
-                        },
-                        critic_decision: Some("allow".to_string()),
-                        gate_decision: "allow".to_string(),
-                        approval_id: None,
-                        digest_hash: None,
-                        result_code: "planned".to_string(),
-                        cost_tokens: 120,
-                        cost_usd: 0.0005,
-                        latency_ms: 4,
-                        screenshot_ref: None,
-                    })?;
+                    // G1: NO fake hardcoded step (`allow`, 120 tokens, $0.0005, 4ms)!
+                    // Real steps are appended only when TaskRunner executes real LLM/tool actions.
                     // RP1: Replay recording is OPT-IN (`recordReplay: true`) and NEVER recorded on H-class sites!
                     let is_h_site = matches!(
                         self.site_terms.evaluate(session, seed_url, false),
@@ -2799,14 +2826,15 @@ impl UniversalMcpHub {
                             origin,
                             path_shape,
                             ladder_rung: LadderRung::DomAx.as_str().to_string(),
-                            action_summary: format!("Task started: {}", safe_goal),
+                            action_summary: format!("Task queued: {}", safe_goal),
                             dom_summary_redacted: encrypted_dom,
                             keyframe_hash: None,
                         })?;
                     }
                     let updated = self.store.get_task(&task.id)?.unwrap_or(task);
                     self.emit("task:created", serde_json::to_value(&updated).unwrap());
-                    Ok(json!({ "task": updated, "initialStep": step }))
+                    self.wake_task_runner(&updated.id);
+                    Ok(json!({ "task": updated }))
                 }
                 "task_status" => {
                     let task_id = req_str(&args, "taskId")?;
@@ -2898,18 +2926,50 @@ impl UniversalMcpHub {
                 let mut msg = self.vault.redact_text(&e.to_string());
                 let safe_args = self.vault.redact_text(&args_preview);
                 let mut linked_approval_id: Option<String> = extract_bracket_approval_id(&msg);
-                // In Ask mode, automatically create a pending ApprovalRequest card so it appears in the Side Panel
+                // In Ask mode, automatically create (or reuse) a pending ApprovalRequest card
+                // persisted in SQLite so approving grants exact single-use execution (G1 + G18c)
                 if msg.starts_with("APPROVAL_REQUIRED:") && linked_approval_id.is_none() {
-                    let detail = format!("{} | args: {}", msg, safe_args.chars().take(240).collect::<String>());
-                    if let Ok(apr) = self.store.create_approval(
-                        &session.id,
-                        "ask_mode",
-                        &format!("{} ({})", tool_name, session.name),
-                        &detail,
-                    ) {
-                        self.emit("approval:created", serde_json::to_value(&apr).unwrap());
-                        linked_approval_id = Some(apr.id.clone());
-                        msg = format!("{} [approvalId={}]", msg, apr.id);
+                    if let Some(existing_id) = self
+                        .store
+                        .find_open_pending_mcp_call(
+                            &session.id,
+                            "__builtin__",
+                            tool_name,
+                            "ask_mode",
+                            &args_hash,
+                            MCP_APPROVAL_TTL_SECS,
+                        )
+                        .ok()
+                        .flatten()
+                    {
+                        linked_approval_id = Some(existing_id.clone());
+                        msg = format!("{} [approvalId={}]", msg, existing_id);
+                    } else {
+                        let detail = format!(
+                            "{} | args: {}",
+                            msg,
+                            truncate_with_notice(&safe_args, 240)
+                        );
+                        if let Ok(apr) = self.store.create_approval(
+                            &session.id,
+                            "ask_mode",
+                            &format!("{} ({})", tool_name, session.name),
+                            &detail,
+                        ) {
+                            let _ = self.store.save_pending_mcp_call(
+                                &apr.id,
+                                &PendingMcpCallRecord {
+                                    session_id: session.id.clone(),
+                                    connector_name: "__builtin__".to_string(),
+                                    tool_name: tool_name.to_string(),
+                                    schema_hash: "ask_mode".to_string(),
+                                    args_hash: args_hash.clone(),
+                                },
+                            );
+                            self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                            linked_approval_id = Some(apr.id.clone());
+                            msg = format!("{} [approvalId={}]", msg, apr.id);
+                        }
                     }
                 }
                 let gate_dec = if linked_approval_id.is_some() || msg.contains("APPROVAL") {

@@ -2,7 +2,7 @@ use crate::types::{
     AgentSession, ApprovalRequest, AuditEvent, BridgeMessage, ChatThread, CreateConnectorInput,
     CreateSessionInput, McpConnector, McpTransportKind, ModelDefaults, PendingMcpCallRecord,
     PendingRugpullPinRecord, PermissionMode, SavedModelProvider, SessionStatus, StoredChatMessage,
-    UpdateSessionInput, UpsertModelProviderInput,
+    TaskPendingActionRecord, UpdateSessionInput, UpsertModelProviderInput,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -192,7 +192,7 @@ impl Store {
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
                 goal TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'planned',
+                status TEXT NOT NULL DEFAULT 'queued',
                 autonomy_mode TEXT NOT NULL DEFAULT 'ask',
                 node_name TEXT NOT NULL DEFAULT 'local',
                 cost_estimate_usd REAL NOT NULL DEFAULT 0.02,
@@ -201,9 +201,18 @@ impl Store {
                 tokens_used INTEGER NOT NULL DEFAULT 0,
                 step_count INTEGER NOT NULL DEFAULT 0,
                 max_steps INTEGER NOT NULL DEFAULT 25,
+                record_replay INTEGER NOT NULL DEFAULT 0,
                 steer_note TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_pending_actions (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                approval_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                arguments_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS task_steps (
@@ -317,6 +326,10 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE mcp_tool_pins ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN record_replay INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -1296,6 +1309,7 @@ impl Store {
             tokens_used: r.get::<_, i64>("tokens_used")? as u64,
             step_count: r.get::<_, i64>("step_count")? as u32,
             max_steps: r.get::<_, i64>("max_steps")? as u32,
+            record_replay: r.get::<_, i64>("record_replay").unwrap_or(0) != 0,
             steer_note: r.get("steer_note")?,
             created_at: r.get("created_at")?,
             updated_at: r.get("updated_at")?,
@@ -1315,12 +1329,13 @@ impl Store {
         let mode = input.autonomy_mode.unwrap_or_else(|| "ask".to_string());
         let node = input.node_name.unwrap_or_else(|| "local".to_string());
 
+        // G1: Tasks start as `queued` and only enter `running` once TaskRunner actually claims them!
         conn.execute(
             "INSERT INTO tasks (
                 id, session_id, goal, status, autonomy_mode, node_name,
                 cost_estimate_usd, cost_cap_usd, spent_usd, tokens_used,
-                step_count, max_steps, steer_note, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, 0.0, 0, 0, ?8, NULL, ?9, ?10)",
+                step_count, max_steps, record_replay, steer_note, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, 0.0, 0, 0, ?8, ?9, NULL, ?10, ?11)",
             params![
                 &id,
                 &input.session_id,
@@ -1330,12 +1345,104 @@ impl Store {
                 budget.estimated_usd,
                 budget.cap_usd,
                 max_steps as i64,
+                i64::from(input.record_replay),
                 &now,
                 &now
             ],
         )?;
         drop(conn);
         self.get_task(&id)?.context("created task disappeared")
+    }
+
+    pub fn list_resumable_tasks(&self) -> Result<Vec<crate::replay::AgentTask>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT * FROM tasks WHERE status IN ('queued', 'running') ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::map_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_task_pending_action(
+        &self,
+        task_id: &str,
+        approval_id: &str,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO task_pending_actions (
+                task_id, approval_id, tool_name, arguments_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                task_id,
+                approval_id,
+                tool_name,
+                serde_json::to_string(arguments)?,
+                now_iso(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_task_pending_action_by_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<TaskPendingActionRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT task_id, approval_id, tool_name, arguments_json, created_at
+                 FROM task_pending_actions WHERE task_id = ?1",
+                params![task_id],
+                |r| {
+                    Ok(TaskPendingActionRecord {
+                        task_id: r.get(0)?,
+                        approval_id: r.get(1)?,
+                        tool_name: r.get(2)?,
+                        arguments_json: r.get(3)?,
+                        created_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn find_task_pending_action_by_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<TaskPendingActionRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT task_id, approval_id, tool_name, arguments_json, created_at
+                 FROM task_pending_actions WHERE approval_id = ?1",
+                params![approval_id],
+                |r| {
+                    Ok(TaskPendingActionRecord {
+                        task_id: r.get(0)?,
+                        approval_id: r.get(1)?,
+                        tool_name: r.get(2)?,
+                        arguments_json: r.get(3)?,
+                        created_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn clear_task_pending_action(&self, task_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "DELETE FROM task_pending_actions WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(())
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<crate::replay::AgentTask>> {

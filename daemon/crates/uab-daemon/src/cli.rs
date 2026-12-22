@@ -219,6 +219,13 @@ pub async fn maybe_run_client_subcommand(
                         .ok_or_else(|| anyhow!("Usage: bridge task run \"<goal>\""))?;
                     let mode = parse_flag_val(args, "--mode").unwrap_or_else(|| "ask".into());
                     let node = parse_flag_val(args, "--node").unwrap_or_else(|| "local".into());
+                    // G11: Reject non-local nodes explicitly until iroh remote transport is enabled
+                    if !node.trim().eq_ignore_ascii_case("local") {
+                        anyhow::bail!(
+                            "REMOTE_NODE_UNSUPPORTED: Remote node execution (\"{}\") over iroh is not enabled yet; use --node local.",
+                            node.trim()
+                        );
+                    }
                     let cap: f64 = parse_flag_val(args, "--cap")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(2.0);

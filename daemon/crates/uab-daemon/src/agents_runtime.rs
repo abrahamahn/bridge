@@ -460,7 +460,7 @@ pub async fn connect_model_provider(
     }))
 }
 
-fn resolve_byo_api_key(
+pub(crate) fn resolve_byo_api_key(
     hub: &UniversalMcpHub,
     kind: LlmProviderKind,
     base_url: &str,

@@ -55,6 +55,8 @@ pub struct AgentTask {
     pub tokens_used: u64,
     pub step_count: u32,
     pub max_steps: u32,
+    #[serde(default)]
+    pub record_replay: bool,
     pub steer_note: Option<String>,
     pub created_at: String,
     pub updated_at: String,

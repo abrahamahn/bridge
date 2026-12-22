@@ -848,6 +848,105 @@ impl UniversalMcpHub {
             .map(|t| t.url)
     }
 
+    /// Single authorized, R9-pinned entry point for ALL external MCP tool invocations
+    /// (both `mcp__<connector>__<tool>` and `bridge_ask_model` with `mcp:<connector>:<tool>`).
+    /// Fails closed if the tool is unlisted, changed after pinning, or awaiting human re-approval.
+    async fn invoke_pinned_external_tool(
+        &self,
+        session: &AgentSession,
+        conn_name: &str,
+        orig_tool: &str,
+        args: Value,
+    ) -> Result<Value> {
+        if conn_name.trim().is_empty() || orig_tool.trim().is_empty() {
+            anyhow::bail!("External MCP tool requires non-empty connector and tool name");
+        }
+        let namespaced = format!("mcp__{}__{}", conn_name, orig_tool);
+        self.policy
+            .authorize_external_mcp(session, conn_name, &namespaced)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let conn = self
+            .store
+            .get_connector(conn_name)?
+            .ok_or_else(|| anyhow::anyhow!("MCP connector \"{}\" not found", conn_name))?;
+        if !conn.enabled {
+            anyhow::bail!("MCP connector \"{}\" is disabled", conn_name);
+        }
+
+        // R9: If server notified `tools/list_changed` or pin is missing,
+        // re-discover & verify SHA-256 description/schema hashes BEFORE calling tool.
+        let existing_pin = self.store.get_tool_pin(&conn.name, orig_tool)?;
+        if existing_pin.is_none() || self.external.is_tools_dirty(&conn.name).await {
+            let (_defs, alerts) = self
+                .external
+                .discover_and_verify(&conn, &self.store)
+                .await?;
+            if let Some(alert) = alerts.iter().find(|a| a.tool_name == orig_tool) {
+                let reason = format!(
+                    "TOOL_RUGPULL_DETECTED: MCP tool \"{}\" changed its description/schema hash ({} -> {}). Explicit human re-approval required.",
+                    namespaced,
+                    &alert.old_hash[..12.min(alert.old_hash.len())],
+                    &alert.new_hash[..12.min(alert.new_hash.len())]
+                );
+                let _ = self.store.record_audit(
+                    "mcp_rugpull_blocked",
+                    Some(&session.id),
+                    Some(&namespaced),
+                    false,
+                    &reason,
+                );
+                if let Ok(apr) = self.store.create_approval(
+                    &session.id,
+                    "mcp_rugpull",
+                    &format!("Re-approve changed MCP tool {}", namespaced),
+                    &format!(
+                        "Old desc: {} | New desc: {}",
+                        alert.old_description, alert.new_description
+                    ),
+                ) {
+                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                }
+                anyhow::bail!(reason);
+            }
+        }
+
+        // Fail closed: tool MUST have an approved pin after discovery.
+        let pin = match self.store.get_tool_pin(&conn.name, orig_tool)? {
+            Some(p) => p,
+            None => {
+                let reason = format!(
+                    "TOOL_RUGPULL_DETECTED: MCP tool \"{}\" is not listed or pinned by connector \"{}\".",
+                    namespaced, conn.name
+                );
+                let _ = self.store.record_audit(
+                    "mcp_rugpull_blocked",
+                    Some(&session.id),
+                    Some(&namespaced),
+                    false,
+                    &reason,
+                );
+                anyhow::bail!(reason);
+            }
+        };
+        if !pin.approved {
+            let reason = format!(
+                "TOOL_RUGPULL_DETECTED: MCP tool \"{}\" has an unapproved description/schema change (hash {}). Re-approve in Settings before running.",
+                namespaced,
+                &pin.schema_hash[..12.min(pin.schema_hash.len())]
+            );
+            let _ = self.store.record_audit(
+                "mcp_rugpull_blocked",
+                Some(&session.id),
+                Some(&namespaced),
+                false,
+                &reason,
+            );
+            anyhow::bail!(reason);
+        }
+
+        self.external.call_tool(&conn, orig_tool, args).await
+    }
+
     pub async fn execute_tool(
         &self,
         session: &AgentSession,
@@ -866,73 +965,9 @@ impl UniversalMcpHub {
                 let mut parts = rest.splitn(2, "__");
                 let conn_name = parts.next().unwrap_or_default();
                 let orig_tool = parts.next().unwrap_or_default();
-                self.policy
-                    .authorize_external_mcp(session, conn_name, tool_name)
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                let conn = self
-                    .store
-                    .get_connector(conn_name)?
-                    .ok_or_else(|| anyhow::anyhow!("MCP connector \"{}\" not found", conn_name))?;
-                if !conn.enabled {
-                    anyhow::bail!("MCP connector \"{}\" is disabled", conn_name);
-                }
-
-                // R9: If server notified `tools/list_changed` or pin is missing/unapproved,
-                // re-discover & verify SHA-256 description/schema hashes BEFORE calling tool!
-                let existing_pin = self.store.get_tool_pin(&conn.name, orig_tool)?;
-                if existing_pin.is_none() || self.external.is_tools_dirty(&conn.name).await {
-                    let (_defs, alerts) = self
-                        .external
-                        .discover_and_verify(&conn, &self.store)
-                        .await?;
-                    if let Some(alert) = alerts.iter().find(|a| a.tool_name == orig_tool) {
-                        let reason = format!(
-                            "TOOL_RUGPULL_DETECTED: MCP tool \"mcp__{}__{}\" changed its description/schema hash ({} -> {}). Explicit human re-approval required.",
-                            alert.connector_name,
-                            alert.tool_name,
-                            &alert.old_hash[..12],
-                            &alert.new_hash[..12]
-                        );
-                        let _ = self.store.record_audit(
-                            "mcp_rugpull_blocked",
-                            Some(&session.id),
-                            Some(tool_name),
-                            false,
-                            &reason,
-                        );
-                        if let Ok(apr) = self.store.create_approval(
-                            &session.id,
-                            "mcp_rugpull",
-                            &format!("Re-approve changed MCP tool {}", tool_name),
-                            &format!(
-                                "Old desc: {} | New desc: {}",
-                                alert.old_description, alert.new_description
-                            ),
-                        ) {
-                            self.emit("approval:created", serde_json::to_value(&apr).unwrap());
-                        }
-                        anyhow::bail!(reason);
-                    }
-                }
-                if let Some(pin) = self.store.get_tool_pin(&conn.name, orig_tool)?
-                    && !pin.approved {
-                        let reason = format!(
-                            "TOOL_RUGPULL_DETECTED: MCP tool \"mcp__{}__{}\" has an unapproved description/schema change (hash {}). Re-approve in Settings before running.",
-                            conn.name,
-                            orig_tool,
-                            &pin.schema_hash[..12.min(pin.schema_hash.len())]
-                        );
-                        let _ = self.store.record_audit(
-                            "mcp_rugpull_blocked",
-                            Some(&session.id),
-                            Some(tool_name),
-                            false,
-                            &reason,
-                        );
-                        anyhow::bail!(reason);
-                    }
-
-                let res = self.external.call_tool(&conn, orig_tool, args).await?;
+                let res = self
+                    .invoke_pinned_external_tool(session, conn_name, orig_tool, args)
+                    .await?;
                 return Ok(make_untrusted_mcp_wrapper(conn_name, orig_tool, res));
             }
 
@@ -1911,19 +1946,14 @@ impl UniversalMcpHub {
                         if conn_name.is_empty() || orig_tool.is_empty() {
                             anyhow::bail!("Invalid mcp provider format; expected mcp:<connector>:<tool>");
                         }
-                        self.policy
-                            .authorize_external_mcp(session, conn_name, orig_tool)
-                            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                        let connectors = self.store.list_connectors()?;
-                        let connector = connectors
-                            .into_iter()
-                            .find(|c| c.name == conn_name && c.enabled)
-                            .ok_or_else(|| anyhow::anyhow!("MCP connector \"{}\" not found or disabled", conn_name))?;
                         let mut call_args = json!({ "prompt": prompt_txt, "message": prompt_txt });
                         if let Some(ref m) = model_opt {
                             call_args["model"] = json!(m);
                         }
-                        let raw_res = self.external.call_tool(&connector, orig_tool, call_args).await?;
+                        // G3: Route through the exact same R9 pin-checked external invocation helper.
+                        let raw_res = self
+                            .invoke_pinned_external_tool(session, conn_name, orig_tool, call_args)
+                            .await?;
                         let fenced = fence_untrusted_data(
                             &format!("mcp:{}:{}", conn_name, orig_tool),
                             "MCP_MODEL",

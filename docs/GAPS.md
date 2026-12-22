@@ -12,7 +12,7 @@ Status vocabulary: `open` · `built` (commit SHA) · `tested` (test name + CI ru
 |---|---|---|---|
 | **G1** | Mission Control task start does not run a real loop (`create_task_api` saves `running` with no worker; `task_run` logs hardcoded `allow`, `120` tokens, `\$0.0005`, `4 ms`). Build real `Plan → Critic → Gate → Act → StepLog` loop through `hub.handle_jsonrpc`, surviving restart, pausing on approvals, respecting caps & kill switch. | `uab-daemon/src/main.rs:2740`, `uab-mcp/src/hub.rs:2097-2183` | `open` |
 | **G2** | Chat launches vendor CLIs (`claude`, `codex`, `grok`, `gemini`, `opencode`) with page text and without locking down native shell/file/web tools or isolating cwd/env. Lock down flags + empty temp cwd + minimal env; refuse page attachment for any CLI whose lock-down isn't verified. | `uab-daemon/src/agents_runtime.rs:1597-1715` | `open` |
-| **G3** | `bridge_ask_model` (`mcp:<connector>:<tool>`) skips the R9 changed-tool description pin check (`hub.rs:882-933`). Unify all external MCP tool invocations behind one private pin-checked helper. | `uab-mcp/src/hub.rs:1907-1936` | `open` |
+| **G3** | `bridge_ask_model` (`mcp:<connector>:<tool>`) skips the R9 changed-tool description pin check (`hub.rs:882-933`). Unified behind `invoke_pinned_external_tool` + `pub(crate) call_tool` + fail-closed unlisted-tool guard. | `uab-mcp/src/hub.rs`, `uab-mcp/src/external.rs`, `g3_bridge_ask_model_blocks_rugpull_mcp_without_invoking_tool` | `tested` |
 
 ---
 

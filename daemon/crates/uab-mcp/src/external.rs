@@ -301,7 +301,7 @@ impl ExternalMcpPool {
         Ok((defs, alerts))
     }
 
-    pub async fn call_tool(
+    pub(crate) async fn call_tool(
         &self,
         connector: &McpConnector,
         tool_name: &str,

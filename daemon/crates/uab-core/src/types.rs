@@ -379,3 +379,13 @@ pub struct TaskPendingActionRecord {
     pub arguments_json: String,
     pub created_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePushSubscriptionRecord {
+    pub device_id: String,
+    pub endpoint: String,
+    pub p256dh: Option<String>,
+    pub auth: Option<String>,
+    pub updated_at: String,
+}

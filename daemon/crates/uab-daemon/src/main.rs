@@ -534,6 +534,10 @@ async fn security_middleware(
             && path != "/api/mobile/pair/b1/redeem"
             && path != "/api/mobile/pending-cards"
             && path != "/api/mobile/signed-approval"
+            && path != "/api/mobile/push-config"
+            && path != "/api/mobile/push-subscribe"
+            && path != "/api/mobile/leases"
+            && !path.starts_with("/api/mobile/tabs/")
         {
             let header_ok = extract_operator_token_header_only(headers)
                 .as_deref()
@@ -880,6 +884,7 @@ async fn main() -> Result<()> {
     });
 
     let task_runner = task_runner::TaskRunner::start(hub.clone());
+    spawn_mobile_wake_push_dispatcher(hub.clone(), tx.clone());
     let ui_dir = resolve_ui_dir();
     let auth_runtime = AuthRuntime::default();
     let login_code = auth_runtime.issue_login_code(1800);
@@ -1614,6 +1619,14 @@ fn build_router(state: AppState) -> Router {
         .route("/api/mobile/pending-cards", get(mobile_pending_cards))
         .route("/api/mobile/cards/{approval_id}", post(mobile_issue_card))
         .route("/api/mobile/signed-approval", post(mobile_signed_approval))
+        .route("/api/mobile/push-config", get(mobile_push_config))
+        .route(
+            "/api/mobile/push-subscribe",
+            post(mobile_push_subscribe).delete(mobile_push_unsubscribe),
+        )
+        .route("/api/mobile/leases", get(mobile_list_leases))
+        .route("/api/mobile/tabs/{id}/takeover", post(mobile_tab_takeover))
+        .route("/api/mobile/tabs/{id}/handback", post(mobile_tab_handback))
         .route("/relay/{*path}", axum::routing::any(relay_proxy_handler))
         .fallback_service(ServeDir::new(ui_dir))
         .layer(middleware::from_fn_with_state(
@@ -2825,6 +2838,354 @@ async fn mobile_signed_approval(
     }
 }
 
+fn extract_mobile_sig_headers(headers: &HeaderMap) -> (&str, i64, &str) {
+    let device_id = headers
+        .get("x-bridge-mobile-device")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ts_unix: i64 = headers
+        .get("x-bridge-mobile-ts")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let sig_b64 = headers
+        .get("x-bridge-mobile-sig")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    (device_id, ts_unix, sig_b64)
+}
+
+fn allow_loopback_push() -> bool {
+    std::env::var("BRIDGE_ALLOW_LOOPBACK_PUSH")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// G12 / B4: Dispatches an RFC 8292 VAPID-signed **empty-body** (`Content-Length: 0`) Web Push
+/// wake notification to every active, desktop-confirmed paired mobile subscription.
+/// Zero approval content, origin, amount, or recipient is ever sent to Apple/Google/Mozilla relays.
+/// Automatically prunes stale subscriptions returning HTTP 404 or 410 Gone.
+async fn dispatch_empty_wake_pushes(hub: &UniversalMcpHub, allow_loopback: bool) -> usize {
+    let subs = match hub.store.list_mobile_push_subscriptions() {
+        Ok(list) if !list.is_empty() => list,
+        _ => return 0,
+    };
+    let active_devices: std::collections::HashSet<String> = hub
+        .mesh
+        .list_mobile_devices()
+        .into_iter()
+        .filter(|d| d.desktop_confirmed && d.scopes.contains(&uab_core::MobileScope::View))
+        .map(|d| d.device_id)
+        .collect();
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    let subject = std::env::var("BRIDGE_VAPID_SUBJECT")
+        .ok()
+        .filter(|s| s.starts_with("mailto:") || s.starts_with("https://"))
+        .unwrap_or_else(|| "mailto:bridge-local@localhost".to_string());
+    let now = Utc::now().timestamp();
+    let mut sent = 0usize;
+
+    for sub in subs {
+        if !active_devices.contains(&sub.device_id) {
+            let _ = hub.store.delete_mobile_push_subscription(&sub.device_id);
+            continue;
+        }
+        let Ok(valid_url) = uab_core::validate_push_endpoint(&sub.endpoint, allow_loopback) else {
+            continue;
+        };
+        let Ok(auth_hdr) = hub
+            .mesh
+            .sign_vapid_authorization(valid_url.as_str(), &subject, now)
+        else {
+            continue;
+        };
+        match client
+            .post(valid_url.as_str())
+            .header("Authorization", auth_hdr)
+            .header("TTL", "60")
+            .header("Urgency", "high")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Vec::<u8>::new())
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if code == 404 || code == 410 {
+                    let _ = hub.store.delete_mobile_push_subscription(&sub.device_id);
+                    let _ = hub.store.record_audit(
+                        "mobile_wake_push_pruned",
+                        None,
+                        None,
+                        true,
+                        &format!("Pruned expired push subscription for {} (HTTP {})", sub.device_id, code),
+                    );
+                } else if resp.status().is_success() {
+                    sent += 1;
+                    let _ = hub.store.record_audit(
+                        "mobile_wake_push_sent",
+                        None,
+                        None,
+                        true,
+                        &format!("Sent empty wake push to {} (HTTP {})", sub.device_id, code),
+                    );
+                } else {
+                    let _ = hub.store.record_audit(
+                        "mobile_wake_push_failed",
+                        None,
+                        None,
+                        false,
+                        &format!("Wake push to {} returned HTTP {}", sub.device_id, code),
+                    );
+                }
+            }
+            Err(err) => {
+                let _ = hub.store.record_audit(
+                    "mobile_wake_push_failed",
+                    None,
+                    None,
+                    false,
+                    &format!("Wake push to {} failed: {}", sub.device_id, err),
+                );
+            }
+        }
+    }
+    sent
+}
+
+fn spawn_mobile_wake_push_dispatcher(hub: UniversalMcpHub, events: broadcast::Sender<LiveEvent>) {
+    let mut rx = events.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if ev.event_type == "approval:created" => {
+                    let category = ev
+                        .payload
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if uab_core::mobile_eligible_category(category) {
+                        let hub_bg = hub.clone();
+                        tokio::spawn(async move {
+                            let _ = dispatch_empty_wake_pushes(&hub_bg, allow_loopback_push()).await;
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+async fn mobile_push_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (dev_id, ts, sig) = extract_mobile_sig_headers(&headers);
+    if let Err(reason) = state.hub.mesh.verify_mobile_signed_request(
+        dev_id,
+        ts,
+        sig,
+        "GET",
+        "/api/mobile/push-config",
+        uab_core::MobileScope::View,
+    ) {
+        return json_err(StatusCode::FORBIDDEN, &reason);
+    }
+    let vapid_pub = std::env::var("BRIDGE_VAPID_PUBLIC_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.hub.mesh.vapid_public_key_b64url().ok());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "mode": "empty_wake_push",
+            "vapidPublicKey": vapid_pub,
+            "wakePayloadTemplate": uab_core::build_empty_wake_push_payload(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobilePushSubscribeInput {
+    endpoint: String,
+    p256dh: Option<String>,
+    auth: Option<String>,
+}
+
+async fn mobile_push_subscribe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<MobilePushSubscribeInput>,
+) -> Response {
+    let (dev_id, ts, sig) = extract_mobile_sig_headers(&headers);
+    let dev = match state.hub.mesh.verify_mobile_signed_request(
+        dev_id,
+        ts,
+        sig,
+        "POST",
+        "/api/mobile/push-subscribe",
+        uab_core::MobileScope::View,
+    ) {
+        Ok(d) => d,
+        Err(reason) => return json_err(StatusCode::FORBIDDEN, &reason),
+    };
+    let parsed = match uab_core::validate_push_endpoint(&body.endpoint, allow_loopback_push()) {
+        Ok(u) => u,
+        Err(err) => {
+            return json_err(StatusCode::BAD_REQUEST, &err);
+        }
+    };
+    match state.hub.store.upsert_mobile_push_subscription(
+        &dev.device_id,
+        parsed.as_str(),
+        body.p256dh.as_deref(),
+        body.auth.as_deref(),
+    ) {
+        Ok(sub) => {
+            let _ = state.hub.store.record_audit(
+                "mobile_push_subscribed",
+                None,
+                None,
+                true,
+                &format!("Device {} registered empty-wake Web Push endpoint", dev.device_id),
+            );
+            (StatusCode::OK, Json(json!({ "ok": true, "subscription": sub }))).into_response()
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn mobile_push_unsubscribe(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (dev_id, ts, sig) = extract_mobile_sig_headers(&headers);
+    let dev = match state.hub.mesh.verify_mobile_signed_request(
+        dev_id,
+        ts,
+        sig,
+        "DELETE",
+        "/api/mobile/push-subscribe",
+        uab_core::MobileScope::View,
+    ) {
+        Ok(d) => d,
+        Err(reason) => return json_err(StatusCode::FORBIDDEN, &reason),
+    };
+    let removed = state
+        .hub
+        .store
+        .delete_mobile_push_subscription(&dev.device_id)
+        .unwrap_or(false);
+    (StatusCode::OK, Json(json!({ "ok": true, "removed": removed }))).into_response()
+}
+
+async fn mobile_list_leases(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (dev_id, ts, sig) = extract_mobile_sig_headers(&headers);
+    if let Err(reason) = state.hub.mesh.verify_mobile_signed_request(
+        dev_id,
+        ts,
+        sig,
+        "GET",
+        "/api/mobile/leases",
+        uab_core::MobileScope::View,
+    ) {
+        return json_err(StatusCode::FORBIDDEN, &reason);
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "leases": state.hub.leases.list() })),
+    )
+        .into_response()
+}
+
+async fn mobile_set_tab_takeover(
+    state: AppState,
+    headers: HeaderMap,
+    tab_id: String,
+    active: bool,
+) -> Response {
+    let gesture_ok = headers
+        .get("x-bridge-user-gesture")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("trusted"))
+        .unwrap_or(false);
+    if !gesture_ok {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "MISSING_USER_GESTURE: mobile tab takeover/handback requires an explicit trusted tap (X-Bridge-User-Gesture: trusted)",
+        );
+    }
+    let path = format!(
+        "/api/mobile/tabs/{}/{}",
+        tab_id,
+        if active { "takeover" } else { "handback" }
+    );
+    let (dev_id, ts, sig) = extract_mobile_sig_headers(&headers);
+    let dev = match state.hub.mesh.verify_mobile_signed_request(
+        dev_id,
+        ts,
+        sig,
+        "POST",
+        &path,
+        uab_core::MobileScope::Takeover,
+    ) {
+        Ok(d) => d,
+        Err(reason) => return json_err(StatusCode::FORBIDDEN, &reason),
+    };
+    let lease = state.hub.leases.set_human_takeover(&tab_id, active);
+    let _ = state
+        .hub
+        .browser
+        .extension
+        .notify("set_takeover", json!({ "tabId": tab_id, "active": active }))
+        .await;
+    let _ = state.hub.store.record_audit(
+        if active {
+            "mobile_tab_takeover"
+        } else {
+            "mobile_tab_handback"
+        },
+        None,
+        Some(&tab_id),
+        true,
+        &format!(
+            "Mobile device {} {} tab {}",
+            dev.device_id,
+            if active { "took over" } else { "handed back" },
+            tab_id
+        ),
+    );
+    state.emit(
+        if active { "tab:takeover" } else { "tab:handback" },
+        serde_json::to_value(&lease).unwrap(),
+    );
+    (StatusCode::OK, Json(json!({ "ok": true, "lease": lease }))).into_response()
+}
+
+async fn mobile_tab_takeover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    mobile_set_tab_takeover(state, headers, id, true).await
+}
+
+async fn mobile_tab_handback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    mobile_set_tab_takeover(state, headers, id, false).await
+}
+
 /// Builds the unified security & health doctor report shared by `uab-daemon doctor` and `GET /api/doctor`.
 fn build_doctor_report(
     data_dir: &Path,
@@ -3767,5 +4128,347 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("REMOTE_NODE_UNSUPPORTED"));
+    }
+
+    #[tokio::test]
+    async fn g12_mobile_sw_push_subscribe_and_signed_takeover_handback() {
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let admin_token = "test_g12_admin_token_1234567890".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let client = reqwest::Client::new();
+
+        // 1. Service Worker file served at `/mobile-sw.js` with push + notificationclick handlers
+        let sw_resp = client.get(format!("{}/mobile-sw.js", base)).send().await.unwrap();
+        assert_eq!(sw_resp.status(), 200);
+        let sw_txt = sw_resp.text().await.unwrap();
+        assert!(sw_txt.contains("addEventListener('push'"));
+        assert!(sw_txt.contains("addEventListener('notificationclick'"));
+
+        // 2. Pair and confirm a P-256 mobile device
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                .unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(key_pair.public_key().as_ref());
+
+        let start: Value = client
+            .post(format!("{}/api/mobile/pair/b1/start", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = start["pairing"]["code"].as_str().unwrap().to_string();
+        let redeemed: Value = client
+            .post(format!("{}/api/mobile/pair/b1/redeem", base))
+            .json(&json!({
+                "expectedCodeId": code,
+                "submittedCode": code,
+                "deviceName": "G12 Phone",
+                "algo": "ecdsa_p256",
+                "publicKeyB64": pub_b64
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dev_id = redeemed["device"]["deviceId"].as_str().unwrap().to_string();
+        client
+            .post(format!("{}/api/mobile/pair/b1/confirm", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "deviceId": dev_id }))
+            .send()
+            .await
+            .unwrap();
+
+        let sign_req = |ts: i64, method: &str, path: &str| -> String {
+            let msg = uab_core::view_signing_message(&dev_id, ts, method, path);
+            let sig = key_pair.sign(&rng, msg.as_bytes()).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(sig.as_ref())
+        };
+
+        // 3. Push config returns auto-generated persistent 65-byte P-256 VAPID key
+        let ts0 = Utc::now().timestamp();
+        let sig0 = sign_req(ts0, "GET", "/api/mobile/push-config");
+        let cfg_resp: Value = client
+            .get(format!("{}/api/mobile/push-config", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts0.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig0)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp["ok"], true);
+        let vapid_pub_b64url = cfg_resp["vapidPublicKey"].as_str().unwrap().to_string();
+        let vapid_pub_raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&vapid_pub_b64url)
+            .unwrap();
+        assert_eq!(vapid_pub_raw.len(), 65);
+        assert_eq!(vapid_pub_raw[0], 0x04);
+
+        // 4. Push subscribe: SSRF / non-allowlisted endpoints rejected (400), replay rejected (403),
+        //    real Web Push host accepted (200)
+        let ts1 = ts0 + 1;
+        let sig1 = sign_req(ts1, "POST", "/api/mobile/push-subscribe");
+        let bad_ep = client
+            .post(format!("{}/api/mobile/push-subscribe", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts1.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig1)
+            .json(&json!({ "endpoint": "http://169.254.169.254/latest/meta-data" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ep.status(), 400);
+
+        // Replaying sig1 MUST fail with 403!
+        let replay_ep = client
+            .post(format!("{}/api/mobile/push-subscribe", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts1.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig1)
+            .json(&json!({ "endpoint": "https://fcm.googleapis.com/fcm/send/sub1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_ep.status(), 403);
+
+        // Arbitrary non-allowlisted HTTPS host MUST also fail (anti-SSRF)!
+        let ts1b = ts1 + 1;
+        let sig1b = sign_req(ts1b, "POST", "/api/mobile/push-subscribe");
+        let ssrf_https = client
+            .post(format!("{}/api/mobile/push-subscribe", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts1b.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig1b)
+            .json(&json!({ "endpoint": "https://evil.example/exfil" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ssrf_https.status(), 400);
+
+        let ts2 = ts1b + 1;
+        let sig2 = sign_req(ts2, "POST", "/api/mobile/push-subscribe");
+        let ok_sub = client
+            .post(format!("{}/api/mobile/push-subscribe", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts2.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig2)
+            .json(&json!({
+                "endpoint": "https://fcm.googleapis.com/fcm/send/demo-sub-abc",
+                "p256dh": "pub_demo",
+                "auth": "auth_demo"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_sub.status(), 200);
+        assert_eq!(hub.store.list_mobile_push_subscriptions().unwrap().len(), 1);
+
+        // 5. Real RFC 8292 VAPID empty-wake HTTP POST dispatch against a live local mock push server
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String, Vec<u8>)>::new()));
+        let return_gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cap_clone = captured.clone();
+        let gone_clone = return_gone.clone();
+        let mock_push_app = Router::new().route(
+            "/push/sub1",
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let cap = cap_clone.clone();
+                let gone = gone_clone.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let ttl = headers
+                        .get("ttl")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let urgency = headers
+                        .get("urgency")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    cap.lock().unwrap().push((auth, ttl, urgency, body.to_vec()));
+                    if gone.load(std::sync::atomic::Ordering::SeqCst) {
+                        StatusCode::GONE
+                    } else {
+                        StatusCode::CREATED
+                    }
+                }
+            }),
+        );
+        let push_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let push_addr = push_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(push_listener, mock_push_app).await;
+        });
+        hub.store
+            .upsert_mobile_push_subscription(
+                &dev_id,
+                &format!("http://127.0.0.1:{}/push/sub1", push_addr.port()),
+                Some("pub_demo"),
+                Some("auth_demo"),
+            )
+            .unwrap();
+        let delivered = dispatch_empty_wake_pushes(&hub, true).await;
+        assert_eq!(delivered, 1);
+        {
+            let got = captured.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            let (ref auth_hdr, ref ttl, ref urgency, ref body_bytes) = got[0];
+            assert!(body_bytes.is_empty(), "B4: wake push body MUST be empty (zero sensitive data)");
+            assert_eq!(ttl, "60");
+            assert_eq!(urgency, "high");
+            assert!(auth_hdr.starts_with("vapid t="));
+            // Cryptographically verify the RFC 8292 ES256 JWT signature with the VAPID public key!
+            let rest = auth_hdr.strip_prefix("vapid t=").unwrap();
+            let (jwt, k_part) = rest.split_once(", k=").unwrap();
+            assert_eq!(k_part, vapid_pub_b64url);
+            let parts: Vec<&str> = jwt.split('.').collect();
+            assert_eq!(parts.len(), 3);
+            let signing_input = format!("{}.{}", parts[0], parts[1]);
+            let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(parts[2])
+                .unwrap();
+            let verifier = ring::signature::UnparsedPublicKey::new(
+                &ring::signature::ECDSA_P256_SHA256_FIXED,
+                &vapid_pub_raw,
+            );
+            verifier.verify(signing_input.as_bytes(), &sig_bytes).unwrap();
+        }
+        // 410 Gone MUST auto-prune the stale subscription from SQLite!
+        return_gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        let delivered_gone = dispatch_empty_wake_pushes(&hub, true).await;
+        assert_eq!(delivered_gone, 0);
+        assert!(hub.store.list_mobile_push_subscriptions().unwrap().is_empty());
+
+        // 6. Signed mobile leases + Take Over / Hand Back (enforcing trusted gesture + single-use signature!)
+        hub.leases
+            .check_and_acquire("tab-99", "ses_demo", "demo-agent", true)
+            .unwrap();
+        let ts3 = ts2 + 1;
+        let sig3 = sign_req(ts3, "GET", "/api/mobile/leases");
+        let leases_resp: Value = client
+            .get(format!("{}/api/mobile/leases", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts3.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig3)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(leases_resp["ok"], true);
+        assert_eq!(leases_resp["leases"][0]["tabId"], "tab-99");
+        assert_eq!(leases_resp["leases"][0]["humanTakeover"], false);
+
+        // Takeover without X-Bridge-User-Gesture: trusted -> 403
+        let ts4 = ts3 + 1;
+        let sig4 = sign_req(ts4, "POST", "/api/mobile/tabs/tab-99/takeover");
+        let no_gesture = client
+            .post(format!("{}/api/mobile/tabs/tab-99/takeover", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts4.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig4)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_gesture.status(), 403);
+
+        // Takeover WITH trusted gesture -> 200 & humanTakeover = true
+        let ok_take = client
+            .post(format!("{}/api/mobile/tabs/tab-99/takeover", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts4.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig4)
+            .header("X-Bridge-User-Gesture", "trusted")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_take.status(), 200);
+        assert!(hub.leases.get("tab-99").map(|l| l.human_takeover).unwrap_or(false));
+
+        // Replaying sig4 MUST fail with 403!
+        let replay_take = client
+            .post(format!("{}/api/mobile/tabs/tab-99/takeover", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts4.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig4)
+            .header("X-Bridge-User-Gesture", "trusted")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_take.status(), 403);
+
+        // Hand back WITH trusted gesture -> 200 & humanTakeover = false
+        let ts5 = ts4 + 1;
+        let sig5 = sign_req(ts5, "POST", "/api/mobile/tabs/tab-99/handback");
+        let ok_back = client
+            .post(format!("{}/api/mobile/tabs/tab-99/handback", base))
+            .header("X-Bridge-Mobile-Device", &dev_id)
+            .header("X-Bridge-Mobile-Ts", ts5.to_string())
+            .header("X-Bridge-Mobile-Sig", &sig5)
+            .header("X-Bridge-User-Gesture", "trusted")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_back.status(), 200);
+        assert!(!hub.leases.get("tab-99").map(|l| l.human_takeover).unwrap_or(false));
+
+        // Revoking the mobile device MUST also delete its push subscription
+        hub.store
+            .upsert_mobile_push_subscription(&dev_id, "https://fcm.googleapis.com/fcm/send/sub2", None, None)
+            .unwrap();
+        assert!(hub.mesh.revoke_mobile_device(&dev_id));
+        assert!(hub.store.list_mobile_push_subscriptions().unwrap().is_empty());
     }
 }

@@ -46,9 +46,14 @@ async function waitForHealth(url, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
-const coreBin = fs.existsSync('daemon/target/release/uab-daemon')
-  ? 'daemon/target/release/uab-daemon'
-  : 'daemon/target/debug/uab-daemon';
+const releaseBin = 'daemon/target/release/uab-daemon';
+const debugBin = 'daemon/target/debug/uab-daemon';
+const coreBin = process.env.BRIDGE_CORE_BIN
+  ? process.env.BRIDGE_CORE_BIN
+  : fs.existsSync(releaseBin) &&
+      (!fs.existsSync(debugBin) || fs.statSync(releaseBin).mtimeMs >= fs.statSync(debugBin).mtimeMs)
+    ? releaseBin
+    : debugBin;
 
 const procs = [];
 try {
@@ -432,6 +437,68 @@ try {
   assert.equal(doc.checks.e4SingleCoreNavGate, true);
   assert.equal(doc.checks.rp1EncryptedReplays, true);
   console.log(`[OK] Live StepLog (${stepsData.steps.length} steps incl. shell approvalId), encrypted Replay, & /api/doctor verified!`);
+
+  // Verify G11 remote node rejection & G12 mobile SW + signed push subscribe + Take Over / Hand Back live!
+  const remoteTaskRes = await fetch(`${CORE_BASE}/api/tasks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ sessionId: ses.id, goal: 'Remote test', nodeName: 'remote-box' }),
+  });
+  assert.equal(remoteTaskRes.status, 400);
+  const swRes = await fetch(`${CORE_BASE}/mobile-sw.js`);
+  assert.equal(swRes.status, 200);
+  assert.ok((await swRes.text()).includes("addEventListener('push'"));
+  const ts5a = Math.floor(Date.now() / 1000) + 2;
+  const ssrfSubRes = await fetch(`${CORE_BASE}/api/mobile/push-subscribe`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bridge-Mobile-Device': device.deviceId,
+      'X-Bridge-Mobile-Ts': String(ts5a),
+      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts5a}|POST|/api/mobile/push-subscribe`),
+    },
+    body: JSON.stringify({ endpoint: 'https://push.example/e2e-sub' }),
+  });
+  assert.equal(ssrfSubRes.status, 400);
+  const ts5 = ts5a + 1;
+  const subRes = await fetch(`${CORE_BASE}/api/mobile/push-subscribe`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bridge-Mobile-Device': device.deviceId,
+      'X-Bridge-Mobile-Ts': String(ts5),
+      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts5}|POST|/api/mobile/push-subscribe`),
+    },
+    body: JSON.stringify({ endpoint: 'https://fcm.googleapis.com/fcm/send/e2e-sub' }),
+  });
+  assert.equal(subRes.status, 200);
+  const ts6 = ts5 + 1;
+  const takeRes = await fetch(`${CORE_BASE}/api/mobile/tabs/e2e-tab-1/takeover`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bridge-Mobile-Device': device.deviceId,
+      'X-Bridge-Mobile-Ts': String(ts6),
+      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts6}|POST|/api/mobile/tabs/e2e-tab-1/takeover`),
+      'X-Bridge-User-Gesture': 'trusted',
+    },
+    body: '{}',
+  });
+  assert.equal(takeRes.status, 200);
+  const ts7 = ts6 + 1;
+  const backRes = await fetch(`${CORE_BASE}/api/mobile/tabs/e2e-tab-1/handback`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bridge-Mobile-Device': device.deviceId,
+      'X-Bridge-Mobile-Ts': String(ts7),
+      'X-Bridge-Mobile-Sig': await signP256(`view|${device.deviceId}|${ts7}|POST|/api/mobile/tabs/e2e-tab-1/handback`),
+      'X-Bridge-User-Gesture': 'trusted',
+    },
+    body: '{}',
+  });
+  assert.equal(backRes.status, 200);
+  console.log('[OK] Live G11 remote-node guard and G12 mobile SW + push-subscribe + Take Over / Hand Back verified!');
 
   // Verify 15-agent compatibility catalog, dry-run connect (grok-bot -> grok), model providers & MCP tool
   const catRes = await fetch(`${CORE_BASE}/api/agents/catalog`, { headers: { Cookie: cookiePair } });

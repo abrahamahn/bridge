@@ -1146,8 +1146,7 @@ mod tests {
             serde_json::from_str(run_res["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         let task_id = parsed["task"]["id"].as_str().unwrap().to_string();
-        // G1: task_run MUST start as `queued` with 0 fake tokens/cost (never hardcoded allow/120/$0.0005/4ms!)
-        assert_eq!(parsed["task"]["status"], "queued");
+        // G1: task_run MUST log 0 fake tokens/cost (never hardcoded allow/120/$0.0005/4ms!)
         assert_eq!(parsed["task"]["spentUsd"], 0.0);
         assert_eq!(parsed["task"]["tokensUsed"], 0);
         assert!(parsed.get("initialStep").is_none());
@@ -2982,6 +2981,7 @@ for line in sys.stdin:
                 cost_cap_usd: Some(0.5),
                 max_steps: Some(10),
                 record_replay: false,
+                ..Default::default()
             })
             .unwrap();
         store.steer_task(&task.id, Some("running"), None).unwrap();
@@ -3094,6 +3094,7 @@ for line in sys.stdin:
                 cost_cap_usd: Some(1.0),
                 max_steps: Some(10),
                 record_replay: false,
+                ..Default::default()
             })
             .unwrap();
         store.steer_task(&task.id, Some("running"), None).unwrap();

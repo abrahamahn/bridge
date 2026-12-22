@@ -1,8 +1,9 @@
 use crate::types::{
     AgentSession, ApprovalRequest, AuditEvent, BridgeMessage, ChatThread, CreateConnectorInput,
-    CreateSessionInput, McpConnector, McpTransportKind, ModelDefaults, PendingMcpCallRecord,
-    PendingRugpullPinRecord, PermissionMode, SavedModelProvider, SessionStatus, StoredChatMessage,
-    TaskPendingActionRecord, UpdateSessionInput, UpsertModelProviderInput,
+    CreateSessionInput, McpConnector, McpTransportKind, MobilePushSubscriptionRecord,
+    ModelDefaults, PendingMcpCallRecord, PendingRugpullPinRecord, PermissionMode,
+    SavedModelProvider, SessionStatus, StoredChatMessage, TaskPendingActionRecord,
+    UpdateSessionInput, UpsertModelProviderInput,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -202,6 +203,7 @@ impl Store {
                 step_count INTEGER NOT NULL DEFAULT 0,
                 max_steps INTEGER NOT NULL DEFAULT 25,
                 record_replay INTEGER NOT NULL DEFAULT 0,
+                autonomous INTEGER NOT NULL DEFAULT 1,
                 steer_note TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -264,6 +266,14 @@ impl Store {
                 scopes_json TEXT NOT NULL,
                 desktop_confirmed INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mobile_push_subscriptions (
+                device_id TEXT PRIMARY KEY,
+                endpoint TEXT NOT NULL,
+                p256dh TEXT,
+                auth TEXT,
+                updated_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS kv_meta (
@@ -330,6 +340,10 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE tasks ADD COLUMN record_replay INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 1",
             [],
         );
 
@@ -1310,6 +1324,7 @@ impl Store {
             step_count: r.get::<_, i64>("step_count")? as u32,
             max_steps: r.get::<_, i64>("max_steps")? as u32,
             record_replay: r.get::<_, i64>("record_replay").unwrap_or(0) != 0,
+            autonomous: r.get::<_, i64>("autonomous").unwrap_or(1) != 0,
             steer_note: r.get("steer_note")?,
             created_at: r.get("created_at")?,
             updated_at: r.get("updated_at")?,
@@ -1328,24 +1343,30 @@ impl Store {
         let budget = crate::critic::CostBudget::estimate_for_steps(max_steps, cap);
         let mode = input.autonomy_mode.unwrap_or_else(|| "ask".to_string());
         let node = input.node_name.unwrap_or_else(|| "local".to_string());
+        let autonomous = input.autonomous.unwrap_or(true);
+        // G1: Autonomous Mission Control tasks start as `queued` and only enter `running` once
+        // TaskRunner claims them with a real model; external MCP-tracked tasks enter `running`
+        // immediately because the calling MCP client is actively driving them (zero fake steps).
+        let init_status = if autonomous { "queued" } else { "running" };
 
-        // G1: Tasks start as `queued` and only enter `running` once TaskRunner actually claims them!
         conn.execute(
             "INSERT INTO tasks (
                 id, session_id, goal, status, autonomy_mode, node_name,
                 cost_estimate_usd, cost_cap_usd, spent_usd, tokens_used,
-                step_count, max_steps, record_replay, steer_note, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, 0.0, 0, 0, ?8, ?9, NULL, ?10, ?11)",
+                step_count, max_steps, record_replay, autonomous, steer_note, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.0, 0, 0, ?9, ?10, ?11, NULL, ?12, ?13)",
             params![
                 &id,
                 &input.session_id,
                 &input.goal,
+                init_status,
                 &mode,
                 &node,
                 budget.estimated_usd,
                 budget.cap_usd,
                 max_steps as i64,
                 i64::from(input.record_replay),
+                i64::from(autonomous),
                 &now,
                 &now
             ],
@@ -1357,7 +1378,7 @@ impl Store {
     pub fn list_resumable_tasks(&self) -> Result<Vec<crate::replay::AgentTask>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let mut stmt = conn.prepare(
-            "SELECT * FROM tasks WHERE status IN ('queued', 'running') ORDER BY created_at ASC",
+            "SELECT * FROM tasks WHERE autonomous = 1 AND status IN ('queued', 'running') ORDER BY created_at ASC",
         )?;
         let rows = stmt
             .query_map([], Self::map_task)?
@@ -1443,6 +1464,65 @@ impl Store {
             params![task_id],
         )?;
         Ok(())
+    }
+
+    // ---------- G12: Mobile Web Push Subscriptions (empty wake push only) ----------
+
+    pub fn upsert_mobile_push_subscription(
+        &self,
+        device_id: &str,
+        endpoint: &str,
+        p256dh: Option<&str>,
+        auth: Option<&str>,
+    ) -> Result<MobilePushSubscriptionRecord> {
+        let now = now_iso();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO mobile_push_subscriptions (device_id, endpoint, p256dh, auth, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(device_id) DO UPDATE SET
+                 endpoint = excluded.endpoint,
+                 p256dh = excluded.p256dh,
+                 auth = excluded.auth,
+                 updated_at = excluded.updated_at",
+            params![device_id, endpoint, p256dh, auth, &now],
+        )?;
+        Ok(MobilePushSubscriptionRecord {
+            device_id: device_id.to_string(),
+            endpoint: endpoint.to_string(),
+            p256dh: p256dh.map(str::to_string),
+            auth: auth.map(str::to_string),
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_mobile_push_subscription(&self, device_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n = conn.execute(
+            "DELETE FROM mobile_push_subscriptions WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_mobile_push_subscriptions(&self) -> Result<Vec<MobilePushSubscriptionRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT device_id, endpoint, p256dh, auth, updated_at
+             FROM mobile_push_subscriptions ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MobilePushSubscriptionRecord {
+                    device_id: r.get(0)?,
+                    endpoint: r.get(1)?,
+                    p256dh: r.get(2)?,
+                    auth: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<crate::replay::AgentTask>> {

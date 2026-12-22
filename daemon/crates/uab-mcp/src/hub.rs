@@ -2788,6 +2788,10 @@ impl UniversalMcpHub {
                         .get("recordReplay")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let autonomous = args
+                        .get("autonomous")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let task = self.store.create_task(CreateTaskInput {
                         session_id: session.id.clone(),
                         goal: goal.to_string(),
@@ -2796,6 +2800,7 @@ impl UniversalMcpHub {
                         cost_cap_usd: cost_cap,
                         max_steps,
                         record_replay,
+                        autonomous: Some(autonomous),
                     })?;
                     let seed_url = str_arg(&args, "seedUrl").unwrap_or("about:blank");
                     if seed_url != "about:blank" {
@@ -2804,7 +2809,7 @@ impl UniversalMcpHub {
                     let origin = extract_origin(seed_url).unwrap_or_else(|| "local".to_string());
                     let path_shape = infer_path_shape(seed_url);
                     // G1: NO fake hardcoded step (`allow`, 120 tokens, $0.0005, 4ms)!
-                    // Real steps are appended only when TaskRunner executes real LLM/tool actions.
+                    // Real steps are appended only when real MCP/LLM actions run.
                     // RP1: Replay recording is OPT-IN (`recordReplay: true`) and NEVER recorded on H-class sites!
                     let is_h_site = matches!(
                         self.site_terms.evaluate(session, seed_url, false),
@@ -2826,14 +2831,16 @@ impl UniversalMcpHub {
                             origin,
                             path_shape,
                             ladder_rung: LadderRung::DomAx.as_str().to_string(),
-                            action_summary: format!("Task queued: {}", safe_goal),
+                            action_summary: format!("Task started: {}", safe_goal),
                             dom_summary_redacted: encrypted_dom,
                             keyframe_hash: None,
                         })?;
                     }
                     let updated = self.store.get_task(&task.id)?.unwrap_or(task);
                     self.emit("task:created", serde_json::to_value(&updated).unwrap());
-                    self.wake_task_runner(&updated.id);
+                    if autonomous {
+                        self.wake_task_runner(&updated.id);
+                    }
                     Ok(json!({ "task": updated }))
                 }
                 "task_status" => {

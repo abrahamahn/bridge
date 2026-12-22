@@ -938,6 +938,7 @@ mod tests {
                 cost_cap_usd: Some(1.0),
                 max_steps: Some(5),
                 record_replay: false,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(task.status, "queued");
@@ -1097,6 +1098,7 @@ mod tests {
                 cost_cap_usd: Some(2.0),
                 max_steps: Some(12),
                 record_replay: true,
+                ..Default::default()
             })
             .unwrap();
         runner1.wake(&task.id);
@@ -1191,6 +1193,7 @@ mod tests {
                 cost_cap_usd: Some(2.0),
                 max_steps: Some(5),
                 record_replay: false,
+                ..Default::default()
             })
             .unwrap();
         runner2.wake(&slow_task.id);

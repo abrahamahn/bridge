@@ -132,18 +132,181 @@ async function signUtf8(privateKey, message) {
   return bytesToB64(new Uint8Array(sigBuf));
 }
 
+async function signedMobileFetch(dev, method, path, bodyObj, trustedGesture = false) {
+  const { pair } = await getOrCreateP256KeyPair();
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = await signUtf8(pair.privateKey, `view|${dev.deviceId}|${ts}|${method}|${path}`);
+  const headers = {
+    'X-Bridge-Mobile-Device': dev.deviceId,
+    'X-Bridge-Mobile-Ts': String(ts),
+    'X-Bridge-Mobile-Sig': sig,
+  };
+  if (trustedGesture) {
+    headers['X-Bridge-User-Gesture'] = 'trusted';
+  }
+  const init = { method, headers };
+  if (bodyObj !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(bodyObj);
+  }
+  return await fetch(path, init);
+}
+
+let swRegistration = null;
+async function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return null;
+  try {
+    swRegistration = await navigator.serviceWorker.register('/mobile-sw.js');
+    return swRegistration;
+  } catch {
+    return null;
+  }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const b64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(b64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+async function updatePushButtonState() {
+  const btn = $('m-push-btn');
+  if (!btn) return;
+  const saved = await idbGet('push_subscribed');
+  btn.textContent = saved ? 'Disable alerts' : 'Enable alerts';
+}
+
+async function togglePushAlerts(ev) {
+  if (!ev.isTrusted) return;
+  const dev = await idbGet('device');
+  if (!dev || !dev.deviceId) return;
+  const already = await idbGet('push_subscribed');
+  try {
+    if (already) {
+      const reg = swRegistration || (await registerServiceWorker());
+      const sub = await reg?.pushManager?.getSubscription?.();
+      if (sub) await sub.unsubscribe().catch(() => {});
+      await signedMobileFetch(dev, 'DELETE', '/api/mobile/push-subscribe');
+      await idbPut('push_subscribed', false);
+      await updatePushButtonState();
+      setMsg('Alerts disabled.');
+      return;
+    }
+
+    if ('Notification' in window) {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        setMsg('Notification permission denied.');
+        return;
+      }
+    }
+    const reg = swRegistration || (await registerServiceWorker());
+    const cfgRes = await signedMobileFetch(dev, 'GET', '/api/mobile/push-config');
+    const cfg = await cfgRes.json().catch(() => ({}));
+    if (reg?.pushManager && cfg.vapidPublicKey) {
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(cfg.vapidPublicKey),
+      });
+      const jsonSub = sub.toJSON();
+      const res = await signedMobileFetch(
+        dev,
+        'POST',
+        '/api/mobile/push-subscribe',
+        {
+          endpoint: jsonSub.endpoint,
+          p256dh: jsonSub.keys?.p256dh || null,
+          auth: jsonSub.keys?.auth || null,
+        },
+        true,
+      );
+      const out = await res.json();
+      if (!res.ok || !out.ok) throw new Error(out.error || `HTTP ${res.status}`);
+      await idbPut('push_subscribed', true);
+      await updatePushButtonState();
+      setMsg('Empty-wake Web Push enabled.');
+    } else {
+      await idbPut('push_subscribed', true);
+      await updatePushButtonState();
+      setMsg('Local browser alerts enabled (Web Push requires HTTPS).');
+    }
+  } catch (err) {
+    setMsg(`Alerts error: ${err.message}`);
+  }
+}
+
+async function refreshTabs(dev) {
+  const listEl = $('m-tabs-list');
+  const countEl = $('m-tabs-count');
+  if (!listEl) return;
+  try {
+    const res = await signedMobileFetch(dev, 'GET', '/api/mobile/leases');
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      listEl.innerHTML = `<div class="m-meta">${esc(data.error || 'Unavailable')}</div>`;
+      if (countEl) countEl.textContent = '0';
+      return;
+    }
+    const leases = data.leases || [];
+    if (countEl) countEl.textContent = String(leases.length);
+    if (!leases.length) {
+      listEl.innerHTML = '<div class="m-meta">No active agent tabs.</div>';
+      return;
+    }
+    listEl.innerHTML = leases
+      .map(
+        (l) => `
+        <div class="m-card" style="background:#0c0c0e;padding:10px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <div>
+              <strong style="font-size:13px">Tab ${esc(l.tabId)}</strong>
+              <div class="m-meta">${esc(l.sessionName || 'agent')} · ${l.humanTakeover ? 'Human control' : 'Agent driving'}</div>
+            </div>
+            <button class="m-btn ${l.humanTakeover ? '' : 'm-btn-primary'}" data-tab-action="${l.humanTakeover ? 'handback' : 'takeover'}" data-tab-id="${esc(l.tabId)}">${l.humanTakeover ? 'Hand back' : 'Take over'}</button>
+          </div>
+        </div>`,
+      )
+      .join('');
+    listEl.querySelectorAll('[data-tab-action]').forEach((btn) => {
+      btn.addEventListener('click', async (ev) => {
+        if (!ev.isTrusted) return;
+        const tabId = btn.dataset.tabId;
+        const action = btn.dataset.tabAction;
+        const path = `/api/mobile/tabs/${encodeURIComponent(tabId)}/${action}`;
+        try {
+          const r = await signedMobileFetch(dev, 'POST', path, {}, true);
+          const d = await r.json();
+          if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          setMsg(action === 'takeover' ? `Took over tab ${tabId}` : `Handed back tab ${tabId}`);
+          await refreshTabs(dev);
+        } catch (err) {
+          setMsg(`Error: ${err.message}`);
+        }
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="m-meta">Offline: ${esc(err.message)}</div>`;
+  }
+}
+
 async function loadState() {
   const dev = await idbGet('device');
   if (dev && dev.deviceId) {
     $('m-pair-panel').classList.add('hidden');
     $('m-cards-panel').classList.remove('hidden');
+    $('m-tabs-panel')?.classList.remove('hidden');
     $('m-status').textContent = dev.deviceName || 'Paired';
     const sasLabel = dev.sas ? `Verification code ${formatSas(dev.sas)}` : 'Paired';
     $('m-device-meta').textContent = sasLabel;
-    await refreshCards(dev);
+    await updatePushButtonState();
+    await Promise.all([refreshCards(dev), refreshTabs(dev)]);
   } else {
     $('m-pair-panel').classList.remove('hidden');
     $('m-cards-panel').classList.add('hidden');
+    $('m-tabs-panel')?.classList.add('hidden');
     $('m-status').textContent = 'Not paired';
     // Pre-fill code if opened via hash fragment (#code=...) — never query string!
     const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -189,6 +352,32 @@ async function pairDevice(ev) {
   }
 }
 
+const seenApprovalIds = new Set();
+
+async function maybeNotifyWake(cards) {
+  const enabled = await idbGet('push_subscribed');
+  let hasNew = false;
+  for (const item of cards) {
+    const id = item?.card?.approvalId;
+    if (id && !seenApprovalIds.has(id)) {
+      seenApprovalIds.add(id);
+      hasNew = true;
+    }
+  }
+  if (!enabled || !hasNew || !document.hidden) return;
+  if ('Notification' in window && Notification.permission === 'granted') {
+    if (swRegistration?.showNotification) {
+      await swRegistration
+        .showNotification('Bridge approval waiting', {
+          body: 'Open Bridge to review and sign.',
+          tag: 'bridge-wake',
+          renotify: true,
+        })
+        .catch(() => {});
+    }
+  }
+}
+
 async function refreshCards(dev) {
   const listEl = $('m-cards-list');
   try {
@@ -209,6 +398,7 @@ async function refreshCards(dev) {
       return;
     }
     const cards = data.cards || [];
+    void maybeNotifyWake(cards);
     if (!cards.length) {
       listEl.innerHTML = '<div class="m-meta">No pending approvals right now.</div>';
       return;
@@ -304,9 +494,10 @@ async function refreshCards(dev) {
 }
 
 $('m-pair-btn').addEventListener('click', pairDevice);
+$('m-push-btn')?.addEventListener('click', togglePushAlerts);
 $('m-refresh-btn').addEventListener('click', async () => {
   const dev = await idbGet('device');
-  if (dev) await refreshCards(dev);
+  if (dev) await Promise.all([refreshCards(dev), refreshTabs(dev)]);
 });
 $('m-unpair-btn').addEventListener('click', async (ev) => {
   if (!ev.isTrusted) return;
@@ -315,4 +506,5 @@ $('m-unpair-btn').addEventListener('click', async (ev) => {
   await loadState();
 });
 
+void registerServiceWorker();
 loadState();

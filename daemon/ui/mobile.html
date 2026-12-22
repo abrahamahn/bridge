@@ -54,15 +54,24 @@
       </section>
 
       <section id="m-cards-panel" class="m-card hidden">
-        <div style="display:flex;align-items:center;justify-content:space-between">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <h3>Pending approvals</h3>
           <div style="display:flex;gap:6px">
+            <button id="m-push-btn" class="m-btn">Enable alerts</button>
             <button id="m-refresh-btn" class="m-btn">Refresh</button>
             <button id="m-unpair-btn" class="m-btn m-btn-danger">Unpair</button>
           </div>
         </div>
         <div id="m-device-meta" class="m-meta"></div>
         <div id="m-cards-list" style="display:flex;flex-direction:column;gap:10px"></div>
+      </section>
+
+      <section id="m-tabs-panel" class="m-card hidden">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <h3>Active tabs</h3>
+          <span id="m-tabs-count" class="m-pill">0</span>
+        </div>
+        <div id="m-tabs-list" style="display:flex;flex-direction:column;gap:8px"></div>
       </section>
 
       <div id="m-toast" class="m-meta" style="text-align:center;min-height:18px"></div>

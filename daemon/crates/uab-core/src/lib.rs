@@ -20,7 +20,7 @@ pub use mesh::{
     ApprovalDigest, Decision, DeviceKeyAlgo, DeviceMesh, MeshNode, MobileApprovalCard, MobileScope,
     PairedMobileKey, PendingMobilePair, SignedMobileApproval, build_empty_wake_push_payload,
     category_requires_digest, default_local_capabilities, mobile_eligible_category, pairing_sas,
-    view_signing_message,
+    validate_push_endpoint, view_signing_message,
 };
 pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_sites};
 pub use replay::{AgentTask, CreateTaskInput, LadderRung, ReplayFrame, TaskStepRecord, redact_for_replay};

@@ -3186,6 +3186,7 @@ time.sleep(30)
                 cost_cap_usd: Some(0.05),
                 max_steps: Some(10),
                 record_replay: false,
+                ..Default::default()
             })
             .unwrap();
         store.steer_task(&task.id, Some("running"), None).unwrap();

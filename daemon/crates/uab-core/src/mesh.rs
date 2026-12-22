@@ -1,9 +1,9 @@
-use crate::security::sha256_hex;
+use crate::security::{parse_safe_http_url, sha256_hex};
 use crate::store::Store;
 use base64::Engine as _;
 use chrono::Utc;
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{self, KeyPair};
+use ring::signature::{self, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -200,6 +200,52 @@ fn random_hex(bytes_len: usize) -> String {
     out
 }
 
+/// G12 / B4: SSRF-safe Web Push endpoint validator.
+/// Allows ONLY known HTTPS browser Web Push services (FCM, Mozilla Autopush, Apple Web Push,
+/// Windows WNS, Samsung Push) with no credentials and default port, preventing a paired mobile
+/// device from turning Core's wake-push dispatcher into an SSRF proxy. Loopback is allowed ONLY
+/// when `allow_loopback` is explicitly enabled (tests / `BRIDGE_ALLOW_LOOPBACK_PUSH=1`).
+pub fn validate_push_endpoint(endpoint: &str, allow_loopback: bool) -> Result<url::Url, String> {
+    let parsed = parse_safe_http_url(endpoint)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("INVALID_PUSH_ENDPOINT: credentials in push URL are forbidden".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_lowercase();
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    if is_loopback {
+        if allow_loopback {
+            return Ok(parsed);
+        }
+        return Err("INVALID_PUSH_ENDPOINT: loopback push endpoints are disabled".to_string());
+    }
+    if parsed.scheme() != "https" {
+        return Err("INVALID_PUSH_ENDPOINT: Web Push endpoint must use https://".to_string());
+    }
+    if let Some(port) = parsed.port()
+        && port != 443
+    {
+        return Err("INVALID_PUSH_ENDPOINT: Web Push endpoint must use default port 443".to_string());
+    }
+    let is_known_push_host = host == "fcm.googleapis.com"
+        || host == "updates.push.services.mozilla.com"
+        || host.ends_with(".push.services.mozilla.com")
+        || host == "web.push.apple.com"
+        || host.ends_with(".push.apple.com")
+        || host.ends_with(".notify.windows.com")
+        || host.ends_with(".push.samsungosp.com");
+    if !is_known_push_host {
+        return Err(format!(
+            "INVALID_PUSH_ENDPOINT: host \"{}\" is not an allowlisted Web Push service",
+            host
+        ));
+    }
+    Ok(parsed)
+}
+
 /// Device Mesh Registry + B1–B5 Cryptographic Mobile Approval Verifier.
 #[derive(Clone)]
 pub struct DeviceMesh {
@@ -214,6 +260,8 @@ pub struct DeviceMesh {
     approval_digests: Arc<Mutex<HashMap<String, ApprovalDigest>>>,
     /// MB-6: Short replay cache for mobile View signatures (`device|ts|sig -> ts`).
     seen_view_sigs: Arc<Mutex<HashMap<String, i64>>>,
+    /// G12 / B4: Persistent P-256 PKCS#8 VAPID keypair for RFC 8292 empty-wake Web Push.
+    vapid_pkcs8: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl Default for DeviceMesh {
@@ -302,6 +350,7 @@ impl DeviceMesh {
             used_nonces: Arc::new(Mutex::new(HashSet::new())),
             approval_digests: Arc::new(Mutex::new(HashMap::new())),
             seen_view_sigs: Arc::new(Mutex::new(HashMap::new())),
+            vapid_pkcs8: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -517,8 +566,95 @@ impl DeviceMesh {
         let removed = self.mobile_keys.lock().unwrap().remove(device_id).is_some();
         if let Some(ref s) = self.store {
             let _ = s.delete_mobile_device(device_id);
+            let _ = s.delete_mobile_push_subscription(device_id);
         }
         removed
+    }
+
+    fn load_or_create_vapid_pkcs8(&self) -> Result<Vec<u8>, String> {
+        if let Ok(env_b64) = std::env::var("BRIDGE_VAPID_PRIVATE_KEY") {
+            let trimmed = env_b64.trim();
+            if !trimmed.is_empty() {
+                return base64::engine::general_purpose::STANDARD
+                    .decode(trimmed)
+                    .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+                    .map_err(|e| format!("INVALID_VAPID_PRIVATE_KEY: {}", e));
+            }
+        }
+        let mut guard = self.vapid_pkcs8.lock().unwrap();
+        if let Some(ref existing) = *guard {
+            return Ok(existing.clone());
+        }
+        if let Some(ref s) = self.store
+            && let Ok(Some(saved_b64)) = s.get_meta("vapid_pkcs8_b64")
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(saved_b64.trim())
+            && !bytes.is_empty()
+        {
+            *guard = Some(bytes.clone());
+            return Ok(bytes);
+        }
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| "VAPID_KEYGEN_FAILED".to_string())?;
+        let bytes = pkcs8.as_ref().to_vec();
+        if let Some(ref s) = self.store {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let _ = s.set_meta("vapid_pkcs8_b64", &b64);
+        }
+        *guard = Some(bytes.clone());
+        Ok(bytes)
+    }
+
+    /// G12 / B4: Uncompressed 65-byte P-256 VAPID application server public key (URL-safe base64 no-pad).
+    pub fn vapid_public_key_b64url(&self) -> Result<String, String> {
+        let pkcs8 = self.load_or_create_vapid_pkcs8()?;
+        let rng = SystemRandom::new();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
+            .map_err(|_| "VAPID_KEY_CORRUPT".to_string())?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()))
+    }
+
+    /// G12 / B4: Signs an RFC 8292 VAPID ES256 Authorization header (`vapid t=<jwt>, k=<pub>`)
+    /// for sending an empty-body Web Push wake signal to `endpoint`.
+    pub fn sign_vapid_authorization(
+        &self,
+        endpoint: &str,
+        subject: &str,
+        now_unix: i64,
+    ) -> Result<String, String> {
+        let parsed = parse_safe_http_url(endpoint)?;
+        let aud = match parsed.port() {
+            Some(port) => format!(
+                "{}://{}:{}",
+                parsed.scheme(),
+                parsed.host_str().unwrap_or(""),
+                port
+            ),
+            None => format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or("")),
+        };
+        let pkcs8 = self.load_or_create_vapid_pkcs8()?;
+        let rng = SystemRandom::new();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
+            .map_err(|_| "VAPID_KEY_CORRUPT".to_string())?;
+        let header_json = json!({ "typ": "JWT", "alg": "ES256" }).to_string();
+        let claims_json = json!({
+            "aud": aud,
+            "exp": now_unix + 3600,
+            "sub": subject
+        })
+        .to_string();
+        let b64url = &base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let signing_input = format!(
+            "{}.{}",
+            b64url.encode(header_json.as_bytes()),
+            b64url.encode(claims_json.as_bytes())
+        );
+        let sig = kp
+            .sign(&rng, signing_input.as_bytes())
+            .map_err(|_| "VAPID_SIGN_FAILED".to_string())?;
+        let jwt = format!("{}.{}", signing_input, b64url.encode(sig.as_ref()));
+        let pub_k = b64url.encode(kp.public_key().as_ref());
+        Ok(format!("vapid t={}, k={}", jwt, pub_k))
     }
 
     /// B4 / MB-6: Verifies a phone's scoped `View` request bound to exact method & path
@@ -529,6 +665,27 @@ impl DeviceMesh {
         device_id: &str,
         ts_unix: i64,
         sig_b64: &str,
+    ) -> Result<PairedMobileKey, String> {
+        self.verify_mobile_signed_request(
+            device_id,
+            ts_unix,
+            sig_b64,
+            "GET",
+            "/api/mobile/pending-cards",
+            MobileScope::View,
+        )
+    }
+
+    /// G12 + MB-6: Verifies a single-use P-256 / Ed25519 signed mobile request bound to exact
+    /// `(device_id, ts_unix, method, path)` and checks that the desktop-confirmed device holds `required_scope`.
+    pub fn verify_mobile_signed_request(
+        &self,
+        device_id: &str,
+        ts_unix: i64,
+        sig_b64: &str,
+        method: &str,
+        path: &str,
+        required_scope: MobileScope,
     ) -> Result<PairedMobileKey, String> {
         let now = Utc::now().timestamp();
         if (now - ts_unix).abs() > 60 {
@@ -544,8 +701,11 @@ impl DeviceMesh {
         if !device.desktop_confirmed {
             return Err("DEVICE_UNCONFIRMED: mobile device awaiting desktop confirmation".to_string());
         }
-        if !device.scopes.contains(&MobileScope::View) {
-            return Err("DEVICE_SCOPE_DENIED: device lacks view scope".to_string());
+        if !device.scopes.contains(&required_scope) {
+            return Err(format!(
+                "DEVICE_SCOPE_DENIED: device lacks {:?} scope",
+                required_scope
+            ));
         }
         let pub_bytes = base64::engine::general_purpose::STANDARD
             .decode(&device.public_key_b64)
@@ -553,7 +713,7 @@ impl DeviceMesh {
         let sig_bytes = base64::engine::general_purpose::STANDARD
             .decode(sig_b64.trim())
             .map_err(|_| "SIGNATURE_INVALID_BASE64".to_string())?;
-        let msg = view_signing_message(device_id, ts_unix, "GET", "/api/mobile/pending-cards");
+        let msg = view_signing_message(device_id, ts_unix, method, path);
         let ok = match device.algo {
             DeviceKeyAlgo::EcdsaP256 => {
                 let fixed_key =
@@ -569,7 +729,7 @@ impl DeviceMesh {
             }
         };
         if !ok {
-            return Err("SIGNATURE_INVALID: mobile view auth failed".to_string());
+            return Err("SIGNATURE_INVALID: mobile request auth failed".to_string());
         }
         self.consume_view_signature(device_id, ts_unix, sig_b64, now)?;
         Ok(device)

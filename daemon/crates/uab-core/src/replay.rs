@@ -57,9 +57,15 @@ pub struct AgentTask {
     pub max_steps: u32,
     #[serde(default)]
     pub record_replay: bool,
+    #[serde(default = "default_true")]
+    pub autonomous: bool,
     pub steer_note: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -74,6 +80,9 @@ pub struct CreateTaskInput {
     /// RP1: Replay recording is opt-in per task (never recorded on H-class sites; 7-day retention).
     #[serde(default)]
     pub record_replay: bool,
+    /// G1: `true` (default for Mission Control / CLI) runs via Bridge's built-in `TaskRunner`;
+    /// `false` tracks a live external MCP agent session without faking `running` or steps.
+    pub autonomous: Option<bool>,
 }
 
 /// Append-only StepLog record (docs/specs/s3-agent-loop-and-critic.md §4).

@@ -6,6 +6,7 @@
 const $ = (id) => document.getElementById(id);
 const DB_NAME = 'bridge-mobile-b1';
 const STORE_NAME = 'keys';
+let lastFocusedCardId = null;
 
 function esc(s) {
   return String(s ?? '')
@@ -440,6 +441,20 @@ async function refreshCards(dev) {
         </div>`);
     }
     listEl.innerHTML = rendered.join('');
+
+    // 7 Card Rules: default keyboard focus on Deny when a new consequential card appears.
+    const firstCard = cards[0]?.card;
+    const activeTag = document.activeElement?.tagName;
+    const userTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+    if (firstCard && !userTyping && lastFocusedCardId !== firstCard.approvalId) {
+      const denyBtn = listEl.querySelector(
+        `button[data-sign-apr="${CSS.escape(firstCard.approvalId)}"][data-dec="rejected"]`,
+      );
+      if (denyBtn) {
+        lastFocusedCardId = firstCard.approvalId;
+        denyBtn.focus({ preventScroll: true });
+      }
+    }
 
     // 7 Card Rules: 1-second arming delay on Approve + ev.isTrusted check
     listEl.querySelectorAll('[data-arm="1"]').forEach((btn) => {

@@ -118,7 +118,7 @@ async function runStdioHttpProxy(
           id: message.id,
           error: {
             code: -32603,
-            message: `AgAside Bridge proxy error: ${err instanceof Error ? err.message : String(err)}`,
+            message: `AgAside Bridge relay daemon at ${baseUrl} is unreachable (${err instanceof Error ? err.message : String(err)}). Start the relay daemon to deliver live messages.`,
           },
         });
       }

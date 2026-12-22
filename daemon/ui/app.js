@@ -21,6 +21,7 @@ const state = {
   localNodeId: null,
   mobileDevices: [],
   osWinLockedUntil: 0,
+  lastFocusedConsequentialApprovalId: null,
 };
 
 function esc(s) {
@@ -1007,6 +1008,22 @@ function renderApprovalsAndAudit() {
         refreshAll();
       });
     });
+
+    // 7 Card Rules: focus Deny by default when a new consequential approval appears on the active Approvals tab.
+    const CONSEQUENTIAL_CATS = new Set(['payment', 'send', 'delete', 'calendar_save', 'price_change', 'shell_command']);
+    const firstConseq = state.approvals.find((a) => a.status === 'pending' && CONSEQUENTIAL_CATS.has(a.category));
+    const osTabActive = document.getElementById('tab-os')?.classList.contains('active');
+    const activeTag = document.activeElement?.tagName;
+    const userTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+    if (osTabActive && firstConseq && !userTyping && state.lastFocusedConsequentialApprovalId !== firstConseq.id) {
+      const denyBtn = aprEl.querySelector(
+        `button[data-apr="${CSS.escape(firstConseq.id)}"][data-st="rejected"]`,
+      );
+      if (denyBtn) {
+        state.lastFocusedConsequentialApprovalId = firstConseq.id;
+        denyBtn.focus({ preventScroll: true });
+      }
+    }
   }
 
   const audEl = $('audit-list');

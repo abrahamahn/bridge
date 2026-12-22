@@ -796,7 +796,9 @@ export class BridgeRouter extends EventEmitter {
       nextAttemptAt: isInbox ? null : Date.now(),
       deliveryDetail: isInbox
         ? `Queued in ${appDisplayName(peer.app)} inbox.`
-        : `Queued for ${appDisplayName(peer.app)} delivery.`,
+        : this.deliveryWorker
+          ? `Queued for ${appDisplayName(peer.app)} delivery.`
+          : 'Queued in local store only — Bridge relay daemon is offline; start the relay to deliver.',
     });
     this.emitEvent('message:created', msg);
 
@@ -962,7 +964,9 @@ export class BridgeRouter extends EventEmitter {
         ? peerIsAgy
           ? 'Queued in Antigravity inbox (will auto-inject on next turn or MCP pull).'
           : 'Queued in Aside MCP inbox.'
-        : `Queued for ${appDisplayName(peer.app)} delivery.`,
+        : this.deliveryWorker
+          ? `Queued for ${appDisplayName(peer.app)} delivery.`
+          : 'Queued in local store only — Bridge relay daemon is offline; start the relay to deliver.',
     });
     this.emitEvent('message:created', msg);
 

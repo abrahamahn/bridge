@@ -1135,7 +1135,7 @@ export class BridgeStore {
       .prepare(
         `SELECT * FROM messages
          WHERE delivery_state = 'failed' OR delivery_status = 'failed'
-         ORDER BY created_at DESC LIMIT ?`,
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
       )
       .all(limit) as Record<string, unknown>[];
     return rows.map((row) => this.mapMessage(row));
@@ -1450,7 +1450,7 @@ export class BridgeStore {
 
     const rows = this.db
       .prepare(
-        `SELECT * FROM messages ${where} ORDER BY created_at DESC LIMIT ?`,
+        `SELECT * FROM messages ${where} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
       )
       .all(...params) as Record<string, unknown>[];
     return rows.map((row) => this.mapMessage(row)).reverse();
@@ -1681,7 +1681,7 @@ export class BridgeStore {
     params.push(limit);
 
     const rows = this.db
-      .prepare(`SELECT * FROM handoffs ${where} ORDER BY created_at DESC LIMIT ?`)
+      .prepare(`SELECT * FROM handoffs ${where} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
       .all(...params) as Record<string, unknown>[];
     return rows.map((row) => this.mapHandoff(row));
   }
@@ -1757,7 +1757,7 @@ export class BridgeStore {
 
   listAuditEvents(limit = 80): AuditEvent[] {
     const rows = this.db
-      .prepare('SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?')
+      .prepare('SELECT * FROM audit_events ORDER BY created_at DESC, rowid DESC LIMIT ?')
       .all(Math.min(Math.max(limit, 1), 300)) as Record<string, unknown>[];
     return rows.map((row) => ({
       id: String(row.id),
@@ -1863,7 +1863,7 @@ export class BridgeStore {
 
   listMobileDevices(): MobileDevice[] {
     const rows = this.db
-      .prepare('SELECT * FROM mobile_devices ORDER BY created_at DESC')
+      .prepare('SELECT * FROM mobile_devices ORDER BY created_at DESC, rowid DESC')
       .all() as Record<string, unknown>[];
     return rows.map((row) => ({
       id: String(row.id),

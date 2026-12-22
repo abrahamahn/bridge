@@ -9,6 +9,7 @@
     <link rel="manifest" href="/manifest.json" />
     <link rel="stylesheet" href="/styles.css" />
     <style>
+      :root { color-scheme: dark; }
       body { background: #0c0c0e; color: #f4f4f5; margin: 0; font-family: system-ui, -apple-system, sans-serif; }
       .m-wrap { max-width: 520px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
       .m-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid #27272a; }
@@ -23,8 +24,12 @@
       .m-btn-primary { background: #ffffff; color: #09090b; border-color: #ffffff; font-weight: 600; }
       .m-btn-danger { background: #3f1518; color: #fecaca; border-color: #7f1d1d; }
       .m-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+      .m-btn:focus-visible, .m-input:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
       .m-pill { font-size: 12px; padding: 3px 8px; border-radius: 999px; border: 1px solid #27272a; color: #a1a1aa; }
       .hidden { display: none !important; }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+      }
     </style>
   </head>
   <body>

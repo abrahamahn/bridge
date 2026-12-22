@@ -1086,6 +1086,16 @@ impl Store {
         }
     }
 
+    /// G19.4: Clears all pinned tool hashes for a connector when deleted or re-pointed.
+    pub fn delete_tool_pins_for_connector(&self, connector_name: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n = conn.execute(
+            "DELETE FROM mcp_tool_pins WHERE connector_name = ?1",
+            params![connector_name],
+        )?;
+        Ok(n)
+    }
+
     // ---------- Crash-Resumable Tasks, Shapes-Only StepLog & Redacted Replays ----------
 
     fn map_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::replay::AgentTask> {

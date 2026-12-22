@@ -854,12 +854,25 @@ async fn main() -> Result<()> {
         return run_mcp_stdio(hub).await;
     }
 
-        // Pre-discover enabled external MCP servers in background (with R9 SHA-256 pinning)
+    // Pre-discover enabled external MCP servers in background + periodic HTTP pin re-check (G19.5)
     let bg_hub = hub.clone();
     tokio::spawn(async move {
         if let Ok(conns) = bg_hub.store.list_connectors() {
             for c in conns.into_iter().filter(|c| c.enabled) {
                 let _ = bg_hub.external.discover_and_verify(&c, &bg_hub.store).await;
+            }
+        }
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Ok(conns) = bg_hub.store.list_connectors() {
+                for c in conns
+                    .into_iter()
+                    .filter(|c| c.enabled && c.transport == uab_core::McpTransportKind::Http)
+                {
+                    let _ = bg_hub.external.discover_and_verify(&c, &bg_hub.store).await;
+                }
             }
         }
     });
@@ -1856,8 +1869,21 @@ async fn upsert_connector(
     State(state): State<AppState>,
     Json(input): Json<CreateConnectorInput>,
 ) -> impl IntoResponse {
+    // G19.4: Inspect previous connector BEFORE editing so we always stop its process and
+    // clear stale pins whenever command, args, URL, transport, or enabled state changes!
+    let prev = state.hub.store.get_connector(&input.name).ok().flatten();
     match state.hub.store.upsert_connector(input) {
         Ok(conn) => {
+            if let Some(ref old) = prev {
+                state.hub.external.remove_connector(&old.name).await;
+                let endpoint_changed = old.transport != conn.transport
+                    || old.command != conn.command
+                    || old.args != conn.args
+                    || old.url != conn.url;
+                if endpoint_changed || !conn.enabled {
+                    let _ = state.hub.store.delete_tool_pins_for_connector(&old.name);
+                }
+            }
             let discovered = if conn.enabled {
                 state
                     .hub
@@ -1866,6 +1892,7 @@ async fn upsert_connector(
                     .await
                     .ok()
             } else {
+                state.hub.external.remove_connector(&conn.name).await;
                 None
             };
             state.emit("connector:updated", serde_json::to_value(&conn).unwrap());
@@ -1892,6 +1919,8 @@ async fn delete_connector(
 ) -> Json<Value> {
     if let Ok(Some(c)) = state.hub.store.get_connector(&id) {
         state.hub.external.remove_connector(&c.name).await;
+        // G19.4: Always delete tool pins when a connector is removed
+        let _ = state.hub.store.delete_tool_pins_for_connector(&c.name);
     }
     let ok = state.hub.store.delete_connector(&id).unwrap_or(false);
     state.emit("connector:deleted", json!({ "id": id }));
@@ -2327,8 +2356,7 @@ async fn resolve_approval(
         .resolve_approval(&id, status, body.response_note)
     {
         Ok(Some(apr)) => {
-            // S1 & G18: If operator approved a pending shell command or external MCP call card,
-            // grant its single-use exact token; on reject, discard it.
+            // S1, G18 & G19.3: Apply single-use shell/MCP grants or hash-pinned rug-pull re-approval
             if status == "approved" {
                 if let Some((ses_id, exact_cmd)) = state.hub.take_pending_shell_command(&id) {
                     state
@@ -2346,9 +2374,35 @@ async fn resolve_approval(
                         &apr.id,
                     );
                 }
+                if let Some(rp) = state.hub.take_pending_rugpull_pin(&id)
+                    && let Ok(Some(cur_pin)) =
+                        state.hub.store.get_tool_pin(&rp.connector_name, &rp.tool_name)
+                {
+                    if cur_pin.schema_hash != rp.expected_hash {
+                        return json_err(
+                            StatusCode::CONFLICT,
+                            "PIN_HASH_MISMATCH: Tool schema changed again after approval card was created. Inspect the latest pin before approving.",
+                        );
+                    }
+                    let _ = state.hub.store.upsert_tool_pin(
+                        &rp.connector_name,
+                        &rp.tool_name,
+                        &rp.description,
+                        &rp.expected_hash,
+                        true,
+                    );
+                    if let Ok(Some(conn)) = state.hub.store.get_connector(&rp.connector_name) {
+                        let _ = state
+                            .hub
+                            .external
+                            .discover_and_verify(&conn, &state.hub.store)
+                            .await;
+                    }
+                }
             } else {
                 let _ = state.hub.take_pending_shell_command(&id);
                 let _ = state.hub.take_pending_mcp_call(&id);
+                let _ = state.hub.take_pending_rugpull_pin(&id);
             }
             state.emit("approval:resolved", serde_json::to_value(&apr).unwrap());
             (StatusCode::OK, Json(json!({ "ok": true, "approval": apr }))).into_response()

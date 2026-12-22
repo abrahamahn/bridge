@@ -31,6 +31,9 @@ pub struct RugPullAlert {
     pub new_hash: String,
     pub old_description: String,
     pub new_description: String,
+    /// G19.3: Current inputSchema so human approval cards show schema diffs too.
+    #[serde(default)]
+    pub new_schema: Value,
 }
 
 struct StdioSession {
@@ -39,6 +42,8 @@ struct StdioSession {
     lines: tokio::io::Lines<BufReader<ChildStdout>>,
     next_id: u64,
     tools_dirty: bool,
+    /// G19.2: Every newly spawned stdio process MUST pass `discover_and_verify` before its first `tools/call`.
+    needs_pin_verify: bool,
 }
 
 impl StdioSession {
@@ -92,6 +97,7 @@ impl StdioSession {
             lines,
             next_id: 2,
             tools_dirty,
+            needs_pin_verify: true,
         })
     }
 
@@ -146,6 +152,8 @@ pub struct ExternalMcpPool {
     http: reqwest::Client,
     cache: Arc<RwLock<HashMap<String, Vec<ExternalToolDef>>>>,
     stdio_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<StdioSession>>>>>,
+    /// G19.5: Tracks last successful pin verification time per HTTP connector for periodic re-check.
+    http_last_verified: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl Default for ExternalMcpPool {
@@ -164,6 +172,7 @@ impl ExternalMcpPool {
             http,
             cache: Arc::new(RwLock::new(HashMap::new())),
             stdio_sessions: Arc::new(Mutex::new(HashMap::new())),
+            http_last_verified: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -181,6 +190,10 @@ impl ExternalMcpPool {
         {
             let mut guard = self.cache.write().await;
             guard.remove(connector_name);
+        }
+        {
+            let mut hv = self.http_last_verified.lock().await;
+            hv.remove(connector_name);
         }
         let existing = {
             let mut map = self.stdio_sessions.lock().await;
@@ -209,9 +222,39 @@ impl ExternalMcpPool {
         if let Some(sess) = maybe {
             let mut locked = sess.lock().await;
             locked.drain_pending_notifications().await;
-            return locked.tools_dirty;
+            return locked.tools_dirty || locked.needs_pin_verify;
         }
         false
+    }
+
+    /// G19.2 + G19.5: Returns `true` when a connector MUST pass `discover_and_verify` before
+    /// its next `tools/call`:
+    /// - Stdio: no live verified process yet, or `tools/list_changed` received, or newly spawned.
+    /// - HTTP: never verified in this daemon lifetime, or older than `max_age` (default 60s).
+    pub async fn needs_reverify(&self, connector: &McpConnector, max_http_age: Duration) -> bool {
+        match connector.transport {
+            McpTransportKind::Stdio => {
+                let maybe = {
+                    let map = self.stdio_sessions.lock().await;
+                    map.get(&connector.name).cloned()
+                };
+                match maybe {
+                    None => true,
+                    Some(sess) => {
+                        let mut locked = sess.lock().await;
+                        locked.drain_pending_notifications().await;
+                        locked.tools_dirty || locked.needs_pin_verify
+                    }
+                }
+            }
+            McpTransportKind::Http => {
+                let hv = self.http_last_verified.lock().await;
+                match hv.get(&connector.name) {
+                    None => true,
+                    Some(ts) => ts.elapsed() >= max_http_age,
+                }
+            }
+        }
     }
 
     async fn fetch_tool_defs(&self, connector: &McpConnector) -> Result<Vec<ExternalToolDef>> {
@@ -301,6 +344,7 @@ impl ExternalMcpPool {
                             new_hash: def.schema_hash.clone(),
                             old_description: pin.description,
                             new_description: def.raw_description.clone(),
+                            new_schema: def.input_schema.clone(),
                         });
                     } else if pin.approved {
                         verified_defs.push(def);
@@ -310,6 +354,28 @@ impl ExternalMcpPool {
         }
         let mut guard = self.cache.write().await;
         guard.insert(connector.name.clone(), verified_defs.clone());
+        drop(guard);
+
+        // Mark newly verified process / HTTP check timestamp
+        match connector.transport {
+            McpTransportKind::Stdio => {
+                let maybe = {
+                    let map = self.stdio_sessions.lock().await;
+                    map.get(&connector.name).cloned()
+                };
+                if let Some(sess) = maybe {
+                    let mut locked = sess.lock().await;
+                    locked.needs_pin_verify = false;
+                }
+            }
+            McpTransportKind::Http => {
+                self.http_last_verified
+                    .lock()
+                    .await
+                    .insert(connector.name.clone(), std::time::Instant::now());
+            }
+        }
+
         Ok((verified_defs, alerts))
     }
 
@@ -435,8 +501,19 @@ impl ExternalMcpPool {
 
         match res {
             Ok(v) => Ok(v),
-            Err(_) => {
-                // Supervised restart once if child crashed cleanly
+            Err(err) => {
+                // G19.2: NEVER auto-retry `tools/call`! A timeout or broken pipe may mean the
+                // side effect already executed; retrying would double-send (e.g., two emails/charges)
+                // AND skip verifying the newly spawned process!
+                if method != "tools/list" {
+                    self.remove_connector(&connector.name).await;
+                    return Err(anyhow!(
+                        "MCP_CALL_OUTCOME_UNKNOWN: External stdio MCP `{}` failed or timed out ({}); Bridge stopped the server and did NOT retry automatically to prevent duplicate execution. Verify remote state before retrying.",
+                        method,
+                        err
+                    ));
+                }
+                // Read-only `tools/list` may supervise-restart once if child crashed cleanly
                 self.remove_connector(&connector.name).await;
                 let fresh = StdioSession::spawn(connector).await?;
                 let arc = Arc::new(Mutex::new(fresh));
@@ -446,6 +523,7 @@ impl ExternalMcpPool {
                     .insert(connector.name.clone(), arc.clone());
                 let mut sess = arc.lock().await;
                 let out = sess.request(method, params, Duration::from_secs(20)).await?;
+                sess.tools_dirty = false;
                 sess.drain_pending_notifications().await;
                 Ok(out)
             }

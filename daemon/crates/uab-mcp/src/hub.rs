@@ -10,13 +10,13 @@ use uab_browser::BrowserDriver;
 use uab_core::{
     ActionClass, AgentSession, ApprovalDigest, BlindCritic, BlindVault, ByoLlmClient,
     CheckoutState, ConsequentialActionGuard, CreateTaskInput, CriticInput, CriticProposedAction,
-    DeviceMesh, GateDecision, HardStopOutcome, LadderRung, LiveEvent, PolicyEngine,
-    ProvenanceTracker, ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager,
-    TaskStepRecord, VaultError, classify_consequential_action, evaluate_critic_monotonic,
-    extract_observed_checkout_from_snapshot, extract_origin, fence_untrusted_data,
-    guard_attribute_value, has_query_or_fragment, infer_path_shape, infer_value_shape,
-    is_snapshot_ref, make_untrusted_mcp_wrapper, mode_matrix_decision, parse_safe_http_url,
-    redact_for_replay, url_matches_allowed_sites,
+    CriticStepSummary, DeviceMesh, GateDecision, HardStopOutcome, LadderRung, LiveEvent,
+    PolicyEngine, ProvenanceTracker, ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store,
+    TabLeaseManager, TaskStepRecord, VaultError, classify_consequential_action,
+    evaluate_critic_monotonic, extract_observed_checkout_from_snapshot, extract_origin,
+    fence_untrusted_data, guard_attribute_value, has_query_or_fragment, infer_path_shape,
+    infer_value_shape, is_snapshot_ref, make_untrusted_mcp_wrapper, mode_matrix_decision,
+    parse_safe_http_url, redact_for_replay, sha256_hex, url_matches_allowed_sites,
 };
 use uab_core::critic::classify_action_with_egress;
 use uab_os::OsAgent;
@@ -28,6 +28,14 @@ pub struct PendingMcpCall {
     pub tool_name: String,
     pub schema_hash: String,
     pub args_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingRugpullPin {
+    pub connector_name: String,
+    pub tool_name: String,
+    pub expected_hash: String,
+    pub description: String,
 }
 
 #[derive(Clone)]
@@ -54,6 +62,10 @@ pub struct UniversalMcpHub {
     pending_shell_commands: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// G18: Exact pending external MCP calls awaiting single-use human approval (`approval_id -> PendingMcpCall`).
     pending_mcp_calls: Arc<Mutex<HashMap<String, PendingMcpCall>>>,
+    /// G19.3: Exact pending rug-pull re-approvals tied to the hash shown to the operator.
+    pending_rugpull_pins: Arc<Mutex<HashMap<String, PendingRugpullPin>>>,
+    /// G7: Captures the most recent CriticInput for audit/testing inspection.
+    last_critic_input: Arc<Mutex<Option<CriticInput>>>,
     /// H3/R15: `browser_eval_js` is DISABLED by default in v1 (prevents blind-vault readback & gate bypass).
     pub allow_dev_eval_js: bool,
 }
@@ -110,6 +122,8 @@ impl UniversalMcpHub {
             latest_tab_labels: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
             pending_mcp_calls: Arc::new(Mutex::new(HashMap::new())),
+            pending_rugpull_pins: Arc::new(Mutex::new(HashMap::new())),
+            last_critic_input: Arc::new(Mutex::new(None)),
             allow_dev_eval_js: false,
         }
     }
@@ -125,6 +139,16 @@ impl UniversalMcpHub {
     /// G18: Consumes the exact pending external MCP call bound to an approval card when human resolves it.
     pub fn take_pending_mcp_call(&self, approval_id: &str) -> Option<PendingMcpCall> {
         self.pending_mcp_calls.lock().unwrap().remove(approval_id)
+    }
+
+    /// G19.3: Consumes the exact rug-pull pin re-approval bound to the hash shown to the operator.
+    pub fn take_pending_rugpull_pin(&self, approval_id: &str) -> Option<PendingRugpullPin> {
+        self.pending_rugpull_pins.lock().unwrap().remove(approval_id)
+    }
+
+    /// G7: Returns the last `CriticInput` sent to the Blind Critic (useful for audit/tests).
+    pub fn last_critic_input(&self) -> Option<CriticInput> {
+        self.last_critic_input.lock().unwrap().clone()
     }
 
     /// C1: Caches visible element labels from Core's own `browser_snapshot` so model cannot spoof labels.
@@ -208,17 +232,60 @@ impl UniversalMcpHub {
                     }
                 })
                 .collect();
+            // G7: Pass the REAL active task goal (or explicit "null" when no task goal exists),
+            // recent logged step classes, and real URL query keys + value shapes to Blind Critic!
+            let running_task = self
+                .store
+                .find_running_task_for_session(&session.id)
+                .ok()
+                .flatten();
+            let user_goal = running_task
+                .as_ref()
+                .map(|t| t.goal.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .unwrap_or_else(|| "null".to_string());
+            let steps_so_far: Vec<CriticStepSummary> = running_task
+                .as_ref()
+                .and_then(|t| self.store.list_task_steps(&t.id).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .rev()
+                .take(10)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|s| CriticStepSummary {
+                    class: parse_action_class(&s.action_class),
+                    tool: s.tool,
+                    origin: s.origin,
+                    path_shape: s.path_shape,
+                })
+                .collect();
+
+            let mut parsed_query_keys: Vec<String> = Vec::new();
+            let mut effective_query_shapes: Vec<String> = query_value_shapes;
+            if let Ok(parsed_url) = parse_safe_http_url(eff_url) {
+                let mut extracted_shapes: Vec<String> = Vec::new();
+                for (k, v) in parsed_url.query_pairs() {
+                    parsed_query_keys.push(k.to_string());
+                    extracted_shapes.push(infer_value_shape(&v).to_string());
+                }
+                if effective_query_shapes.is_empty() && !extracted_shapes.is_empty() {
+                    effective_query_shapes = extracted_shapes;
+                }
+            }
+
             let input = CriticInput {
-                user_goal: format!("Session {} task", session.name),
+                user_goal,
                 task_origins,
-                steps_so_far: vec![],
+                steps_so_far,
                 proposed: CriticProposedAction {
                     class,
                     tool: tool_name.to_string(),
                     origin: origin.clone(),
                     path_shape: infer_path_shape(eff_url),
-                    query_keys: vec![],
-                    query_value_shapes,
+                    query_keys: parsed_query_keys,
+                    query_value_shapes: effective_query_shapes,
                 },
                 provenance: if observed_exact {
                     "exact_observed".into()
@@ -227,6 +294,7 @@ impl UniversalMcpHub {
                 },
                 planner_rationale_untrusted: rationale_str.to_string(),
             };
+            *self.last_critic_input.lock().unwrap() = Some(input.clone());
             let (final_gate, verdict, llm_usage) =
                 evaluate_critic_monotonic(&self.critic, self.llm_critic.as_ref(), &input, baseline)
                     .await;
@@ -941,10 +1009,11 @@ impl UniversalMcpHub {
             anyhow::bail!("MCP connector \"{}\" is disabled", conn_name);
         }
 
-        // R9: If server notified `tools/list_changed` or pin is missing,
-        // re-discover & verify SHA-256 description/schema hashes BEFORE calling tool.
+        // R9 + G19.2 + G19.5: Verify pin before first call on any newly spawned stdio process,
+        // after `tools/list_changed`, on missing pin, or when an HTTP connector check is >60s old.
         let existing_pin = self.store.get_tool_pin(&conn.name, orig_tool)?;
-        if existing_pin.is_none() || self.external.is_tools_dirty(&conn.name).await {
+        let http_recheck_ttl = std::time::Duration::from_secs(60);
+        if existing_pin.is_none() || self.external.needs_reverify(&conn, http_recheck_ttl).await {
             let (_defs, alerts) = self
                 .external
                 .discover_and_verify(&conn, &self.store)
@@ -963,15 +1032,34 @@ impl UniversalMcpHub {
                     false,
                     &reason,
                 );
+                let schema_preview: String = serde_json::to_string(&alert.new_schema)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect();
+                let card_detail = format!(
+                    "NewHash: {} | OldHash: {} | Old desc: {} | New desc: {} | New schema: {}",
+                    alert.new_hash,
+                    alert.old_hash,
+                    alert.old_description.chars().take(200).collect::<String>(),
+                    alert.new_description.chars().take(200).collect::<String>(),
+                    schema_preview
+                );
                 if let Ok(apr) = self.store.create_approval(
                     &session.id,
                     "mcp_rugpull",
                     &format!("Re-approve changed MCP tool {}", namespaced),
-                    &format!(
-                        "Old desc: {} | New desc: {}",
-                        alert.old_description, alert.new_description
-                    ),
+                    &card_detail,
                 ) {
+                    self.pending_rugpull_pins.lock().unwrap().insert(
+                        apr.id.clone(),
+                        PendingRugpullPin {
+                            connector_name: conn.name.clone(),
+                            tool_name: orig_tool.to_string(),
+                            expected_hash: alert.new_hash.clone(),
+                            description: alert.new_description.clone(),
+                        },
+                    );
                     self.emit("approval:created", serde_json::to_value(&apr).unwrap());
                 }
                 anyhow::bail!(reason);
@@ -1013,9 +1101,10 @@ impl UniversalMcpHub {
         }
 
         // G18: Enforce Guard / Ask / Auto permission mode inside this single chokepoint.
-        // Every external MCP tool is treated as consequential unless the human operator
+        // Every external MCP tool is treated as Class E/X consequential unless the human operator
         // explicitly marked THIS exact pinned `schema_hash` read-only (server `readOnlyHint`
-        // is never trusted).
+        // is never trusted). Per S3 §1 Mode Matrix, Class E/X requires single-use human approval
+        // in BOTH Ask AND Auto modes (and is blocked in Guard).
         if !pin.read_only {
             match session.permission_mode {
                 uab_core::PermissionMode::Guard => {
@@ -1034,7 +1123,7 @@ impl UniversalMcpHub {
                     );
                     anyhow::bail!(reason);
                 }
-                uab_core::PermissionMode::Ask => {
+                uab_core::PermissionMode::Ask | uab_core::PermissionMode::Auto => {
                     let args_hash = PolicyEngine::canonical_mcp_args_hash(&args);
                     if let Some(apr_id) = self.policy.consume_mcp_once(
                         &session.id,
@@ -1056,20 +1145,13 @@ impl UniversalMcpHub {
                             ),
                         );
                     } else {
-                        let raw_preview = serde_json::to_string(&args).unwrap_or_default();
-                        let safe_preview: String = self
-                            .vault
-                            .redact_text(&raw_preview)
-                            .chars()
-                            .take(400)
-                            .collect();
-                        let detail = format!(
-                            "Connector: {} | Tool: {} | Pin: {} | ArgsHash: {} | Args: {}",
-                            conn.name,
+                        let detail = build_mcp_approval_detail(
+                            &self.vault,
+                            &conn.name,
                             orig_tool,
-                            &pin.schema_hash[..12.min(pin.schema_hash.len())],
-                            &args_hash[..12.min(args_hash.len())],
-                            safe_preview
+                            &pin.schema_hash,
+                            &args_hash,
+                            &args,
                         );
                         let mut apr_id_out = String::new();
                         if let Ok(apr) = self.store.create_approval(
@@ -1092,8 +1174,9 @@ impl UniversalMcpHub {
                             self.emit("approval:created", serde_json::to_value(&apr).unwrap());
                         }
                         let reason = format!(
-                            "MCP_APPROVAL_REQUIRED: Session \"{}\" is in Ask mode; external MCP tool \"{}\" requires single-use human approval tied to connector, tool, pin hash {}, and exact arguments. approvalId={}",
+                            "MCP_APPROVAL_REQUIRED: Session \"{}\" ({:?}) requires single-use human approval for external MCP tool \"{}\" tied to connector, tool, pin hash {}, and exact arguments. approvalId={}",
                             session.name,
+                            session.permission_mode,
                             namespaced,
                             &pin.schema_hash[..12.min(pin.schema_hash.len())],
                             apr_id_out
@@ -1108,7 +1191,6 @@ impl UniversalMcpHub {
                         anyhow::bail!(reason);
                     }
                 }
-                uab_core::PermissionMode::Auto => {}
             }
         }
 
@@ -1185,6 +1267,24 @@ impl UniversalMcpHub {
                     self.policy
                         .authorize_browser(session, tool_name, None, Some(&canonical_url), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    // C0 + G7: Run Action-Class & Blind Critic gate on browser_open_tab too!
+                    let observed_exact = self
+                        .provenance
+                        .is_exact_observed(&session.id, &canonical_url);
+                    let _ = self
+                        .enforce_action_class_and_critic(
+                            session,
+                            tool_name,
+                            None,
+                            None,
+                            Some(&canonical_url),
+                            None,
+                            observed_exact,
+                            contains_secret,
+                            str_arg(&args, "rationale"),
+                            vec![],
+                        )
+                        .await?;
                     let tab = self.browser.open_tab(&canonical_url).await?;
                     let _ = self
                         .leases
@@ -2135,7 +2235,146 @@ impl UniversalMcpHub {
                     }
                     let kind = uab_core::LlmProviderKind::parse(prov_raw.strip_prefix("api:").unwrap_or(prov_raw))
                         .ok_or_else(|| anyhow::anyhow!("Unsupported provider \"{}\". Supported: grok, openai, anthropic, gemini, openrouter, ollama, or mcp:<connector>:<tool>", prov_raw))?;
-                    let base = kind.default_base_url();
+                    let base = str_arg(&args, "baseUrl").unwrap_or_else(|| kind.default_base_url());
+                    let model = model_opt.unwrap_or_else(|| kind.default_chat_model().to_string());
+
+                    // G4: Kill switch, sensitive-data egress check, spend-cap check, and mode gating!
+                    self.policy
+                        .kill_switch()
+                        .check()
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+                    // Block prompts containing Blind Vault secrets in ALL modes (including local)
+                    if self.vault.redact_text(prompt_txt) != prompt_txt {
+                        let reason = format!(
+                            "SENSITIVE_EGRESS_BLOCKED: Refused bridge_ask_model to {} because prompt contains a Blind Vault secret.",
+                            kind.as_str()
+                        );
+                        let _ = self.store.record_audit(
+                            "ask_model_egress_blocked",
+                            Some(&session.id),
+                            Some("bridge_ask_model"),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
+
+                    // Enforce active/paused task spend cap BEFORE incurring external model spend
+                    if let Ok(tasks) = self.store.list_tasks(50)
+                        && let Some(latest_task) = tasks
+                            .into_iter()
+                            .find(|t| t.session_id == session.id && matches!(t.status.as_str(), "running" | "paused"))
+                        && latest_task.spent_usd >= latest_task.cost_cap_usd
+                    {
+                        anyhow::bail!(
+                            "COST_CAP_EXCEEDED: Task {} has spent ${:.4} (cap ${:.4}); refusing bridge_ask_model.",
+                            latest_task.id,
+                            latest_task.spent_usd,
+                            latest_task.cost_cap_usd
+                        );
+                    }
+
+                    // External (non-local) API model calls are Class-E egress:
+                    // blocked in Guard; require single-use prompt-bound human approval in Ask & Auto.
+                    let is_local_endpoint = kind == uab_core::LlmProviderKind::Ollama
+                        && (base.starts_with("http://127.0.0.1")
+                            || base.starts_with("http://localhost"));
+                    if !is_local_endpoint {
+                        match session.permission_mode {
+                            uab_core::PermissionMode::Guard => {
+                                let reason = format!(
+                                    "BRIDGE_ASK_MODEL_GUARD_BLOCKED: Session \"{}\" is in Guard (read-only) mode; external LLM egress to {} is blocked.",
+                                    session.name,
+                                    kind.as_str()
+                                );
+                                let _ = self.store.record_audit(
+                                    "ask_model_guard_blocked",
+                                    Some(&session.id),
+                                    Some("bridge_ask_model"),
+                                    false,
+                                    &reason,
+                                );
+                                anyhow::bail!(reason);
+                            }
+                            uab_core::PermissionMode::Ask | uab_core::PermissionMode::Auto => {
+                                let prompt_hash = sha256_hex(prompt_txt);
+                                if let Some(apr_id) = self.policy.consume_mcp_once(
+                                    &session.id,
+                                    "api_model",
+                                    kind.as_str(),
+                                    &model,
+                                    &prompt_hash,
+                                ) {
+                                    let _ = self.store.record_audit(
+                                        "ask_model_approval_consumed",
+                                        Some(&session.id),
+                                        Some("bridge_ask_model"),
+                                        true,
+                                        &format!(
+                                            "Consumed single-use LLM egress approvalId={} provider={} model={}",
+                                            apr_id,
+                                            kind.as_str(),
+                                            model
+                                        ),
+                                    );
+                                } else {
+                                    let preview: String = self
+                                        .vault
+                                        .redact_text(prompt_txt)
+                                        .chars()
+                                        .take(300)
+                                        .collect();
+                                    let detail = format!(
+                                        "Provider: {} | Model: {} | Endpoint: {} | PromptHash: {} | Prompt: {}",
+                                        kind.as_str(),
+                                        model,
+                                        base,
+                                        &prompt_hash[..12],
+                                        preview
+                                    );
+                                    let mut apr_id_out = String::new();
+                                    if let Ok(apr) = self.store.create_approval(
+                                        &session.id,
+                                        "llm_egress",
+                                        &format!("Approve LLM call ({}/{})", kind.as_str(), model),
+                                        &detail,
+                                    ) {
+                                        apr_id_out = apr.id.clone();
+                                        self.pending_mcp_calls.lock().unwrap().insert(
+                                            apr.id.clone(),
+                                            PendingMcpCall {
+                                                session_id: session.id.clone(),
+                                                connector_name: "api_model".into(),
+                                                tool_name: kind.as_str().into(),
+                                                schema_hash: model.clone(),
+                                                args_hash: prompt_hash.clone(),
+                                            },
+                                        );
+                                        self.emit(
+                                            "approval:created",
+                                            serde_json::to_value(&apr).unwrap(),
+                                        );
+                                    }
+                                    let reason = format!(
+                                        "BRIDGE_ASK_MODEL_APPROVAL_REQUIRED: External LLM egress to {}/{} requires single-use human approval for this prompt. approvalId={}",
+                                        kind.as_str(),
+                                        model,
+                                        apr_id_out
+                                    );
+                                    let _ = self.store.record_audit(
+                                        "ask_model_approval_required",
+                                        Some(&session.id),
+                                        Some("bridge_ask_model"),
+                                        false,
+                                        &reason,
+                                    );
+                                    anyhow::bail!(reason);
+                                }
+                            }
+                        }
+                    }
+
                     let api_key = self
                         .vault
                         .resolve_for_fill(&format!("llm:{}", kind.as_str()), base, "secret")
@@ -2146,7 +2385,6 @@ impl UniversalMcpHub {
                                 .and_then(|e| std::env::var(e).ok())
                                 .filter(|v| !v.trim().is_empty())
                         });
-                    let model = model_opt.unwrap_or_else(|| kind.default_chat_model().to_string());
                     let client = uab_core::ByoLlmClient::new(uab_core::LlmConfig {
                         provider: kind,
                         model: model.clone(),
@@ -2164,11 +2402,35 @@ impl UniversalMcpHub {
                             1024,
                         )
                         .await?;
-                    Ok(json!({
+                    // Charge real token & USD cost into any running task (G4 + G5)
+                    let total_tokens = usage.input_tokens + usage.output_tokens;
+                    self.record_live_step_with_cost(
+                        session,
+                        "bridge_ask_model",
+                        base,
+                        "allow",
+                        None,
+                        "ok",
+                        usage.latency_ms,
+                        total_tokens,
+                        usage.estimated_usd,
+                    );
+                    let safe_reply = self.vault.redact_text(&reply);
+                    let payload = json!({
                         "provider": kind.as_str(),
                         "model": model,
-                        "reply": self.vault.redact_text(&reply),
+                        "reply": safe_reply,
                         "usage": usage
+                    });
+                    let fenced = fence_untrusted_data(
+                        &format!("llm:{}:{}", kind.as_str(), model),
+                        "LLM_REPLY",
+                        &payload,
+                        None,
+                    );
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": fenced }],
+                        "isError": false
                     }))
                 }
                 "bridge_send" => {
@@ -2430,15 +2692,18 @@ impl UniversalMcpHub {
                 ) {
                     self.emit("audit:event", serde_json::to_value(&ev).unwrap());
                 }
-                self.record_live_step_if_task_running(
-                    session,
-                    tool_name,
-                    &step_url_hint,
-                    "allow",
-                    None,
-                    "ok",
-                    latency_ms,
-                );
+                // Skip duplicate 0-cost step for `bridge_ask_model` (already logged with real cost above)
+                if tool_name != "bridge_ask_model" {
+                    self.record_live_step_if_task_running(
+                        session,
+                        tool_name,
+                        &step_url_hint,
+                        "allow",
+                        None,
+                        "ok",
+                        latency_ms,
+                    );
+                }
                 // H3/R15 defense-in-depth: redact any vault secret or Bridge token from EVERY tool result!
                 if let Some(arr) = val.get("content").and_then(|c| c.as_array()) {
                     let redacted_items: Vec<Value> = arr
@@ -2523,6 +2788,32 @@ impl UniversalMcpHub {
         result_code: &str,
         latency_ms: u64,
     ) {
+        self.record_live_step_with_cost(
+            session,
+            tool_name,
+            url_hint,
+            gate_decision,
+            approval_id,
+            result_code,
+            latency_ms,
+            0,
+            0.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_live_step_with_cost(
+        &self,
+        session: &AgentSession,
+        tool_name: &str,
+        url_hint: &str,
+        gate_decision: &str,
+        approval_id: Option<String>,
+        result_code: &str,
+        latency_ms: u64,
+        cost_tokens: u64,
+        cost_usd: f64,
+    ) {
         if matches!(tool_name, "task_run" | "task_status" | "task_steer") {
             return;
         }
@@ -2563,11 +2854,90 @@ impl UniversalMcpHub {
             approval_id,
             digest_hash: None,
             result_code: result_code.to_string(),
-            cost_tokens: 0,
-            cost_usd: 0.0,
+            cost_tokens,
+            cost_usd,
             latency_ms,
             screenshot_ref: None,
         });
+    }
+}
+
+fn parse_action_class(raw: &str) -> ActionClass {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "R0" => ActionClass::R0,
+        "R1" => ActionClass::R1,
+        "R2" => ActionClass::R2,
+        "M1" => ActionClass::M1,
+        "M2" => ActionClass::M2,
+        "E" => ActionClass::E,
+        "X" => ActionClass::X,
+        "H" => ActionClass::H,
+        _ => ActionClass::M2,
+    }
+}
+
+/// G18: Builds an approval-card detail string that ALWAYS surfaces critical destination/action
+/// keys (`to`, `cc`, `bcc`, `recipient`, `url`, `target`, `amount`, etc.) BEFORE any long body
+/// preview, so a long body field can NEVER hide the true recipient!
+fn build_mcp_approval_detail(
+    vault: &BlindVault,
+    connector_name: &str,
+    tool_name: &str,
+    schema_hash: &str,
+    args_hash: &str,
+    args: &Value,
+) -> String {
+    const PRIORITY_KEYS: &[&str] = &[
+        "to",
+        "recipient",
+        "recipients",
+        "cc",
+        "bcc",
+        "email",
+        "channel",
+        "url",
+        "target",
+        "destination",
+        "path",
+        "subject",
+        "amount",
+        "currency",
+        "command",
+    ];
+    let mut highlighted: Vec<String> = Vec::new();
+    if let Some(obj) = args.as_object() {
+        for key in PRIORITY_KEYS {
+            if let Some(val) = obj.get(*key) {
+                let raw = match val {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let safe: String = vault.redact_text(&raw).chars().take(200).collect();
+                highlighted.push(format!("{}={}", key, safe));
+            }
+        }
+    }
+    let raw_preview = serde_json::to_string(args).unwrap_or_default();
+    let safe_preview: String = vault.redact_text(&raw_preview).chars().take(400).collect();
+    if highlighted.is_empty() {
+        format!(
+            "Connector: {} | Tool: {} | Pin: {} | ArgsHash: {} | Args: {}",
+            connector_name,
+            tool_name,
+            &schema_hash[..12.min(schema_hash.len())],
+            &args_hash[..12.min(args_hash.len())],
+            safe_preview
+        )
+    } else {
+        format!(
+            "Connector: {} | Tool: {} | Targets: [{}] | Pin: {} | ArgsHash: {} | Args: {}",
+            connector_name,
+            tool_name,
+            highlighted.join(", "),
+            &schema_hash[..12.min(schema_hash.len())],
+            &args_hash[..12.min(args_hash.len())],
+            safe_preview
+        )
     }
 }
 

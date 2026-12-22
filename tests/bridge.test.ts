@@ -1762,4 +1762,97 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(stepText).toContain('[tag removed]');
     expect(stepText).not.toContain('EXPIRED_SHOULD_NOT_INJECT');
   });
+
+  it('renames Antigravity sessions, Aside sessions, and paired bindings with validation and token masking', async () => {
+    const b1 = router.createBinding({
+      name: 'alpha-chan',
+      antigravityConversationId: 'conv-rename-1',
+      antigravityTitle: '',
+      asideSessionId: 'aside-rename-1',
+      asideTitle: 'untitled',
+    });
+    const b2 = router.createBinding({
+      name: 'beta-chan',
+      antigravityConversationId: 'conv-rename-2',
+      asideSessionId: 'aside-rename-2',
+    });
+
+    // Rename Antigravity session -> persists alias + updates linked binding title
+    const agyRes = await fetch(`${baseUrl}/api/sessions/antigravity/conv-rename-1`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: '  PhD Tracker Dev  ' }),
+    });
+    expect(agyRes.status).toBe(200);
+    const agyBody = (await agyRes.json()) as { ok: boolean; title: string; updatedBindingsCount: number };
+    expect(agyBody.ok).toBe(true);
+    expect(agyBody.title).toBe('PhD Tracker Dev');
+    expect(agyBody.updatedBindingsCount).toBe(1);
+    expect(store.getBindingById(b1.id)?.antigravityTitle).toBe('PhD Tracker Dev');
+    expect(store.getSessionAlias('antigravity', 'conv-rename-1')).toBe('PhD Tracker Dev');
+
+    // Rename Aside session -> persists alias + updates linked binding title
+    const asideRes = await fetch(`${baseUrl}/api/sessions/aside/aside-rename-1`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'PhD Browser' }),
+    });
+    expect(asideRes.status).toBe(200);
+    expect(store.getBindingById(b1.id)?.asideTitle).toBe('PhD Browser');
+
+    // Blank session title rejected (400)
+    const blankRes = await fetch(`${baseUrl}/api/sessions/antigravity/conv-rename-1`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: '   ' }),
+    });
+    expect(blankRes.status).toBe(400);
+
+    // Rename binding channel -> persists, masks channelToken, rejects duplicate or empty
+    const bindRenameRes = await fetch(`${baseUrl}/api/bindings/${b1.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'phd-workspace' }),
+    });
+    expect(bindRenameRes.status).toBe(200);
+    const bindRenameBody = (await bindRenameRes.json()) as {
+      ok: boolean;
+      binding: { name: string; channelToken: string };
+    };
+    expect(bindRenameBody.ok).toBe(true);
+    expect(bindRenameBody.binding.name).toBe('phd-workspace');
+    expect(bindRenameBody.binding.channelToken).not.toBe(b1.channelToken);
+
+    const dupRes = await fetch(`${baseUrl}/api/bindings/${b2.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'phd-workspace' }),
+    });
+    expect(dupRes.status).toBe(400);
+
+    const emptyBindRes = await fetch(`${baseUrl}/api/bindings/${b2.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: '   ' }),
+    });
+    expect(emptyBindRes.status).toBe(400);
+  });
 });

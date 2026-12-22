@@ -172,8 +172,24 @@ code { font-family: var(--mono); font-size: 11.5px; }
 .rail-row:hover { background: var(--surface); color: var(--text); }
 .rail-row.selected { background: var(--surface-2); border-color: var(--border); color: var(--text); }
 .rail-row-main { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
-.rail-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.rail-row-end { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.rail-rename-btn {
+  background: transparent; border: 0; color: var(--muted); cursor: pointer;
+  padding: 1px 4px; border-radius: 4px; font-size: 11px; opacity: 0; line-height: 1;
+}
+.rail-row:hover .rail-rename-btn,
+.rail-row:focus-within .rail-rename-btn { opacity: 1; }
+.rail-rename-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
 .rail-pill { font-size: 10px; color: var(--muted); text-transform: capitalize; flex-shrink: 0; }
+.ses-name-label { cursor: text; }
+.inline-rename-input {
+  width: 100%; min-width: 80px; max-width: 220px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: 5px;
+  padding: 1px 6px; font-size: inherit; font-weight: 500; font-family: inherit;
+  outline: none;
+}
 
 .rail-footer {
   border-top: 1px solid var(--border); padding-top: 8px;

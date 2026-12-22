@@ -335,6 +335,68 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1;
+}
+
+.rail-item-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.rail-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.icon-rename-btn {
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  line-height: 1;
+  opacity: 0;
+  flex-shrink: 0;
+}
+
+.rail-item:hover .icon-rename-btn,
+.rail-item:focus-within .icon-rename-btn,
+.pick-btn:hover .icon-rename-btn,
+.pick-btn:focus-within .icon-rename-btn {
+  opacity: 1;
+}
+
+.icon-rename-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.inline-rename-input {
+  width: 100%;
+  min-width: 90px;
+  max-width: 240px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: inherit;
+  font-weight: 500;
+  font-family: inherit;
+  outline: none;
+}
+
+.renameable-text {
+  cursor: text;
 }
 
 .rail-item-sub {
@@ -1378,6 +1440,23 @@ textarea:focus {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12.5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pick-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.pick-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
 }
 
 .pick-id {

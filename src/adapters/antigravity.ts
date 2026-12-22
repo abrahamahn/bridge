@@ -217,11 +217,26 @@ export class AntigravityAdapter {
       const liveList = Array.from(byId.values());
       this.store.syncAntigravityConversations(liveList);
 
+      // Overlay any user-renamed custom session aliases & cached titles
+      const aliases = this.store.listSessionAliases('antigravity');
+      const observedById = new Map(
+        this.store.listObservedAntigravitySessions(80).map((s) => [s.id, s]),
+      );
+      for (const [id, conv] of byId.entries()) {
+        const custom = aliases.get(id);
+        const cached = observedById.get(id)?.title;
+        if (custom) {
+          conv.title = custom;
+        } else if (!conv.title && cached) {
+          conv.title = cached;
+        }
+      }
+
       // Keep any actively bound conversations visible even if archived/outside pageSize
       const boundIds = new Set(
         this.store.listBindings({ status: 'active' }).map((b) => b.antigravityConversationId),
       );
-      for (const obs of this.store.listObservedAntigravitySessions(40)) {
+      for (const obs of observedById.values()) {
         if (boundIds.has(obs.id) && !byId.has(obs.id)) {
           byId.set(obs.id, obs);
         }
@@ -292,6 +307,10 @@ export class AntigravityAdapter {
         projectId: conv.projectId,
         updateTime: conv.updateTime,
       });
+      const customAlias = this.store.getSessionAlias('antigravity', conv.id);
+      if (customAlias) {
+        conv.title = customAlias;
+      }
       return conv;
     }
 

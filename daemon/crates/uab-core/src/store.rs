@@ -41,6 +41,21 @@ fn slugify(input: &str) -> String {
     }
 }
 
+fn normalize_display_name(raw: &str, max_len: usize, label: &str) -> Result<String> {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{} cannot be empty", label);
+    }
+    Ok(trimmed.chars().take(max_len).collect())
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -439,7 +454,24 @@ impl Store {
                 cur.token.clone()
             };
 
+        let next_name = match patch.name {
+            Some(ref raw) => normalize_display_name(raw, 48, "Session name")?,
+            None => cur.name.clone(),
+        };
+
         let conn = self.conn.lock().expect("sqlite lock poisoned");
+        if next_name.to_lowercase() != cur.name.to_lowercase() {
+            let taken: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sessions WHERE LOWER(name) = LOWER(?1) AND id != ?2",
+                    params![&next_name, &cur.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if taken.is_some() {
+                anyhow::bail!("A session named \"{}\" already exists", next_name);
+            }
+        }
         conn.execute(
             "UPDATE sessions SET
                 name = ?1, status = ?2, token = ?3, permission_mode = ?4,
@@ -451,7 +483,7 @@ impl Store {
                 updated_at = ?17
             WHERE id = ?18",
             params![
-                patch.name.map(|n| slugify(&n)).unwrap_or(cur.name),
+                next_name,
                 next_status.as_str(),
                 next_token,
                 patch.permission_mode.unwrap_or(cur.permission_mode).as_str(),
@@ -1553,6 +1585,10 @@ impl Store {
         let Some(cur) = self.get_chat_thread(id)? else {
             return Ok(());
         };
+        let next_title = match title {
+            Some(raw) => normalize_display_name(raw, 80, "Thread title")?,
+            None => cur.title.clone(),
+        };
         let now = now_iso();
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
@@ -1560,7 +1596,7 @@ impl Store {
              SET title = ?1, provider_id = ?2, model = ?3, effort = ?4, remote_thread_id = ?5, updated_at = ?6
              WHERE id = ?7",
             params![
-                title.unwrap_or(&cur.title),
+                &next_title,
                 provider_id.unwrap_or(&cur.provider_id),
                 model.unwrap_or(&cur.model),
                 effort.unwrap_or(&cur.effort),

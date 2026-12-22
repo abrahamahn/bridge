@@ -994,11 +994,71 @@ export function createBridgeHttpServer(
           router.antigravity.listConversations(40),
           router.aside.listSessions(),
         ]);
+        const asideAliases = router.store.listSessionAliases('aside');
+        const asideWithAliases = {
+          ...aside,
+          sessions: aside.sessions.map((s) => ({
+            ...s,
+            title: asideAliases.get(s.id) || s.title,
+          })),
+        };
         sendJson(res, 200, {
           ok: true,
           antigravity: agy,
-          aside,
+          aside: asideWithAliases,
         });
+        return;
+      }
+
+      // Rename an Antigravity or Aside session display title (persisted locally + synced to bindings)
+      const sessionRenameMatch = pathname.match(
+        /^\/api\/sessions\/(antigravity|aside)\/([^/]+)$/,
+      );
+      if (method === 'PATCH' && sessionRenameMatch) {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const app = sessionRenameMatch[1] as 'antigravity' | 'aside';
+        const sessionId = decodeURIComponent(sessionRenameMatch[2]);
+        const body = await readJsonBody(req);
+        const rawTitle =
+          typeof body.title === 'string'
+            ? body.title
+            : typeof body.name === 'string'
+              ? body.name
+              : '';
+        try {
+          const renamed = router.store.setSessionAlias(app, sessionId, rawTitle);
+          const audit = router.store.recordAudit({
+            eventType: 'session_renamed',
+            actor: auth.actor,
+            allowed: true,
+            reason: `Renamed ${app} session "${sessionId.slice(0, 12)}" to "${renamed.title}"`,
+            details: { app, sessionId, title: renamed.title },
+          });
+          router.emitEvent('session:renamed', {
+            app: renamed.app,
+            sessionId: renamed.sessionId,
+            title: renamed.title,
+          });
+          for (const b of renamed.updatedBindings) {
+            router.emitEvent('binding:updated', b);
+          }
+          router.emitEvent('audit:created', audit);
+          sendJson(res, 200, {
+            ok: true,
+            app: renamed.app,
+            sessionId: renamed.sessionId,
+            title: renamed.title,
+            updatedBindingsCount: renamed.updatedBindings.length,
+          });
+        } catch (err) {
+          sendJson(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         return;
       }
 
@@ -1008,8 +1068,14 @@ export function createBridgeHttpServer(
           router.antigravity.listConversations(40),
           router.aside.listSessions(),
         ]);
+        const asideAliases = router.store.listSessionAliases('aside');
         const agyById = new Map(agy.conversations.map((c) => [c.id, c]));
-        const asideById = new Map(aside.sessions.map((s) => [s.id, s]));
+        const asideById = new Map(
+          aside.sessions.map((s) => [
+            s.id,
+            { ...s, title: asideAliases.get(s.id) || s.title },
+          ]),
+        );
         const bindings = router.store.listBindings();
         const recentAll = router.store.listMessages({ limit: 80 });
         const pendingHandoffs = router.store.listHandoffs({ status: 'pending' });
@@ -1082,7 +1148,16 @@ export function createBridgeHttpServer(
           aside: asideInspected.ok
             ? {
                 ok: true,
-                session: asideInspected.session,
+                session: asideInspected.session
+                  ? {
+                      ...asideInspected.session,
+                      title:
+                        router.store.getSessionAlias(
+                          'aside',
+                          String(asideInspected.session.id ?? ''),
+                        ) || asideInspected.session.title,
+                    }
+                  : asideInspected.session,
                 latestAnswer: asideInspected.answer ?? null,
               }
             : { ok: false, error: asideInspected.error },
@@ -1371,12 +1446,25 @@ export function createBridgeHttpServer(
         const id = decodeURIComponent(bindingMatch[1]);
         if (method === 'PATCH') {
           const patch = (await readJsonBody(req)) as unknown as UpdateBindingInput;
-          const updated = router.updateBinding(id, patch, auth.actor);
-          if (!updated) {
-            sendJson(res, 404, { ok: false, error: 'Binding not found.' });
-            return;
+          try {
+            const updated = router.updateBinding(id, patch, auth.actor);
+            if (!updated) {
+              sendJson(res, 404, { ok: false, error: 'Binding not found.' });
+              return;
+            }
+            sendJson(res, 200, {
+              ok: true,
+              binding: {
+                ...updated,
+                channelToken: maskChannelToken(updated.channelToken),
+              },
+            });
+          } catch (err) {
+            sendJson(res, 400, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
           }
-          sendJson(res, 200, { ok: true, binding: updated });
           return;
         }
         if (method === 'DELETE') {

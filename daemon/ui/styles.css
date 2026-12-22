@@ -249,12 +249,27 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--b
 .thread-row:hover { background: var(--surface); color: var(--text); }
 .thread-row.active { background: var(--surface-2); border-color: var(--border); color: var(--text); }
 .thread-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.thread-actions { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.thread-rename,
 .thread-del {
   background: transparent; border: 0; color: var(--muted); cursor: pointer;
-  padding: 0 4px; font-size: 13px; opacity: 0;
+  padding: 0 4px; font-size: 12px; opacity: 0; border-radius: 4px;
 }
-.thread-row:hover .thread-del { opacity: 1; }
+.thread-del { font-size: 13px; }
+.thread-row:hover .thread-rename,
+.thread-row:hover .thread-del,
+.thread-row:focus-within .thread-rename,
+.thread-row:focus-within .thread-del { opacity: 1; }
+.thread-rename:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
 .thread-del:hover { color: var(--red); }
+.ses-name-label { cursor: text; }
+.inline-rename-input {
+  width: 100%; min-width: 96px; max-width: 240px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: 5px;
+  padding: 1px 6px; font-size: inherit; font-weight: 500; font-family: inherit;
+  outline: none;
+}
 
 .chat-main {
   display: flex;

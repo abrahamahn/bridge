@@ -489,15 +489,45 @@ try {
   });
   assert.equal(mkThreadRes.status, 200);
   const threadId = (await mkThreadRes.json()).thread.id;
+  // Rename chat thread + verify empty rejected
+  const renThreadRes = await fetch(`${CORE_BASE}/api/chat/threads/${encodeURIComponent(threadId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ title: 'Renamed Ollama Chat' }),
+  });
+  assert.equal(renThreadRes.status, 200);
+  assert.equal((await renThreadRes.json()).thread.title, 'Renamed Ollama Chat');
+  const badThreadRes = await fetch(`${CORE_BASE}/api/chat/threads/${encodeURIComponent(threadId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ title: '   ' }),
+  });
+  assert.equal(badThreadRes.status, 400);
   const getThreadRes = await fetch(`${CORE_BASE}/api/chat/threads/${encodeURIComponent(threadId)}`, {
     headers: { Cookie: cookiePair },
   });
   assert.equal(getThreadRes.status, 200);
+  assert.equal((await getThreadRes.json()).thread.title, 'Renamed Ollama Chat');
   const delThreadRes = await fetch(`${CORE_BASE}/api/chat/threads/${encodeURIComponent(threadId)}`, {
     method: 'DELETE',
     headers: { Cookie: cookiePair },
   });
   assert.equal(delThreadRes.status, 200);
+
+  // Rename isolated Bridge session + verify blank rejected
+  const renSesRes = await fetch(`${CORE_BASE}/api/sessions/${encodeURIComponent(ses.id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ name: 'E2E Renamed Session' }),
+  });
+  assert.equal(renSesRes.status, 200);
+  assert.equal((await renSesRes.json()).session.name, 'E2E Renamed Session');
+  const badSesRes = await fetch(`${CORE_BASE}/api/sessions/${encodeURIComponent(ses.id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ name: '   ' }),
+  });
+  assert.equal(badSesRes.status, 400);
 
   const mcpProv = await mcpCall('bridge_list_model_providers', {});
   assert.equal(mcpProv.isError, false);

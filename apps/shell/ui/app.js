@@ -263,6 +263,57 @@ function renderDaemonStatus() {
   }
 }
 
+function startInlineRename(targetEl, currentValue, onSave, maxLen = 48) {
+  if (!targetEl || targetEl.dataset.renaming === '1') return;
+  targetEl.dataset.renaming = '1';
+  const origText = targetEl.textContent;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'inline-rename-input';
+  input.value = currentValue || '';
+  input.maxLength = maxLen;
+  input.setAttribute('aria-label', 'Rename session');
+  targetEl.textContent = '';
+  targetEl.appendChild(input);
+  input.focus();
+  input.select();
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    delete targetEl.dataset.renaming;
+    const next = input.value.trim();
+    if (!save || !next || next === String(currentValue || '').trim()) {
+      targetEl.textContent = origText;
+      return;
+    }
+    targetEl.textContent = next;
+    try {
+      await onSave(next);
+    } catch (e) {
+      targetEl.textContent = origText;
+      toast(e?.message || 'Rename failed');
+    }
+  };
+
+  for (const evt of ['click', 'dblclick', 'mousedown']) {
+    input.addEventListener(evt, (ev) => ev.stopPropagation());
+  }
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void finish(false);
+    }
+  });
+  input.addEventListener('blur', () => void finish(true));
+}
+
 function renderSessions() {
   if (!state.activeSessionId && state.sessions.length) {
     state.activeSessionId = state.sessions[0].id;
@@ -270,6 +321,15 @@ function renderSessions() {
   const activeSes = state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
   $('omni-mode-tag').textContent = activeSes ? activeSes.permissionMode : 'Guard';
   $('console-ses-pill').textContent = activeSes ? `${activeSes.name} (${activeSes.permissionMode})` : 'none';
+
+  const commitSessionRename = async (id, nextName) => {
+    await daemonApi(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name: nextName }),
+    });
+    toast(`Renamed → ${nextName}`);
+    await refreshDaemon();
+  };
 
   // Left rail sessions
   const rail = $('rail-sessions');
@@ -280,21 +340,55 @@ function renderSessions() {
       .map((s) => {
         const dot = s.status === 'active' ? 'green' : s.status === 'paused' ? 'amber' : 'red';
         return `
-          <button class="rail-row ${s.id === state.activeSessionId ? 'selected' : ''}" data-pick-ses="${esc(s.id)}">
+          <div class="rail-row ${s.id === state.activeSessionId ? 'selected' : ''}" role="button" tabindex="0" data-pick-ses="${esc(s.id)}">
             <span class="rail-row-main">
               <i class="dot ${dot}"></i>
-              <span class="rail-row-name">${esc(s.name)}</span>
+              <span class="rail-row-name" data-rail-ses-name="${esc(s.id)}" title="${esc(s.name)} (double-click to rename)">${esc(s.name)}</span>
             </span>
-            <span class="rail-pill">${esc(s.permissionMode)}</span>
-          </button>`;
+            <span class="rail-row-end">
+              <button type="button" class="rail-rename-btn" data-rail-rename-ses="${esc(s.id)}" title="Rename session">✎</button>
+              <span class="rail-pill">${esc(s.permissionMode)}</span>
+            </span>
+          </div>`;
       })
       .join('');
 
-    rail.querySelectorAll('[data-pick-ses]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.activeSessionId = btn.dataset.pickSes;
+    const triggerRailRename = (id) => {
+      const ses = state.sessions.find((x) => x.id === id);
+      const nameEl = rail.querySelector(`[data-rail-ses-name="${CSS.escape(id)}"]`);
+      if (!ses || !nameEl) return;
+      startInlineRename(nameEl, ses.name, (next) => commitSessionRename(id, next));
+    };
+
+    rail.querySelectorAll('[data-pick-ses]').forEach((row) => {
+      row.addEventListener('click', (ev) => {
+        if (ev.target.closest('[data-rail-rename-ses]') || ev.target.closest('.inline-rename-input')) return;
+        state.activeSessionId = row.dataset.pickSes;
         renderSessions();
         refreshTools();
+      });
+      row.addEventListener('keydown', (ev) => {
+        if (ev.target.closest('.inline-rename-input')) return;
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          state.activeSessionId = row.dataset.pickSes;
+          renderSessions();
+          refreshTools();
+        }
+      });
+    });
+
+    rail.querySelectorAll('[data-rail-rename-ses]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        triggerRailRename(btn.dataset.railRenameSes);
+      });
+    });
+
+    rail.querySelectorAll('[data-rail-ses-name]').forEach((el) => {
+      el.addEventListener('dblclick', (ev) => {
+        ev.stopPropagation();
+        triggerRailRename(el.dataset.railSesName);
       });
     });
   }
@@ -328,7 +422,7 @@ function renderSessions() {
         <div class="item-card">
           <div class="item-card-top">
             <div>
-              <i class="dot ${dot}"></i> <strong>${esc(s.name)}</strong>
+              <i class="dot ${dot}"></i> <strong class="ses-name-label" data-card-ses-name="${esc(s.id)}" title="Double-click to rename">${esc(s.name)}</strong>
               <span class="muted"> ${esc(s.status)} · peers:${s.peerSessionIds.length}</span>
               <div class="feed-sub">${esc(caps)} · sites:${esc((s.allowedSites || ['*']).join(','))}</div>
             </div>
@@ -341,6 +435,7 @@ function renderSessions() {
                   )
                   .join('')}
               </div>
+              <button class="btn btn-xs" data-rename-ses-card="${esc(s.id)}">Rename</button>
               <button class="btn btn-xs" data-copy-tok="${esc(s.token)}">Token</button>
               <button class="btn btn-xs" data-toggle-ses="${esc(s.id)}" data-next="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
               <button class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}">×</button>
@@ -349,6 +444,21 @@ function renderSessions() {
         </div>`;
     })
     .join('');
+
+  const triggerCardRename = (id) => {
+    const ses = state.sessions.find((x) => x.id === id);
+    const nameEl = list.querySelector(`[data-card-ses-name="${CSS.escape(id)}"]`);
+    if (!ses || !nameEl) return;
+    startInlineRename(nameEl, ses.name, (next) => commitSessionRename(id, next));
+  };
+
+  list.querySelectorAll('[data-rename-ses-card]').forEach((b) => {
+    b.addEventListener('click', () => triggerCardRename(b.dataset.renameSesCard));
+  });
+
+  list.querySelectorAll('[data-card-ses-name]').forEach((el) => {
+    el.addEventListener('dblclick', () => triggerCardRename(el.dataset.cardSesName));
+  });
 
   list.querySelectorAll('[data-ses-mode]').forEach((b) => {
     b.addEventListener('click', async () => {

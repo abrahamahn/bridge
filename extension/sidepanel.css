@@ -109,6 +109,14 @@ details[open] > summary.card-head { margin-bottom: 6px; }
 }
 .item-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .item-title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ses-name-text { cursor: text; }
+.inline-rename-input {
+  width: 140px; max-width: 100%;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: 5px;
+  padding: 1px 6px; font-size: inherit; font-weight: 500; font-family: inherit;
+  outline: none;
+}
 .item-sub { font-family: var(--mono); font-size: 10.5px; color: var(--muted); word-break: break-all; }
 .item-actions { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
 

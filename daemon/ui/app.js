@@ -221,6 +221,57 @@ function renderTabs() {
   }
 }
 
+function startInlineRename(targetEl, currentValue, onSave, maxLen = 48) {
+  if (!targetEl || targetEl.dataset.renaming === '1') return;
+  targetEl.dataset.renaming = '1';
+  const origText = targetEl.textContent;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'inline-rename-input';
+  input.value = currentValue || '';
+  input.maxLength = maxLen;
+  input.setAttribute('aria-label', 'Rename');
+  targetEl.textContent = '';
+  targetEl.appendChild(input);
+  input.focus();
+  input.select();
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    delete targetEl.dataset.renaming;
+    const next = input.value.trim();
+    if (!save || !next || next === String(currentValue || '').trim()) {
+      targetEl.textContent = origText;
+      return;
+    }
+    targetEl.textContent = next;
+    try {
+      await onSave(next);
+    } catch (e) {
+      targetEl.textContent = origText;
+      toast(e?.message || 'Rename failed');
+    }
+  };
+
+  for (const evt of ['click', 'dblclick', 'mousedown']) {
+    input.addEventListener(evt, (ev) => ev.stopPropagation());
+  }
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void finish(false);
+    }
+  });
+  input.addEventListener('blur', () => void finish(true));
+}
+
 function renderSessions() {
   const activeSel = $('active-session-select');
   activeSel.innerHTML = state.sessions
@@ -255,9 +306,9 @@ function renderSessions() {
         .join(' · ');
       const sites = (s.allowedSites || ['*']).join(',');
       return `
-        <div class="row-item">
+        <div class="row-item" data-ses-row="${esc(s.id)}">
           <div>
-            <div><i class="dot ${dot}"></i> <strong>${esc(s.name)}</strong> <span class="subtle">${esc(s.status)} · ${esc(s.permissionMode)}</span></div>
+            <div><i class="dot ${dot}"></i> <strong class="ses-name-label" data-ses-name="${esc(s.id)}" title="Double-click to rename">${esc(s.name)}</strong> <span class="subtle">${esc(s.status)} · ${esc(s.permissionMode)}</span></div>
             <div class="row-sub">${esc(caps)} · sites:${esc(sites)} · peers:${s.peerSessionIds.length}</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -266,6 +317,7 @@ function renderSessions() {
               <option value="ask" ${s.permissionMode === 'ask' ? 'selected' : ''}>Ask</option>
               <option value="auto" ${s.permissionMode === 'auto' ? 'selected' : ''}>Auto</option>
             </select>
+            <button class="btn btn-xs" data-rename-ses="${esc(s.id)}" title="Rename session">Rename</button>
             <button class="btn btn-xs" data-copy-token="${esc(s.id)}">Token</button>
             <button class="btn btn-xs" data-toggle-ses="${esc(s.id)}" data-next-status="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
             <button class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}">×</button>
@@ -273,6 +325,34 @@ function renderSessions() {
         </div>`;
     })
     .join('');
+
+  const triggerRenameSession = (id) => {
+    const ses = state.sessions.find((x) => x.id === id);
+    const labelEl = list.querySelector(`[data-ses-name="${CSS.escape(id)}"]`);
+    if (!ses || !labelEl) return;
+    startInlineRename(labelEl, ses.name, async (nextName) => {
+      await api(`/api/sessions/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name: nextName }),
+      });
+      toast(`Renamed → ${nextName}`);
+      await refreshAll();
+    });
+  };
+
+  list.querySelectorAll('[data-rename-ses]').forEach((b) => {
+    b.addEventListener('click', (ev) => {
+      if (!ev.isTrusted) return;
+      triggerRenameSession(b.dataset.renameSes);
+    });
+  });
+
+  list.querySelectorAll('[data-ses-name]').forEach((el) => {
+    el.addEventListener('dblclick', (ev) => {
+      if (!ev.isTrusted) return;
+      triggerRenameSession(el.dataset.sesName);
+    });
+  });
 
   list.querySelectorAll('[data-mode-ses]').forEach((sel) => {
     sel.addEventListener('change', async (ev) => {

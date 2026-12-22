@@ -248,6 +248,57 @@ function renderAudit() {
     .join('');
 }
 
+function startInlineRename(targetEl, currentValue, onSave, maxLen = 48) {
+  if (!targetEl || targetEl.dataset.renaming === '1') return;
+  targetEl.dataset.renaming = '1';
+  const origText = targetEl.textContent;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'inline-rename-input';
+  input.value = currentValue || '';
+  input.maxLength = maxLen;
+  input.setAttribute('aria-label', 'Rename session');
+  targetEl.textContent = '';
+  targetEl.appendChild(input);
+  input.focus();
+  input.select();
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    delete targetEl.dataset.renaming;
+    const next = input.value.trim();
+    if (!save || !next || next === String(currentValue || '').trim()) {
+      targetEl.textContent = origText;
+      return;
+    }
+    targetEl.textContent = next;
+    try {
+      await onSave(next);
+    } catch (e) {
+      targetEl.textContent = origText;
+      toast(e?.message || 'Rename failed');
+    }
+  };
+
+  for (const evt of ['click', 'dblclick', 'mousedown']) {
+    input.addEventListener(evt, (ev) => ev.stopPropagation());
+  }
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void finish(false);
+    }
+  });
+  input.addEventListener('blur', () => void finish(true));
+}
+
 function renderSessions() {
   const el = $('session-list');
   if (!ui.sessions.length) {
@@ -261,7 +312,7 @@ function renderSessions() {
       return `
         <div class="item">
           <div class="item-top">
-            <span class="item-title"><i class="dot ${dot}"></i> ${esc(s.name)}</span>
+            <span class="item-title"><i class="dot ${dot}"></i> <span class="ses-name-text" data-ses-name="${esc(s.id)}" title="Double-click to rename">${esc(s.name)}</span></span>
             <span class="subtle">${esc(s.status)}</span>
           </div>
           <div class="item-sub">sites:${esc(sites)} · peers:${s.peerSessionIds.length}</div>
@@ -271,6 +322,7 @@ function renderSessions() {
               <option value="ask" ${s.permissionMode === 'ask' ? 'selected' : ''}>Ask</option>
               <option value="auto" ${s.permissionMode === 'auto' ? 'selected' : ''}>Auto</option>
             </select>
+            <button class="btn btn-xs" data-rename-ses="${esc(s.id)}">Rename</button>
             <button class="btn btn-xs" data-token="${esc(s.id)}">Token</button>
             <button class="btn btn-xs" data-toggle="${esc(s.id)}" data-next="${s.status === 'active' ? 'paused' : 'active'}">${s.status === 'active' ? 'Pause' : 'Resume'}</button>
             <button class="btn btn-danger btn-xs" data-del-ses="${esc(s.id)}">×</button>
@@ -278,6 +330,34 @@ function renderSessions() {
         </div>`;
     })
     .join('');
+
+  const triggerRename = (id) => {
+    const ses = ui.sessions.find((x) => x.id === id);
+    const labelEl = el.querySelector(`[data-ses-name="${CSS.escape(id)}"]`);
+    if (!ses || !labelEl) return;
+    startInlineRename(labelEl, ses.name, async (nextName) => {
+      await api(`/api/sessions/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name: nextName }),
+      });
+      toast(`Renamed → ${nextName}`);
+      refreshDaemon();
+    });
+  };
+
+  el.querySelectorAll('[data-rename-ses]').forEach((b) => {
+    b.addEventListener('click', (ev) => {
+      if (!ev.isTrusted) return;
+      triggerRename(b.dataset.renameSes);
+    });
+  });
+
+  el.querySelectorAll('[data-ses-name]').forEach((span) => {
+    span.addEventListener('dblclick', (ev) => {
+      if (!ev.isTrusted) return;
+      triggerRename(span.dataset.sesName);
+    });
+  });
 
   el.querySelectorAll('[data-mode]').forEach((sel) => {
     sel.addEventListener('change', async (ev) => {

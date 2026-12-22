@@ -198,6 +198,14 @@ export class BridgeStore {
         pinned INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS session_aliases (
+        app TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (app, session_id)
+      );
     `);
 
     this.deduplicatePairBindings();
@@ -602,6 +610,21 @@ export class BridgeStore {
     const current = this.getBindingById(id);
     if (!current) return null;
 
+    let nextName = current.name;
+    if (patch.name !== undefined) {
+      const trimmed = String(patch.name).trim();
+      if (!trimmed) {
+        throw new Error('Channel name cannot be empty.');
+      }
+      nextName = slugifyName(trimmed);
+      const conflict = this.db
+        .prepare('SELECT id FROM bindings WHERE name = ? AND id != ?')
+        .get(nextName, id) as { id: string } | undefined;
+      if (conflict) {
+        throw new Error(`A channel named "${nextName}" already exists.`);
+      }
+    }
+
     const updatedAt = nowIso();
     this.db
       .prepare(
@@ -618,7 +641,7 @@ export class BridgeStore {
         WHERE id = ?`,
       )
       .run(
-        patch.name !== undefined ? slugifyName(patch.name) : current.name,
+        nextName,
         patch.antigravityTitle !== undefined
           ? sanitizeSessionTitle(patch.antigravityTitle)
           : current.antigravityTitle,
@@ -1426,6 +1449,8 @@ export class BridgeStore {
       )
       .all(limit) as Record<string, unknown>[];
 
+    const aliases = this.listSessionAliases('antigravity');
+
     // Map known non-placeholder titles from existing bindings as fallback
     const bindingTitles = new Map<string, string>();
     for (const b of this.listBindings()) {
@@ -1451,6 +1476,7 @@ export class BridgeStore {
       }
 
       const title =
+        aliases.get(id) ||
         sanitizeSessionTitle(String(row.title || '')) ||
         bindingTitles.get(id) ||
         '';
@@ -1464,6 +1490,104 @@ export class BridgeStore {
         source: 'hook_registry',
       };
     });
+  }
+
+  // ---------- Custom Session Display Aliases (User Renames) ----------
+
+  setSessionAlias(
+    app: 'antigravity' | 'aside',
+    sessionId: string,
+    rawTitle: string,
+  ): {
+    app: 'antigravity' | 'aside';
+    sessionId: string;
+    title: string;
+    updatedBindings: SessionBinding[];
+  } {
+    const cleanId = String(sessionId ?? '').trim();
+    if (!cleanId) {
+      throw new Error('Session ID is required.');
+    }
+    const cleanTitle = String(rawTitle ?? '')
+      .replace(/[\x00-\x1f\x7f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    if (!cleanTitle) {
+      throw new Error('Session name cannot be empty.');
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO session_aliases (app, session_id, title, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(app, session_id) DO UPDATE SET
+           title = excluded.title,
+           updated_at = excluded.updated_at`,
+      )
+      .run(app, cleanId, cleanTitle, now);
+
+    if (app === 'antigravity') {
+      this.db
+        .prepare(
+          `INSERT INTO observed_agy_sessions (conversation_id, title, summary, run_state, project_id, update_time)
+           VALUES (?, ?, '', 'RUN_STATE_IDLE', NULL, ?)
+           ON CONFLICT(conversation_id) DO UPDATE SET
+             title = excluded.title`,
+        )
+        .run(cleanId, cleanTitle, now);
+      this.db
+        .prepare(
+          `UPDATE bindings
+           SET antigravity_title = ?, updated_at = ?
+           WHERE antigravity_conversation_id = ?`,
+        )
+        .run(cleanTitle, now, cleanId);
+      return {
+        app,
+        sessionId: cleanId,
+        title: cleanTitle,
+        updatedBindings: this.listBindings({ antigravityConversationId: cleanId }),
+      };
+    }
+
+    this.db
+      .prepare(
+        `UPDATE bindings
+         SET aside_title = ?, updated_at = ?
+         WHERE aside_session_id = ?`,
+      )
+      .run(cleanTitle, now, cleanId);
+    return {
+      app,
+      sessionId: cleanId,
+      title: cleanTitle,
+      updatedBindings: this.listBindings({ asideSessionId: cleanId }),
+    };
+  }
+
+  getSessionAlias(
+    app: 'antigravity' | 'aside',
+    sessionId: string,
+  ): string | null {
+    const row = this.db
+      .prepare(
+        'SELECT title FROM session_aliases WHERE app = ? AND session_id = ?',
+      )
+      .get(app, sessionId) as { title?: string } | undefined;
+    return row?.title ? String(row.title) : null;
+  }
+
+  listSessionAliases(app: 'antigravity' | 'aside'): Map<string, string> {
+    const rows = this.db
+      .prepare('SELECT session_id, title FROM session_aliases WHERE app = ?')
+      .all(app) as Array<{ session_id: string; title: string }>;
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      if (r.title) map.set(String(r.session_id), String(r.title));
+    }
+    return map;
   }
 
   // ---------- Binding Thread Digests ----------

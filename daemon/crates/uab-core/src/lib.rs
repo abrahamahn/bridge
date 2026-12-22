@@ -274,4 +274,72 @@ mod tests {
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }
+
+    #[test]
+    fn renames_sessions_and_chat_threads_with_validation_and_uniqueness() {
+        let store = Store::open_in_memory().unwrap();
+        let s1 = store
+            .create_session(CreateSessionInput {
+                name: "alpha".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let s2 = store
+            .create_session(CreateSessionInput {
+                name: "beta".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Rename to human-readable name succeeds
+        let renamed = store
+            .update_session(
+                &s1.id,
+                UpdateSessionInput {
+                    name: Some("  Work Research  ".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.name, "Work Research");
+        assert_eq!(store.get_session_by_id(&s1.id).unwrap().unwrap().name, "Work Research");
+
+        // Blank name rejected
+        assert!(store
+            .update_session(
+                &s1.id,
+                UpdateSessionInput {
+                    name: Some("   ".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        // Case-insensitive duplicate against another session rejected
+        assert!(store
+            .update_session(
+                &s2.id,
+                UpdateSessionInput {
+                    name: Some("work research".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        // Chat thread rename + blank validation
+        let thd = store
+            .create_chat_thread("Initial chat", "ollama", "llama3.2", "high")
+            .unwrap();
+        store
+            .update_chat_thread(&thd.id, Some("Renamed Thread"), None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            store.get_chat_thread(&thd.id).unwrap().unwrap().title,
+            "Renamed Thread"
+        );
+        assert!(store
+            .update_chat_thread(&thd.id, Some("   "), None, None, None, None)
+            .is_err());
+    }
 }

@@ -219,6 +219,57 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
 
   // ---------- Chat Stream & Threads ----------
 
+  function startInlineRename(targetEl, currentValue, onSave, maxLen = 80) {
+    if (!targetEl || targetEl.dataset.renaming === '1') return;
+    targetEl.dataset.renaming = '1';
+    const origText = targetEl.textContent;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'inline-rename-input';
+    input.value = currentValue || '';
+    input.maxLength = maxLen;
+    input.setAttribute('aria-label', 'Rename chat');
+    targetEl.textContent = '';
+    targetEl.appendChild(input);
+    input.focus();
+    input.select();
+
+    let finished = false;
+    const finish = async (save) => {
+      if (finished) return;
+      finished = true;
+      delete targetEl.dataset.renaming;
+      const next = input.value.trim();
+      if (!save || !next || next === String(currentValue || '').trim()) {
+        targetEl.textContent = origText;
+        return;
+      }
+      targetEl.textContent = next;
+      try {
+        await onSave(next);
+      } catch (e) {
+        targetEl.textContent = origText;
+        toast(e?.message || 'Rename failed');
+      }
+    };
+
+    for (const evt of ['click', 'dblclick', 'mousedown']) {
+      input.addEventListener(evt, (ev) => ev.stopPropagation());
+    }
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void finish(true);
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void finish(false);
+      }
+    });
+    input.addEventListener('blur', () => void finish(true));
+  }
+
   function renderThreads() {
     const el = $('chat-thread-list');
     if (!el) return;
@@ -230,16 +281,45 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
       .map(
         (t) => `
         <div class="thread-row ${t.id === cs.activeThreadId ? 'active' : ''}" data-open-thread="${esc(t.id)}">
-          <span class="thread-title" title="${esc(t.title)}">${esc(t.title)}</span>
-          <button type="button" class="thread-del" data-del-thread="${esc(t.id)}" title="Delete chat">×</button>
+          <span class="thread-title" data-thread-title="${esc(t.id)}" title="${esc(t.title)} (double-click to rename)">${esc(t.title)}</span>
+          <span class="thread-actions">
+            <button type="button" class="thread-rename" data-rename-thread="${esc(t.id)}" title="Rename chat">✎</button>
+            <button type="button" class="thread-del" data-del-thread="${esc(t.id)}" title="Delete chat">×</button>
+          </span>
         </div>`,
       )
       .join('');
 
+    const triggerRenameThread = (id) => {
+      const thr = cs.threads.find((x) => x.id === id);
+      const titleEl = el.querySelector(`[data-thread-title="${CSS.escape(id)}"]`);
+      if (!thr || !titleEl) return;
+      startInlineRename(titleEl, thr.title, async (nextTitle) => {
+        await api(`/api/chat/threads/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ title: nextTitle }),
+        });
+        toast(`Renamed → ${nextTitle}`);
+        await refreshChatAndSettings();
+      });
+    };
+
     el.querySelectorAll('[data-open-thread]').forEach((row) => {
       row.addEventListener('click', async (ev) => {
-        if (ev.target.closest('[data-del-thread]')) return;
+        if (ev.target.closest('.thread-actions') || ev.target.closest('.inline-rename-input')) return;
         await openThread(row.dataset.openThread);
+      });
+    });
+    el.querySelectorAll('[data-thread-title]').forEach((span) => {
+      span.addEventListener('dblclick', (ev) => {
+        ev.stopPropagation();
+        triggerRenameThread(span.dataset.threadTitle);
+      });
+    });
+    el.querySelectorAll('[data-rename-thread]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        triggerRenameThread(btn.dataset.renameThread);
       });
     });
     el.querySelectorAll('[data-del-thread]').forEach((btn) => {

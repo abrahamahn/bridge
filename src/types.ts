@@ -206,6 +206,7 @@ export interface BridgeWsEvent {
     | 'binding:created'
     | 'binding:updated'
     | 'binding:deleted'
+    | 'session:renamed'
     | 'message:created'
     | 'message:updated'
     | 'delivery:failed'

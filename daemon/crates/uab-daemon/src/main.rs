@@ -1397,6 +1397,74 @@ async fn get_chat_thread_api(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateChatThreadBody {
+    title: Option<String>,
+    provider_id: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+async fn update_chat_thread_api(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<UpdateChatThreadBody>,
+) -> Response {
+    match state.hub.store.get_chat_thread(&id) {
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "Thread not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        Ok(Some(_)) => {}
+    }
+
+    if let Err(e) = state.hub.store.update_chat_thread(
+        &id,
+        body.title.as_deref(),
+        body.provider_id.as_deref(),
+        body.model.as_deref(),
+        body.effort.as_deref(),
+        None,
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    match state.hub.store.get_chat_thread(&id) {
+        Ok(Some(thread)) => {
+            state.emit(
+                "chat:thread_updated",
+                serde_json::to_value(&thread).unwrap_or_else(|_| json!({ "id": id })),
+            );
+            Json(json!({ "ok": true, "thread": thread })).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Thread not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn delete_chat_thread_api(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1489,7 +1557,9 @@ fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/chat/threads/{id}",
-            get(get_chat_thread_api).delete(delete_chat_thread_api),
+            get(get_chat_thread_api)
+                .patch(update_chat_thread_api)
+                .delete(delete_chat_thread_api),
         )
         .route("/api/agent/chat", post(agent_chat_api))
         // Blind Credential Vault (metadata only; secrets never returned)

@@ -129,6 +129,86 @@ function notifyMobile(title, body) {
   if (navigator.vibrate) navigator.vibrate([100, 50, 100]);
 }
 
+// ---------- Inline Rename Helpers ----------
+
+function startInlineRename(targetEl, currentValue, onSave, maxLen = 80) {
+  if (!targetEl || targetEl.dataset.renaming === '1') return;
+  targetEl.dataset.renaming = '1';
+  const origText = targetEl.textContent;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'inline-rename-input';
+  input.value = currentValue || '';
+  input.maxLength = maxLen;
+  input.setAttribute('aria-label', 'Rename');
+  targetEl.textContent = '';
+  targetEl.appendChild(input);
+  input.focus();
+  input.select();
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    delete targetEl.dataset.renaming;
+    const next = input.value.trim();
+    if (!save || !next || next === String(currentValue || '').trim()) {
+      targetEl.textContent = origText;
+      return;
+    }
+    targetEl.textContent = next;
+    try {
+      await onSave(next);
+    } catch (err) {
+      targetEl.textContent = origText;
+      showToast(err?.message || 'Rename failed');
+    }
+  };
+
+  for (const evt of ['click', 'dblclick', 'mousedown']) {
+    input.addEventListener(evt, (ev) => ev.stopPropagation());
+  }
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void finish(false);
+    }
+  });
+  input.addEventListener('blur', () => void finish(true));
+}
+
+async function renameBindingById(bindingId, nextName) {
+  const res = await api(`/api/bindings/${encodeURIComponent(bindingId)}`, {
+    method: 'PATCH',
+    body: { name: nextName },
+  });
+  showToast(`Renamed → ${res.binding?.name || nextName}`);
+  await Promise.all([refreshAll(), loadDashboard()]);
+}
+
+async function renameLiveSession(app, sessionId, nextTitle) {
+  const res = await api(
+    `/api/sessions/${encodeURIComponent(app)}/${encodeURIComponent(sessionId)}`,
+    {
+      method: 'PATCH',
+      body: { title: nextTitle },
+    },
+  );
+  if (app === 'antigravity' && state.selectedAgyId === sessionId) {
+    state.selectedAgyTitle = res.title || nextTitle;
+  }
+  if (app === 'aside' && state.selectedAsideId === sessionId) {
+    state.selectedAsideTitle = res.title || nextTitle;
+  }
+  showToast(`Renamed → ${res.title || nextTitle}`);
+  await Promise.all([refreshAll(), loadDashboard()]);
+}
+
 // ---------- Monitor ----------
 
 function renderMonitor() {
@@ -167,24 +247,63 @@ function renderMonitor() {
         b.antigravityConversationId.slice(0, 6);
       const asideName =
         b.asideTitle || b.asideLive?.title || b.asideSessionId.slice(0, 6);
+
       return `
-        <button type="button" class="rail-item ${selected ? 'selected' : ''}" data-select-bridge="${escapeHtml(b.id)}">
+        <div role="button" tabindex="0" class="rail-item ${selected ? 'selected' : ''}" data-select-bridge="${escapeHtml(b.id)}">
           <div class="rail-item-top">
-            <span class="rail-item-title"><i class="dot ${dotClass}" style="margin-right:6px"></i>${escapeHtml(b.name)}</span>
-            ${b.pendingHandoffs ? `<span class="count-dot">${b.pendingHandoffs}</span>` : `<span class="muted">${b.lastMessage ? formatTime(b.lastMessage.createdAt) : ''}</span>`}
+            <span class="rail-item-title"><i class="dot ${dotClass}" style="margin-right:6px;flex-shrink:0"></i><span class="rail-item-title-text renameable-text" data-rail-bridge-name="${escapeHtml(b.id)}" title="${escapeHtml(b.name)} (double-click to rename)">${escapeHtml(b.name)}</span></span>
+            <span class="rail-item-right">
+              <button type="button" class="icon-rename-btn" data-rail-rename-bridge="${escapeHtml(b.id)}" title="Rename channel">✎</button>
+              ${b.pendingHandoffs ? `<span class="count-dot">${b.pendingHandoffs}</span>` : `<span class="muted">${b.lastMessage ? formatTime(b.lastMessage.createdAt) : ''}</span>`}
+            </span>
           </div>
           <div class="rail-item-sub">${escapeHtml(agyName)} ⇄ ${escapeHtml(asideName)}</div>
-        </button>`;
+        </div>`;
     })
     .join('');
 
-  listEl.querySelectorAll('[data-select-bridge]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+  const triggerRailBridgeRename = (id) => {
+    const b =
+      state.dashboardBridges.find((x) => x.id === id) ||
+      state.bindings.find((x) => x.id === id);
+    const titleEl = listEl.querySelector(`[data-rail-bridge-name="${CSS.escape(id)}"]`);
+    if (!b || !titleEl) return;
+    startInlineRename(titleEl, b.name, (next) => renameBindingById(id, next), 48);
+  };
+
+  listEl.querySelectorAll('[data-select-bridge]').forEach((row) => {
+    row.addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-rail-rename-bridge]') || ev.target.closest('.inline-rename-input')) return;
       state.feedScope = 'selected';
-      state.activeRelayBindingId = btn.dataset.selectBridge;
+      state.activeRelayBindingId = row.dataset.selectBridge;
       $('relay-binding-select').value = state.activeRelayBindingId;
       renderMonitor();
       void loadBridgeContext(state.activeRelayBindingId, false);
+    });
+    row.addEventListener('keydown', (ev) => {
+      if (ev.target.closest('.inline-rename-input')) return;
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        state.feedScope = 'selected';
+        state.activeRelayBindingId = row.dataset.selectBridge;
+        $('relay-binding-select').value = state.activeRelayBindingId;
+        renderMonitor();
+        void loadBridgeContext(state.activeRelayBindingId, false);
+      }
+    });
+  });
+
+  listEl.querySelectorAll('[data-rail-rename-bridge]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      triggerRailBridgeRename(btn.dataset.railRenameBridge);
+    });
+  });
+
+  listEl.querySelectorAll('[data-rail-bridge-name]').forEach((span) => {
+    span.addEventListener('dblclick', (ev) => {
+      ev.stopPropagation();
+      triggerRailBridgeRename(span.dataset.railBridgeName);
     });
   });
 
@@ -972,19 +1091,55 @@ function renderLiveSessions() {
               realTitle || fallbackSummary || `Conversation ${c.id.slice(0, 8)}`;
             const persistTitle = realTitle || fallbackSummary || '';
             return `
-              <button type="button" class="pick-btn ${state.selectedAgyId === c.id ? 'selected' : ''}" data-agy-id="${escapeHtml(c.id)}" data-agy-title="${escapeHtml(persistTitle)}" title="${escapeHtml(c.summary || c.id)}">
-                <span class="pick-title"><i class="dot ${running ? 'green' : ''}"></i>${escapeHtml(displayTitle)}</span>
-                <span class="pick-id">${escapeHtml(c.id.slice(0, 8))}</span>
-              </button>`;
+              <div role="button" tabindex="0" class="pick-btn ${state.selectedAgyId === c.id ? 'selected' : ''}" data-agy-id="${escapeHtml(c.id)}" data-agy-title="${escapeHtml(persistTitle)}" title="${escapeHtml(c.summary || c.id)}">
+                <span class="pick-title"><i class="dot ${running ? 'green' : ''}" style="flex-shrink:0"></i><span class="pick-title-text renameable-text" data-agy-name="${escapeHtml(c.id)}" title="Double-click to rename">${escapeHtml(displayTitle)}</span></span>
+                <span class="pick-right">
+                  <button type="button" class="icon-rename-btn" data-rename-agy="${escapeHtml(c.id)}" title="Rename Antigravity session">✎</button>
+                  <span class="pick-id">${escapeHtml(c.id.slice(0, 8))}</span>
+                </span>
+              </div>`;
           })
           .join('');
 
-  agyEl.querySelectorAll('[data-agy-id]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.selectedAgyId = btn.dataset.agyId;
-      state.selectedAgyTitle = btn.dataset.agyTitle;
+  const triggerAgyRename = (id) => {
+    const conv = state.liveAgy.find((c) => c.id === id);
+    const labelEl = agyEl.querySelector(`[data-agy-name="${CSS.escape(id)}"]`);
+    if (!conv || !labelEl) return;
+    const current = (conv.title || '').trim() || (conv.summary || '').trim().slice(0, 40);
+    startInlineRename(labelEl, current, (next) => renameLiveSession('antigravity', id, next), 80);
+  };
+
+  agyEl.querySelectorAll('[data-agy-id]').forEach((row) => {
+    row.addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-rename-agy]') || ev.target.closest('.inline-rename-input')) return;
+      state.selectedAgyId = row.dataset.agyId;
+      state.selectedAgyTitle = row.dataset.agyTitle;
       $('bind-agy-manual').value = state.selectedAgyId;
       renderLiveSessions();
+    });
+    row.addEventListener('keydown', (ev) => {
+      if (ev.target.closest('.inline-rename-input')) return;
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        state.selectedAgyId = row.dataset.agyId;
+        state.selectedAgyTitle = row.dataset.agyTitle;
+        $('bind-agy-manual').value = state.selectedAgyId;
+        renderLiveSessions();
+      }
+    });
+  });
+
+  agyEl.querySelectorAll('[data-rename-agy]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      triggerAgyRename(btn.dataset.renameAgy);
+    });
+  });
+
+  agyEl.querySelectorAll('[data-agy-name]').forEach((span) => {
+    span.addEventListener('dblclick', (ev) => {
+      ev.stopPropagation();
+      triggerAgyRename(span.dataset.agyName);
     });
   });
 
@@ -996,19 +1151,54 @@ function renderLiveSessions() {
             const running = s.status === 'running';
             const title = s.title || 'untitled';
             return `
-              <button type="button" class="pick-btn ${state.selectedAsideId === s.id ? 'selected' : ''}" data-aside-id="${escapeHtml(s.id)}" data-aside-title="${escapeHtml(title)}">
-                <span class="pick-title"><i class="dot ${running ? 'green' : ''}"></i>${escapeHtml(title)}</span>
-                <span class="pick-id">${escapeHtml(s.id.slice(0, 8))}</span>
-              </button>`;
+              <div role="button" tabindex="0" class="pick-btn ${state.selectedAsideId === s.id ? 'selected' : ''}" data-aside-id="${escapeHtml(s.id)}" data-aside-title="${escapeHtml(title)}">
+                <span class="pick-title"><i class="dot ${running ? 'green' : ''}" style="flex-shrink:0"></i><span class="pick-title-text renameable-text" data-aside-name="${escapeHtml(s.id)}" title="Double-click to rename">${escapeHtml(title)}</span></span>
+                <span class="pick-right">
+                  <button type="button" class="icon-rename-btn" data-rename-aside="${escapeHtml(s.id)}" title="Rename Aside session">✎</button>
+                  <span class="pick-id">${escapeHtml(s.id.slice(0, 8))}</span>
+                </span>
+              </div>`;
           })
           .join('');
 
-  asideEl.querySelectorAll('[data-aside-id]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.selectedAsideId = btn.dataset.asideId;
-      state.selectedAsideTitle = btn.dataset.asideTitle;
+  const triggerAsideRename = (id) => {
+    const ses = state.liveAside.find((s) => s.id === id);
+    const labelEl = asideEl.querySelector(`[data-aside-name="${CSS.escape(id)}"]`);
+    if (!ses || !labelEl) return;
+    startInlineRename(labelEl, ses.title || '', (next) => renameLiveSession('aside', id, next), 80);
+  };
+
+  asideEl.querySelectorAll('[data-aside-id]').forEach((row) => {
+    row.addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-rename-aside]') || ev.target.closest('.inline-rename-input')) return;
+      state.selectedAsideId = row.dataset.asideId;
+      state.selectedAsideTitle = row.dataset.asideTitle;
       $('bind-aside-manual').value = state.selectedAsideId;
       renderLiveSessions();
+    });
+    row.addEventListener('keydown', (ev) => {
+      if (ev.target.closest('.inline-rename-input')) return;
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        state.selectedAsideId = row.dataset.asideId;
+        state.selectedAsideTitle = row.dataset.asideTitle;
+        $('bind-aside-manual').value = state.selectedAsideId;
+        renderLiveSessions();
+      }
+    });
+  });
+
+  asideEl.querySelectorAll('[data-rename-aside]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      triggerAsideRename(btn.dataset.renameAside);
+    });
+  });
+
+  asideEl.querySelectorAll('[data-aside-name]').forEach((span) => {
+    span.addEventListener('dblclick', (ev) => {
+      ev.stopPropagation();
+      triggerAsideRename(span.dataset.asideName);
     });
   });
 }
@@ -1063,12 +1253,13 @@ function renderBindings() {
           <div class="row-main">
             <i class="dot ${dot}"></i>
             <div>
-              <div class="row-title">${escapeHtml(b.name)} <span class="muted">· ${escapeHtml(b.status)}</span></div>
+              <div class="row-title"><span class="renameable-text" data-binding-name="${escapeHtml(b.id)}" title="Double-click to rename">${escapeHtml(b.name)}</span> <span class="muted">· ${escapeHtml(b.status)}</span></div>
               <div class="row-sub">${escapeHtml(agy)} ⇄ ${escapeHtml(aside)}</div>
             </div>
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-xs" data-open-relay="${escapeHtml(b.id)}">Open</button>
+            <button type="button" class="btn btn-xs" data-rename-binding="${escapeHtml(b.id)}">Rename</button>
             <button type="button" class="btn btn-xs" data-copy-token="${escapeHtml(b.id)}">Token</button>
             ${
               b.status === 'active'
@@ -1082,6 +1273,21 @@ function renderBindings() {
         </div>`;
     })
     .join('');
+
+  const triggerBindingCardRename = (id) => {
+    const b = state.bindings.find((x) => x.id === id);
+    const labelEl = listEl.querySelector(`[data-binding-name="${CSS.escape(id)}"]`);
+    if (!b || !labelEl) return;
+    startInlineRename(labelEl, b.name, (next) => renameBindingById(id, next), 48);
+  };
+
+  listEl.querySelectorAll('[data-rename-binding]').forEach((btn) => {
+    btn.addEventListener('click', () => triggerBindingCardRename(btn.dataset.renameBinding));
+  });
+
+  listEl.querySelectorAll('[data-binding-name]').forEach((span) => {
+    span.addEventListener('dblclick', () => triggerBindingCardRename(span.dataset.bindingName));
+  });
 
   listEl.querySelectorAll('[data-open-relay]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1571,7 +1777,8 @@ async function connectWs() {
         msg.type === 'handoff:resolved' ||
         msg.type === 'binding:created' ||
         msg.type === 'binding:updated' ||
-        msg.type === 'binding:deleted'
+        msg.type === 'binding:deleted' ||
+        msg.type === 'session:renamed'
       ) {
         void Promise.all([refreshAll(), loadDashboard()]);
       } else if (msg.type === 'delivery:failed') {
@@ -1676,6 +1883,18 @@ function wireEvents() {
     const perm = await Notification.requestPermission();
     showToast(perm === 'granted' ? 'Alerts on' : perm);
   });
+
+  const triggerCanvasRename = () => {
+    if (state.feedScope === 'all' || !state.activeRelayBindingId) return;
+    const bridge =
+      state.dashboardBridges.find((b) => b.id === state.activeRelayBindingId) ||
+      state.bindings.find((b) => b.id === state.activeRelayBindingId);
+    const titleEl = $('canvas-title');
+    if (!bridge || !titleEl) return;
+    startInlineRename(titleEl, bridge.name, (next) => renameBindingById(bridge.id, next), 48);
+  };
+  $('rename-canvas-btn')?.addEventListener('click', triggerCanvasRename);
+  $('canvas-title')?.addEventListener('dblclick', triggerCanvasRename);
 
   $('inspect-context-btn')?.addEventListener('click', () => {
     if (!state.activeRelayBindingId) return;

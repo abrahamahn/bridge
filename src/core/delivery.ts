@@ -94,6 +94,9 @@ export function formatAsideDeliveryEnvelope(
   });
 
   const lastMeta = batch[batch.length - 1]?.metadata ?? {};
+  const stopped = batch.some(
+    (m) => Boolean(m.metadata?.stopped) || /\[BRIDGE_DONE\]/i.test(m.body),
+  );
   const autoTurnsLeft =
     typeof lastMeta.autoTurnsLeft === 'number' ? lastMeta.autoTurnsLeft : undefined;
   const turnsNote =
@@ -103,7 +106,9 @@ export function formatAsideDeliveryEnvelope(
   const idList = batch.map((m) => m.id).join(', ');
 
   let footer: string;
-  if (peerEp.app === 'aside') {
+  if (stopped) {
+    footer = `[Cross-Communication Notice: The peer marked this exchange complete with [BRIDGE_DONE] (or the automatic relay limit was reached). Summarize the outcome for the user — do NOT reply to continue cross-communication unless the user asks.]`;
+  } else if (peerEp.app === 'aside') {
     const peerName = peerEp.title || peerEp.sessionId;
     footer =
       batch.length > 1
@@ -419,6 +424,11 @@ export class DeliveryWorker {
         20_000,
       );
       if (r.ok) {
+        const suppressAutoRelay =
+          Boolean(head.msg.metadata?.stopped) || /\[BRIDGE_DONE\]/i.test(head.msg.body);
+        this.router.recordBridgeInitiatedAsideTurn(sessionId, head.binding.id, {
+          suppressAutoRelay,
+        });
         this.markBatch([head.msg], 'handed_off', {
           handedOffRev: rev,
           handedOffAt: now,
@@ -441,6 +451,11 @@ export class DeliveryWorker {
       );
       if (r.ok) {
         this.idleHandoffTicks.delete(sessionId);
+        const suppressAutoRelay =
+          Boolean(head.msg.metadata?.stopped) || /\[BRIDGE_DONE\]/i.test(head.msg.body);
+        this.router.recordBridgeInitiatedAsideTurn(sessionId, head.binding.id, {
+          suppressAutoRelay,
+        });
         this.markBatch([head.msg], 'handed_off', {
           handedOffRev: rev,
           handedOffAt: now,
@@ -490,6 +505,13 @@ export class DeliveryWorker {
       typeof r.json?.outcome === 'string' ? r.json.outcome : undefined;
 
     if (r.ok || outcome === 'timed_out') {
+      const suppressAutoRelay = msgs.some(
+        (m) => Boolean(m.metadata?.stopped) || /\[BRIDGE_DONE\]/i.test(m.body),
+      );
+      this.router.recordBridgeInitiatedAsideTurn(sessionId, first.binding.id, {
+        suppressAutoRelay,
+        reconcile: isReconcileRetry,
+      });
       const detail = isReconcileRetry
         ? 'Reconciled stuck handoff: started Aside turn via resume.'
         : msgs.length > 1

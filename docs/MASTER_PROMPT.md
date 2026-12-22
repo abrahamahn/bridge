@@ -42,8 +42,8 @@ PRINCIPLES
    Warn when a site bans agents.
 6. Humans own consequential actions. Hard stops plus trusted approval UI.
 
-SHIP ORDER: harden Core + companion, with the Tauri+CEF shell foundation in parallel (S1);
-safe actions + shell becomes the daily driver (S2); second device (S3);
+SHIP ORDER: harden Core + companion, with the thin Chromium desktop fork M0/M1 in parallel (S1);
+safe actions + Bridge Desktop becomes the daily driver (S2); second device + Tauri 2 Mobile (S3);
 then Mission Control/replay UI, mobile polish, connectors. Acceptance tests
 in docs/MASTER_PROMPT.md §7 are the definition of done.
 ```
@@ -57,31 +57,27 @@ in docs/MASTER_PROMPT.md §7 are the definition of done.
   - Crash isolation comes from supervised **child processes**: external stdio MCP servers, shell commands, native-host relays and browser processes. A crash in any of them never takes down Core.
   - **Windows-native build is required.** Chrome native messaging needs a Windows `.exe` host, and the Windows OS agent has to run on Windows. WSL hosts a *second node* (Linux tools and shell), not the Windows one. (See O1 in §10 and `docs/adr/0001-tauri-cef-window-ownership.md`.)
 - **Surfaces:**
-  - `extension/` (MV3) and the **Tauri + CEF shell** (`apps/shell/`) speak the same `/ws/extension` protocol.
-  - `apps/browser/` (Electron) is retired. Its web UI (settings modal, connector dialog, side panel, Take Over bar) has been ported into `apps/shell/ui/`. The Brave-style fork skeleton (`BUILD.gn`, `patches/`, `build/`, etc.) is archived under `archive/chromium-fork/`; CEF ships prebuilt Chromium.
+  - `extension/` (MV3) runs in stock Chrome/Edge/Brave AND is bundled as a non-removable component extension inside **Bridge Desktop** (`chromium/`, Thin Full Chromium Fork per `ADR-0002`). Both speak the same `/ws/extension` + Native Messaging protocol.
+  - `apps/browser/` (Electron) is retired. `apps/shell/ui/` hosts shared UI assets and `apps/shell/src-tauri/` is the **Tauri 2 Mobile** (iOS `WKWebView` / Android `WebView`) target; the intermediate CEF desktop runtime (`bridge-cef-core`) stays compiling until Chromium fork M1 boots.
   - The CLI and MCP share Core's API.
-  - The Node relay on `:4789` stays up until the Rust version passes parity tests. Then it is folded in: paired session relay, Mobile Verification cards, quiet mode and slim envelope.
+  - The Node relay on `:4789` stays up until the Rust version passes parity tests. Then it is folded in: paired session relay, same-app channels, Mobile Verification cards, quiet mode and slim envelope.
 - **Mesh (S3):**
   - `iroh`: ed25519 NodeIDs, QUIC/TLS 1.3, hole-punching, and a relay we host ourselves. Tailscale/LAN is an optional fast path, never required.
-  - Each node advertises its capabilities, e.g. `browser.chrome(profile)`, `browser.shell`, `os.windows`, `os.linux`, `vault`, `gpu.local_model`, `always_on`.
+  - Each node advertises its capabilities, e.g. `browser.chrome(profile)`, `browser.bridge`, `os.windows`, `os.linux`, `vault`, `gpu.local_model`, `always_on`.
   - Tasks declare what they need and get routed to a node that has it. The user can pin a node.
   - **A PWA can't speak iroh.** Mobile needs an HTTPS/WSS **gateway** on a node:
     - It exposes iroh to the browser, with TLS, device-key auth and rate limits.
     - It can run through the user's own relay or Tailscale Serve/Funnel.
     - It's an explicit S3 work item. (See O2 in §10 and ADR-0001.)
-- **Desktop shell (Tauri 2 + `cef` crate), engineering rules (amended v1.1 per `docs/cef-derisk-memo.md`):**
-  - **Runtime split:** Use the **`cef` crate (`tauri-apps/cef-rs`, pinned to one CEF major — e.g. `158.1.1+158.0.7`) directly** for BOTH Chrome-style CEF Views browser windows AND Bridge's own trusted UI (`bridge://ui/…` in its own isolated `CefRequestContext`, unreachable from web content, never navigable by agents, `isTrusted` + 1s Approve delay). Keep **Tauri 2** for packaging, signed updater, system tray, and IPC (no second WebView2/WebKitGTK engine in production; `wry` temporary for S1 prototyping only). Do NOT ship on Tauri 3 alpha's `tauri-runtime-cef` until Windows renderer sandboxing (`tauri#16431`) and the Windows child-webview exit crash (`tauri#16644`) are fixed.
-  - **S1 Windows Sandbox Release Gate:** Chromium's renderer sandbox MUST be enabled on Windows by launching via CEF's `bootstrap.exe` (or equivalent). S1 acceptance verifies sandboxed renderer integrity level / job object.
-  - **Chrome-style CEF windows/views** (not Alloy), so extensions, tabs APIs and Chrome UI behavior work. Note: runtime extension install is unavailable in CEF (`cef#3877`); extensions load via `--load-extension` + restart (or Web Store if verified).
-  - **Agent CDP goes in-process** (`CefBrowserHost::SendDevToolsMessage` / DevTools observer), wired into Core over IPC. **Never** launch with `--remote-debugging-port`. Remove the legacy `:9222` default fallback (Chrome 136+ ignores `--remote-debugging-port` on default profiles anyway).
-  - **Per-session DevTools Router (Security Requirement):** A CEF DevTools observer receives ALL replies; Core MUST route replies strictly by message ID per session and block cross-session reads. Agent-triggered popups (`window.open`, `target=_blank`) and click/submit navigations MUST go through the URL provenance gate and land in the agent's tab group.
-  - **Profiles:** a separate `CefRequestContext` per profile (user, per-agent isolated, incognito). **Direct-child `cache_path` rule:** every context's `cache_path` MUST be a direct child of `root_cache_path` (otherwise CEF silently falls back to in-memory storage, `cef#3930`).
-  - **Google sign-in & sensitive auth:** Use an honest product UA (`… Bridge/x.y`) with matching `Sec-CH-UA` brands (`navigator.webdriver === false`). **The agent NEVER drives `accounts.google.com`, bank portals, or identity-check pages** — always `ask_human: takeover`. Test with `Google-Accounts-Check-OAuth-Login:true` in S1. Fallbacks: system-browser OAuth (loopback + PKCE) or companion extension in real Chrome. Never import Chrome cookies.
+- **Desktop browser (Thin Full Chromium Fork, `chromium/` per `ADR-0002`):**
+  - **Thin-fork split (Brave / Aside pattern):** Keep 95%+ of product logic in `extension/` and `daemon/` so stock Chrome stays supported in parallel. Put ONLY branding (`chromium/app/BRANDING`), separate `User Data` directory (`Bridge`), bundled non-removable component extension (`chromium/BUILD.gn`), automatic `dev.uab.host` Native Messaging registration, and narrow `chrome.bridgePrivate.*` C++ APIs (`chromium/browser/extensions/api/bridge_private/`) in C++.
+  - **Override before patching:** Prefer `chromium/chromium_src/` compile-time overrides over diffs in `chromium/patches/series`; every patch has one concern, a `Bridge-Intent:` header, zero GPL code (BSD-3/MIT only), and an automated test (`pnpm chromium:validate`).
+  - **No open debug ports:** `--remote-debugging-port` is never enabled; automation flows from `uab-daemon` over Chrome Native Messaging (`dev.uab.host`) to the bundled component extension (`chrome.debugger` + `chrome.bridgePrivate`).
+  - **Native Google sign-in, Chrome Web Store & Memory Saver:** Inherits full Chrome extension installation, Passkeys/WebAuthn, Windows/macOS OS renderer sandboxing, and Chromium Memory Saver tab discarding. **The agent NEVER drives `accounts.google.com`, bank portals, or identity-check pages** — always `ask_human: takeover`.
   - **Extension Local Network Access (Chrome 142+):** Companion talks to Core ONLY via Native Messaging or service-worker `fetch`/WebSocket (never content scripts). Treat `chrome.debugger.onDetach(canceled_by_user)` as an immediate hard stop.
-  - **Updates & Media:** Budget a CEF major bump every 4–6 weeks (+ 72h zero-day emergency bump), same-certificate signing across `.exe` + `libcef.dll`, and full-download updates (~120 MB). Stock CEF omits H.264/AAC/HEVC and Widevine in v1 (documented; custom codec build is a v2 licensing decision for Abe).
+  - **Rebase cadence:** Track **Chromium Extended Stable** (8-week cadence with security backports, starting with M160 after M159 M0/M1) now that regular Chrome Stable ships every 2 weeks.
 - **Platform truths:**
-  - iOS browsers must use WebKit (with regional exceptions). iOS is a controller, not an agent host, in v1.
-  - Google may block sign-in in CEF (see the desktop shell rules above). The companion in real Chrome is the guaranteed path.
+  - iOS browsers must use WebKit (App Store Guideline 2.5.6); Mobile uses **Tauri 2 Mobile** (`WKWebView` on iOS, Android `WebView` on Android) + Mobile PWA as controller, approver, and takeover client.
 
 ## 2. Agent runtime
 
@@ -125,7 +121,7 @@ in docs/MASTER_PROMPT.md §7 are the definition of done.
 - **Plan → Start** for multi-step tasks: approve once, not every step.
 - A "driving" indicator:
   - **Companion:** Chrome's own debugger banner, which we keep on purpose as transparency, plus a colored group.
-  - **Tauri + CEF shell:** a monochrome glow on the tab and a Take Over bar. No debugger banner, because CDP is in-process.
+  - **Bridge Desktop (Chromium fork):** a monochrome glow/badge on the tab (`chrome.bridgePrivate.setAgentBadge`) and Side Panel Take Over controls.
 - A step log for each task: steps, time, cost and ladder rung.
 - **Take Over / Hand Back** from any device.
 - **Hard stops** before payments, sends, posts, deletes, sign-ins and identity checks. **Re-approve if the price or recipient changes.**
@@ -225,24 +221,19 @@ in docs/MASTER_PROMPT.md §7 are the definition of done.
 - Tab leases (`TAB_LEASE_CONFLICT`).
 - `ask_human` / `wait_for_human` v1 (approve, 2FA, PASS, KakaoPay, Toss, CAPTCHA, takeover).
 - `:4789` relay behind a Rust proxy.
-- **Shell track, in parallel:**
-  - Tauri 2 + CEF app starts on Windows with Chrome-style windows.
-  - Tabs, omnibox and the side panel are ported from `apps/shell/ui/`.
-  - In-process CDP is wired into Core, with no debugging port.
-  - Window-ownership ADR (`docs/adr/0001-tauri-cef-window-ownership.md`).
-  - Google sign-in test.
-  - One Web Store extension installed and working.
-  - Profile isolation (user vs. agent request contexts).
-  - Measured install size, RAM with 10 tabs, and cold start.
+- **Desktop browser track, in parallel (`ADR-0002` M0–M1):**
+  - M0: Windows toolchain preflight green + vanilla Chromium dev build (`out/Dev/chrome.exe`) launches cleanly.
+  - M1: Bridge branding (`chromium/app/BRANDING`), separate `User Data` directory (`Bridge`), bundled non-removable MV3 component extension (`extension/`), and `dev.uab.host` Native Messaging registration.
+  - Google sign-in, Chrome Web Store 1-click extension install, isolated agent profiles, and zero `--remote-debugging-port` listeners verified.
 
 *Done when:*
 - Claude Code and Antigravity drive separate tab groups in Abe's Chrome at the same time without collisions.
 - Aside's red-team pages **R1–R5 are all blocked**.
 - Everything appears in the audit log.
-- The shell: Claude Code drives a tab in the Tauri + CEF shell through `bridge mcp` with no debugging port open, and `netstat` shows no CDP listener. The Google sign-in result and the size/RAM numbers are written up in the ADR.
+- Bridge Desktop M1 launches with zero open CDP ports, isolated profile, bundled component extension, and verified Google sign-in + Web Store extension install.
 
-**S2: Safe actions + shell becomes the daily driver**
-- Shell: bookmarks/history/password import from Chrome, downloads, the Tauri updater with signed builds, a Chrome-stable bump pipeline, and the Kill Switch wired into the shell.
+**S2: Safe actions + Bridge Desktop becomes the daily driver**
+- Desktop fork: `chrome.bridgePrivate.*` private APIs (silent tab capture, isolated agent tabs, native badge), signed installer/updater, Extended Stable rebase drill, and Kill Switch wired in.
 - `vault_fill` (DPAPI/keychain).
 - Origin sets.
 - Hard stops with trusted approval UI.
@@ -295,7 +286,7 @@ in docs/MASTER_PROMPT.md §7 are the definition of done.
 
 - **O1 (Windows-native build) — ANSWERED (2026-12-22):** Windows host already has Visual Studio 2022 BuildTools, Windows SDK `10.0.26100`, Git `2.53`, Node.js, Chrome/Edge, and 506 GB free on `C:\`. Windows `rustup` (MSVC toolchain) + `cmake`/`ninja` (for CEF wrapper) are not installed yet on Windows (Rust `1.94.0` is currently only in WSL2). Action: install Windows `rustup` (`x86_64-pc-windows-msvc`) + `cmake`/`ninja`, then build native `bridge.exe` + Tauri/CEF shell on Windows; WSL2 acts as the second Linux mesh node.
 - **O2 (PWA HTTPS/WSS gateway) — DESIGN LOCKED FOR S3:** Default to Tailscale Serve/Funnel (automatic trusted Let's Encrypt TLS for iOS Home-Screen PWA + Web Push) with an optional self-hosted Caddy/TLS reverse-proxy gateway mode backed by ed25519 device-key signed approval tokens (single-use nonce + 5-min expiry) and strict per-IP rate limiting.
-- **O3 (Window ownership & Tauri+CEF runtime) — AMENDED IN v1.1 (`docs/adr/0001-tauri-cef-window-ownership.md` + `docs/cef-derisk-memo.md`):** Use the **`cef` crate (`cef-rs 158.1.1`) directly** for Chrome-style CEF Views browser windows with **sandboxed Windows renderers** (via CEF bootstrap), paired with **Tauri 2 (`wry`)** for Bridge's own UI windows, packaging, and signed updater. Defer `tauri-runtime-cef` (Tauri 3 alpha) until Windows renderer sandboxing (`tauri#16431`) and exit crash (`tauri#16644`) are fixed. Enforce direct-child `cache_path` (`cef#3930`) and per-session DevTools message-ID routing.
+- **O3 (Desktop Browser Architecture) — SUPERSEDED BY [`ADR-0002`](adr/0002-full-chromium-fork.md) (2026-12-22):** Desktop (Windows + macOS) uses a **Thin Full Chromium Fork** (`chromium/`), replacing the earlier Tauri + CEF (`cef-rs`) desktop runtime from `ADR-0001` Decision 1 while preserving `ADR-0001` Decisions 2 (Windows-native Rust Core) & 3 (Mobile PWA HTTPS/WSS gateway). Mobile (iOS + Android) uses **Tauri 2 Mobile** (`WKWebView` / Android `WebView`).
 
 ## Changelog
 - v1.2 (Antigravity, 2026-12-22):

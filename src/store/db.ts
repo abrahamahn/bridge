@@ -1115,6 +1115,52 @@ export class BridgeStore {
     return rows.map((row) => this.mapMessage(row));
   }
 
+  listHeldMessages(bindingId?: string): BridgeMessage[] {
+    const rows = bindingId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM messages
+             WHERE binding_id = ? AND delivery_state IS NULL AND delivery_status = 'queued'
+               AND metadata_json LIKE '%"heldReason"%'
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(bindingId) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM messages
+             WHERE delivery_state IS NULL AND delivery_status = 'queued'
+               AND metadata_json LIKE '%"heldReason"%'
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all() as Record<string, unknown>[]);
+    return rows.map((row) => this.mapMessage(row));
+  }
+
+  releaseHeldMessages(bindingId: string, nowMs = Date.now()): BridgeMessage[] {
+    const held = this.listHeldMessages(bindingId);
+    const released: BridgeMessage[] = [];
+    for (const m of held) {
+      const nextMeta = { ...m.metadata };
+      delete nextMeta.heldReason;
+      this.updateMessageMetadata(m.id, nextMeta);
+      this.db
+        .prepare(
+          `UPDATE messages SET
+            delivery_state = 'queued',
+            delivery_status = 'queued',
+            attempts = 0,
+            queued_at = ?,
+            next_attempt_at = ?,
+            delivery_detail = 'Released by operator (Continue).'
+          WHERE id = ?`,
+        )
+        .run(nowMs, nowMs, m.id);
+      const updated = this.getMessageById(m.id);
+      if (updated) released.push(updated);
+    }
+    return released;
+  }
+
   retryFailedDelivery(id: string, nowMs = Date.now()): BridgeMessage | null {
     const msg = this.getMessageById(id);
     if (!msg) return null;

@@ -5,8 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AntigravityAdapter } from '../src/adapters/antigravity.js';
 import { AsideAdapter } from '../src/adapters/aside.js';
 import type { BridgeConfig } from '../src/config.js';
-import { DeliveryWorker } from '../src/core/delivery.js';
+import { DeliveryWorker, formatAsideDeliveryEnvelope } from '../src/core/delivery.js';
 import { BridgeRouter } from '../src/core/router.js';
+import { VerificationAutoWatcher } from '../src/core/watcher.js';
 import { createBridgeHttpServer } from '../src/server/http.js';
 import { BridgeStore } from '../src/store/db.js';
 
@@ -386,5 +387,236 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     expect(aside).toBeTruthy();
     expect(antigravity).toBeTruthy();
     expect(store).toBeTruthy();
+  });
+
+  it('G16: enforces 6 consecutive auto-relays, holds excess without dropping, releases on Continue, and stops on [BRIDGE_DONE]', async () => {
+    const { dir, store, aside, router, worker } = createHarness();
+    const resumed: Array<{ sessionId: string; prompt: string }> = [];
+    aside.setBinaryPath('/fake/aside.exe');
+    aside.listSessions = async () => ({
+      sessions: [
+        { id: 'as-a', title: 'A', status: 'idle', incognito: false, ephemeral: false, createdAt: null, updatedAt: null, source: 'mock' },
+        { id: 'as-b', title: 'B', status: 'idle', incognito: false, ephemeral: false, createdAt: null, updatedAt: null, source: 'mock' },
+      ],
+    });
+    aside.run = async (args) => {
+      if (args[0] === 'session' && args[1] === 'resume') {
+        resumed.push({ sessionId: args[5], prompt: args[6] });
+        return { ok: true, stdout: '{"outcome":"completed"}', stderr: '', json: { outcome: 'completed' } };
+      }
+      return { ok: true, stdout: '{}', stderr: '', json: {} };
+    };
+
+    const binding = router.createBinding({
+      name: 'aside-loop-guard',
+      leftApp: 'aside',
+      leftSessionId: 'as-a',
+      leftTitle: 'A',
+      rightApp: 'aside',
+      rightSessionId: 'as-b',
+      rightTitle: 'B',
+    });
+
+    // 6 consecutive watcher_auto relays succeed
+    for (let i = 1; i <= 6; i++) {
+      const senderId = i % 2 === 1 ? 'as-a' : 'as-b';
+      const r = await router.sendFromAside({
+        asideSessionId: senderId,
+        bindingRef: binding.id,
+        body: `auto hop ${i}`,
+        origin: 'watcher_auto',
+      });
+      expect(r.ok).toBe(true);
+      expect(r.held).toBeFalsy();
+      expect(r.message?.deliveryState).toBe('queued');
+    }
+    expect(router.getAutoHopStatus(binding.id)).toEqual({ used: 6, max: 6 });
+
+    // Deliberate agent sends MUST NOT reset the auto-hop counter
+    const deliberate = await router.sendFromAside({
+      asideSessionId: 'as-a',
+      bindingRef: binding.id,
+      body: 'manual MCP status update',
+      origin: 'agent',
+    });
+    expect(deliberate.ok).toBe(true);
+    expect(deliberate.held).toBeFalsy();
+    expect(router.getAutoHopStatus(binding.id).used).toBe(6);
+
+    // 7th consecutive watcher_auto relay is HELD (never dropped)
+    const seventh = await router.sendFromAside({
+      asideSessionId: 'as-a',
+      bindingRef: binding.id,
+      body: 'auto hop 7 should hold',
+      origin: 'watcher_auto',
+    });
+    expect(seventh.ok).toBe(true);
+    expect(seventh.held).toBe(true);
+    expect(seventh.heldReason).toBe('auto_hop_cap');
+    expect(seventh.message?.deliveryState).toBeNull();
+    expect(store.listHeldMessages(binding.id).map((m) => m.id)).toEqual([seventh.message!.id]);
+
+    // DeliveryWorker does NOT deliver the held message
+    await worker.tick(Date.now() + 100);
+    expect(resumed.some((r) => r.prompt.includes('auto hop 7 should hold'))).toBe(false);
+
+    // Admin HTTP Continue endpoint releases held message & resets hops
+    const adminToken = 'test_g16_admin_token_1234567890';
+    const srv = createBridgeHttpServer(
+      {
+        host: '127.0.0.1',
+        port: 0,
+        https: false,
+        dataDir: dir,
+        dbPath: path.join(dir, 'bridge.db'),
+        adminToken,
+        runtimeStatePath: path.join(dir, 'runtime-state.json'),
+        asideBin: null,
+        asideTimeoutMs: 5000,
+      },
+      router,
+    );
+    const bound = await srv.start();
+    cleanups.push(async () => {
+      await srv.stop();
+    });
+    const contRes = await fetch(
+      `http://127.0.0.1:${bound.port}/api/bindings/${binding.id}/continue`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(contRes.status).toBe(200);
+    const contJson = (await contRes.json()) as { releasedCount: number };
+    expect(contJson.releasedCount).toBe(1);
+    expect(router.getAutoHopStatus(binding.id).used).toBe(0);
+
+    await worker.tick(Date.now() + 200);
+    expect(resumed.some((r) => r.prompt.includes('auto hop 7 should hold'))).toBe(true);
+
+    // Configurable hourly limit for deliberate sends holds without dropping & can be raised
+    router.setHourlySendLimit(binding.id, 2);
+    const d1 = await router.sendFromAside({ asideSessionId: 'as-a', bindingRef: binding.id, body: 'delib 1' });
+    const d2 = await router.sendFromAside({ asideSessionId: 'as-a', bindingRef: binding.id, body: 'delib 2' });
+    const d3 = await router.sendFromAside({ asideSessionId: 'as-a', bindingRef: binding.id, body: 'delib 3 held' });
+    expect(d1.held).toBeFalsy();
+    expect(d2.held).toBeFalsy();
+    expect(d3.held).toBe(true);
+    expect(d3.heldReason).toBe('hourly_limit');
+
+    const raised = router.continueHeldMessages(binding.id, { raiseHourlyLimitTo: 10 });
+    expect(raised.releasedCount).toBe(1);
+    expect(raised.hourlyLimit).toBe(10);
+
+    // [BRIDGE_DONE] delivers once with stop notice and suppresses watcher auto-relay of the answer
+    const doneSend = await router.sendFromAside({
+      asideSessionId: 'as-a',
+      bindingRef: binding.id,
+      body: 'All checks passed. [BRIDGE_DONE]',
+    });
+    expect(doneSend.ok).toBe(true);
+    const envText = formatAsideDeliveryEnvelope(binding, [doneSend.message!], {
+      targetSide: 'right',
+    });
+    expect(envText).toContain('[BRIDGE_DONE]');
+    expect(envText).toContain('do NOT reply to continue cross-communication');
+
+    await worker.tick(Date.now() + 300);
+
+    // Watcher sees as-b answer after the [BRIDGE_DONE] turn -> MUST NOT auto-relay back to as-a
+    let revB = 1;
+    let ansB = 'baseline';
+    aside.inspectSession = async (id) => ({
+      ok: true,
+      session: { id, status: 'idle', transcriptRevision: id === 'as-b' ? revB : 1 },
+      answer: id === 'as-b' ? ansB : 'baseline-a',
+    });
+    const watcher = new VerificationAutoWatcher(router, 60_000);
+    await watcher.pollOnce(); // seed baseline
+    revB = 2;
+    ansB = 'Thanks, acknowledged.';
+    const pollAfterDone = await watcher.pollOnce();
+    expect(pollAfterDone.repliesRelayed).toBe(0);
+  });
+
+  it('G17: watcher relays Aside replies ONLY to the single channel that started the turn and ignores unsolicited turns', async () => {
+    const { aside, antigravity, router, worker } = createHarness();
+    const pushed: Array<{ conversationId: string; prompt: string }> = [];
+    antigravity.pushMessage = async (conversationId, prompt) => {
+      pushed.push({ conversationId, prompt });
+      return { delivered: true, detail: `pushed to ${conversationId}` };
+    };
+    aside.setBinaryPath('/fake/aside.exe');
+    aside.listSessions = async () => ({
+      sessions: [
+        { id: 'as-shared', title: 'Shared Aside', status: 'idle', incognito: false, ephemeral: false, createdAt: null, updatedAt: null, source: 'mock' },
+      ],
+    });
+    aside.run = async () => ({
+      ok: true,
+      stdout: '{"outcome":"completed"}',
+      stderr: '',
+      json: { outcome: 'completed' },
+    });
+
+    const b1 = router.createBinding({
+      name: 'chan-one',
+      antigravityConversationId: 'agy-1',
+      asideSessionId: 'as-shared',
+    });
+    const b2 = router.createBinding({
+      name: 'chan-two',
+      antigravityConversationId: 'agy-2',
+      asideSessionId: 'as-shared',
+    });
+
+    let rev = 10;
+    let ans = 'initial';
+    aside.inspectSession = async () => ({
+      ok: true,
+      session: { id: 'as-shared', status: 'idle', transcriptRevision: rev },
+      answer: ans,
+    });
+
+    const watcher = new VerificationAutoWatcher(router, 60_000);
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+
+    // 1. Unsolicited Aside turn (user talked directly to Aside; no Bridge message started it)
+    rev = 11;
+    ans = 'Private answer for Abe only';
+    expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
+    await worker.tick(Date.now() + 100);
+    expect(pushed).toHaveLength(0);
+
+    // 2. Bridge message sent on b1 ONLY -> reply must relay ONLY to agy-1 (never agy-2)
+    await router.sendFromAntigravity({
+      conversationId: 'agy-1',
+      bindingRef: b1.id,
+      body: 'Run check for chan-one',
+    });
+    await worker.tick(Date.now() + 200);
+
+    rev = 12;
+    ans = 'Result specifically for chan-one';
+    const relayed = await watcher.pollOnce();
+    expect(relayed.repliesRelayed).toBe(1);
+    await worker.tick(Date.now() + 300);
+
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0].conversationId).toBe('agy-1');
+    expect(pushed[0].prompt).toContain('Result specifically for chan-one');
+
+    // Verify b2 has zero messages from this turn
+    const b2Inbox = router.receiveForAntigravity({
+      conversationId: 'agy-2',
+      bindingRef: b2.id,
+      unreadOnly: false,
+    });
+    expect(b2Inbox.messages).toHaveLength(0);
   });
 });

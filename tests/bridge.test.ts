@@ -382,7 +382,7 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
       asideDeliveryMode: 'push_resume',
     });
 
-    // 1. Non-blocking enqueue from Control Center Relay Chat
+    // 1. Non-blocking enqueue from Control Center Relay Chat, delivered into Aside by DeliveryWorker
     const opRes = await router.sendFromOperator({
       bindingRef: binding.name,
       sender: 'operator',
@@ -392,19 +392,42 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
     expect(opRes.ok).toBe(true);
     expect(opRes.message?.deliveryState).toBe('queued');
 
-    // 2. Asynchronous reply sync when Aside finishes a new turn later
+    const watcher = new VerificationAutoWatcher(router, 60_000);
+    const worker = new DeliveryWorker(router, 60_000);
+
+    // 2. Seed watcher baseline before Bridge starts the turn in Aside
     const inspectSpy = vi.spyOn(aside, 'inspectSession');
     inspectSpy.mockResolvedValueOnce({
       ok: true,
       session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 10 },
       answer: 'Aside verified staging page OK',
     });
-    const watcher = new VerificationAutoWatcher(router, 60_000);
-    const worker = new DeliveryWorker(router, 60_000);
-    // First poll seeds baseline — does not duplicate existing answer
     expect((await watcher.pollOnce()).repliesRelayed).toBe(0);
 
-    // New turn arrives in Aside directly (revision 11, new answer)
+    // Deliver the operator prompt into Aside (marks Bridge-initiated turn on gta6-gta6)
+    vi.spyOn(aside, 'listSessions').mockResolvedValueOnce({
+      sessions: [
+        {
+          id: 'aside-gta6',
+          title: 'gta6',
+          status: 'idle',
+          incognito: false,
+          ephemeral: false,
+          createdAt: null,
+          updatedAt: null,
+          source: 'mock',
+        },
+      ],
+    });
+    vi.spyOn(aside, 'run').mockResolvedValueOnce({
+      ok: true,
+      stdout: '{"outcome":"completed"}',
+      stderr: '',
+      json: { outcome: 'completed' },
+    });
+    await worker.tick(Date.now() + 100);
+
+    // New turn arrives in Aside replying to the Bridge-initiated turn (revision 11, new answer)
     inspectSpy.mockResolvedValueOnce({
       ok: true,
       session: { id: 'aside-gta6', status: 'idle', transcriptRevision: 11 },
@@ -412,7 +435,7 @@ describe('Mobile Verification Handoffs (GitHub, Google, Apple, GAuth, Facebook, 
     });
     const synced = await watcher.pollOnce();
     expect(synced.repliesRelayed).toBe(1);
-    await worker.tick();
+    await worker.tick(Date.now() + 200);
     expect(antigravity.pushMessage).toHaveBeenCalledTimes(1);
     expect(antigravity.pushMessage).toHaveBeenCalledWith(
       'conv-gta6',

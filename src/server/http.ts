@@ -1302,7 +1302,31 @@ export function createBridgeHttpServer(
         }
       }
 
-      // Execute in-bridge command (/aside, /agy, /both, /steer, /queue, /inspect, /stop, /pause, /resume, /reset-hops, /verify)
+      // G16: Release held messages (auto-hop cap or hourly limit) & reset counters
+      const continueMatch = pathname.match(/^\/api\/bindings\/([^/]+)\/continue$/);
+      if (method === 'POST' && continueMatch) {
+        if (!auth.isAdmin) {
+          sendJson(res, 403, { ok: false, error: 'Admin access required.' });
+          return;
+        }
+        const id = decodeURIComponent(continueMatch[1]);
+        const body = (await readJsonBody(req).catch(() => ({}))) as Record<
+          string,
+          unknown
+        >;
+        const raiseHourlyLimitTo =
+          typeof body.hourlyLimit === 'number' && Number.isFinite(body.hourlyLimit)
+            ? body.hourlyLimit
+            : undefined;
+        const result = router.continueHeldMessages(id, {
+          raiseHourlyLimitTo,
+          actor: auth.actor,
+        });
+        sendJson(res, result.ok ? 200 : 404, result);
+        return;
+      }
+
+      // Execute in-bridge command (/aside, /agy, /left, /right, /both, /steer, /queue, /inspect, /stop, /pause, /resume, /reset-hops, /continue, /verify)
       const cmdMatch = pathname.match(/^\/api\/bindings\/([^/]+)\/command$/);
       if (method === 'POST' && cmdMatch) {
         const id = decodeURIComponent(cmdMatch[1]);

@@ -943,7 +943,32 @@ function renderStream() {
   const failedBanner = $('failed-delivery-banner');
   if (failedBanner) {
     const failedList = state.status?.failedDeliveries || [];
-    if (failedList.length > 0) {
+    const heldList = (!isGlobal ? rawList : []).filter(
+      (m) => m.metadata?.heldReason && m.deliveryState === null,
+    );
+    if (heldList.length > 0) {
+      failedBanner.classList.remove('hidden');
+      const reasonTxt =
+        heldList[0].metadata?.heldReason === 'auto_hop_cap'
+          ? 'Automatic relay limit reached.'
+          : 'Hourly send limit reached.';
+      failedBanner.innerHTML = `
+        <span><strong>${heldList.length}</strong> message(s) held (${escapeHtml(reasonTxt)})</span>
+        <div class="failed-banner-actions">
+          <button type="button" class="btn btn-primary btn-xs" id="continue-held-btn">Continue</button>
+        </div>`;
+      $('continue-held-btn')?.addEventListener('click', async () => {
+        try {
+          await api(
+            `/api/bindings/${encodeURIComponent(state.activeRelayBindingId)}/continue`,
+            { method: 'POST', body: {} },
+          );
+          await Promise.all([refreshAll(), loadDashboard()]);
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    } else if (failedList.length > 0) {
       failedBanner.classList.remove('hidden');
       failedBanner.innerHTML = `
         <span><strong>${failedList.length}</strong> message(s) failed delivery after 10 min retries.</span>

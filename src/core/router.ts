@@ -30,6 +30,8 @@ import { SessionPolicyEngine } from './policy.js';
 
 export interface SendResult {
   ok: boolean;
+  held?: boolean;
+  heldReason?: 'auto_hop_cap' | 'hourly_limit';
   error?: string;
   policyCode?: string;
   binding?: SessionBinding;
@@ -39,6 +41,16 @@ export interface SendResult {
 }
 
 const MAX_AUTO_HOPS_PER_BURST = 6;
+const DEFAULT_HOURLY_SEND_LIMIT = Number(
+  process.env.BRIDGE_HOURLY_SEND_LIMIT || 60,
+);
+const HOURLY_WINDOW_MS = 60 * 60_000;
+
+export interface BridgeInitiatedTurn {
+  bindingId: string;
+  suppressAutoRelay: boolean;
+  recordedAt: number;
+}
 
 export class BridgeRouter extends EventEmitter {
   readonly policy: SessionPolicyEngine;
@@ -49,6 +61,12 @@ export class BridgeRouter extends EventEmitter {
   >();
   private readonly seenAsideAnswers = new Map<string, string>();
   private readonly autoHopCounts = new Map<string, number>();
+  private readonly deliberateSendTimestamps = new Map<string, number[]>();
+  private readonly hourlySendLimits = new Map<string, number>();
+  private readonly bridgeInitiatedAsideTurns = new Map<
+    string,
+    BridgeInitiatedTurn
+  >();
 
   constructor(
     readonly store: BridgeStore,
@@ -121,14 +139,142 @@ export class BridgeRouter extends EventEmitter {
     };
   }
 
-  private consumeAutoHop(bindingId: string): { allowed: boolean; remaining: number } {
+  getHourlySendLimit(bindingId: string): number {
+    const custom = this.hourlySendLimits.get(bindingId);
+    if (custom && custom > 0) return custom;
+    return Number.isFinite(DEFAULT_HOURLY_SEND_LIMIT) && DEFAULT_HOURLY_SEND_LIMIT > 0
+      ? DEFAULT_HOURLY_SEND_LIMIT
+      : 60;
+  }
+
+  setHourlySendLimit(bindingId: string, limit: number): number {
+    const clamped = Math.max(1, Math.min(Math.floor(limit), 1000));
+    this.hourlySendLimits.set(bindingId, clamped);
+    return clamped;
+  }
+
+  getHourlySendStatus(bindingId: string, nowMs = Date.now()): { used: number; max: number } {
+    const cutoff = nowMs - HOURLY_WINDOW_MS;
+    const pruned = (this.deliberateSendTimestamps.get(bindingId) ?? []).filter(
+      (ts) => ts > cutoff,
+    );
+    this.deliberateSendTimestamps.set(bindingId, pruned);
+    return { used: pruned.length, max: this.getHourlySendLimit(bindingId) };
+  }
+
+  private consumeDeliberateHourlySlot(
+    bindingId: string,
+    nowMs = Date.now(),
+  ): { allowed: boolean; used: number; max: number } {
+    const status = this.getHourlySendStatus(bindingId, nowMs);
+    if (status.used >= status.max) {
+      return { allowed: false, used: status.used, max: status.max };
+    }
+    const next = [...(this.deliberateSendTimestamps.get(bindingId) ?? []), nowMs];
+    this.deliberateSendTimestamps.set(bindingId, next);
+    return { allowed: true, used: next.length, max: status.max };
+  }
+
+  /**
+   * G16: Releases all held messages on `bindingId`, resets consecutive auto-hops,
+   * clears the current hourly send window (optionally raising the hourly cap),
+   * and immediately ticks the delivery worker.
+   */
+  continueHeldMessages(
+    bindingRef: string,
+    opts?: { raiseHourlyLimitTo?: number; actor?: string; nowMs?: number },
+  ): {
+    ok: boolean;
+    releasedCount: number;
+    hourlyLimit?: number;
+    messages?: BridgeMessage[];
+    error?: string;
+  } {
+    const binding = this.store.getBindingByIdOrName(bindingRef);
+    if (!binding) {
+      return { ok: false, releasedCount: 0, error: `Binding "${bindingRef}" not found.` };
+    }
+    this.resetAutoHops(binding.id);
+    this.deliberateSendTimestamps.set(binding.id, []);
+    let hourlyLimit = this.getHourlySendLimit(binding.id);
+    if (opts?.raiseHourlyLimitTo && opts.raiseHourlyLimitTo > 0) {
+      hourlyLimit = this.setHourlySendLimit(binding.id, opts.raiseHourlyLimitTo);
+    }
+    const released = this.store.releaseHeldMessages(
+      binding.id,
+      opts?.nowMs ?? Date.now(),
+    );
+    for (const m of released) {
+      this.emitEvent('message:updated', m);
+    }
+    const audit = this.store.recordAudit({
+      eventType: 'delivery_continued',
+      actor: opts?.actor ?? 'operator',
+      bindingId: binding.id,
+      allowed: true,
+      reason: `Continued "${binding.name}": reset auto-hops, released ${released.length} held message(s) (hourly limit=${hourlyLimit})`,
+      details: { releasedIds: released.map((m) => m.id), hourlyLimit },
+    });
+    this.emitEvent('audit:created', audit);
+    if (released.length > 0) {
+      void this.deliveryWorker?.tick();
+    }
+    return {
+      ok: true,
+      releasedCount: released.length,
+      hourlyLimit,
+      messages: released,
+    };
+  }
+
+  /**
+   * G17: Records which channel initiated the active turn on an Aside session,
+   * and whether the delivered message carried `[BRIDGE_DONE]` (suppressing auto-relay of its reply).
+   */
+  recordBridgeInitiatedAsideTurn(
+    asideSessionId: string,
+    bindingId: string,
+    opts?: { suppressAutoRelay?: boolean; reconcile?: boolean },
+  ): void {
+    this.bridgeInitiatedAsideTurns.set(asideSessionId, {
+      bindingId,
+      suppressAutoRelay: Boolean(opts?.suppressAutoRelay),
+      recordedAt: Date.now(),
+    });
+  }
+
+  clearBridgeInitiatedAsideTurn(
+    asideSessionId: string,
+    bindingId?: string,
+  ): void {
+    const existing = this.bridgeInitiatedAsideTurns.get(asideSessionId);
+    if (!existing) return;
+    if (!bindingId || existing.bindingId === bindingId) {
+      this.bridgeInitiatedAsideTurns.delete(asideSessionId);
+    }
+  }
+
+  consumeBridgeInitiatedAsideTurn(
+    asideSessionId: string,
+  ): BridgeInitiatedTurn | null {
+    const entry = this.bridgeInitiatedAsideTurns.get(asideSessionId) ?? null;
+    if (entry) {
+      this.bridgeInitiatedAsideTurns.delete(asideSessionId);
+      if (Date.now() - entry.recordedAt >= 30 * 60_000) {
+        return null;
+      }
+    }
+    return entry;
+  }
+
+  private consumeAutoHop(bindingId: string): { allowed: boolean; used: number; remaining: number } {
     const used = this.autoHopCounts.get(bindingId) ?? 0;
     if (used >= MAX_AUTO_HOPS_PER_BURST) {
-      return { allowed: false, remaining: 0 };
+      return { allowed: false, used, remaining: 0 };
     }
     const next = used + 1;
     this.autoHopCounts.set(bindingId, next);
-    return { allowed: true, remaining: MAX_AUTO_HOPS_PER_BURST - next };
+    return { allowed: true, used: next, remaining: MAX_AUTO_HOPS_PER_BURST - next };
   }
 
   markAsideAnswerSeen(asideSessionId: string, answer: string): void {
@@ -498,8 +644,8 @@ export class BridgeRouter extends EventEmitter {
     const binding = decision.binding;
     const caller = decision.caller;
     const peer = decision.peer;
-    // Human/operator message starts a fresh back-and-forth burst budget
-    this.resetAutoHops(binding.id);
+    // G16: NEVER reset auto-hops on agent sends; enforce deliberate hourly send limit (hold, never drop).
+    const hourly = this.consumeDeliberateHourlySlot(binding.id);
 
     const attachments = opts.attachments ?? [];
     const peerIsAside = peer.app === 'aside';
@@ -508,7 +654,54 @@ export class BridgeRouter extends EventEmitter {
       (peerIsAside ? binding.asideDeliveryMode : binding.agyDeliveryMode);
     const isInbox = mode === 'inbox';
     const hasDoneMarker = /\[BRIDGE_DONE\]/i.test(opts.body);
-    const hop = isInbox ? null : this.consumeAutoHop(binding.id);
+    const hopStatus = this.getAutoHopStatus(binding.id);
+
+    if (!hourly.allowed) {
+      const heldMsg = this.store.createMessage({
+        bindingId: binding.id,
+        sender: 'antigravity',
+        recipient: peer.app,
+        kind: opts.kind ?? 'message',
+        body: opts.body,
+        attachments,
+        metadata: {
+          antigravityConversationId: caller.sessionId,
+          ...(peerIsAside ? { asideSessionId: peer.sessionId } : {}),
+          senderSide: caller.side,
+          senderSessionId: caller.sessionId,
+          targetSide: peer.side,
+          targetSessionId: peer.sessionId,
+          targetApp: peer.app,
+          requestedMode: mode,
+          heldReason: 'hourly_limit',
+          stopped: hasDoneMarker,
+          ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
+          ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
+        },
+        deliveryStatus: 'queued',
+        deliveryState: null,
+        nextAttemptAt: null,
+        deliveryDetail: `Held: hourly send limit (${hourly.max}/hr) reached. Click Continue to release.`,
+      });
+      this.emitEvent('message:created', heldMsg);
+      const audit = this.store.recordAudit({
+        eventType: 'delivery_held',
+        actor: 'antigravity',
+        sessionId: caller.sessionId,
+        bindingId: binding.id,
+        allowed: false,
+        reason: `Held message ${heldMsg.id}: deliberate hourly limit (${hourly.max}/hr) reached`,
+        details: { messageId: heldMsg.id, heldReason: 'hourly_limit' },
+      });
+      this.emitEvent('audit:created', audit);
+      return {
+        ok: true,
+        held: true,
+        heldReason: 'hourly_limit',
+        binding,
+        message: heldMsg,
+      };
+    }
 
     const msg = this.store.createMessage({
       bindingId: binding.id,
@@ -526,12 +719,8 @@ export class BridgeRouter extends EventEmitter {
         targetSessionId: peer.sessionId,
         targetApp: peer.app,
         requestedMode: mode,
-        ...(hop
-          ? {
-              autoTurnsLeft: hop.remaining,
-              ...(peerIsAside ? {} : { stopped: hasDoneMarker || !hop.allowed }),
-            }
-          : {}),
+        autoTurnsLeft: Math.max(0, hopStatus.max - hopStatus.used),
+        ...(hasDoneMarker ? { stopped: true } : {}),
         ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
         ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
       },
@@ -566,6 +755,7 @@ export class BridgeRouter extends EventEmitter {
     messageType?: string;
     kind?: MessageKind;
     attachments?: AttachmentRef[];
+    origin?: 'agent' | 'watcher_auto';
     deliveryOverride?:
       | 'hybrid'
       | 'push'
@@ -594,8 +784,7 @@ export class BridgeRouter extends EventEmitter {
     const binding = decision.binding;
     const caller = decision.caller;
     const peer = decision.peer;
-    // Human/operator message starts a fresh back-and-forth burst budget
-    this.resetAutoHops(binding.id);
+    const isAutoRelay = opts.origin === 'watcher_auto';
 
     const attachments = opts.attachments ?? [];
     const peerIsAgy = peer.app === 'antigravity';
@@ -604,7 +793,85 @@ export class BridgeRouter extends EventEmitter {
       (peerIsAgy ? binding.agyDeliveryMode : binding.asideDeliveryMode);
     const isInbox = mode === 'inbox';
     const hasDoneMarker = /\[BRIDGE_DONE\]/i.test(opts.body);
-    const hop = isInbox ? null : this.consumeAutoHop(binding.id);
+
+    // G16: Automatic relays enforce the strict 6-hop cap without resetting;
+    // deliberate MCP sends enforce the separate hourly limit. Both HOLD (never drop).
+    let heldReason: 'auto_hop_cap' | 'hourly_limit' | null = null;
+    let heldDetail = '';
+    let autoTurnsLeft = Math.max(
+      0,
+      this.getAutoHopStatus(binding.id).max - this.getAutoHopStatus(binding.id).used,
+    );
+    let stopped = hasDoneMarker;
+
+    if (isAutoRelay) {
+      const hop = this.consumeAutoHop(binding.id);
+      autoTurnsLeft = hop.remaining;
+      if (!hop.allowed) {
+        heldReason = 'auto_hop_cap';
+        heldDetail = `Held: automatic relay limit (${MAX_AUTO_HOPS_PER_BURST}) reached. Click Continue to resume.`;
+        stopped = true;
+      } else if (hop.remaining === 0) {
+        stopped = true;
+      }
+    } else {
+      // Explicit MCP send from Aside already answered this channel; clear pending
+      // watcher auto-relay so the user-facing summary for this turn isn't double-relayed.
+      this.clearBridgeInitiatedAsideTurn(caller.sessionId, binding.id);
+      const hourly = this.consumeDeliberateHourlySlot(binding.id);
+      if (!hourly.allowed) {
+        heldReason = 'hourly_limit';
+        heldDetail = `Held: hourly send limit (${hourly.max}/hr) reached. Click Continue to release.`;
+      }
+    }
+
+    if (heldReason) {
+      const heldMsg = this.store.createMessage({
+        bindingId: binding.id,
+        sender: 'aside',
+        recipient: peer.app,
+        kind: opts.kind ?? 'message',
+        body: opts.body,
+        attachments,
+        metadata: {
+          asideSessionId: caller.sessionId,
+          ...(peerIsAgy ? { antigravityConversationId: peer.sessionId } : {}),
+          senderSide: caller.side,
+          senderSessionId: caller.sessionId,
+          targetSide: peer.side,
+          targetSessionId: peer.sessionId,
+          targetApp: peer.app,
+          requestedMode: mode,
+          heldReason,
+          autoTurnsLeft,
+          stopped: true,
+          ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
+          ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
+        },
+        deliveryStatus: 'queued',
+        deliveryState: null,
+        nextAttemptAt: null,
+        deliveryDetail: heldDetail,
+      });
+      this.emitEvent('message:created', heldMsg);
+      const audit = this.store.recordAudit({
+        eventType: 'delivery_held',
+        actor: isAutoRelay ? 'watcher_auto' : 'aside',
+        sessionId: caller.sessionId,
+        bindingId: binding.id,
+        allowed: false,
+        reason: `Held message ${heldMsg.id}: ${heldDetail}`,
+        details: { messageId: heldMsg.id, heldReason },
+      });
+      this.emitEvent('audit:created', audit);
+      return {
+        ok: true,
+        held: true,
+        heldReason,
+        binding,
+        message: heldMsg,
+      };
+    }
 
     const msg = this.store.createMessage({
       bindingId: binding.id,
@@ -622,12 +889,8 @@ export class BridgeRouter extends EventEmitter {
         targetSessionId: peer.sessionId,
         targetApp: peer.app,
         requestedMode: mode,
-        ...(hop
-          ? {
-              autoTurnsLeft: hop.remaining,
-              stopped: hasDoneMarker || !hop.allowed,
-            }
-          : {}),
+        autoTurnsLeft,
+        stopped,
         ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
         ...(opts.messageType?.trim() ? { messageType: opts.messageType.trim() } : {}),
       },
@@ -774,6 +1037,7 @@ export class BridgeRouter extends EventEmitter {
       | 'pause'
       | 'resume'
       | 'reset_hops'
+      | 'continue'
       | 'verify';
     arg?: string;
     actor?: string;
@@ -856,6 +1120,9 @@ export class BridgeRouter extends EventEmitter {
           case 'reset':
             action = 'reset_hops';
             break;
+          case 'continue':
+            action = 'continue';
+            break;
           case 'verify':
             action = 'verify';
             break;
@@ -899,6 +1166,27 @@ export class BridgeRouter extends EventEmitter {
         action,
         summary: `Activated binding "${binding.name}".`,
         data: { binding: updated },
+      };
+    }
+
+    if (action === 'continue') {
+      const parsedLimit = arg && /^\d+$/.test(arg) ? Number(arg) : undefined;
+      const res = this.continueHeldMessages(binding.id, {
+        raiseHourlyLimitTo: parsedLimit,
+        actor,
+      });
+      return {
+        ok: res.ok,
+        action,
+        summary: res.ok
+          ? `Released ${res.releasedCount} held message(s) and reset limits (${res.hourlyLimit}/hr).`
+          : res.error ?? 'Failed to continue.',
+        error: res.error,
+        data: {
+          releasedCount: res.releasedCount,
+          hourlyLimit: res.hourlyLimit,
+          hops: this.getAutoHopStatus(binding.id),
+        },
       };
     }
 

@@ -12,7 +12,11 @@ Status vocabulary: `open` · `built` (commit SHA) · `tested` (test name + CI ru
 |---|---|---|---|
 | **G1** | Mission Control task start does not run a real loop (`create_task_api` saves `running` with no worker; `task_run` logs hardcoded `allow`, `120` tokens, `\$0.0005`, `4 ms`). Build real `Plan → Critic → Gate → Act → StepLog` loop through `hub.handle_jsonrpc`, surviving restart, pausing on approvals, respecting caps & kill switch. | `uab-daemon/src/main.rs:2740`, `uab-mcp/src/hub.rs:2097-2183` | `open` |
 | **G2** | Chat launches vendor CLIs (`claude`, `codex`, `grok`, `gemini`, `opencode`) with page text and without locking down native shell/file/web tools or isolating cwd/env. Lock down flags + empty temp cwd + minimal env; refuse page attachment for any CLI whose lock-down isn't verified. | `uab-daemon/src/agents_runtime.rs:1597-1715` | `open` |
-| **G3** | `bridge_ask_model` (`mcp:<connector>:<tool>`) skips the R9 changed-tool description pin check (`hub.rs:882-933`). Unified behind `invoke_pinned_external_tool` + `pub(crate) call_tool` + fail-closed unlisted-tool guard. | `uab-mcp/src/hub.rs`, `uab-mcp/src/external.rs`, `g3_bridge_ask_model_blocks_rugpull_mcp_without_invoking_tool` | `tested` |
+| **G3** | `bridge_ask_model` (`mcp:<connector>:<tool>`) skips the R9 changed-tool description pin check (`hub.rs:882-933`). Unified behind `invoke_pinned_external_tool` + `pub(crate) call_tool` + fail-closed unlisted-tool guard. | `5346fc3` · `uab-mcp/src/hub.rs`, `uab-mcp/src/external.rs`, `g3_bridge_ask_model_blocks_rugpull_mcp_without_invoking_tool` | `tested` |
+| **G16** | Automatic relay cap never triggered (`resetAutoHops` called on every agent send; `[BRIDGE_DONE]` ignored in Aside envelope). Removed agent resets, enforced 6 consecutive `watcher_auto` hops, added separate configurable hourly limit for deliberate sends (holding instead of dropping + `POST /api/bindings/:id/continue` & Continue UI banner), and suppressed auto-relay on `[BRIDGE_DONE]` turns. | `src/core/router.ts`, `src/core/delivery.ts`, `src/store/db.ts`, `src/server/http.ts`, `web/app.js`, `tests/same-app-bindings.test.ts` (G16) | `tested` |
+| **G17** | `watcher.ts` broadcast Aside replies to every channel the session belonged to (even unsolicited turns). Recorded per-session FIFO Bridge-initiated turns so replies relay strictly to the single triggering channel and unsolicited turns never relay. | `src/core/watcher.ts`, `src/core/router.ts`, `src/core/delivery.ts`, `tests/same-app-bindings.test.ts` (G17) | `tested` |
+| **G18** | Connected external MCP tools (`mcp__...` and `bridge_ask_model` `mcp:...`) skip Ask and Guard mode checks (`hub.rs:963-972`, `policy.rs:783-803`). Enforce mode check inside `invoke_pinned_external_tool`, treat every tool as consequential unless Abe explicitly marked that exact pinned tool read-only (never trust server `readOnlyHint`), and bind single-use approvals to connector + tool + pin hash + exact arguments. | `uab-mcp/src/hub.rs`, `uab-core/src/policy.rs`, `uab-core/src/store.rs` | `open` |
+| **G19.1** | Agents still see changed/unapproved external MCP tool descriptions in `list_tools_for_session` (`hub.rs:817-833`) and `bridge_list_model_providers` (`hub.rs:1881-1905`). Filter out any tool whose approved pin does not match (do with G18). | `uab-mcp/src/hub.rs`, `uab-mcp/src/external.rs` | `open` |
 
 ---
 
@@ -27,6 +31,7 @@ Status vocabulary: `open` · `built` (commit SHA) · `tested` (test name + CI ru
 | **G8** | Codex session token is passed in CLI arguments (`-c ...UAB_SESSION_TOKEN=`), and prompts are passed on the command line where local processes can read them. Pass token via env/`0600` file, prompt via stdin (or `--` separator). | `uab-daemon/src/agents_runtime.rs:1624-1628` | `open` |
 | **G9** | `mcpAttached` reports `true` for Grok, Gemini, and OpenCode even when Bridge never passed its MCP config or observed a session connect. | `uab-daemon/src/agents_runtime.rs` | `open` |
 | **G10** | Truncating tool results at 4,000 chars and tab snapshots at 12,000 chars can drop the closing untrusted-data fence. Truncate content BEFORE fencing. | `uab-daemon/src/agents_runtime.rs:1133,1507` | `open` |
+| **G19.2-4** | Remaining changed-tool protection holes: (2) never retry `tools/call` on stdio error/timeout (return "result unknown") and re-verify newly spawned processes before first call; (3) make `resolve_approval` update the pin to the exact hash Abe approved (and show schema diff); (4) stop process & clear pins on connector edit/disable/delete, plus periodic pin re-check for HTTP connectors. | `uab-mcp/src/external.rs`, `uab-daemon/src/main.rs`, `uab-core/src/store.rs` | `open` |
 
 ---
 
@@ -38,7 +43,7 @@ Status vocabulary: `open` · `built` (commit SHA) · `tested` (test name + CI ru
 | **G12** | Phone approvals away from the desk | Signed approvals exist; `daemon/ui/mobile.html` lacks Service Worker, Web Push subscription flow, and Take Over / Hand Back view. | `open` |
 | **G13** | Windows-native Core (`uab-daemon.exe`) | Needs Windows `rustup` (`x86_64-pc-windows-msvc`). | `waiting-on-abe` (install Windows `rustup`) |
 | **G14** | Chromium fork M0 | Abe approved full Chromium fork on 2026-12-22, installed VS ATL/MFC + Windows Debugging Tools, and started `C:\src\chromium` fetch; M1 patches wait on M0 vanilla build completion. | `waiting-on-abe` (M0 checkout/build in progress) |
-| **G15** | Align `MASTER_PROMPT.md` with `ADR-0002` | `MASTER_PROMPT.md` updated to v1.2 recording Abe's 2026-12-22 decision for Thin Full Chromium Fork (Desktop) + Tauri 2 Mobile. | `built` (pending Aside review) |
+| **G15** | Align `MASTER_PROMPT.md` with `ADR-0002` | All remaining Tauri + CEF references (`SHIP ORDER`, §1, §4, §7, §10 `O3`) aligned with Thin Full Chromium Fork (Desktop) + Tauri 2 Mobile (`ADR-0002`). | `tested` (`pnpm chromium:validate`) |
 
 ---
 

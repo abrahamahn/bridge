@@ -302,17 +302,24 @@ export class VerificationAutoWatcher {
       this.baselines.set(asideSessionId, { revision, answer });
       this.router.markAsideAnswerSeen(asideSessionId, answer);
 
-      for (const { binding, side } of entries) {
-        if (!directionAllowsSendFromSide(binding.direction, side)) continue;
-        const sent = await this.router.sendFromAside({
-          asideSessionId,
-          channelToken: binding.channelToken,
-          bindingRef: binding.id,
-          body: answer,
-          kind: 'task_result',
-        });
-        if (sent.ok) {
-          repliesRelayed++;
+      // G17 + G16: Relay ONLY to the single channel whose Bridge message started this turn.
+      // If no Bridge message started this turn (e.g., user spoke directly to Aside) or the
+      // triggering message carried [BRIDGE_DONE], do NOT auto-relay.
+      const originTurn = this.router.consumeBridgeInitiatedAsideTurn(asideSessionId);
+      if (originTurn && !originTurn.suppressAutoRelay) {
+        const match = entries.find((e) => e.binding.id === originTurn.bindingId);
+        if (match && directionAllowsSendFromSide(match.binding.direction, match.side)) {
+          const sent = await this.router.sendFromAside({
+            asideSessionId,
+            channelToken: match.binding.channelToken,
+            bindingRef: match.binding.id,
+            body: answer,
+            kind: 'task_result',
+            origin: 'watcher_auto',
+          });
+          if (sent.ok && !sent.held) {
+            repliesRelayed++;
+          }
         }
       }
     } else if (answerChanged && status !== 'running') {

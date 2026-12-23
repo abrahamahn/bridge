@@ -1689,6 +1689,7 @@ dependencies = [
  "uab-core",
  "uab-mcp",
  "uab-os",
+ "url",
  "uuid",
 ]
 

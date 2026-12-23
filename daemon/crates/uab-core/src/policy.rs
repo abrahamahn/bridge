@@ -260,6 +260,8 @@ pub fn check_fs_hard_denylist(
             (".config/chromium", "Chromium profile directory"),
             (".config/microsoft-edge", "Edge profile directory"),
             (".config/BraveSoftware", "Brave profile directory"),
+            (".config/code-server", "Embedded IDE code-server config (~/.config/code-server)"),
+            (".local/share/code-server", "Embedded IDE code-server data (~/.local/share/code-server)"),
         ];
         for (rel, label) in protected_home_entries {
             let target = canonicalize_strict(&home_path.join(rel));
@@ -329,6 +331,8 @@ pub fn check_fs_hard_denylist(
         ("/windows/system32/config/sam", "Windows SAM hive"),
         ("/windows/system32/config/security", "Windows SECURITY hive"),
         ("/.local/share/keyrings", "Linux OS keyring"),
+        ("/.config/code-server/", "Embedded IDE code-server config"),
+        ("/.local/share/code-server/", "Embedded IDE code-server data"),
     ];
     for (pat, label) in blocked_subpaths {
         let dir_only = pat.trim_end_matches('/');
@@ -347,6 +351,8 @@ pub fn check_fs_hard_denylist(
                 | "admin.token"
                 | "uab.db"
                 | "bridge.db"
+                | "code-server.yaml"
+                | "ide-password"
                 | ".claude.json"
                 | ".npmrc"
                 | ".git-credentials"

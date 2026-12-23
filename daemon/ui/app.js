@@ -20,6 +20,7 @@ const state = {
   nodes: [],
   localNodeId: null,
   mobileDevices: [],
+  ide: null,
   osWinLockedUntil: 0,
   lastFocusedConsequentialApprovalId: null,
 };
@@ -202,7 +203,7 @@ function setupTabs() {
 
 async function refreshAll() {
   try {
-    const [status, sesRes, connRes, tabsRes, aprRes, audRes, leaseRes, taskRes, vaultRes, nodeRes, mobRes] =
+    const [status, sesRes, connRes, tabsRes, aprRes, audRes, leaseRes, taskRes, vaultRes, nodeRes, mobRes, ideRes] =
       await Promise.all([
         api('/api/status'),
         api('/api/sessions'),
@@ -215,6 +216,7 @@ async function refreshAll() {
         api('/api/vault').catch(() => ({ credentials: [] })),
         api('/api/nodes').catch(() => ({ nodes: [], localNodeId: null })),
         api('/api/mobile/devices').catch(() => ({ devices: [] })),
+        api('/api/ide/status').catch(() => null),
       ]);
 
     state.status = status;
@@ -229,6 +231,7 @@ async function refreshAll() {
     state.nodes = nodeRes.nodes || [];
     state.localNodeId = nodeRes.localNodeId || null;
     state.mobileDevices = mobRes.devices || [];
+    state.ide = ideRes?.ide || null;
 
     if (!state.activeSessionId && state.sessions.length) {
       state.activeSessionId = state.sessions[0].id;
@@ -242,6 +245,7 @@ async function refreshAll() {
 
     renderStatus();
     renderTabs();
+    renderIde();
     renderLeases();
     renderMissionControl();
     renderMeshNodes();
@@ -608,6 +612,48 @@ function renderConnectors() {
       refreshAll();
     });
   });
+}
+
+function renderIde() {
+  const ide = state.ide;
+  const chip = $('ide-status-chip');
+  const startBtn = $('ide-start-btn');
+  const stopBtn = $('ide-stop-btn');
+  const openLink = $('ide-open-link');
+  const copyPwBtn = $('ide-copy-pw-btn');
+  const metaEl = $('ide-meta');
+  const wsInput = $('ide-workspace');
+  if (!chip || !startBtn || !stopBtn || !openLink || !copyPwBtn || !metaEl) return;
+
+  const running = Boolean(ide?.running);
+  chip.classList.toggle('online', running);
+  chip.querySelector('span').textContent = running
+    ? `ide.localhost:${ide.port}`
+    : ide?.binaryFound
+      ? 'Stopped'
+      : 'Unavailable';
+
+  startBtn.classList.toggle('hidden', running);
+  startBtn.disabled = Boolean(ide && !ide.versionOk);
+  stopBtn.classList.toggle('hidden', !running);
+  openLink.classList.toggle('hidden', !running || !ide?.url);
+  copyPwBtn.classList.toggle('hidden', !running || !ide?.hasPassword);
+  if (running && ide?.url) {
+    openLink.href = ide.url;
+  }
+  if (wsInput && !wsInput.value && ide?.workspace) {
+    wsInput.value = ide.workspace;
+  }
+
+  const rows = [];
+  if (running && ide?.workspace) {
+    rows.push(`<div class="row-item"><div class="row-main"><div class="row-title">${esc(ide.workspace)}</div><div class="row-sub">code-server ${esc(ide.version || '')} · ${esc(ide.extensionGallery || 'Open VSX')} · Agents blocked</div></div></div>`);
+  } else if (ide?.note) {
+    rows.push(`<div class="row-item"><div class="row-main"><div class="row-sub">${esc(ide.note)}</div></div></div>`);
+  } else if (ide?.binaryFound) {
+    rows.push(`<div class="row-item"><div class="row-main"><div class="row-sub">code-server ${esc(ide.version || '')} · ${esc(ide.extensionGallery || 'Open VSX')}</div></div></div>`);
+  }
+  metaEl.innerHTML = rows.join('');
 }
 
 function renderLeases() {
@@ -1649,6 +1695,50 @@ function wireEvents() {
       $('ses-bridge').checked = true;
       setDrawerOpen($('create-session-form'), $('toggle-new-session-btn'), false);
       refreshAll();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('ide-start-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const workspace = $('ide-workspace')?.value?.trim() || '';
+    if (!workspace) return;
+    try {
+      const res = await api('/api/ide/start', {
+        method: 'POST',
+        body: JSON.stringify({ workspace }),
+      });
+      state.ide = res.ide || null;
+      renderIde();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('ide-stop-btn')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/ide/stop', { method: 'POST', body: '{}' });
+      state.ide = res.ide || null;
+      renderIde();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('ide-copy-pw-btn')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/ide/reveal-password', {
+        method: 'POST',
+        headers: { 'X-Bridge-User-Gesture': 'trusted' },
+        body: '{}',
+      });
+      if (res?.password && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(res.password);
+        toast('Password copied.');
+      } else if (res?.password) {
+        toast('Clipboard unavailable.');
+      }
     } catch (e) {
       toast(e.message);
     }

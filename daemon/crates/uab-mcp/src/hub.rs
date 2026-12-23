@@ -11,7 +11,7 @@ use uab_core::{
     ActionClass, AgentSession, ApprovalDigest, ApprovalField, BlindCritic, BlindVault,
     ByoLlmClient, CheckoutState, ConsequentialActionGuard, CreateTaskInput, CriticInput,
     CriticProposedAction, CriticStepSummary, DeviceMesh, GateDecision, HardStopOutcome,
-    LadderRung, LiveEvent, McpConnector, PendingConsequentialGrantRecord, PendingMcpCallRecord,
+    IdeOriginGuard, LadderRung, LiveEvent, McpConnector, PendingConsequentialGrantRecord, PendingMcpCallRecord,
     PendingRugpullPinRecord, PendingTakeoverHandoffRecord, PermissionMode, PolicyEngine,
     ProvenanceTracker, ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager,
     TaskStepRecord, VaultError, classify_consequential_action_with_context,
@@ -155,6 +155,7 @@ pub struct UniversalMcpHub {
     pub os: OsAgent,
     pub external: ExternalMcpPool,
     pub events: broadcast::Sender<LiveEvent>,
+    pub ide_guard: IdeOriginGuard,
     pub provenance: ProvenanceTracker,
     pub leases: TabLeaseManager,
     pub vault: BlindVault,
@@ -217,6 +218,8 @@ impl UniversalMcpHub {
             "local-node",
             uab_core::default_local_capabilities(),
         );
+        let ide_guard = IdeOriginGuard::new();
+        let provenance = ProvenanceTracker::with_ide_guard(ide_guard.clone());
         Self {
             store,
             policy,
@@ -224,7 +227,8 @@ impl UniversalMcpHub {
             os,
             external,
             events,
-            provenance: ProvenanceTracker::default(),
+            ide_guard,
+            provenance,
             leases: TabLeaseManager::default(),
             vault,
             site_terms: SiteTermsGuard::default(),
@@ -501,6 +505,56 @@ impl UniversalMcpHub {
         if let Some(ref tx) = *self.task_wake_tx.lock().unwrap() {
             let _ = tx.send(task_id.to_string());
         }
+    }
+
+    /// R-IDE-1 (ADR-0003): Hard-blocks ALL browser agent tools from inspecting or acting on
+    /// any tab or URL belonging to the embedded IDE (`ide.localhost` or active `code-server` port),
+    /// across ALL permission modes (`Guard`, `Ask`, `Auto`) and even when `allowedSites` is `["*"]`.
+    async fn ensure_tab_not_ide(
+        &self,
+        session: &AgentSession,
+        tool_name: &str,
+        tab_id: &str,
+        url_hint: Option<&str>,
+    ) -> Result<()> {
+        if let Some(u) = url_hint
+            && let Err(reason) = self.ide_guard.check_url(u)
+        {
+            let _ = self.store.record_audit(
+                "ide_origin_blocked",
+                Some(&session.id),
+                Some(tool_name),
+                false,
+                &format!("tab={}: {}", tab_id, reason),
+            );
+            anyhow::bail!(reason);
+        }
+        if let Some(lease) = self.leases.get(tab_id)
+            && let Some(ref u) = lease.url
+            && let Err(reason) = self.ide_guard.check_url(u)
+        {
+            let _ = self.store.record_audit(
+                "ide_origin_blocked",
+                Some(&session.id),
+                Some(tool_name),
+                false,
+                &format!("tab={}: {}", tab_id, reason),
+            );
+            anyhow::bail!(reason);
+        }
+        if let Ok(Some(tab)) = self.browser.get_tab(tab_id).await
+            && let Err(reason) = self.ide_guard.check_url(&tab.url)
+        {
+            let _ = self.store.record_audit(
+                "ide_origin_blocked",
+                Some(&session.id),
+                Some(tool_name),
+                false,
+                &format!("tab={}: {}", tab_id, reason),
+            );
+            anyhow::bail!(reason);
+        }
+        Ok(())
     }
 
     fn parse_snapshot_state(snap: &Value) -> TabSnapshotState {
@@ -3214,7 +3268,8 @@ impl UniversalMcpHub {
                     let filtered: Vec<_> = tabs
                         .into_iter()
                         .filter(|t| {
-                            (wildcard_tab || session.allowed_tabs.iter().any(|a| a == &t.id))
+                            !self.ide_guard.is_ide_url(&t.url)
+                                && (wildcard_tab || session.allowed_tabs.iter().any(|a| a == &t.id))
                                 && url_matches_allowed_sites(&t.url, &session.allowed_sites)
                         })
                         .collect();
@@ -3228,6 +3283,16 @@ impl UniversalMcpHub {
                 }
                 "browser_open_tab" => {
                     let url = str_arg(&args, "url").unwrap_or("about:blank");
+                    if let Err(reason) = self.ide_guard.check_url(url) {
+                        let _ = self.store.record_audit(
+                            "ide_origin_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
                     self.enforce_site_policy_inner(
                         session,
                         tool_name,
@@ -3438,6 +3503,8 @@ impl UniversalMcpHub {
                 "browser_close_tab" => {
                     let tid = req_str(&args, "tabId")?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -3462,6 +3529,18 @@ impl UniversalMcpHub {
                 "browser_navigate" => {
                     let tid = req_str(&args, "tabId")?;
                     let url = req_str(&args, "url")?;
+                    if let Err(reason) = self.ide_guard.check_url(url) {
+                        let _ = self.store.record_audit(
+                            "ide_origin_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
+                    self.ensure_tab_not_ide(session, tool_name, tid, None)
+                        .await?;
                     self.enforce_site_policy_inner(
                         session,
                         tool_name,
@@ -3707,6 +3786,8 @@ impl UniversalMcpHub {
                         .ensure_not_taken_over(tid)
                         .map_err(|e| anyhow::anyhow!(e))?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
                     if let Some(ref u) = cur_url {
                         self.enforce_site_policy_inner(
                             session,
@@ -3737,6 +3818,18 @@ impl UniversalMcpHub {
                         .browser
                         .snapshot_interactive_with_opts(tid, snap_opts)
                         .await?;
+                    if let Some(live_u) = snap.get("url").and_then(|v| v.as_str())
+                        && let Err(reason) = self.ide_guard.check_url(live_u)
+                    {
+                        let _ = self.store.record_audit(
+                            "ide_origin_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &format!("tab={}: {}", tid, reason),
+                        );
+                        anyhow::bail!(reason);
+                    }
                     // G37 (H-10): Advance monotonic per-tab ref counter so refs are never reused
                     // across snapshots, and record what the agent actually saw!
                     let elem_count = snap
@@ -3775,7 +3868,12 @@ impl UniversalMcpHub {
                     // G62: Strip internal raw form payloads & hashes (which hold hidden input values)
                     // before serializing the snapshot back to the agent!
                     let agent_snap = strip_internal_snapshot_fields(&snap);
-                    let fenced = fence_untrusted_data(page_url, "WEB", &agent_snap, r2_warn);
+                    let fenced = self.ide_guard.redact_secret(&fence_untrusted_data(
+                        page_url,
+                        "WEB",
+                        &agent_snap,
+                        r2_warn,
+                    ));
                     Ok(json!({
                         "content": [{ "type": "text", "text": fenced }],
                         "isError": false
@@ -3794,6 +3892,28 @@ impl UniversalMcpHub {
                         .resolve_tab_url_if_site_restricted(session, tid)
                         .await
                         .or_else(|| str_arg(&args, "pageUrl").map(str::to_string));
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
+                    // R-IDE-2: Also refuse clicking a seen link targeting the IDE BEFORE Guard/Ask/Auto gates!
+                    let seen_href = self
+                        .agent_seen_snapshots
+                        .lock()
+                        .unwrap()
+                        .get(&(session.id.clone(), tid.to_string()))
+                        .and_then(|t| t.refs.get(target))
+                        .and_then(|m| m.resolved_href.clone());
+                    if let Some(ref href) = seen_href
+                        && let Err(reason) = self.ide_guard.check_url(href)
+                    {
+                        let _ = self.store.record_audit(
+                            "ide_link_click_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
                     if let Some(ref u) = cur_url {
                         self.enforce_site_policy_inner(
                             session,
@@ -3847,6 +3967,20 @@ impl UniversalMcpHub {
                         .or_else(|| verified.live_origin.clone())
                         .unwrap_or_default();
                     let page_url = page_url_owned.as_str();
+                    // R-IDE-2: Block clicking ANY `<a href>` link targeting `ide.localhost` or active IDE ports
+                    // BEFORE clicking or creating approval cards (in Guard, Ask, and Auto modes)!
+                    if let Some(ref href) = verified.meta.resolved_href
+                        && let Err(reason) = self.ide_guard.check_url(href)
+                    {
+                        let _ = self.store.record_audit(
+                            "ide_link_click_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
                     // R11 + G44 (H-18): Block cross-origin form submission from live DOM `formAction`,
                     // `formOwnAction`, OR caller args!
                     let effective_form_action = verified
@@ -4180,6 +4314,8 @@ impl UniversalMcpHub {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
                     if let Some(ref u) = cur_url {
                         self.enforce_site_policy_inner(
                             session,
@@ -4202,12 +4338,14 @@ impl UniversalMcpHub {
                             session.permission_mode == uab_core::PermissionMode::Guard,
                         )
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                    // R14 + R14-2 + C2 + G83 Pre-Keystroke Class-E Egress Guard: ALWAYS runs BEFORE any "search/filter" label heuristic!
+                    // R14 + R14-2 + C2 + G83 + R-IDE-4 Pre-Keystroke Class-E Egress Guard: ALWAYS runs BEFORE any "search/filter" label heuristic!
                     let normalized_text_for_secret =
                         uab_core::critic::normalize_for_security_checks(text);
                     let contains_secret = self.vault.redact_text(text) != text
                         || self.vault.redact_text(&normalized_text_for_secret)
-                            != normalized_text_for_secret;
+                            != normalized_text_for_secret
+                        || self.ide_guard.contains_secret(text)
+                        || self.ide_guard.contains_secret(&normalized_text_for_secret);
                     let egress_hit = self.provenance.detect_typed_egress_with_field(
                         session,
                         cur_url.as_deref().unwrap_or(""),
@@ -4817,6 +4955,8 @@ impl UniversalMcpHub {
                         .map_err(|e| anyhow::anyhow!(e))?;
                     let dy = args.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(600);
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -4851,6 +4991,8 @@ impl UniversalMcpHub {
                         );
                     }
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
                     if let Some(ref u) = cur_url {
                         self.enforce_site_policy_inner(
                             session,
@@ -4900,6 +5042,8 @@ impl UniversalMcpHub {
                     }
                     let value = req_str(&args, "value")?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
                     if let Some(ref u) = cur_url {
                         self.enforce_site_policy_inner(
                             session,
@@ -5021,6 +5165,8 @@ impl UniversalMcpHub {
                     let tid = req_str(&args, "tabId")?;
                     let expr = req_str(&args, "expression")?;
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
                     if let Some(ref u) = cur_url {
                         self.enforce_site_policy_inner(
                             session,
@@ -5074,6 +5220,8 @@ impl UniversalMcpHub {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let cur_url = self.resolve_tab_url_if_site_restricted(session, tid).await;
+                    self.ensure_tab_not_ide(session, tool_name, tid, cur_url.as_deref())
+                        .await?;
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -5088,6 +5236,8 @@ impl UniversalMcpHub {
                 "browser_group_tab" => {
                     let tid = req_str(&args, "tabId")?;
                     let color = str_arg(&args, "color").unwrap_or("blue");
+                    self.ensure_tab_not_ide(session, tool_name, tid, None)
+                        .await?;
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), None, false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -5105,6 +5255,8 @@ impl UniversalMcpHub {
                         .get_tab(tid)
                         .await?
                         .ok_or_else(|| anyhow::anyhow!("Tab \"{}\" not found", tid))?;
+                    self.ensure_tab_not_ide(session, tool_name, tid, Some(&live_tab.url))
+                        .await?;
 
                     let (meta, secret_val) = match self
                         .vault
@@ -5744,6 +5896,17 @@ impl UniversalMcpHub {
                 "bridge_send" => {
                     let target_id = req_str(&args, "toSessionId")?;
                     let msg_body = req_str(&args, "message")?;
+                    if self.ide_guard.contains_secret(msg_body) {
+                        let reason = "SENSITIVE_EGRESS_BLOCKED: Refusing to send active IDE launch secret in relay message (R-IDE-4).";
+                        let _ = self.store.record_audit(
+                            "ide_secret_relay_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
                     self.policy
                         .authorize_peer_bridge(session, target_id)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;

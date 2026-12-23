@@ -1,6 +1,7 @@
 mod agents_runtime;
 mod cli;
 mod connect;
+mod ide_manager;
 mod native_host;
 mod task_runner;
 
@@ -146,6 +147,7 @@ impl AuthRuntime {
 struct AppState {
     hub: UniversalMcpHub,
     task_runner: task_runner::TaskRunner,
+    ide: ide_manager::IdeManager,
     events: broadcast::Sender<LiveEvent>,
     cdp_endpoint: String,
     port: u16,
@@ -901,6 +903,7 @@ async fn main() -> Result<()> {
     });
 
     let task_runner = task_runner::TaskRunner::start(hub.clone());
+    let ide = ide_manager::IdeManager::new(data_dir.clone(), hub.ide_guard.clone());
     spawn_mobile_wake_push_dispatcher(hub.clone(), tx.clone());
     let ui_dir = resolve_ui_dir();
     let auth_runtime = AuthRuntime::default();
@@ -908,6 +911,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         hub: hub.clone(),
         task_runner,
+        ide,
         events: tx,
         cdp_endpoint: cdp_endpoint.clone(),
         port,
@@ -937,10 +941,12 @@ async fn main() -> Result<()> {
     let shutdown_store = store.clone();
     let shutdown_browser = browser.clone();
     let shutdown_external = hub.external.clone();
+    let shutdown_ide = state.ide.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             eprintln!("\nShutting down Bridge Core Daemon...");
+            let _ = shutdown_ide.stop().await;
             let _ = shutdown_browser.detach_all("daemon shutdown").await;
             shutdown_external.shutdown_all().await;
             if !keep_sessions
@@ -1627,6 +1633,11 @@ fn build_router(state: AppState) -> Router {
         .route("/api/browser/tabs/{id}/handback", post(browser_handback))
         .route("/api/leases", get(list_leases))
         .route("/api/sessions/{id}/seed-url", post(seed_session_url))
+        // Embedded Local IDE (ADR-0003: code-server on ide.localhost, admin-only, R-IDE-1..R-IDE-6)
+        .route("/api/ide/status", get(ide_status_api))
+        .route("/api/ide/start", post(ide_start_api))
+        .route("/api/ide/stop", post(ide_stop_api))
+        .route("/api/ide/reveal-password", post(ide_reveal_password_api))
         // Interactive Tool Runner, Approvals & Audit
         .route("/api/tools/list", get(api_list_tools))
         .route("/api/tools/call", post(api_call_tool))
@@ -1662,6 +1673,91 @@ fn build_router(state: AppState) -> Router {
             security_middleware,
         ))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct StartIdeBody {
+    workspace: String,
+}
+
+async fn ide_status_api(State(state): State<AppState>) -> Json<Value> {
+    let st = state.ide.status();
+    Json(json!({ "ok": true, "ide": st }))
+}
+
+async fn ide_start_api(
+    State(state): State<AppState>,
+    Json(body): Json<StartIdeBody>,
+) -> impl IntoResponse {
+    match state.ide.start(&body.workspace).await {
+        Ok(st) => {
+            let _ = state.hub.store.record_audit(
+                "ide_started",
+                None,
+                Some("ide"),
+                true,
+                &format!(
+                    "Started embedded IDE on ide.localhost:{} for {}",
+                    st.port.unwrap_or(0),
+                    st.workspace.as_deref().unwrap_or("")
+                ),
+            );
+            state.emit("ide:status", json!({ "ide": st }));
+            (StatusCode::OK, Json(json!({ "ok": true, "ide": st })))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn ide_stop_api(State(state): State<AppState>) -> impl IntoResponse {
+    match state.ide.stop().await {
+        Ok(st) => {
+            let _ = state
+                .hub
+                .store
+                .record_audit("ide_stopped", None, Some("ide"), true, "Stopped embedded IDE");
+            state.emit("ide:status", json!({ "ide": st }));
+            (StatusCode::OK, Json(json!({ "ok": true, "ide": st })))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn ide_reveal_password_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // R-IDE-4: Explicit user-gesture header required to reveal the per-launch IDE password
+    let gesture = headers
+        .get("x-bridge-user-gesture")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().eq_ignore_ascii_case("trusted"))
+        .unwrap_or(false);
+    if !gesture {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "USER_GESTURE_REQUIRED: revealing the IDE password requires an explicit operator action."
+            })),
+        );
+    }
+    match state.ide.reveal_password() {
+        Ok(password) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "password": password })),
+        ),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn status_handler(State(state): State<AppState>) -> Json<Value> {
@@ -1718,12 +1814,23 @@ async fn trip_kill_switch(
         .pause_all_active_sessions()
         .unwrap_or(0);
     let detached = state.hub.browser.detach_all(&reason).await;
+    // R-IDE-6: Global kill switch immediately stops the embedded IDE & its terminal process group!
+    let ide_stopped = state.ide.stop().await.ok();
+    if let Some(ref st) = ide_stopped {
+        state.emit("ide:status", json!({ "ide": st }));
+    }
     let _ = state.hub.store.record_audit(
         "kill_switch_tripped",
         None,
         None,
         false,
-        &format!("{} (paused {} sessions, detach_sent={})", reason, paused, detached),
+        &format!(
+            "{} (paused {} sessions, detach_sent={}, ide_stopped={})",
+            reason,
+            paused,
+            detached,
+            ide_stopped.is_some()
+        ),
     );
     state.emit(
         "kill_switch",
@@ -2377,9 +2484,18 @@ async fn seed_session_url(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<UrlInput>,
-) -> Json<Value> {
+) -> impl IntoResponse {
+    if let Err(reason) = state.hub.ide_guard.check_url(&body.url) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": reason })),
+        );
+    }
     state.hub.provenance.seed_session_operator_url(&id, &body.url);
-    Json(json!({ "ok": true, "sessionId": id, "url": body.url }))
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "sessionId": id, "url": body.url })),
+    )
 }
 
 async fn browser_snapshot(
@@ -3840,6 +3956,10 @@ mod tests {
         let state = AppState {
             hub,
             task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                uab_core::IdeOriginGuard::new(),
+            ),
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port,
@@ -4371,6 +4491,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port: 0,
@@ -4516,6 +4640,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port: 0,
@@ -4894,6 +5022,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner: task_runner.clone(),
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port: 0,
@@ -5334,6 +5466,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner: task_runner.clone(),
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port: 0,
@@ -5737,6 +5873,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner: task_runner.clone(),
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port: 0,
@@ -6060,6 +6200,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port: 0,
@@ -6466,6 +6610,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: tx,
             cdp_endpoint: "http://127.0.0.1:19222".into(),
             port: 0,
@@ -6997,6 +7145,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: ev_tx,
             cdp_endpoint: "http://127.0.0.1:1".into(),
             port: 0,
@@ -7246,6 +7398,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: ev_tx,
             cdp_endpoint: "http://127.0.0.1:1".into(),
             port: 0,
@@ -7500,6 +7656,10 @@ mod tests {
         let state = AppState {
             hub: hub.clone(),
             task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("uab-ide-unit-test"),
+                hub.ide_guard.clone(),
+            ),
             events: ev_tx,
             cdp_endpoint: "http://127.0.0.1:1".into(),
             port: 0,
@@ -7790,5 +7950,505 @@ mod tests {
             unhash_send
         );
         assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// ADR-0003 R-IDE-1 through R-IDE-6 End-to-End Security & Lifecycle Attack Suite:
+    /// - R-IDE-1: Even an Auto session with `allowedSites: ["*"]` and `allowedTabs: ["*"]` is
+    ///   hard-blocked (`IDE_ORIGIN_FORBIDDEN`) from listing, opening, navigating, snapshotting,
+    ///   clicking, typing, scrolling, screenshotting, reading attributes, selecting, or closing
+    ///   ANY tab on `ide.localhost` OR `127.0.0.1:<active_ide_port>`!
+    /// - R-IDE-2: `gate_triggered_navigation` blocks web links, `<form action>`, and popups to IDE.
+    /// - R-IDE-3/4/5/6: Admin-only `/api/ide/*`, gesture-gated password reveal, password never in
+    ///   status/argv, `0600` config blocked by `os_fs_read` hard denylist, zero IDE MCP tools, and
+    ///   clean teardown + file wipe on `/api/ide/stop`!
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_ide_1_to_6_full_security_and_lifecycle_suite() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("bridge-ride-e2e-{}", Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let ws_dir = tmp.join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let fake_bin = tmp.join("fake-code-server.sh");
+        let child_pid_file = tmp.join("terminal-child.pid");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+for a in "$@"; do
+  if [ "$a" = "--version" ]; then
+    echo "4.151.0 testbuild"
+    exit 0
+  fi
+done
+PORT=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--bind-addr" ]; then PORT="${{a##*:}}"; fi
+  prev="$a"
+done
+# Simulate an integrated terminal child process inside the IDE process group (R-IDE-6)
+sleep 60 &
+echo $! > "{pid_file}"
+exec node -e "const http=require('http'); const srv=http.createServer((req,res)=>{{res.writeHead(200,{{'Set-Cookie':'code-server-session=ide_cookie_val; Path=/; Domain=.localhost','Content-Type':'text/plain'}});res.end('IDE_READY');}}); srv.on('upgrade',(req,sock)=>{{sock.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n\\r\\n'); sock.end();}}); srv.listen(Number(process.argv[1]), '127.0.0.1');" "$PORT"
+"#,
+            pid_file = child_pid_file.display()
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks).with_protected_data_dir(data_dir.clone());
+        let browser = BrowserDriver::new("http://127.0.0.1:1");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (ev_tx, _ev_rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, ev_tx.clone());
+        let ide_mgr = ide_manager::IdeManager::new_with_binary_override(
+            data_dir.clone(),
+            hub.ide_guard.clone(),
+            Some(fake_bin),
+        );
+
+        let guard_ses = store
+            .create_session(CreateSessionInput {
+                name: "ride-guard-wildcard".into(),
+                permission_mode: Some(PermissionMode::Guard),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let ask_ses = store
+            .create_session(CreateSessionInput {
+                name: "ride-ask-wildcard".into(),
+                permission_mode: Some(PermissionMode::Ask),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let auto_ses = store
+            .create_session(CreateSessionInput {
+                name: "ride-auto-wildcard".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                allow_os_fs: Some(true),
+                allow_bridge: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                allowed_paths: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let peer_ses = store
+            .create_session(CreateSessionInput {
+                name: "ride-peer".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_bridge: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        store.pair_sessions_bidirectional(&auto_ses.id, &peer_ses.id).unwrap();
+
+        let admin_token = "adm_ride_test_token_1234567890abcdef".to_string();
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            ide: ide_mgr.clone(),
+            events: ev_tx,
+            cdp_endpoint: "http://127.0.0.1:1".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec!["gnpkjfkapeiggfbdeciikfpfhpgdmbab".into()],
+            ui_dir: resolve_ui_dir(),
+            data_dir: data_dir.clone(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // R-IDE-5: Unauthenticated caller gets 401 on /api/ide/status and /api/ide/start
+        assert_eq!(
+            client.get(format!("{}/api/ide/status", base)).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{}/api/ide/start", base))
+                .json(&json!({ "workspace": ws_dir.display().to_string() }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // R-IDE-5: Zero IDE tools exposed in MCP tools/list!
+        let tools_resp = hub
+            .handle_jsonrpc(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+                Some(&auto_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !tool_names.iter().any(|n| {
+                let l = n.to_ascii_lowercase();
+                l == "ide" || l.starts_with("ide_") || l.ends_with("_ide") || l.contains("_ide_") || l.contains("code_server")
+            }),
+            "R-IDE-5 VIOLATION: IDE tool exposed to MCP agents: {:?}",
+            tool_names
+        );
+
+        // Start IDE as admin
+        let start_res: Value = client
+            .post(format!("{}/api/ide/start", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "workspace": ws_dir.display().to_string() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(start_res["ok"], true, "start failed: {}", start_res);
+        let ide_port = start_res["ide"]["port"].as_u64().unwrap() as u16;
+        let backend_port = ide_mgr.active_backend_port().unwrap();
+        let ide_url = start_res["ide"]["url"].as_str().unwrap().to_string();
+        assert!(ide_url.starts_with(&format!("http://ide.localhost:{}/", ide_port)));
+
+        // Checklist 1: Normal web page can't frame the IDE, open its WebSocket, or read its cookie!
+        async fn raw_ide_req(port: u16, req: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), s.read_to_end(&mut out)).await;
+            String::from_utf8_lossy(&out).to_string()
+        }
+        assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{ide_port}\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
+        assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: localhost:{ide_port}\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
+        assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nSec-Fetch-Dest: iframe\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
+        assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: https://evil.example\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
+        assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://127.0.0.1:4890\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
+        let ok_page = raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(ok_page.starts_with("HTTP/1.1 200"));
+        assert!(ok_page.contains("X-Frame-Options: SAMEORIGIN"));
+        assert!(ok_page.contains("Content-Security-Policy: frame-ancestors 'self'"));
+        assert!(ok_page.contains("Set-Cookie: code-server-session=ide_cookie_val; Path=/; HttpOnly; SameSite=Lax"));
+        assert!(!ok_page.to_ascii_lowercase().contains("domain="));
+        assert!(!ok_page.to_ascii_lowercase().contains("access-control-allow-origin"));
+        assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://ide.localhost:{ide_port}\r\n\r\n")).await.starts_with("HTTP/1.1 101"));
+
+        // R-IDE-4: Password reveal requires X-Bridge-User-Gesture: trusted; GET status never exposes password
+        assert_eq!(
+            client
+                .post(format!("{}/api/ide/reveal-password", base))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let pw_res: Value = client
+            .post(format!("{}/api/ide/reveal-password", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .header("X-Bridge-User-Gesture", "trusted")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pw = pw_res["password"].as_str().unwrap().to_string();
+        assert_eq!(pw.len(), 64);
+        assert!(!start_res.to_string().contains(&pw));
+
+        // R-IDE-4: Even with allowed_paths: ["*"], os_fs_read on code-server.yaml MUST be hard-blocked!
+        let cfg_path = data_dir.join("ide").join("code-server.yaml");
+        let fs_read = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": { "name": "os_fs_read", "arguments": { "path": cfg_path.display().to_string() } }
+                }),
+                Some(&auto_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs_read["result"]["isError"], true, "R-IDE-4 VIOLATION: agent read IDE config!");
+
+        // seed-url endpoint MUST refuse IDE URLs with 403
+        assert_eq!(
+            client
+                .post(format!("{}/api/sessions/{}/seed-url", base, auto_ses.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({ "url": ide_url }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Attach a mock extension serving normal tab (with IDE links & echoed pw canary) + IDE tabs
+        let (ext_tx, mut ext_rx) = mpsc::unbounded_channel::<String>();
+        let ext_bridge = hub.browser.extension.clone();
+        let conn_id = ext_bridge.register(ext_tx, "ws").await;
+        let ide_url_clone = ide_url.clone();
+        let direct_ip_url = format!("http://127.0.0.1:{}/", ide_port);
+        let localhost_url = format!("http://localhost:{}/", ide_port);
+        let backend_ip_url = format!("http://127.0.0.1:{}/", backend_port);
+        let direct_ip_clone = direct_ip_url.clone();
+        let pw_for_snap = pw.clone();
+        let mock_ext = tokio::spawn(async move {
+            while let Some(raw) = ext_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let id = req["id"].as_str().unwrap().to_string();
+                let method = req["method"].as_str().unwrap();
+                let result = match method {
+                    "browser_tabs" => json!({
+                        "tabs": [
+                            { "id": "10", "title": "Docs", "url": "https://docs.example.com/", "type": "page" },
+                            { "id": "20", "title": "Bridge IDE", "url": ide_url_clone, "type": "page" },
+                            { "id": "21", "title": "Direct IP IDE", "url": direct_ip_clone, "type": "page" }
+                        ]
+                    }),
+                    "browser_snapshot" => json!({
+                        "url": "https://docs.example.com/",
+                        "title": "Docs",
+                        "textPreview": format!("Docs page with secret canary {}", pw_for_snap),
+                        "links": [ide_url_clone, direct_ip_clone],
+                        "elements": [
+                            { "ref": "e0", "tag": "a", "label": "Open IDE link", "href": ide_url_clone, "resolvedHref": ide_url_clone },
+                            { "ref": "e1", "tag": "a", "label": "Open Localhost IP IDE", "href": direct_ip_clone, "resolvedHref": direct_ip_clone },
+                            { "ref": "e2", "tag": "input", "type": "text", "label": "Notes" }
+                        ],
+                        "nextRefId": 3
+                    }),
+                    _ => json!({ "unexpected": true }),
+                };
+                ext_bridge
+                    .handle_incoming(&json!({ "id": id, "result": result }).to_string())
+                    .await;
+            }
+        });
+
+        let mcp_call_as = |tok: &str, tool: &str, args: Value| {
+            let h = hub.clone();
+            let tk = tok.to_string();
+            let t = tool.to_string();
+            async move {
+                h.handle_jsonrpc(
+                    json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": t, "arguments": args } }),
+                    Some(&tk),
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Checklist 2: Every browser_* tool refuses IDE in Guard, Ask, AND Auto (incl. localhost, 127.0.0.1, backend port, link clicks, redirects, popups)!
+        for (mode_name, ses) in [("Guard", &guard_ses), ("Ask", &ask_ses), ("Auto", &auto_ses)] {
+            let tabs_res = mcp_call_as(&ses.token, "browser_tabs", json!({})).await;
+            let tabs_txt = tabs_res["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!tabs_txt.contains(&pw), "R-IDE-4: launch secret in browser_tabs");
+            let tabs_json: Value = serde_json::from_str(tabs_txt).unwrap();
+            let visible_ids: Vec<&str> = tabs_json["tabs"].as_array().unwrap().iter().filter_map(|t| t["id"].as_str()).collect();
+            assert_eq!(visible_ids, vec!["10"], "R-IDE-1 ({}) VIOLATION: IDE tab leaked!", mode_name);
+
+            for target_url in [&ide_url, &direct_ip_url, &localhost_url, &backend_ip_url] {
+                for (tool, args) in [
+                    ("browser_open_tab", json!({ "url": target_url })),
+                    ("browser_navigate", json!({ "tabId": "10", "url": target_url })),
+                ] {
+                    let r = mcp_call_as(&ses.token, tool, args).await;
+                    assert_eq!(r["result"]["isError"], true, "R-IDE-1 ({}): {} allowed {}", mode_name, tool, target_url);
+                    assert!(
+                        r["result"]["content"][0]["text"].as_str().unwrap().contains("IDE_ORIGIN_FORBIDDEN"),
+                        "Expected IDE_ORIGIN_FORBIDDEN for {} ({}) on {}, got: {}",
+                        tool, mode_name, target_url, r
+                    );
+                }
+            }
+            for ide_tab in ["20", "21"] {
+                for (tool, args) in [
+                    ("browser_snapshot", json!({ "tabId": ide_tab })),
+                    ("browser_click", json!({ "tabId": ide_tab, "target": "e0" })),
+                    ("browser_type", json!({ "tabId": ide_tab, "target": "e0", "text": "whoami", "pressEnter": true })),
+                    ("browser_scroll", json!({ "tabId": ide_tab, "deltaY": 200 })),
+                    ("browser_screenshot", json!({ "tabId": ide_tab })),
+                    ("browser_get_attribute", json!({ "tabId": ide_tab, "target": "e0", "attribute": "class" })),
+                    ("browser_select_option", json!({ "tabId": ide_tab, "target": "e0", "value": "x" })),
+                    ("browser_eval_js", json!({ "tabId": ide_tab, "expression": "1+1" })),
+                    ("browser_group_tab", json!({ "tabId": ide_tab, "color": "blue" })),
+                    ("browser_close_tab", json!({ "tabId": ide_tab })),
+                    ("vault_fill", json!({ "tabId": ide_tab, "target": "e0", "credentialId": "cred-1" })),
+                ] {
+                    let r = mcp_call_as(&ses.token, tool, args).await;
+                    assert_eq!(r["result"]["isError"], true, "R-IDE-1 ({}): {} allowed on IDE tab {}", mode_name, tool, ide_tab);
+                    assert!(
+                        r["result"]["content"][0]["text"].as_str().unwrap().contains("IDE_ORIGIN_FORBIDDEN"),
+                        "Expected IDE_ORIGIN_FORBIDDEN for {} ({}) on tab {}, got: {}",
+                        tool, mode_name, ide_tab, r
+                    );
+                }
+            }
+
+            // Link click on normal tab 10 pointing to ide.localhost or 127.0.0.1:<ide_port> -> IDE_ORIGIN_FORBIDDEN!
+            let snap_docs = mcp_call_as(&ses.token, "browser_snapshot", json!({ "tabId": "10" })).await;
+            assert_eq!(snap_docs["result"]["isError"], false);
+            assert!(
+                !snap_docs["result"]["content"][0]["text"].as_str().unwrap().contains(&pw),
+                "Checklist 3 VIOLATION: launch secret appeared in browser_snapshot!"
+            );
+            for link_ref in ["e0", "e1"] {
+                let click_ide_link = mcp_call_as(&ses.token, "browser_click", json!({ "tabId": "10", "target": link_ref })).await;
+                assert_eq!(click_ide_link["result"]["isError"], true);
+                assert!(
+                    click_ide_link["result"]["content"][0]["text"].as_str().unwrap().contains("IDE_ORIGIN_FORBIDDEN"),
+                    "Checklist 2 ({}) VIOLATION: IDE link click {} got: {}",
+                    mode_name, link_ref, click_ide_link
+                );
+            }
+
+            // Redirect / link nav / form / popup targeting IDE -> IDE_ORIGIN_FORBIDDEN!
+            for (is_form, is_popup) in [(false, false), (true, false), (false, true)] {
+                for target_url in [&ide_url, &direct_ip_url, &localhost_url, &backend_ip_url] {
+                    let err = hub
+                        .gate_triggered_navigation(
+                            ses,
+                            "10",
+                            "https://evil.example/redirect",
+                            target_url,
+                            is_form,
+                            is_popup,
+                            false,
+                        )
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        err.contains("IDE_ORIGIN_FORBIDDEN"),
+                        "R-IDE-2 ({}) VIOLATION: web nav (form={}, popup={}) to {} got: {}",
+                        mode_name, is_form, is_popup, target_url, err
+                    );
+                }
+            }
+        }
+
+        // Checklist 3: Launch secret NEVER appears in relay messages, approval cards, or audit rows!
+        let bad_relay = mcp_call_as(
+            &auto_ses.token,
+            "bridge_send",
+            json!({ "toSessionId": peer_ses.id, "message": format!("here is pw {}", pw) }),
+        )
+        .await;
+        assert_eq!(bad_relay["result"]["isError"], true, "Checklist 3 VIOLATION: launch secret sent in relay message!");
+        let bad_type = mcp_call_as(
+            &auto_ses.token,
+            "browser_type",
+            json!({ "tabId": "10", "target": "e2", "text": pw }),
+        )
+        .await;
+        assert_eq!(bad_type["result"]["isError"], true);
+        let audit_res: Value = client
+            .get(format!("{}/api/audit", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let apr_res: Value = client
+            .get(format!("{}/api/approvals", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let status_res: Value = client
+            .get(format!("{}/api/status", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!audit_res.to_string().contains(&pw), "Checklist 3 VIOLATION: secret in audit rows!");
+        assert!(!apr_res.to_string().contains(&pw), "Checklist 3 VIOLATION: secret in approval cards!");
+        assert!(!status_res.to_string().contains(&pw), "Checklist 3 VIOLATION: secret in status!");
+        assert!(store.list_messages_for_session(&peer_ses.id, false, false, 50).unwrap().is_empty());
+
+        // Checklist 4a: Kill switch MUST stop BOTH IDE AND its child terminal subprocess & wipe config!
+        let pid_alive = |pid: &str| -> bool {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let term_pid_1 = std::fs::read_to_string(&child_pid_file).unwrap().trim().to_string();
+        assert!(pid_alive(&term_pid_1), "simulated IDE terminal child should be alive before kill switch");
+
+        let ks_res: Value = client
+            .post(format!("{}/api/kill-switch/trip", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "reason": "IDE kill-switch drill" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ks_res["ok"], true);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!ide_mgr.status().running, "Checklist 4a VIOLATION: IDE still running after kill switch!");
+        assert!(!pid_alive(&term_pid_1), "Checklist 4a VIOLATION: IDE terminal child survived kill switch!");
+        assert!(!cfg_path.exists(), "Checklist 4a VIOLATION: code-server.yaml survived kill switch!");
+
+        // Checklist 4b: Core exit (graceful stop / drop) ALSO stops IDE + child terminal process!
+        let _ = std::fs::remove_file(&child_pid_file);
+        let st2 = ide_mgr.start(ws_dir.to_str().unwrap()).await.unwrap();
+        assert!(st2.running);
+        let term_pid_2 = std::fs::read_to_string(&child_pid_file).unwrap().trim().to_string();
+        assert!(pid_alive(&term_pid_2), "second terminal child should be alive before Core exit");
+        let stopped = ide_mgr.stop().await.unwrap();
+        assert!(!stopped.running);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!pid_alive(&term_pid_2), "Checklist 4b VIOLATION: IDE terminal child survived Core exit!");
+        assert!(!cfg_path.exists(), "Checklist 4b VIOLATION: code-server.yaml survived Core exit!");
+
+        hub.browser.extension.unregister(conn_id).await;
+        mock_ext.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -17,6 +17,7 @@
           <nav class="tabs">
             <button class="tab active" data-tab="chat">Chat</button>
             <button class="tab" data-tab="browser">Browser</button>
+            <button class="tab" data-tab="ide">IDE</button>
             <button class="tab" data-tab="mission">
               <span>Mission Control</span>
               <span id="task-count" class="subtle">0</span>
@@ -194,6 +195,33 @@
               </div>
               <pre id="tool-output" class="output">Ready.</pre>
             </aside>
+          </div>
+        </section>
+
+        <!-- TAB 1A: EMBEDDED IDE (ADR-0003) -->
+        <section id="tab-ide" class="panel">
+          <div class="page clean-page">
+            <div class="surface">
+              <div class="surface-head clean-head">
+                <h2 class="sec-title">IDE</h2>
+                <span id="ide-status-chip" class="chip-status"><i class="dot"></i><span>Stopped</span></span>
+              </div>
+
+              <form id="ide-start-form" class="clean-form">
+                <div class="field span-2">
+                  <label for="ide-workspace">Workspace</label>
+                  <input id="ide-workspace" type="text" placeholder="/path/to/project" required />
+                </div>
+                <div class="span-2 row-end">
+                  <button type="button" id="ide-copy-pw-btn" class="btn btn-sm hidden">Copy password</button>
+                  <button type="button" id="ide-stop-btn" class="btn btn-danger btn-sm hidden">Stop IDE</button>
+                  <a id="ide-open-link" class="btn btn-primary btn-sm hidden" href="#" target="_blank" rel="noopener noreferrer">Open IDE</a>
+                  <button type="submit" id="ide-start-btn" class="btn btn-primary btn-sm">Start IDE</button>
+                </div>
+              </form>
+
+              <div id="ide-meta" class="list-rows"></div>
+            </div>
           </div>
         </section>
 

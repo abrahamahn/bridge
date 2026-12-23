@@ -644,9 +644,18 @@ pub struct ProvenanceTracker {
     inner: Arc<Mutex<HashMap<String, SessionProvenance>>>,
     global_origins: Arc<Mutex<HashSet<String>>>,
     global_urls: Arc<Mutex<HashSet<String>>>,
+    ide_guard: crate::ide::IdeOriginGuard,
 }
 
 impl ProvenanceTracker {
+    /// Creates a `ProvenanceTracker` wired to the shared `IdeOriginGuard` (R-IDE-2).
+    pub fn with_ide_guard(ide_guard: crate::ide::IdeOriginGuard) -> Self {
+        Self {
+            ide_guard,
+            ..Self::default()
+        }
+    }
+
     pub fn seed_operator_url(&self, url: &str) {
         if let Some(origin) = extract_origin(url) {
             self.global_origins.lock().unwrap().insert(origin);
@@ -750,17 +759,19 @@ impl ProvenanceTracker {
             }
         }
 
-        // Seed resolved `links` array (real <a href> targets only)
+        // Seed resolved `links` array (real <a href> targets only; NEVER seed IDE URLs per R-IDE-2!)
         if let Some(links) = snapshot.get("links").and_then(|v| v.as_array()) {
             for link in links {
                 if let Some(raw) = link.as_str()
-                    && let Some(norm) = normalize_url(raw) {
-                        entry.observed_urls.insert(norm);
-                    }
+                    && !self.ide_guard.is_ide_url(raw)
+                    && let Some(norm) = normalize_url(raw)
+                {
+                    entry.observed_urls.insert(norm);
+                }
             }
         }
 
-        // Also seed `elements[].href` where tag == "a"
+        // Also seed `elements[].href` where tag == "a" (excluding IDE URLs!)
         if let Some(elements) = snapshot.get("elements").and_then(|v| v.as_array()) {
             for el in elements {
                 let is_anchor = el
@@ -772,15 +783,20 @@ impl ProvenanceTracker {
                     continue;
                 }
                 if let Some(href) = el.get("href").and_then(|v| v.as_str()) {
-                    if let Some(norm) = normalize_url(href) {
+                    if !self.ide_guard.is_ide_url(href)
+                        && let Some(norm) = normalize_url(href)
+                    {
                         entry.observed_urls.insert(norm);
                     } else if href.starts_with('/')
-                        && let Some(ref origin) = page_origin {
-                            let resolved = format!("{}{}", origin, href);
-                            if let Some(norm) = normalize_url(&resolved) {
-                                entry.observed_urls.insert(norm);
-                            }
+                        && let Some(ref origin) = page_origin
+                    {
+                        let resolved = format!("{}{}", origin, href);
+                        if !self.ide_guard.is_ide_url(&resolved)
+                            && let Some(norm) = normalize_url(&resolved)
+                        {
+                            entry.observed_urls.insert(norm);
                         }
+                    }
                 }
             }
         }
@@ -846,6 +862,9 @@ impl ProvenanceTracker {
         if trimmed.eq_ignore_ascii_case("about:blank") {
             return Ok("about:blank".to_string());
         }
+        // R-IDE-1 / R-IDE-2: Embedded IDE origin is unconditionally forbidden from all
+        // browser-agent & web-triggered navigations BEFORE exact_observed / allowlists!
+        self.ide_guard.check_url(trimmed)?;
 
         let parsed = parse_safe_http_url(target_url).map_err(|reason| {
             format!(
@@ -1058,6 +1077,8 @@ impl ProvenanceTracker {
         form_action_url: &str,
         vault_redacted_changed: bool,
     ) -> Result<(), String> {
+        // R-IDE-2: Never allow any web form to submit to the privileged IDE origin!
+        self.ide_guard.check_url(form_action_url)?;
         let Some(action_origin) = extract_origin(form_action_url) else {
             return Err(format!(
                 "PROVENANCE_FORM_DENIED: unsupported form action \"{}\"",
@@ -1345,6 +1366,8 @@ impl ProvenanceTracker {
         if popup_url.trim().eq_ignore_ascii_case("about:blank") {
             return Ok(());
         }
+        // R-IDE-2: Never allow popups targeting the privileged IDE origin!
+        self.ide_guard.check_url(popup_url)?;
         self.check_navigation(session, popup_url, vault_redacted_changed)
             .map(|_| ())
             .map_err(|e| format!("POPUP_PROVENANCE_DENIED: {}", e))

@@ -5,13 +5,13 @@ Status: Active v0.2, 2026-12-22 (per [`ADR-0002`](adr/0002-full-chromium-fork.md
 
 ## 1. Goal
 
-A Chrome-compatible desktop browser ("Chrome in a different shell") that is also a universal agent:
+A single local universal agent desktop app — a Chrome-compatible browser ("Chrome in a different shell") combining five parts:
 
-- **Browser agent**: reads and acts on tabs in the user's real, signed-in browser.
-- **MCP hub**: hosts and connects to any MCP server (stdio or Streamable HTTP), scoped per session.
-- **Bridge agent**: pairs coding agents (Antigravity, Claude Code, Codex, Gemini CLI) with browser sessions, deny-by-default.
-- **OS agent**: scoped files, shell, WSL and desktop control on Windows, with Guard / Ask / Auto policies and a global kill hotkey.
-- **MCP-first**: v1 has no built-in LLM. External MCP clients are the brain. A built-in agent loop (BYO key, or MCP sampling) comes later.
+- **IDE**: a local VS Code-compatible workspace tab (open folder, edit, save, terminal) managed by Core on a privileged `127.0.0.1` origin with Open VSX extensions, blocked from web pages and browser-agent control (proposed in draft [`ADR-0003`](adr/0003-embedded-ide.md)).
+- **Browser**: a thin full Chromium fork (per [`ADR-0002`](adr/0002-full-chromium-fork.md)) with full Chrome Web Store extension support, real Google sign-in, and Bridge's own UI/side panel.
+- **Browser agent**: reads and acts on tabs in the user's real, signed-in browser under explicit approvals, DOM-integrity binding, and isolated-world snapshots.
+- **OS agent**: scoped files (`os_fs_*`), shell (`os_shell_run`), WSL, and desktop control on Windows, with `Guard` / `Ask` / `Auto` policies and a global kill hotkey.
+- **Relay & MCP hub**: pairs coding agents (Antigravity, Aside, Claude Code, Codex, Gemini CLI) with browser sessions and external stdio/HTTP MCP servers, deny-by-default.
 
 ## 2. Why a Chromium fork (and not Tauri/WebView2 or CEF)
 

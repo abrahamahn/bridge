@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AntigravityAdapter } from '../src/adapters/antigravity.js';
-import { AsideAdapter } from '../src/adapters/aside.js';
+import { AntigravityAdapter, isAntigravityConversationNotFoundError } from '../src/adapters/antigravity.js';
+import { AsideAdapter, isAsideSessionMissingError } from '../src/adapters/aside.js';
 import { DeliveryWorker } from '../src/core/delivery.js';
 import { BridgeRouter } from '../src/core/router.js';
 import { VerificationAutoWatcher } from '../src/core/watcher.js';
@@ -39,8 +39,8 @@ function createHarness() {
   return { store, aside, antigravity, router, worker, watcher };
 }
 
-describe('Archived/deleted session invalidation', () => {
-  it('marks binding invalid when an Aside session is archived or deleted, blocks traffic, and allows reconnect only after unarchive', async () => {
+describe('Archived/deleted session invalidation (G71 hardened)', () => {
+  it('requires 3 consecutive confirmed checks + list corroboration for Aside archive/delete, blocks traffic, and allows reconnect only after unarchive', async () => {
     const { store, aside, antigravity, router, watcher } = createHarness();
     aside.setBinaryPath('/fake/aside.exe');
     antigravity.listActiveConversationIds = async () => null;
@@ -56,9 +56,29 @@ describe('Archived/deleted session invalidation', () => {
       antigravityConversationId: 'agy-2',
       asideSessionId: 'as-deleted',
     });
+    // Keep 2 live sessions so 2 of 4 dead does NOT trip the mass-failure circuit breaker
+    const bLive1 = router.createBinding({
+      name: 'aside-live-1',
+      antigravityConversationId: 'agy-3',
+      asideSessionId: 'as-live-1',
+    });
+    const bLive2 = router.createBinding({
+      name: 'aside-live-2',
+      antigravityConversationId: 'agy-4',
+      asideSessionId: 'as-live-2',
+    });
     const origToken1 = b1.channelToken;
 
     let archivedMode: 'archived' | 'active' = 'archived';
+    aside.listSessions = async () => ({
+      sessions: [
+        { id: 'as-live-1', title: 'Live 1', status: 'idle', summary: '', updatedAt: null },
+        { id: 'as-live-2', title: 'Live 2', status: 'idle', summary: '', updatedAt: null },
+        ...(archivedMode === 'active'
+          ? [{ id: 'as-archived', title: 'Restored', status: 'idle', summary: '', updatedAt: null }]
+          : []),
+      ],
+    });
     aside.inspectSession = async (id) => {
       if (id === 'as-archived') {
         return archivedMode === 'archived'
@@ -71,6 +91,13 @@ describe('Archived/deleted session invalidation', () => {
       return { ok: true, session: { id, status: 'idle' } };
     };
 
+    // Polls 1 and 2 build streak without invalidating yet
+    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    expect(store.getBindingById(b1.id)!.status).toBe('active');
+    expect(store.getBindingById(b2.id)!.status).toBe('active');
+
+    // Poll 3 (3rd consecutive confirmed dead check) invalidates b1 & b2 while leaving live ones untouched
     const res = await watcher.pollOnce();
     expect(res.bindingsInvalidated).toBe(2);
 
@@ -82,6 +109,8 @@ describe('Archived/deleted session invalidation', () => {
 
     expect(updated2.status).toBe('invalid');
     expect(updated2.invalidReason).toMatch(/Aside session deleted/i);
+    expect(store.getBindingById(bLive1.id)!.status).toBe('active');
+    expect(store.getBindingById(bLive2.id)!.status).toBe('active');
 
     // Policy denies sends over invalidated bindings
     expect(router.policy.authorizeAntigravity('agy-1', b1.id, 'send').code).toBe(
@@ -108,7 +137,7 @@ describe('Archived/deleted session invalidation', () => {
     expect(reconnectOk.binding?.invalidReason).toBeNull();
   });
 
-  it('marks binding invalid when an Antigravity conversation is archived or deleted, without false positives when offline', async () => {
+  it('marks binding invalid after 3 confirmed checks when an Antigravity conversation is archived or deleted, without false positives when offline', async () => {
     const { store, antigravity, router, watcher } = createHarness();
     const bArchived = router.createBinding({
       name: 'agy-arch',
@@ -126,23 +155,24 @@ describe('Archived/deleted session invalidation', () => {
       asideSessionId: 'as-ok-3',
     });
 
-    // 1. Offline / unreachable Antigravity LS -> ZERO false invalidations
+    // 1. Offline / unreachable Antigravity LS -> ZERO false invalidations across 5 polls
     antigravity.listActiveConversationIds = async () => null;
-    antigravity.checkConversationLiveness = async () => ({ state: 'unknown' });
-    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    for (let i = 0; i < 5; i++) {
+      expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    }
     expect(store.getBindingById(bArchived.id)!.status).toBe('active');
     expect(store.getBindingById(bDeleted.id)!.status).toBe('active');
     expect(store.getBindingById(bLive.id)!.status).toBe('active');
 
-    // 2. Online Antigravity LS reports conv-archived as archived (present in includeArchived=true only)
-    //    and conv-deleted as deleted
+    // 2. Online Antigravity LS reports conv-archived as archived and conv-deleted as deleted
     antigravity.listActiveConversationIds = async () => ({
       complete: true,
       ids: new Set(['conv-live']),
       archivedIds: new Set(['conv-archived']),
     });
     antigravity.checkConversationLiveness = async (convId, nonArchivedLive) => {
-      if (nonArchivedLive?.archivedIds?.has(convId)) {
+      if (!nonArchivedLive) return { state: 'unknown' };
+      if (nonArchivedLive.archivedIds?.has(convId)) {
         return { state: 'archived', reason: 'Antigravity conversation archived' };
       }
       if (convId === 'conv-deleted') {
@@ -151,6 +181,9 @@ describe('Archived/deleted session invalidation', () => {
       return { state: 'active' };
     };
 
+    // 1st + 2nd check -> still active; 3rd consecutive check -> invalidates archived & deleted only
+    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
     const res = await watcher.pollOnce();
     expect(res.bindingsInvalidated).toBe(2);
 
@@ -161,7 +194,113 @@ describe('Archived/deleted session invalidation', () => {
     expect(store.getBindingById(bLive.id)!.status).toBe('active');
   });
 
-  it('fails queued messages and marks binding invalid immediately when DeliveryWorker encounters a deleted Aside session', async () => {
+  it('G71: GetConversation returning HTTP 404 for everything causes ZERO invalidations (specific error check + list corroboration + circuit breaker)', async () => {
+    const { store, antigravity, router, watcher } = createHarness();
+    const b1 = router.createBinding({
+      name: 'chan-1',
+      antigravityConversationId: 'conv-1',
+      asideSessionId: 'as-1',
+    });
+    const b2 = router.createBinding({
+      name: 'chan-2',
+      antigravityConversationId: 'conv-2',
+      asideSessionId: 'as-2',
+    });
+
+    // Strict error classifier checks
+    expect(isAntigravityConversationNotFoundError('ConversationService/GetConversation HTTP 404: 404 page not found', 'conv-1')).toBe(false);
+    expect(isAntigravityConversationNotFoundError('HTTP 404: Not Found', 'conv-1')).toBe(false);
+    expect(isAntigravityConversationNotFoundError('{"code":"unimplemented","message":"unknown method"}', 'conv-1')).toBe(false);
+    expect(
+      isAntigravityConversationNotFoundError(
+        'ConversationService/GetConversation HTTP 404: {"code":"not_found","message":"not_found: conversation conv-other not found"}',
+        'conv-1',
+      ),
+    ).toBe(false);
+    expect(
+      isAntigravityConversationNotFoundError(
+        'ConversationService/GetConversation HTTP 404: {"code":"not_found","message":"not_found: conversation conv-1 not found: file does not exist"}',
+        'conv-1',
+      ),
+    ).toBe(true);
+
+    // Aside classifier rejects bare 404 and generic "invalid session"
+    expect(isAsideSessionMissingError('HTTP 404', 'as-1')).toBe(false);
+    expect(isAsideSessionMissingError('404 page not found', 'as-1')).toBe(false);
+    expect(isAsideSessionMissingError('invalid session', 'as-1')).toBe(false);
+    expect(isAsideSessionMissingError('Session not found: as-other', 'as-1')).toBe(false);
+    expect(isAsideSessionMissingError('Session not found: as-1', 'as-1')).toBe(true);
+
+    // Stub internal callConversationService so GetConversation returns 404 page not found for EVERY ID
+    // (simulating an Antigravity update that moved/removed GetConversation)
+    const origFetch = globalThis.fetch;
+    antigravity.refreshCredentials({ lsAddress: '127.0.0.1:1', csrfToken: 'test-csrf' });
+    let listShouldReturnEmpty = false;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/ListConversations')) {
+        return new Response(
+          JSON.stringify({
+            conversations: listShouldReturnEmpty ? [] : [{ id: 'conv-1' }, { id: 'conv-2' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      // GetConversation returns HTTP 404 for EVERYTHING!
+      return new Response('404 page not found', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      // Case A: ListConversations lists conv-1/conv-2 while GetConversation returns 404 -> 0 invalidations across 5 polls
+      for (let i = 0; i < 5; i++) {
+        expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+      }
+      expect(store.getBindingById(b1.id)!.status).toBe('active');
+      expect(store.getBindingById(b2.id)!.status).toBe('active');
+
+      // Case B: Even if ListConversations ALSO returns empty while GetConversation returns 404 -> STILL 0 invalidations!
+      listShouldReturnEmpty = true;
+      for (let i = 0; i < 5; i++) {
+        expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+      }
+      expect(store.getBindingById(b1.id)!.status).toBe('active');
+      expect(store.getBindingById(b2.id)!.status).toBe('active');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('G71: mass-invalidation circuit breaker aborts when many channels look dead simultaneously', async () => {
+    const { store, antigravity, router, watcher } = createHarness();
+    const b1 = router.createBinding({ name: 'm1', antigravityConversationId: 'c1', asideSessionId: 'a1' });
+    const b2 = router.createBinding({ name: 'm2', antigravityConversationId: 'c2', asideSessionId: 'a2' });
+    const b3 = router.createBinding({ name: 'm3', antigravityConversationId: 'c3', asideSessionId: 'a3' });
+    const b4 = router.createBinding({ name: 'm4', antigravityConversationId: 'c4', asideSessionId: 'a4' });
+
+    // 3 out of 4 channels suddenly report deleted at the same time (>=3 AND >=50%) -> treat as outage, invalidate NONE!
+    antigravity.listActiveConversationIds = async () => ({
+      complete: true,
+      ids: new Set(['c4']),
+      archivedIds: new Set(),
+    });
+    antigravity.checkConversationLiveness = async (convId) =>
+      convId === 'c4'
+        ? { state: 'active' }
+        : { state: 'deleted', reason: 'Antigravity conversation deleted' };
+
+    for (let i = 0; i < 5; i++) {
+      expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    }
+    expect(store.getBindingById(b1.id)!.status).toBe('active');
+    expect(store.getBindingById(b2.id)!.status).toBe('active');
+    expect(store.getBindingById(b3.id)!.status).toBe('active');
+    expect(store.getBindingById(b4.id)!.status).toBe('active');
+
+    const audit = store.listAuditEvents(10);
+    expect(audit.some((e) => e.eventType === 'liveness_mass_failure_aborted')).toBe(true);
+  });
+
+  it('fails queued messages and marks binding invalid immediately when DeliveryWorker encounters a specifically confirmed deleted Aside session', async () => {
     const { store, aside, router, worker } = createHarness();
     aside.setBinaryPath('/fake/aside.exe');
     const b = router.createBinding({

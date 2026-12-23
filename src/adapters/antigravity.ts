@@ -17,11 +17,43 @@ export interface AntigravityPushResult {
   detail: string;
 }
 
-export function isAntigravityConversationNotFoundError(err?: string): boolean {
+/**
+ * G71: Accept ONLY ConversationService's specific conversation-not-found error for that ID.
+ * Rejects generic HTTP 404 / "404 page not found" / "unimplemented" errors so a moved or removed
+ * RPC endpoint can never invalidate live bindings.
+ */
+export function isAntigravityConversationNotFoundError(
+  err?: string,
+  conversationId?: string,
+): boolean {
   if (!err) return false;
-  return /\b404\b|\bnot[_\s-]?found\b|no such conversation|conversation[^.\n]*(?:does not exist|deleted)/i.test(
-    err,
-  );
+  if (/\b404\s+page\s+not\s+found\b|\bunimplemented\b|\bmethod\s+not\s+found\b/i.test(err)) {
+    return false;
+  }
+  const hasId = Boolean(conversationId && err.includes(conversationId));
+  const jsonStart = err.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(err.slice(jsonStart)) as {
+        code?: unknown;
+        message?: unknown;
+      };
+      const code = String(parsed.code ?? '').toLowerCase();
+      const msg = String(parsed.message ?? '');
+      if (code !== 'not_found') return false;
+      const mentionsConv = /\b(?:conversation|trajectory)\b/i.test(msg);
+      if (!mentionsConv) return false;
+      return conversationId ? msg.includes(conversationId) : true;
+    } catch {
+      // Truncated JSON falls through to strict phrase + ID check below
+    }
+  }
+  const specificPhrase =
+    /\b(?:conversation|trajectory)\b[^.\n]*(?:not found|does not exist|deleted)|\bno such conversation\b/i.test(
+      err,
+    );
+  if (!specificPhrase) return false;
+  return conversationId ? hasId : true;
 }
 
 function detectAntigravityArchivedOrDeleted(
@@ -137,7 +169,7 @@ export class AntigravityAdapter {
         const text = await res.text().catch(() => '');
         return {
           ok: false,
-          error: `ConversationService/${method} HTTP ${res.status}: ${text.slice(0, 200)}`,
+          error: `ConversationService/${method} HTTP ${res.status}: ${text.slice(0, 320)}`,
         };
       }
       const data = (await res.json()) as T;
@@ -410,8 +442,12 @@ export class AntigravityAdapter {
 
   /**
    * Checks whether an Antigravity conversation is still active or has been archived/deleted.
-   * Returns `'unknown'` whenever ConversationService is unreachable so offline states never
-   * invalidate live bindings.
+   * G71: Requires list corroboration (`nonArchivedLive`) and specific per-ID not-found errors:
+   * - If `ListConversations` failed (`nonArchivedLive == null`), returns `'unknown'` (never invalidates).
+   * - If the conversation is still present in the active `ListConversations` set, returns `'active'`
+   *   even if `GetConversation` fails or returns HTTP 404.
+   * - Only marks `'deleted'` when absent from active list AND `GetConversation` returns a specific
+   *   conversation-not-found error for that exact `conversationId`.
    */
   async checkConversationLiveness(
     conversationId: string,
@@ -420,7 +456,13 @@ export class AntigravityAdapter {
     state: 'active' | 'archived' | 'deleted' | 'unknown';
     reason?: string;
   }> {
-    if (nonArchivedLive?.archivedIds?.has(conversationId)) {
+    if (!nonArchivedLive) {
+      return { state: 'unknown' };
+    }
+    if (nonArchivedLive.ids.has(conversationId)) {
+      return { state: 'active' };
+    }
+    if (nonArchivedLive.archivedIds?.has(conversationId)) {
       return { state: 'archived', reason: 'Antigravity conversation archived' };
     }
     const res = await this.callConversationService<Record<string, unknown>>(
@@ -428,7 +470,7 @@ export class AntigravityAdapter {
       { conversationId },
     );
     if (!res.ok) {
-      if (isAntigravityConversationNotFoundError(res.error)) {
+      if (isAntigravityConversationNotFoundError(res.error, conversationId)) {
         return { state: 'deleted', reason: 'Antigravity conversation deleted' };
       }
       return { state: 'unknown' };
@@ -443,7 +485,7 @@ export class AntigravityAdapter {
     // If we have a complete non-archived list (fewer items than pageSize) and no archivedIds set
     // was supplied (e.g., direct caller), absence from the complete non-archived list proves archived.
     if (
-      nonArchivedLive?.complete &&
+      nonArchivedLive.complete &&
       !nonArchivedLive.archivedIds &&
       !nonArchivedLive.ids.has(conversationId)
     ) {

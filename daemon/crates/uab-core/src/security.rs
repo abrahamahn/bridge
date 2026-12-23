@@ -690,8 +690,9 @@ impl ProvenanceTracker {
             && trimmed
                 .chars()
                 .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '+' | '(' | ')' | '.'));
-        let looks_like_token =
-            trimmed.len() >= 20 && !trimmed.contains(' ') && shannon_entropy(trimmed) >= 3.6;
+        let looks_like_token = crate::critic::is_token_like_value(trimmed)
+            && trimmed.chars().count() >= 20
+            && shannon_entropy(trimmed) >= 3.6;
 
         if looks_like_email || looks_like_phone || looks_like_token {
             let shape = if looks_like_email {

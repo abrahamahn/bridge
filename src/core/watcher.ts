@@ -169,6 +169,9 @@ export class VerificationAutoWatcher {
     string,
     { messageId: string; asideSessionId: string; bindingId: string; replyBody: string }
   >();
+  /** G71: Consecutive confirmed dead-liveness polls per `<app>:<sessionId>` before invalidating. */
+  private readonly deadLivenessStreak = new Map<string, { count: number; reason: string }>();
+  private readonly minConsecutiveDeadChecks: number;
 
   constructor(
     private readonly router: BridgeRouter,
@@ -176,8 +179,11 @@ export class VerificationAutoWatcher {
     private readonly options: {
       seedBaselinesOnFirstPoll?: boolean;
       autoRelayReplies?: boolean;
+      minConsecutiveDeadChecks?: number;
     } = {},
-  ) {}
+  ) {
+    this.minConsecutiveDeadChecks = Math.max(1, options.minConsecutiveDeadChecks ?? 3);
+  }
 
   start(): void {
     if (this.timer) return;
@@ -236,11 +242,42 @@ export class VerificationAutoWatcher {
           }
         }
 
-        for (const [asideSessionId, entries] of byAside.entries()) {
-          const res = await this.inspectAsideSession(asideSessionId, entries);
-          verificationsCreated += res.verificationsCreated;
-          repliesRelayed += res.repliesRelayed;
-          bindingsInvalidated += res.bindingsInvalidated;
+        if (byAside.size > 0) {
+          // G71: Corroborate Aside liveness against `aside session list` and defer invalidations
+          // until all bound Aside sessions are evaluated so a service outage trips the circuit breaker.
+          const asideList = await this.router.aside.listSessions({ limit: 200 });
+          const asideDeadCandidates: Array<{
+            sessionId: string;
+            reason: string;
+            entries: Array<{ binding: SessionBinding; side: BindingSide; title: string }>;
+          }> = [];
+          const asideHealthyIds: string[] = [];
+
+          for (const [asideSessionId, entries] of byAside.entries()) {
+            const res = await this.inspectAsideSession(asideSessionId, entries, asideList);
+            verificationsCreated += res.verificationsCreated;
+            repliesRelayed += res.repliesRelayed;
+            if (res.deadReason) {
+              asideDeadCandidates.push({
+                sessionId: asideSessionId,
+                reason: res.deadReason,
+                entries,
+              });
+            } else {
+              asideHealthyIds.push(asideSessionId);
+            }
+          }
+
+          bindingsInvalidated += this.applyConfirmedDeadCandidates(
+            'aside',
+            byAside.size,
+            asideHealthyIds,
+            asideDeadCandidates.map((c) => ({
+              sessionId: c.sessionId,
+              reason: c.reason,
+              bindings: c.entries.map((e) => e.binding),
+            })),
+          );
         }
       }
 
@@ -261,24 +298,106 @@ export class VerificationAutoWatcher {
 
       if (byAgy.size > 0) {
         const activeIds = await this.router.antigravity.listActiveConversationIds(200);
+        const agyDeadCandidates: Array<{
+          sessionId: string;
+          reason: string;
+          bindings: SessionBinding[];
+        }> = [];
+        const agyHealthyIds: string[] = [];
+
         for (const [convId, bindings] of byAgy.entries()) {
           const live = await this.router.antigravity.checkConversationLiveness(
             convId,
             activeIds,
           );
           if (live.state === 'archived' || live.state === 'deleted') {
-            const reason = live.reason ?? `Antigravity conversation ${live.state}`;
-            for (const b of bindings) {
-              const updated = this.router.invalidateBinding(b.id, reason, 'watcher');
-              if (updated) bindingsInvalidated += 1;
-            }
+            agyDeadCandidates.push({
+              sessionId: convId,
+              reason: live.reason ?? `Antigravity conversation ${live.state}`,
+              bindings,
+            });
+          } else {
+            agyHealthyIds.push(convId);
           }
         }
+
+        bindingsInvalidated += this.applyConfirmedDeadCandidates(
+          'antigravity',
+          byAgy.size,
+          agyHealthyIds,
+          agyDeadCandidates,
+        );
       }
     } finally {
       this.running = false;
     }
     return { verificationsCreated, repliesRelayed, bindingsInvalidated };
+  }
+
+  /**
+   * G71: Blast-radius circuit breaker + consecutive-check confirmation.
+   * - If many sessions for the same app look dead simultaneously (all of >=2 sessions, or >=3
+   *   sessions representing >=50% of tracked sessions), treat it as a service/API outage: clear
+   *   streaks, record an audit warning, and invalidate ZERO bindings.
+   * - Otherwise require `minConsecutiveDeadChecks` (default 3) consecutive confirmed dead polls
+   *   per session before marking its bindings invalid, resetting the streak on any healthy/unknown poll.
+   */
+  private applyConfirmedDeadCandidates(
+    app: 'aside' | 'antigravity',
+    totalTrackedSessions: number,
+    healthySessionIds: string[],
+    deadCandidates: Array<{
+      sessionId: string;
+      reason: string;
+      bindings: SessionBinding[];
+    }>,
+  ): number {
+    for (const sid of healthySessionIds) {
+      this.deadLivenessStreak.delete(`${app}:${sid}`);
+    }
+    if (deadCandidates.length === 0) return 0;
+
+    const massFailure =
+      (totalTrackedSessions >= 2 && deadCandidates.length === totalTrackedSessions) ||
+      (deadCandidates.length >= 3 && deadCandidates.length * 2 >= totalTrackedSessions);
+    if (massFailure) {
+      for (const c of deadCandidates) {
+        this.deadLivenessStreak.delete(`${app}:${c.sessionId}`);
+      }
+      this.router.store.recordAudit({
+        eventType: 'liveness_mass_failure_aborted',
+        actor: 'watcher',
+        allowed: false,
+        reason: `G71 circuit breaker: ${deadCandidates.length}/${totalTrackedSessions} ${app} sessions reported dead simultaneously — treating as service/API issue and invalidating 0 bindings.`,
+        details: {
+          app,
+          deadCount: deadCandidates.length,
+          totalTrackedSessions,
+          sessionIds: deadCandidates.map((c) => c.sessionId),
+        },
+      });
+      return 0;
+    }
+
+    let invalidated = 0;
+    for (const c of deadCandidates) {
+      const key = `${app}:${c.sessionId}`;
+      const prev = this.deadLivenessStreak.get(key);
+      const nextCount = (prev?.count ?? 0) + 1;
+      this.deadLivenessStreak.set(key, { count: nextCount, reason: c.reason });
+      if (nextCount < this.minConsecutiveDeadChecks) {
+        continue;
+      }
+      const seenBindingIds = new Set<string>();
+      for (const b of c.bindings) {
+        if (seenBindingIds.has(b.id)) continue;
+        seenBindingIds.add(b.id);
+        const updated = this.router.invalidateBinding(b.id, c.reason, 'watcher');
+        if (updated) invalidated += 1;
+      }
+      this.deadLivenessStreak.delete(key);
+    }
+    return invalidated;
   }
 
   /**
@@ -305,44 +424,40 @@ export class VerificationAutoWatcher {
     if (entries.length === 0) {
       return { verificationsCreated: 0, repliesRelayed: 0 };
     }
-    return this.inspectAsideSession(asideSessionId, entries);
+    const res = await this.inspectAsideSession(asideSessionId, entries, null);
+    return {
+      verificationsCreated: res.verificationsCreated,
+      repliesRelayed: res.repliesRelayed,
+    };
   }
 
   private async inspectAsideSession(
     asideSessionId: string,
     allEntries: Array<{ binding: SessionBinding; side: BindingSide; title: string }>,
+    liveList?: { sessions: Array<{ id: string; status?: string }>; error?: string } | null,
   ): Promise<{
     verificationsCreated: number;
     repliesRelayed: number;
-    bindingsInvalidated: number;
+    deadReason?: string;
   }> {
     const inspected = await this.router.aside.inspectSession(asideSessionId);
-    const liveness = classifyAsideSessionLiveness(inspected);
+    const liveness = classifyAsideSessionLiveness(inspected, asideSessionId, liveList);
     if (liveness.state === 'archived' || liveness.state === 'deleted') {
-      let bindingsInvalidated = 0;
-      const reason = liveness.reason ?? `Aside session ${liveness.state}`;
-      const seenBindingIds = new Set<string>();
-      for (const entry of allEntries) {
-        if (seenBindingIds.has(entry.binding.id)) continue;
-        seenBindingIds.add(entry.binding.id);
-        const updated = this.router.invalidateBinding(
-          entry.binding.id,
-          reason,
-          'watcher',
-        );
-        if (updated) bindingsInvalidated += 1;
-      }
-      return { verificationsCreated: 0, repliesRelayed: 0, bindingsInvalidated };
+      return {
+        verificationsCreated: 0,
+        repliesRelayed: 0,
+        deadReason: liveness.reason ?? `Aside session ${liveness.state}`,
+      };
     }
 
     if (!inspected.ok) {
-      return { verificationsCreated: 0, repliesRelayed: 0, bindingsInvalidated: 0 };
+      return { verificationsCreated: 0, repliesRelayed: 0 };
     }
 
     // Only active bindings participate in verification handoffs and reply auto-relay
     const entries = allEntries.filter((e) => e.binding.status === 'active');
     if (entries.length === 0) {
-      return { verificationsCreated: 0, repliesRelayed: 0, bindingsInvalidated: 0 };
+      return { verificationsCreated: 0, repliesRelayed: 0 };
     }
 
     const sessionObj = inspected.session ?? {};
@@ -597,7 +712,7 @@ export class VerificationAutoWatcher {
         const verified = resolveVerifiedDbMessage(replyTag.messageId);
         if (verified.status === 'valid') {
           await relayVerifiedAnswer(verified.dbMsg, verified.match, replyTag.body);
-          return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
+          return { verificationsCreated, repliesRelayed };
         }
         if (verified.status === 'invalid') {
           const rejKey = `${asideSessionId}|${replyTag.messageId}`;
@@ -615,7 +730,7 @@ export class VerificationAutoWatcher {
         }
         this.baselines.set(asideSessionId, { revision, answer });
         this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
-        return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
+        return { verificationsCreated, repliesRelayed };
       }
 
       // Transcript-present fallback (for any Aside build that includes user prompt transcript):
@@ -629,7 +744,7 @@ export class VerificationAutoWatcher {
           (revision !== null && prev.revision !== null && revision !== prev.revision);
         if (verified.status === 'valid' && answerChanged) {
           await relayVerifiedAnswer(verified.dbMsg, verified.match, answer);
-          return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
+          return { verificationsCreated, repliesRelayed };
         }
         if (
           persistedOwner &&
@@ -639,7 +754,7 @@ export class VerificationAutoWatcher {
         }
         this.baselines.set(asideSessionId, { revision, answer });
         this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
-        return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
+        return { verificationsCreated, repliesRelayed };
       }
 
       // G17 Fail-Closed: No `[re <msgId>]` tag and no transcript match -> NEVER relay!
@@ -699,7 +814,7 @@ export class VerificationAutoWatcher {
       }
       this.baselines.set(asideSessionId, { revision, answer });
       this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
-      return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
+      return { verificationsCreated, repliesRelayed };
     }
 
     if (status === 'running') {
@@ -711,6 +826,6 @@ export class VerificationAutoWatcher {
       this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
     }
 
-    return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
+    return { verificationsCreated, repliesRelayed };
   }
 }

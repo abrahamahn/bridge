@@ -728,12 +728,15 @@ export class BridgeRouter extends EventEmitter {
 
   async checkBindingDeadReason(binding: SessionBinding): Promise<string | null> {
     const { classifyAsideSessionLiveness } = await import('../adapters/aside.js');
-    for (const ep of getEndpointsForApp(binding, 'aside')) {
-      if (!this.aside.getBinaryPath()) continue;
-      const inspected = await this.aside.inspectSession(ep.sessionId);
-      const live = classifyAsideSessionLiveness(inspected);
-      if (live.state === 'archived' || live.state === 'deleted') {
-        return live.reason ?? `Aside session ${live.state}`;
+    const asideEndpoints = getEndpointsForApp(binding, 'aside');
+    if (asideEndpoints.length > 0 && this.aside.getBinaryPath()) {
+      const asideList = await this.aside.listSessions({ limit: 200 });
+      for (const ep of asideEndpoints) {
+        const inspected = await this.aside.inspectSession(ep.sessionId);
+        const live = classifyAsideSessionLiveness(inspected, ep.sessionId, asideList);
+        if (live.state === 'archived' || live.state === 'deleted') {
+          return live.reason ?? `Aside session ${live.state}`;
+        }
       }
     }
     const agyEndpoints = getEndpointsForApp(binding, 'antigravity');

@@ -1566,7 +1566,36 @@ assert.ok(eOverEnterRes.result.content[0].text.includes('MESSAGE_TOO_LARGE_FOR_R
 assert.equal(eOverEnterRes.result._bridgeApprovalId, undefined);
 assert.equal(fixtureState.chatFormSentCount, 0);
 
-console.log(`[6/8] L2 G36-G69 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G60, G62 hidden strip, G63 full-hash + file-bytes + >16k refuse, G64/G69 totals, G68 emoji code-point parity, G42 1000-links (${bigMs}ms)!`);
+// G70: Typing ordinary Japanese (44 chars), Chinese (33 chars), and 10 emoji without spaces (pressEnter: false)
+// in Auto mode MUST NOT be flagged as token-like, while typing a real token asks with "Typed input" wording!
+for (const benignText of [
+  '今日はとても良い天気なので午後から公園を散歩してコーヒーを飲みながら本を読む予定です。',
+  '今天天气非常好，我打算下午去公园散步，顺便喝杯咖啡看一会儿书。',
+  '😀😁😂🤣😃😄😅😆😉😊',
+]) {
+  const tr = await mcpCall(agentA.token, 'browser_type', {
+    tabId: tabA,
+    target: bigChatBox.ref,
+    text: benignText,
+    pressEnter: false,
+  });
+  assert.equal(tr.result.isError, false, `G70 VIOLATION: benign CJK/emoji text blocked as token: ${JSON.stringify(tr)}`);
+}
+const realTokType = await mcpCall(agentA.token, 'browser_type', {
+  tabId: tabA,
+  target: bigChatBox.ref,
+  text: 'sk_live_1234567890abcdef1234',
+  pressEnter: false,
+});
+assert.equal(realTokType.result.isError, true, 'G70: real API token should still trigger critic Ask');
+const realTokCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === realTokType.result._bridgeApprovalId);
+const realTokCritic = realTokCard?.fields?.find((f) => f.key === 'critic')?.value || realTokCard?.summary || '';
+assert.ok(
+  /typed input/i.test(realTokCritic) && !/url parameters|navigation/i.test(realTokCritic),
+  `G70 VIOLATION: typing card blamed navigation/URL parameters: ${JSON.stringify(realTokCard)}`,
+);
+
+console.log(`[6/8] L2 G36-G70 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G60, G62 hidden strip, G63 full-hash + file-bytes + >16k refuse, G64/G69 totals, G68 emoji code-point parity, G70 CJK/emoji + typing wording, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });

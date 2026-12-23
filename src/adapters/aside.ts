@@ -141,23 +141,74 @@ export function extractLastTurnPromptFromInspect(inspected: {
   };
 }
 
-export function isAsideSessionMissingError(err?: string): boolean {
+/**
+ * G71: Match ONLY Aside's specific session-not-found / deleted / archived errors (NEVER bare
+ * HTTP "404" or generic "invalid session" which can come from auth/CLI/endpoint changes).
+ */
+export function isAsideSessionMissingError(err?: string, sessionId?: string): boolean {
   if (!err) return false;
-  return /session\b[^.\n]*not found|not found[^.\n]*\bsession|no such session|unknown session|invalid session|session[^.\n]*does not exist|session[^.\n]*(?:deleted|archived)|\b404\b/i.test(
-    err,
-  );
+  if (/\b404\s+page\s+not\s+found\b|\binvalid\s+session\b|\bunimplemented\b/i.test(err)) {
+    return false;
+  }
+  const specific =
+    /\bsession\b[^.\n]*(?:not found|does not exist|deleted|archived)|\bnot found\b[^.\n]*\bsession\b|\bno such session\b|\bunknown session\b/i.test(
+      err,
+    );
+  if (!specific) return false;
+  if (sessionId) {
+    // If the error echoes a specific session ID token (e.g. `Session not found: xyz`),
+    // ensure it matches the queried sessionId rather than an unrelated one.
+    const idMatch = err.match(
+      /(?:session(?:\s+id)?\s*(?::|=)?\s*|not found\s*:\s*)["'`]?([A-Za-z0-9_-]{4,})["'`]?/i,
+    );
+    if (
+      idMatch?.[1] &&
+      !/^(?:not|found|does|deleted|archived|unknown|such|missing|expired)$/i.test(idMatch[1]) &&
+      idMatch[1] !== sessionId &&
+      !err.includes(sessionId)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
-export function classifyAsideSessionLiveness(inspected: {
-  ok: boolean;
-  session?: Record<string, unknown>;
-  error?: string;
-}): {
+export function classifyAsideSessionLiveness(
+  inspected: {
+    ok: boolean;
+    session?: Record<string, unknown>;
+    error?: string;
+  },
+  sessionId?: string,
+  liveList?: { sessions: Array<{ id: string; status?: string }>; error?: string } | null,
+): {
   state: 'active' | 'archived' | 'deleted' | 'unknown';
   reason?: string;
 } {
+  // G71: Corroborate against Aside's live session list when available.
+  if (liveList && !liveList.error && sessionId) {
+    const listed = liveList.sessions.find((s) => s.id === sessionId);
+    if (listed) {
+      const lStatus = String(listed.status ?? '').toLowerCase();
+      if (lStatus === 'deleted') {
+        return { state: 'deleted', reason: 'Aside session deleted' };
+      }
+      if (lStatus === 'archived') {
+        return { state: 'archived', reason: 'Aside session archived' };
+      }
+      // Session is actively present in `aside session list` -> never let an inspect error mark it deleted!
+      if (!inspected.ok) {
+        return { state: 'active' };
+      }
+    }
+  }
+
   if (!inspected.ok) {
-    if (isAsideSessionMissingError(inspected.error)) {
+    // If liveList was queried and failed (Aside unreachable/broken), fail safe as unknown.
+    if (liveList?.error) {
+      return { state: 'unknown' };
+    }
+    if (isAsideSessionMissingError(inspected.error, sessionId)) {
       return { state: 'deleted', reason: 'Aside session deleted or not found' };
     }
     return { state: 'unknown' };

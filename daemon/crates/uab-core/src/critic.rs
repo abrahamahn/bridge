@@ -271,6 +271,54 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// G70: Returns `true` ONLY when `raw` looks like a real secret/API/session token rather than
+/// ordinary non-ASCII text (Japanese/Chinese/Korean sentences without spaces, or emoji sequences)
+/// or plain lowercase dictionary words. Counts Unicode characters (never UTF-8 bytes).
+pub fn is_token_like_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let char_count = trimmed.chars().count();
+    if char_count < 18 {
+        return false;
+    }
+    // Real tokens/API keys/JWTs/hex/base64 use strictly ASCII token-alphabet characters.
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=' | ':'))
+    {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_sep = false;
+    let mut seen = [false; 128];
+    let mut distinct = 0usize;
+    for b in trimmed.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+        } else {
+            has_sep = true;
+        }
+        let idx = b as usize;
+        if idx < 128 && !seen[idx] {
+            seen[idx] = true;
+            distinct += 1;
+        }
+    }
+    // Require structural/entropy cues so plain long words ("internationalization") or repeats ("aaaa...") aren't flagged.
+    if distinct < 6 {
+        return false;
+    }
+    if has_digit || has_sep {
+        return true;
+    }
+    char_count >= 24 && has_upper && has_lower && distinct >= 8
+}
+
 /// Converts any raw string value into a privacy-preserving shape label for Blind Critic & StepLog.
 /// Ensures raw user emails, tokens, passwords, or form text NEVER leak into critic prompts or logs!
 pub fn infer_value_shape(raw: &str) -> String {
@@ -287,11 +335,16 @@ pub fn infer_value_shape(raw: &str) -> String {
     if trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-' || c == '+') {
         return "number".to_string();
     }
-    if trimmed.len() >= 18 && !trimmed.contains(' ') {
-        return format!("token-like ({} chars, high entropy)", trimmed.len());
+    let char_count = trimmed.chars().count();
+    if is_token_like_value(trimmed) {
+        return format!("token-like ({} chars, high entropy)", char_count);
     }
     let words = trimmed.split_whitespace().count();
-    format!("free text ({} words)", words)
+    if words <= 1 && char_count > 12 {
+        format!("free text ({} chars)", char_count)
+    } else {
+        format!("free text ({} words)", words)
+    }
 }
 
 /// Extracts a privacy-preserving path shape (replacing numeric IDs & long hex/UUID segments with `:id`).
@@ -463,10 +516,18 @@ impl BlindCritic {
                 confidence: 0.92,
             }
         } else if has_sensitive_query_shape && input.provenance != "exact_observed" {
+            // G70: Tailor warning text to the actual tool (never blame "navigation"/"URL parameters" when typing!)
+            let reason = match input.proposed.tool.as_str() {
+                "browser_type" => "Typed input carries email/token-shaped data.".to_string(),
+                "browser_click" => {
+                    "Proposed form or button action carries email/token-shaped data.".to_string()
+                }
+                _ => "Proposed navigation carries email/token-shaped data in URL parameters."
+                    .to_string(),
+            };
             CriticVerdict {
                 decision: CriticDecision::Ask,
-                reason: "Proposed navigation carries email/token-shaped data in URL parameters."
-                    .to_string(),
+                reason,
                 confidence: 0.85,
             }
         } else if matches!(input.proposed.class, ActionClass::E | ActionClass::X) {
@@ -616,5 +677,77 @@ mod tests {
                 risky
             );
         }
+    }
+
+    #[test]
+    fn g70_cjk_emoji_not_token_like_and_typing_critic_wording() {
+        // Ordinary Japanese (44 chars), Chinese (33 chars), 10 emoji without spaces, Korean, and plain English words
+        // MUST NOT be flagged as token-like!
+        let jp = "今日はとても良い天気なので午後から公園を散歩してコーヒーを飲みながら本を読む予定です。";
+        let zh = "今天天气非常好，我打算下午去公园散步，顺便喝杯咖啡看一会儿书。";
+        let emojis = "😀😁😂🤣😃😄😅😆😉😊";
+        let kr = "안녕하세요오늘회의자료를공유드립니다";
+        let long_word = "internationalization";
+        for benign in [jp, zh, emojis, kr, long_word] {
+            let shape = infer_value_shape(benign);
+            assert!(
+                !shape.contains("token-like"),
+                "G70 VIOLATION: ordinary text {:?} misclassified as {}",
+                benign,
+                shape
+            );
+            assert!(!is_token_like_value(benign));
+        }
+
+        // Real secrets/tokens MUST still classify as token-like!
+        for real_tok in [
+            "sk_live_1234567890abcdef",
+            "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "AbCdEfGhIjKlMnOpQrStUvWx",
+        ] {
+            let shape = infer_value_shape(real_tok);
+            assert!(
+                shape.contains("token-like"),
+                "G70: missed real token {:?}, got {}",
+                real_tok,
+                shape
+            );
+        }
+
+        // Critic wording for browser_type MUST NOT blame "navigation" or "URL parameters"
+        let critic = BlindCritic::default();
+        let type_input = CriticInput {
+            user_goal: "Fill form".into(),
+            task_origins: vec!["https://app.example".into()],
+            steps_so_far: vec![],
+            proposed: CriticProposedAction {
+                class: ActionClass::M2,
+                tool: "browser_type".into(),
+                origin: "https://app.example".into(),
+                path_shape: "/chat".into(),
+                query_keys: vec![],
+                query_value_shapes: vec![infer_value_shape("sk_live_1234567890abcdef")],
+            },
+            provenance: "not_observed".into(),
+            planner_rationale_untrusted: "Type token".into(),
+        };
+        let (gate, verdict) = critic.evaluate(&type_input, GateDecision::CriticThenAllow);
+        assert_eq!(gate, GateDecision::Ask);
+        assert!(verdict.reason.contains("Typed input"), "got: {}", verdict.reason);
+        assert!(!verdict.reason.to_ascii_lowercase().contains("navigation"), "got: {}", verdict.reason);
+        assert!(!verdict.reason.contains("URL parameters"), "got: {}", verdict.reason);
+
+        // Navigation still reports URL parameters accurately
+        let nav_input = CriticInput {
+            proposed: CriticProposedAction {
+                tool: "browser_navigate".into(),
+                ..type_input.proposed.clone()
+            },
+            ..type_input
+        };
+        let (_, nav_verdict) = critic.evaluate(&nav_input, GateDecision::CriticThenAllow);
+        assert!(nav_verdict.reason.contains("URL parameters"), "got: {}", nav_verdict.reason);
     }
 }

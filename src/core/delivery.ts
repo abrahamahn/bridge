@@ -15,15 +15,14 @@ import {
   resolveMessageTargetSides,
 } from './endpoints.js';
 
+import { isAsideSessionMissingError } from '../adapters/aside.js';
+
 export const DELIVERY_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 export const DELIVERY_GIVE_UP_MS = 10 * 60_000;
 export const IDLE_HANDOFF_TICKS_BEFORE_RESUME = 2;
 
-export function isAsideSessionNotFoundError(err?: string): boolean {
-  if (!err) return false;
-  return /session\b[^.\n]*not found|not found[^.\n]*\bsession|no such session|unknown session|invalid session|session[^.\n]*does not exist|session[^.\n]*(?:deleted|archived)|\b404\b/i.test(
-    err,
-  );
+export function isAsideSessionNotFoundError(err?: string, sessionId?: string): boolean {
+  return isAsideSessionMissingError(err, sessionId);
 }
 
 export function isAsideTimeoutError(err?: string): boolean {
@@ -574,25 +573,29 @@ export class DeliveryWorker {
     }
 
     const offlineErr = listError ?? `Aside session status is ${status ?? 'unknown'}`;
-    // G23a: A nonexistent / deleted / archived Aside session MUST fail immediately with a clear
-    // error instead of showing "Aside offline" and retrying forever, AND mark the binding invalid!
+    // G23a + G71: A nonexistent / deleted / archived Aside session MUST fail immediately with a clear
+    // error instead of retrying forever. Only invalidate the binding when explicitly archived/deleted
+    // or confirmed missing for this specific sessionId while Aside daemon is reachable.
     const isDeletedOrArchived = status === 'archived' || status === 'deleted';
+    const isConfirmedMissing = isAsideSessionNotFoundError(listError, sessionId);
     if (
       isDeletedOrArchived ||
-      isAsideSessionNotFoundError(listError) ||
+      isConfirmedMissing ||
       (asideDaemonReachable && !status && !isAsideOfflineError(listError) && !isAsideTimeoutError(listError))
     ) {
       this.failImmediately(
         [head.msg],
         `Aside session not found (${sessionId}): ${offlineErr}`,
       );
-      const invalidReason =
-        status === 'archived'
-          ? 'Aside session archived'
-          : status === 'deleted'
-            ? 'Aside session deleted'
-            : 'Aside session deleted or not found';
-      this.router.invalidateBinding(head.binding.id, invalidReason, 'delivery_worker');
+      if (isDeletedOrArchived || (asideDaemonReachable && isConfirmedMissing)) {
+        const invalidReason =
+          status === 'archived'
+            ? 'Aside session archived'
+            : status === 'deleted'
+              ? 'Aside session deleted'
+              : 'Aside session deleted or not found';
+        this.router.invalidateBinding(head.binding.id, invalidReason, 'delivery_worker');
+      }
       return;
     }
     this.scheduleRetry([head.msg], offlineErr, now, {
@@ -671,7 +674,7 @@ export class DeliveryWorker {
       return;
     }
 
-    if (isAsideSessionNotFoundError(resumeErr)) {
+    if (isAsideSessionNotFoundError(resumeErr, sessionId)) {
       this.failImmediately(msgs, `Aside session not found (${sessionId}): ${resumeErr}`);
       return;
     }

@@ -26,10 +26,43 @@
   const cs = (el) => {
     let st = styleCache.get(el);
     if (!st) {
-      st = window.getComputedStyle(el);
+      const win = (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
+      st = win.getComputedStyle(el);
       styleCache.set(el, st);
     }
     return st;
+  };
+  // G96: Composed-tree parent traversal crossing open Shadow DOM (`ShadowRoot.host`, `<slot>`)
+  // and same-origin `<iframe>` (`frameElement`) boundaries.
+  const sameDocComposedParent = (node) => {
+    if (!node) return null;
+    if (node.assignedSlot) return node.assignedSlot;
+    if (node.parentElement) return node.parentElement;
+    const pn = node.parentNode;
+    if (pn && pn.nodeType === 11 && pn.host) return pn.host;
+    return null;
+  };
+  const ownerFrameOf = (doc) => {
+    if (!doc || doc === document) return null;
+    try {
+      return (doc.defaultView && doc.defaultView.frameElement) || null;
+    } catch {
+      return null;
+    }
+  };
+  const composedParent = (node) => {
+    const p = sameDocComposedParent(node);
+    if (p) return p;
+    const doc = node && node.ownerDocument;
+    if (doc && doc !== document) return ownerFrameOf(doc);
+    return null;
+  };
+  const baseUrlOf = (el) => {
+    try {
+      const href = el && el.ownerDocument && el.ownerDocument.location && el.ownerDocument.location.href;
+      if (href && /^https?:\/\//i.test(href)) return href;
+    } catch {}
+    return location.href;
   };
   const parseColor = (raw) => {
     if (!raw) return null;
@@ -49,7 +82,7 @@
     while (cur && cur.nodeType === 1) {
       const bg = parseColor(cs(cur).backgroundColor);
       if (bg && bg.a > 0.1) return bg;
-      cur = cur.parentElement;
+      cur = composedParent(cur);
     }
     return { r: 255, g: 255, b: 255, a: 1 };
   };
@@ -108,18 +141,63 @@
     return false;
   };
 
-  const docH = Math.max(document.documentElement.scrollHeight || 0, window.innerHeight || 0);
-  // G73: Dedicated Range for measuring `display: contents` boxes (whose own getBoundingClientRect is 0x0)
-  // without clobbering the text-node `range` below.
-  const elRange = document.createRange();
+  // G73 + G96: Per-Document Ranges so `selectNodeContents` works cleanly on BOTH `display: contents`
+  // boxes AND nodes inside same-origin `<iframe>` documents (never throwing `WrongDocumentError`).
+  const createdRanges = [];
+  const textRangesByDoc = new WeakMap();
+  const elRangesByDoc = new WeakMap();
+  const getTextRange = (doc) => {
+    const d = doc || document;
+    let r = textRangesByDoc.get(d);
+    if (!r) {
+      r = d.createRange();
+      textRangesByDoc.set(d, r);
+      createdRanges.push(r);
+    }
+    return r;
+  };
+  const getElRange = (doc) => {
+    const d = doc || document;
+    let r = elRangesByDoc.get(d);
+    if (!r) {
+      r = d.createRange();
+      elRangesByDoc.set(d, r);
+      createdRanges.push(r);
+    }
+    return r;
+  };
+  const detachAllRanges = () => {
+    for (const r of createdRanges) {
+      try {
+        r.detach && r.detach();
+      } catch {}
+    }
+    createdRanges.length = 0;
+  };
   const visibleBoxOf = (el) => {
     if (el && el.nodeType === 1 && cs(el).display === 'contents') {
       try {
-        elRange.selectNodeContents(el);
-        return elRange.getBoundingClientRect();
+        const er = getElRange(el.ownerDocument || document);
+        er.selectNodeContents(el);
+        return er.getBoundingClientRect();
       } catch {}
     }
     return el.getBoundingClientRect();
+  };
+  const viewportCoordsOf = (el, rect) => {
+    let x = rect.x + rect.width / 2;
+    let y = rect.y + rect.height / 2;
+    let doc = el && el.ownerDocument;
+    let guard = 0;
+    while (doc && doc !== document && guard++ < 8) {
+      const fr = ownerFrameOf(doc);
+      if (!fr) break;
+      const frRect = fr.getBoundingClientRect();
+      x += frRect.left;
+      y += frRect.top;
+      doc = fr.ownerDocument;
+    }
+    return { x: Math.round(x), y: Math.round(y) };
   };
   // Per-element checks that do not depend on which descendant is asking (memoized; rev 4 perf).
   const ownCache = new WeakMap();
@@ -138,18 +216,26 @@
       if (!Number.isNaN(ti) && Math.abs(ti) > 500) return true;
       const fs = parseFloat(st.fontSize);
       if (!Number.isNaN(fs) && fs < 6) return true;
-      // G73: CSS `display: contents` generates no box of its own (getBoundingClientRect() is always 0x0)
-      // while its children render normally (used by GitHub, MDN, BBC News, React/Radix wrappers).
-      // Keep all non-box hiding checks above (hidden, aria-hidden, visibility, opacity, font-size, filter)
-      // active, and let each descendant box/text node enforce its own size, contrast, and clipping!
+      // G73 + G96: CSS `display: contents` generates no box of its own (0x0), AND unstyled custom
+      // element shadow hosts (`<mdn-search>`, `<shop-card>`) default to `display: inline` which can
+      // also measure 0x0 even while their block children inside `shadowRoot` render visibly.
+      // Keep all non-box hiding checks above (hidden, aria-hidden, visibility, opacity, font-size,
+      // filter) active, and let each descendant enforce its own visible box, contrast, and clipping!
       if (st.display === 'contents') return false;
       const rect = cur.getBoundingClientRect();
       if (clipPathHides(String(st.clipPath || ''), rect)) return true;
-      if (cur !== document.body && cur !== document.documentElement) {
-        if (rect.width < 1 || rect.height < 1) return true;
+      const curDoc = cur.ownerDocument || document;
+      const curWin = curDoc.defaultView || window;
+      const curDocH = Math.max(
+        (curDoc.documentElement && curDoc.documentElement.scrollHeight) || 0,
+        curWin.innerHeight || 0
+      );
+      if (cur !== curDoc.body && cur !== curDoc.documentElement) {
+        const inlineShadowHost = Boolean(cur.shadowRoot && st.display === 'inline');
+        if (!inlineShadowHost && (rect.width < 1 || rect.height < 1)) return true;
         if (st.overflow === 'hidden' && (parseFloat(st.width) < 2 || parseFloat(st.height) < 2)) return true;
-        if (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900) return true;
-        if (/absolute|fixed/.test(st.position) && (rect.left > 5000 || rect.top > Math.max(docH, 20000) - 2)) return true;
+        if (!inlineShadowHost && (rect.right < -2 || rect.bottom < -2 || rect.left < -900 || rect.top < -900)) return true;
+        if (/absolute|fixed/.test(st.position) && (rect.left > 5000 || rect.top > Math.max(curDocH, 20000) - 2)) return true;
         if (parseFloat(st.left) > 5000 || parseFloat(st.marginLeft) > 5000) return true;
       }
       return false;
@@ -157,14 +243,20 @@
     ownCache.set(cur, v);
     return v;
   };
-  // Memoized ancestor chain: hidden if any ancestor hides, compound opacity < 0.1, or the element sits
-  // inside a closed <details> outside its <summary>.
+  // Memoized ancestor chain: hidden if any composed ancestor (crossing Shadow DOM & same-origin iframes)
+  // hides, compound opacity < 0.1, unslotted light-DOM child of a shadow host, or inside closed <details>.
   const chainCache = new WeakMap();
   const chain = (cur) => {
     if (!cur || cur.nodeType !== 1) return { hidden: false, opacity: 1 };
     let c = chainCache.get(cur);
     if (c) return c;
-    const p = cur.parentElement;
+    // G96: Light DOM child of a shadow host with no assigned `<slot>` is NEVER rendered in the flat tree!
+    if (cur.parentElement && cur.parentElement.shadowRoot && !cur.assignedSlot) {
+      c = { hidden: true, opacity: 0 };
+      chainCache.set(cur, c);
+      return c;
+    }
+    const p = composedParent(cur);
     const parent = chain(p);
     const op = parseFloat(cs(cur).opacity);
     const opacity = parent.opacity * (Number.isNaN(op) ? 1 : op);
@@ -181,7 +273,9 @@
     if (tag === 'DETAILS' && !el.open) return true; // text directly inside a closed <details>
     if (chain(el).hidden) return true;
     const st = cs(el);
-    const isSvgText = typeof SVGElement !== 'undefined' && el instanceof SVGElement;
+    const curWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const SvgCtor = curWin.SVGElement || (typeof SVGElement !== 'undefined' ? SVGElement : null);
+    const isSvgText = !!(SvgCtor && el instanceof SvgCtor);
     const fg = parseColor(isSvgText ? st.fill : st.color);
     if (fg) {
       if (fg.a < 0.08) return true;
@@ -196,16 +290,17 @@
     return false;
   };
 
-  // rev 4 + G73: ancestor overflow clipping (hidden/clip only; scroll containers stay readable,
-  // and `display: contents` ancestors generate no box so they never clip descendants).
+  // rev 4 + G73 + G96: ancestor overflow clipping crossing Shadow DOM within the same document,
+  // plus verifying any owning `<iframe>` itself is not clipped in its parent document!
   const clippedByAncestor = (rect, startEl) => {
     const area = Math.max(rect.width, 0) * Math.max(rect.height, 0);
     if (area <= 0) return true;
+    const doc = (startEl && startEl.ownerDocument) || document;
     let cur = startEl;
-    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+    while (cur && cur.nodeType === 1 && cur !== doc.body && cur !== doc.documentElement) {
       const st = cs(cur);
       if (st.display === 'contents') {
-        cur = cur.parentElement;
+        cur = sameDocComposedParent(cur);
         continue;
       }
       const clipsX = st.overflowX === 'hidden' || st.overflowX === 'clip';
@@ -219,48 +314,275 @@
         const inter = Math.max(0, right - left) * Math.max(0, bottom - top);
         if (inter < 0.2 * area) return true;
       }
-      cur = cur.parentElement;
+      cur = sameDocComposedParent(cur);
+    }
+    if (doc !== document) {
+      const frameEl = ownerFrameOf(doc);
+      if (frameEl) {
+        if (isElementHidden(frameEl)) return true;
+        const frRect = visibleBoxOf(frameEl);
+        if (frRect.width < 2 || frRect.height < 2) return true;
+        if (clippedByAncestor(frRect, sameDocComposedParent(frameEl))) return true;
+      }
     }
     return false;
   };
 
-  const range = document.createRange();
   const isTextNodeHidden = (tNode) => {
     const parent = tNode.parentElement;
+    if (!parent) return true;
+    // G96: Unslotted light-DOM text inside a shadow host is never rendered; slotted text inherits slot visibility!
+    if (parent.shadowRoot) {
+      if (!tNode.assignedSlot) return true;
+      if (chain(tNode.assignedSlot).hidden) return true;
+    }
     if (isElementHidden(parent)) return true;
-    range.selectNodeContents(tNode);
-    const r =
-      typeof range.getBoundingClientRect === 'function'
-        ? range.getBoundingClientRect()
+    const r = getTextRange(tNode.ownerDocument || document);
+    r.selectNodeContents(tNode);
+    const rect =
+      typeof r.getBoundingClientRect === 'function'
+        ? r.getBoundingClientRect()
         : parent.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return true;
-    return clippedByAncestor(r, parent);
+    if (rect.width < 1 || rect.height < 1) return true;
+    const clipStart = parent.shadowRoot && tNode.assignedSlot ? tNode.assignedSlot : parent;
+    return clippedByAncestor(rect, clipStart);
   };
 
-  // rev 4: one filtered text walk used for BOTH labels and textPreview.
-  // Labels concatenate raw node text (like innerText for inline content: "[1]", not "[ 1 ]").
+  // G96: Discover open ShadowRoots & same-origin iframes ONCE per invocation, plus honestly record
+  // visible cross-origin iframes (`unread: true`) so agents know unread embedded frames exist.
+  const crossOriginFrames = [];
+  const seenCrossOriginFrames = new WeakSet();
+  const MAX_CROSS_ORIGIN_FRAMES = 32;
+  const getSameOriginFrameDoc = (frameEl, recordCrossOrigin = true) => {
+    if (!frameEl || (frameEl.tagName !== 'IFRAME' && frameEl.tagName !== 'FRAME')) return null;
+    try {
+      const fdoc = frameEl.contentDocument;
+      if (fdoc && fdoc.documentElement) {
+        const fHref = String((fdoc.location && fdoc.location.href) || '');
+        const fOrigin = String((fdoc.location && fdoc.location.origin) || '');
+        if (
+          !fOrigin ||
+          fOrigin === 'null' ||
+          fOrigin === location.origin ||
+          fHref === 'about:blank' ||
+          fHref === 'about:srcdoc'
+        ) {
+          return fdoc;
+        }
+      }
+    } catch {}
+    if (
+      recordCrossOrigin &&
+      crossOriginFrames.length < MAX_CROSS_ORIGIN_FRAMES &&
+      !seenCrossOriginFrames.has(frameEl) &&
+      !isElementHidden(frameEl)
+    ) {
+      seenCrossOriginFrames.add(frameEl);
+      const rawSrc = (frameEl.getAttribute('src') || '').trim();
+      let origin;
+      let resolvedSrc = rawSrc || undefined;
+      if (rawSrc && !/^about:|^javascript:/i.test(rawSrc)) {
+        try {
+          const u = new URL(rawSrc, baseUrlOf(frameEl));
+          origin = u.origin;
+          resolvedSrc = u.href;
+        } catch {}
+      }
+      const title = (frameEl.getAttribute('title') || frameEl.getAttribute('aria-label') || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80);
+      crossOriginFrames.push({
+        src: resolvedSrc,
+        origin,
+        title: title || undefined,
+        unread: true,
+      });
+    }
+    return null;
+  };
+
+  const allRoots = [document];
+  const seenRoots = new WeakSet([document]);
+  const discoverNestedRoots = (root, depth) => {
+    if (!root || depth > 8) return;
+    let nodes;
+    try {
+      nodes = root.querySelectorAll('*');
+    } catch {
+      return;
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      if (el.shadowRoot && !seenRoots.has(el.shadowRoot)) {
+        seenRoots.add(el.shadowRoot);
+        allRoots.push(el.shadowRoot);
+        discoverNestedRoots(el.shadowRoot, depth + 1);
+      }
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+        const fdoc = getSameOriginFrameDoc(el, true);
+        if (fdoc && !seenRoots.has(fdoc)) {
+          seenRoots.add(fdoc);
+          allRoots.push(fdoc);
+          discoverNestedRoots(fdoc, depth + 1);
+        }
+      }
+    }
+  };
+  discoverNestedRoots(document, 0);
+  const hasDeepRoots = allRoots.length > 1;
+
+  const queryAllAcrossAllRoots = (selector) => {
+    if (!hasDeepRoots) return Array.from(document.querySelectorAll(selector));
+    const out = [];
+    const seen = new Set();
+    for (const r of allRoots) {
+      try {
+        for (const el of r.querySelectorAll(selector)) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            out.push(el);
+          }
+        }
+      } catch {}
+    }
+    return out;
+  };
+
+  const queryAllInContainer = (container, selector) => {
+    if (!container || !container.querySelectorAll) return [];
+    if (!hasDeepRoots) return Array.from(container.querySelectorAll(selector));
+    const out = [];
+    const seen = new Set();
+    const visitRoot = (root, depth) => {
+      if (!root || depth > 8) return;
+      try {
+        for (const el of root.querySelectorAll(selector)) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            out.push(el);
+          }
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) visitRoot(el.shadowRoot, depth + 1);
+        }
+      } catch {}
+    };
+    if (container.shadowRoot) visitRoot(container.shadowRoot, 1);
+    visitRoot(container, 0);
+    return out;
+  };
+
+  // G96: Composed-tree recursive walker visiting nodes in exact visual order across open ShadowRoots,
+  // `<slot>.assignedNodes()`, and same-origin `<iframe>`s without duplicating slotted light DOM nodes!
+  const walkComposed = (rootNode, callbacks, opts = {}) => {
+    const maxDepth = opts.maxDepth || 48;
+    const includeFrames = opts.includeFrames !== false;
+    const skipInteractiveSubtrees = Boolean(opts.skipInteractiveSubtrees);
+    const visited = new WeakSet();
+    let stopped = false;
+
+    const visit = (node, depth) => {
+      if (stopped || !node || depth > maxDepth) return;
+      if (node.nodeType === 3) {
+        if (visited.has(node)) return;
+        visited.add(node);
+        if (callbacks.onText && callbacks.onText(node) === false) stopped = true;
+        return;
+      }
+      if (node.nodeType === 11) {
+        for (let c = node.firstChild; c && !stopped; c = c.nextSibling) visit(c, depth + 1);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (visited.has(node)) return;
+      visited.add(node);
+
+      const tag = node.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
+      if (
+        skipInteractiveSubtrees &&
+        node !== rootNode &&
+        (tag === 'BUTTON' ||
+          tag === 'INPUT' ||
+          tag === 'SELECT' ||
+          tag === 'TEXTAREA' ||
+          node.getAttribute('role') === 'button')
+      ) {
+        return;
+      }
+
+      if (callbacks.onElement && callbacks.onElement(node) === false) {
+        stopped = true;
+        return;
+      }
+
+      if (tag === 'DETAILS' && !node.open) {
+        for (let c = node.firstChild; c && !stopped; c = c.nextSibling) {
+          if (c.nodeType === 1 && c.tagName === 'SUMMARY') visit(c, depth + 1);
+        }
+        return;
+      }
+
+      if (includeFrames && (tag === 'IFRAME' || tag === 'FRAME')) {
+        const fdoc = getSameOriginFrameDoc(node, true);
+        if (fdoc && fdoc.body && !isElementHidden(node)) {
+          visit(fdoc.body, depth + 1);
+        }
+        return;
+      }
+
+      if (node.shadowRoot) {
+        for (let c = node.shadowRoot.firstChild; c && !stopped; c = c.nextSibling) {
+          visit(c, depth + 1);
+        }
+        return;
+      }
+
+      if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
+        const assigned = node.assignedNodes({ flatten: true });
+        if (assigned && assigned.length > 0) {
+          for (let i = 0; i < assigned.length && !stopped; i++) visit(assigned[i], depth + 1);
+          return;
+        }
+      }
+
+      for (let c = node.firstChild; c && !stopped; c = c.nextSibling) {
+        visit(c, depth + 1);
+      }
+    };
+
+    visit(rootNode, 0);
+  };
+
+  // rev 4 + G96: one filtered text walk used for BOTH labels and textPreview (fast TreeWalker on plain pages,
+  // composed shadow/slot walk when deep roots exist).
   const filteredText = (rootEl) => {
     let out = '';
     let prevBlock = null;
     const blockOf = (node) => {
       let cur = node.parentElement;
-      while (cur && cur !== rootEl && /^inline|^contents/.test(cs(cur).display)) cur = cur.parentElement;
+      while (cur && cur !== rootEl && /^inline|^contents/.test(cs(cur).display)) cur = sameDocComposedParent(cur);
       return cur;
     };
-    const w = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
-    let n;
-    while ((n = w.nextNode())) {
+    const appendText = (n) => {
       const raw = n.nodeValue || '';
       if (!raw.trim()) {
         out += ' ';
-        continue;
+        return;
       }
-      if (isTextNodeHidden(n)) continue;
-      // Separate text from different block boxes (innerText inserts a newline there).
+      if (isTextNodeHidden(n)) return;
       const block = blockOf(n);
       if (out && block !== prevBlock) out += ' ';
       out += raw;
       prevBlock = block;
+    };
+    if (!hasDeepRoots) {
+      const w = (rootEl.ownerDocument || document).createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) appendText(n);
+    } else {
+      walkComposed(rootEl, { onText: appendText }, { includeFrames: false });
     }
     return out;
   };
@@ -274,7 +596,7 @@
     return filteredText(el);
   };
 
-  // G36 (H-9) + G40 (H-13) + G42 (H-15) + G53 (H-26): Visible text walk excluding interactive button/input/select
+  // G36 (H-9) + G40 (H-13) + G42 (H-15) + G53 (H-26) + G96: Visible text walk excluding interactive button/input/select
   // subtrees, capped at `maxChars` (default 1200 so long rows keep tail prices/times!) and memoized per
   // ancestor in `nonBtnTextCache` so large lists (1,000-3,000 links) never run O(N^2) layout walks!
   const nonBtnTextCache = new WeakMap();
@@ -296,30 +618,37 @@
         ) {
           return true;
         }
-        cur = cur.parentElement;
+        cur = sameDocComposedParent(cur);
       }
       return false;
     };
     const blockOf = (node) => {
       let cur = node.parentElement;
-      while (cur && cur !== rootEl && /^inline|^contents/.test(cs(cur).display)) cur = cur.parentElement;
+      while (cur && cur !== rootEl && /^inline|^contents/.test(cs(cur).display)) cur = sameDocComposedParent(cur);
       return cur;
     };
-    const w = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
-    let n;
-    while ((n = w.nextNode())) {
+    const appendText = (n) => {
       const raw = n.nodeValue || '';
       if (!raw.trim()) {
         if (out && !out.endsWith(' ')) out += ' ';
-        continue;
+        return;
       }
-      if (isInteractiveControl(n.parentElement)) continue;
-      if (isTextNodeHidden(n)) continue;
+      if (isInteractiveControl(n.parentElement)) return;
+      if (isTextNodeHidden(n)) return;
       const block = blockOf(n);
       if (out && block !== prevBlock) out += ' ';
       out += raw;
       prevBlock = block;
-      if (out.length >= maxChars) break;
+      if (out.length >= maxChars) return false;
+    };
+    if (!hasDeepRoots) {
+      const w = (rootEl.ownerDocument || document).createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) {
+        if (appendText(n) === false) break;
+      }
+    } else {
+      walkComposed(rootEl, { onText: appendText }, { includeFrames: false, skipInteractiveSubtrees: true });
     }
     const clean = out.replace(/\s+/g, ' ').trim();
     nonBtnTextCache.set(rootEl, clean);
@@ -425,7 +754,8 @@
     if (el.form) return el.form;
     const fid = el.getAttribute && el.getAttribute('form');
     if (fid) {
-      const f = document.getElementById(fid);
+      const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+      const f = root.getElementById ? root.getElementById(fid) : null;
       if (f && f.tagName === 'FORM') return f;
     }
     return el.closest ? el.closest('form') : null;
@@ -453,7 +783,10 @@
       if (isSubmit(c)) return c;
     }
     if (form.id) {
-      const ext = Array.from(document.querySelectorAll('[form="' + CSS.escape(form.id) + '"]'));
+      const root = (form.getRootNode && form.getRootNode()) || form.ownerDocument || document;
+      const ext = root.querySelectorAll
+        ? Array.from(root.querySelectorAll('[form="' + CSS.escape(form.id) + '"]'))
+        : [];
       for (const c of ext) {
         if (isSubmit(c)) return c;
       }
@@ -528,7 +861,7 @@
     if (idx) return idx;
     const simpleBuckets = new Map(); // normRaw -> Element[]
     const complexPeers = [];
-    const peers = container.querySelectorAll(PEER_SEL);
+    const peers = queryAllInContainer(container, PEER_SEL);
     const totalPeers = peers.length;
     let linkPeers = 0;
     // G42 + G49 (H-22): Index up to 200 peers ONCE per container (pure string ops, < 0.5ms)
@@ -609,7 +942,7 @@
       if (!ownLabelNorm) return 2;
       const ownNoSpace = noSpaceLow(ownLabelNorm);
       let count = 0;
-      const peers = container.querySelectorAll(PEER_SEL);
+      const peers = queryAllInContainer(container, PEER_SEL);
       for (const p of peers) {
         const cheap =
           (p.textContent || '') +
@@ -694,7 +1027,7 @@
     const cached = headingFallbackCache.get(container);
     if (cached !== undefined) return cached;
     let headingText = '';
-    for (const h of container.querySelectorAll('h1, h2, h3, [role="heading"]')) {
+    for (const h of queryAllInContainer(container, 'h1, h2, h3, [role="heading"]')) {
       if (isElementHidden(h)) continue;
       const t = filteredText(h).replace(/\s+/g, ' ').trim();
       if (t.length >= 2) {
@@ -819,7 +1152,7 @@
   let activeFileDigests = new WeakMap();
   const collectAttachedFileObjects = () => {
     const out = [];
-    const inputs = document.querySelectorAll('input[type="file"]');
+    const inputs = queryAllAcrossAllRoots('input[type="file"]');
     for (const inp of inputs) {
       if (inp.files && inp.files.length > 0) {
         for (const f of inp.files) out.push(f);
@@ -890,22 +1223,23 @@
         (el.getAttribute('role') || '').toLowerCase() === 'button';
       if (!isBtnLike) return empty;
       const ownNorm = normLow(computeOwnLabel(el).labelOut);
-      let anc = el.parentElement;
-      for (let depth = 0; depth < 4 && anc && anc !== document.body && anc !== document.documentElement; depth++) {
+      const elDoc = el.ownerDocument || document;
+      let anc = sameDocComposedParent(el);
+      for (let depth = 0; depth < 4 && anc && anc !== elDoc.body && anc !== elDoc.documentElement; depth++) {
         if (getContainerPeerIndex(anc).totalPeers > 32) break;
         if (sameLabelCountIn(anc, ownNorm, el) > 1) break;
-        if (anc.querySelector('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], input[type="text"], input:not([type])')) {
+        if (queryAllInContainer(anc, 'textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], input[type="text"], input:not([type])').length > 0) {
           scope = anc;
           break;
         }
-        anc = anc.parentElement;
+        anc = sameDocComposedParent(anc);
       }
     }
     if (!scope) return empty;
     const rawFields =
       scope.tagName === 'FORM'
         ? Array.from(scope.elements || [])
-        : Array.from(scope.querySelectorAll(COMPOSER_FIELD_SEL));
+        : queryAllInContainer(scope, COMPOSER_FIELD_SEL);
     const visiblePairs = [];
     const hiddenPairs = [];
     const attachedFiles = [];
@@ -1089,13 +1423,13 @@
     let pairs = rowHrefsCache.get(container);
     if (!pairs) {
       pairs = [];
-      for (const a of container.querySelectorAll('a[href]')) {
+      for (const a of queryAllInContainer(container, 'a[href]')) {
         if (pairs.length >= 2) break;
         if (isElementHidden(a)) continue;
         const raw = (a.getAttribute('href') || '').trim();
         if (!raw || raw === '#' || /^javascript:/i.test(raw)) continue;
         try {
-          const u = new URL(raw, location.href);
+          const u = new URL(raw, baseUrlOf(a));
           if (/^https?:$/i.test(u.protocol)) {
             pairs.push([a, u.pathname + u.search]);
           }
@@ -1134,12 +1468,13 @@
 
   const computeStableContext = (el, labelOut, formAction, resolvedHref) => {
     const ownLabelNorm = normLow(labelOut);
+    const elDoc = el.ownerDocument || document;
     let bestStableFull = '';
     let bestRawFull = '';
     let bestRowHref = null;
     let stoppedByPeerCapAnc = null;
-    let anc = el.parentElement;
-    for (let depth = 0; depth < 6 && anc && anc !== document.body && anc !== document.documentElement; depth++) {
+    let anc = sameDocComposedParent(el);
+    for (let depth = 0; depth < 6 && anc && anc !== elDoc.body && anc !== elDoc.documentElement; depth++) {
       const pIdx = getContainerPeerIndex(anc);
       const ancTag = anc.tagName;
       // G42 + G49 (H-22): Stop climbing at giant page/link lists (> 200 peers, OR a link/nav/list
@@ -1187,7 +1522,7 @@
           bestRowHref = rowHref;
         }
       }
-      anc = anc.parentElement;
+      anc = sameDocComposedParent(anc);
     }
     // G49 (H-22): If a dense product/checkout container hit the peer cap and yielded no text,
     // recover the nearest heading + price when this control is unique in that container!
@@ -1198,6 +1533,20 @@
         if (fallbackStable.length >= 2) {
           bestStableFull = fallbackStable;
           bestRawFull = fallbackRaw;
+        }
+      }
+    }
+    // G96: Inside a same-origin `<iframe>`, `elDoc.body` is itself a bounded sub-widget container;
+    // when a control sits directly under `iframeDoc.body` with no duplicate same-label peers,
+    // use the iframe body's visible non-button text so its price/context stays distinct from the parent page!
+    if (!bestStableFull && elDoc !== document && elDoc.body && el.tagName !== 'A') {
+      const fIdx = getContainerPeerIndex(elDoc.body);
+      if (fIdx.totalPeers <= 60 && sameLabelCountIn(elDoc.body, ownLabelNorm, el) <= 1) {
+        const frameRaw = filteredNonButtonText(elDoc.body, 400);
+        const frameStable = normalizeVolatileText(frameRaw);
+        if (frameStable.length >= 2) {
+          bestStableFull = frameStable;
+          bestRawFull = frameRaw;
         }
       }
     }
@@ -1230,11 +1579,12 @@
   // Single shared label, stable/display surrounding-context, composer payload, and owning-form submit extractor!
   const computeElementMeta = (el) => {
     const { labelOut, attrMismatch } = computeOwnLabel(el);
+    const elBaseUrl = baseUrlOf(el);
     let resolvedHref;
     const rawHref = el.getAttribute('href');
     if (rawHref && el.tagName.toLowerCase() === 'a') {
       try {
-        const abs = new URL(rawHref, location.href).href;
+        const abs = new URL(rawHref, elBaseUrl).href;
         if (/^https?:\/\//i.test(abs)) {
           resolvedHref = abs;
         }
@@ -1257,7 +1607,7 @@
       const rawFormOwn = ownerForm.getAttribute('action');
       if (rawFormOwn) {
         try {
-          formOwnAction = new URL(rawFormOwn, location.href).href;
+          formOwnAction = new URL(rawFormOwn, elBaseUrl).href;
         } catch {}
       }
       const btnType = (el.getAttribute('type') || '').toLowerCase();
@@ -1282,7 +1632,7 @@
         rawFormOwn;
       if (rawAction) {
         try {
-          formAction = new URL(rawAction, location.href).href;
+          formAction = new URL(rawAction, elBaseUrl).href;
         } catch {}
       }
       // G76: Collect Core-internal submittable `[name, value]` pairs for `<form method="get">`
@@ -1407,28 +1757,44 @@
   // Wrap main action/snapshot execution so attached File byte digests are awaited first ONLY when
   // at least one `<input type="file">` has selected files (preserving 100% sync execution otherwise).
   const executeBody = () => {
-  // G33-G36: Verified DOM action mode (click / type / select) reusing the EXACT same visibility,
-  // unique-ref, label, and context logic as snapshots (zero drift, untamperable lexical closure).
+  // G33-G36 + G96: Verified DOM action mode (click / type / select / getAttribute) reusing the EXACT same
+  // visibility, unique-ref (across open ShadowRoots & same-origin iframes), label, and context logic as snapshots.
   const __uabAction = typeof __BRIDGE_ACTION__ !== 'undefined' ? __BRIDGE_ACTION__ : null;
   if (__uabAction && typeof __uabAction === 'object') {
     const op = String(__uabAction.op || '');
     const q = String(__uabAction.target ?? '');
     const expectedOrigin = __uabAction.expectedOrigin ? String(__uabAction.expectedOrigin) : null;
     if (op === 'type' && expectedOrigin && location.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {
-      range.detach && range.detach();
+      detachAllRanges();
       return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', actualOrigin: location.origin, expectedOrigin };
     }
     const isRef = /^e\d{1,7}$/.test(q);
+    if (op === 'getAttribute') {
+      const attr = String(__uabAction.attribute ?? '').trim().toLowerCase();
+      if (!isRef) {
+        detachAllRanges();
+        return { found: false, blocked: true, code: 'TARGET_NOT_A_REF', error: 'Snapshot ref required: ' + q };
+      }
+      const matches = queryAllAcrossAllRoots('[data-uab-ref="' + q + '"]');
+      if (matches.length > 1) {
+        detachAllRanges();
+        return { found: false, blocked: true, code: 'AMBIGUOUS_REF', error: 'AMBIGUOUS_REF: ref ' + q + ' matched ' + matches.length + ' elements' };
+      }
+      const targetEl = matches[0] || null;
+      detachAllRanges();
+      if (!targetEl) return { found: false, error: 'Snapshot ref not found: ' + q };
+      return { found: true, tag: targetEl.tagName.toLowerCase(), attribute: attr, value: targetEl.getAttribute(attr) };
+    }
     let el = null;
     if (op === 'type' && __uabAction.allowSelectorForVault === true && !isRef) {
       el = document.querySelector(q);
       if (!el) {
-        range.detach && range.detach();
+        detachAllRanges();
         return { typed: false, error: 'Input not found: ' + q };
       }
     } else {
       if (!isRef) {
-        range.detach && range.detach();
+        detachAllRanges();
         return {
           clicked: false,
           typed: false,
@@ -1438,13 +1804,13 @@
           error: 'TARGET_NOT_A_REF: ' + op + ' requires a snapshot ref (e.g. "e0"), got ' + q,
         };
       }
-      const matches = Array.from(document.querySelectorAll('[data-uab-ref="' + q + '"]'));
+      const matches = queryAllAcrossAllRoots('[data-uab-ref="' + q + '"]');
       if (matches.length === 0) {
-        range.detach && range.detach();
+        detachAllRanges();
         return { clicked: false, typed: false, selected: false, error: 'Snapshot ref not found: ' + q };
       }
       if (matches.length > 1) {
-        range.detach && range.detach();
+        detachAllRanges();
         return {
           clicked: false,
           typed: false,
@@ -1456,9 +1822,8 @@
       }
       el = matches[0];
       const r = visibleBoxOf(el);
-      if (isElementHidden(el) || r.width < 2 || r.height < 2 || clippedByAncestor(r, el.parentElement)) {
-        range.detach && range.detach();
-        elRange.detach && elRange.detach();
+      if (isElementHidden(el) || r.width < 2 || r.height < 2 || clippedByAncestor(r, sameDocComposedParent(el))) {
+        detachAllRanges();
         return {
           clicked: false,
           typed: false,
@@ -1475,7 +1840,7 @@
       const expNorm = norm(__uabAction.expectedLabel);
       const obsNorm = norm(meta.label);
       if (expNorm && obsNorm !== expNorm) {
-        range.detach && range.detach();
+        detachAllRanges();
         const code = op === 'click' ? 'CLICK_LABEL_MISMATCH' : 'TARGET_LABEL_MISMATCH';
         return {
           clicked: false,
@@ -1493,7 +1858,7 @@
       const expCtx = norm(__uabAction.expectedContext);
       const obsCtx = norm(meta.context || '');
       if (expCtx && obsCtx !== expCtx) {
-        range.detach && range.detach();
+        detachAllRanges();
         return {
           clicked: false,
           typed: false,
@@ -1512,7 +1877,7 @@
       if (__uabAction.expectedPayloadHash) {
         const obsHash = meta.composerHash || '';
         if (obsHash !== String(__uabAction.expectedPayloadHash)) {
-          range.detach && range.detach();
+          detachAllRanges();
           return {
             clicked: false,
             blocked: true,
@@ -1526,12 +1891,13 @@
       // R11 + G44 pre-click check: reject cross-origin form submissions (both formaction AND form.action)
       const clickForm = resolveOwningForm(el);
       if (clickForm) {
+        const elBase = baseUrlOf(el);
         for (const rawAction of [el.getAttribute('formaction'), clickForm.getAttribute('action')]) {
           if (!rawAction) continue;
           try {
-            const abs = new URL(rawAction, location.href);
+            const abs = new URL(rawAction, elBase);
             if (abs.origin !== location.origin) {
-              range.detach && range.detach();
+              detachAllRanges();
               return { clicked: false, blocked: true, code: 'PROVENANCE_FORM_DENIED', formAction: abs.href, error: 'Blocked cross-origin form submission to ' + abs.href };
             }
           } catch {}
@@ -1539,12 +1905,12 @@
       }
       el.scrollIntoView({ block: 'center', inline: 'center' });
       el.click();
-      range.detach && range.detach();
+      detachAllRanges();
       return { clicked: true, tag: el.tagName.toLowerCase(), text: meta.label.slice(0, 80), context: meta.context };
     }
     if (op === 'type') {
       if (expectedOrigin && el.ownerDocument !== document) {
-        range.detach && range.detach();
+        detachAllRanges();
         return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', error: 'Target element belongs to a different frame document' };
       }
       // G38 (H-11) + G44 (H-18): When pressEnter submits a form, check BOTH `form.action` AND
@@ -1553,16 +1919,17 @@
       const ownerForm = __uabAction.pressEnter ? resolveOwningForm(el) : null;
       const submitBtn = ownerForm ? resolveDefaultSubmitControl(ownerForm) : null;
       if (__uabAction.pressEnter && ownerForm) {
+        const elBase = baseUrlOf(el);
         const rawOwnAction = ownerForm.getAttribute('action');
         const rawBtnAction = submitBtn && submitBtn.getAttribute('formaction');
         let absAction = null;
         for (const cand of [rawBtnAction, rawOwnAction]) {
           if (!cand) continue;
           try {
-            const abs = new URL(cand, location.href);
+            const abs = new URL(cand, elBase);
             if (!absAction) absAction = abs.href;
             if (abs.origin !== location.origin) {
-              range.detach && range.detach();
+              detachAllRanges();
               return {
                 typed: false,
                 blocked: true,
@@ -1576,7 +1943,7 @@
         if (__uabAction.expectedSubmitLabel) {
           const obsSubLabel = submitBtn ? computeOwnLabel(submitBtn).labelOut : '';
           if (norm(obsSubLabel) !== norm(__uabAction.expectedSubmitLabel)) {
-            range.detach && range.detach();
+            detachAllRanges();
             return {
               typed: false,
               blocked: true,
@@ -1593,7 +1960,7 @@
             ? computeStableContext(submitBtn, obsSubLabel, absAction, undefined).context || ''
             : meta.context || '';
           if (norm(obsSubCtx) !== norm(__uabAction.expectedSubmitContext)) {
-            range.detach && range.detach();
+            detachAllRanges();
             return {
               typed: false,
               blocked: true,
@@ -1606,20 +1973,21 @@
         }
       }
       const val = String(__uabAction.text ?? '');
+      const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
       el.scrollIntoView({ block: 'center' });
       el.focus();
       if ('value' in el) {
-        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const proto = el.tagName === 'TEXTAREA' ? elWin.HTMLTextAreaElement.prototype : elWin.HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
         if (setter) setter.call(el, val); else el.value = val;
       } else if (el.isContentEditable) {
         el.textContent = val;
       }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new elWin.Event('input', { bubbles: true, composed: true }));
+      el.dispatchEvent(new elWin.Event('change', { bubbles: true, composed: true }));
       if (__uabAction.pressEnter) {
-        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
-        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
+        el.dispatchEvent(new elWin.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, composed: true }));
+        el.dispatchEvent(new elWin.KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, composed: true }));
         if (ownerForm && typeof ownerForm.requestSubmit === 'function') {
           if (submitBtn && submitBtn.form === ownerForm) {
             ownerForm.requestSubmit(submitBtn);
@@ -1628,27 +1996,28 @@
           }
         }
       }
-      range.detach && range.detach();
+      detachAllRanges();
       return { typed: true, tag: el.tagName.toLowerCase(), length: val.length };
     }
     if (op === 'select') {
       if (el.tagName !== 'SELECT') {
-        range.detach && range.detach();
+        detachAllRanges();
         return { selected: false, error: 'Select snapshot ref not found: ' + q };
       }
       const val = String(__uabAction.value ?? '');
       const opt = Array.from(el.options).find((o) => o.value === val || o.text.trim() === val);
       if (!opt) {
-        range.detach && range.detach();
+        detachAllRanges();
         return { selected: false, error: 'Option not found: ' + val };
       }
+      const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
       el.value = opt.value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      range.detach && range.detach();
+      el.dispatchEvent(new elWin.Event('input', { bubbles: true, composed: true }));
+      el.dispatchEvent(new elWin.Event('change', { bubbles: true, composed: true }));
+      detachAllRanges();
       return { selected: true, value: opt.value, label: opt.text.trim() };
     }
-    range.detach && range.detach();
+    detachAllRanges();
     return { ok: false, error: 'Unsupported DOM action op: ' + op };
   }
 
@@ -1693,6 +2062,7 @@
   const pushElementItem = (el, ref, rect) => {
     const meta = computeElementMeta(el);
     if (meta.resolvedHref) linkSet.add(meta.resolvedHref);
+    const pt = viewportCoordsOf(el, rect);
     items.push({
       ref,
       tag: el.tagName.toLowerCase(),
@@ -1728,13 +2098,13 @@
       visibleFormSummary: meta.visibleFormSummary,
       otherFormFieldsPayload: meta.otherFormFieldsPayload,
       otherFormFieldsHash: meta.otherFormFieldsHash,
-      x: Math.round(rect.x + rect.width / 2),
-      y: Math.round(rect.y + rect.height / 2),
+      x: pt.x,
+      y: pt.y,
     });
   };
 
   if (preserveRefs) {
-    const refNodes = Array.from(document.querySelectorAll('[data-uab-ref]'));
+    const refNodes = queryAllAcrossAllRoots('[data-uab-ref]');
     const refCounts = new Map();
     for (const n of refNodes) {
       const r = n.getAttribute('data-uab-ref') || '';
@@ -1752,20 +2122,36 @@
       if (isElementHidden(el)) continue;
       const rect = visibleBoxOf(el);
       if (rect.width < 2 || rect.height < 2) continue;
-      if (clippedByAncestor(rect, el.parentElement)) continue;
+      if (clippedByAncestor(rect, sameDocComposedParent(el))) continue;
       pushElementItem(el, ref, rect);
     }
     if (!elementsTruncated) elementsTotal = items.length;
   } else {
-    document.querySelectorAll('[data-uab-ref]').forEach((n) => n.removeAttribute('data-uab-ref'));
-    const nodes = Array.from(document.querySelectorAll(sel));
+    queryAllAcrossAllRoots('[data-uab-ref]').forEach((n) => n.removeAttribute('data-uab-ref'));
+    let nodes;
+    if (!hasDeepRoots) {
+      nodes = Array.from(document.querySelectorAll(sel));
+    } else {
+      nodes = [];
+      if (document.body) {
+        walkComposed(
+          document.body,
+          {
+            onElement: (el) => {
+              if (el.matches && el.matches(sel)) nodes.push(el);
+            },
+          },
+          { includeFrames: true }
+        );
+      }
+    }
     let visibleSeen = 0;
     let count = 0;
     for (const el of nodes) {
       if (isElementHidden(el)) continue;
       const rect = visibleBoxOf(el);
       if (rect.width < 2 || rect.height < 2) continue;
-      if (clippedByAncestor(rect, el.parentElement)) continue;
+      if (clippedByAncestor(rect, sameDocComposedParent(el))) continue;
       if (visibleSeen < elementOffset) {
         visibleSeen++;
         continue;
@@ -1793,25 +2179,31 @@
   // G74: Walk far enough past `textOffset + textLimit` to know exact `textTruncated` without O(full-DOM) slowdown.
   const textStopThreshold = textOffset + textLimit + 200;
   if (document.body) {
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    let tNode;
-    while ((tNode = walker.nextNode())) {
+    const consumeTextNode = (tNode) => {
       const txt = (tNode.nodeValue || '').replace(/\s+/g, ' ').trim();
-      if (!txt) continue;
+      if (!txt) return;
       if (isTextNodeHidden(tNode)) {
         hiddenNodesStripped++;
-        continue;
+        return;
       }
       visibleChunks.push(txt);
       visibleLen += txt.length + 1;
       if (visibleLen > textStopThreshold) {
         stoppedTextEarly = true;
-        break;
+        return false;
       }
+    };
+    if (!hasDeepRoots) {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let tNode;
+      while ((tNode = walker.nextNode())) {
+        if (consumeTextNode(tNode) === false) break;
+      }
+    } else {
+      walkComposed(document.body, { onText: consumeTextNode }, { includeFrames: true });
     }
   }
-  range.detach && range.detach();
-  elRange.detach && elRange.detach();
+  detachAllRanges();
   const fullJoined = visibleChunks.join(' ').replace(/\s+/g, ' ').trim();
   const textPreview = fullJoined.slice(textOffset, textOffset + textLimit);
   const textTruncated = stoppedTextEarly || fullJoined.length > textOffset + textLimit;
@@ -1825,6 +2217,7 @@
     nextRefId,
     elements: items,
     links: Array.from(linkSet),
+    crossOriginFrames: crossOriginFrames.length > 0 ? crossOriginFrames : undefined,
     hiddenNodesStripped,
     textPreview,
     truncated: Boolean(textTruncated || elementsTruncated),

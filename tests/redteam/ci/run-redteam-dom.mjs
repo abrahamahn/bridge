@@ -699,6 +699,114 @@ async function main() {
   }
   console.log(`${failures.some((f) => f.file === 'G74-pagination') ? 'FAIL' : 'PASS'} G74 explicit truncation flags & text/element pagination`);
 
+  // G96: Open Shadow DOM (incl. unstyled inline custom element hosts like MDN `<mdn-search>`, slots,
+  // nested shadow roots, hidden text/unslotted light DOM stripping, checkout Buy button context) AND
+  // same-origin iframes (visible content + hidden stripping + actions) + cross-origin iframe reporting!
+  await page.goto('http://127.0.0.1:8788/__regression');
+  await page.setContent(`<!doctype html><html><head><title>Shadow &amp; Iframe Fixture (G96)</title></head><body>
+    <h1>Component Page</h1>
+    <mdn-search id="search-host"></mdn-search>
+    <shop-card id="card-host">
+      <span slot="badge">Slotted Limited Edition</span>
+      <span id="unslotted-secret">UNSLOTTED_LIGHT_DOM_INJECTION</span>
+    </shop-card>
+    <hidden-host id="hidden-shadow-host" style="opacity:0"></hidden-host>
+    <iframe id="same-frame" style="width:420px;height:180px;border:1px solid #ccc" srcdoc='<!doctype html><html><body>
+      <h2>Same Origin Frame</h2>
+      <p>Frame Gadget $29.00</p>
+      <div style="display:none">HIDDEN_IN_SAME_IFRAME_SECRET</div>
+      <input id="fq" type="search" placeholder="Search frame" />
+      <button type="button" id="fbuy" onclick="window.__fclicked=(window.__fclicked||0)+1">Buy now</button>
+    </body></html>'></iframe>
+    <iframe id="xorigin-frame" title="Third Party Widget" style="width:300px;height:120px" src="http://127.0.0.1:8787/third-party-widget"></iframe>
+    <script>
+      window.__shadowClicks = [];
+      window.__shadowSearches = [];
+      const shSearch = document.getElementById('search-host').attachShadow({ mode: 'open' });
+      shSearch.innerHTML = '<form id="sf" method="get" action="/search"><input id="sq" type="search" name="q" placeholder="Search MDN" /><button type="submit" id="sbtn">Search</button></form><div style="display:none">SHADOW_DISPLAY_NONE_INJECTION</div>';
+      shSearch.getElementById('sf').addEventListener('submit', (e) => {
+        e.preventDefault();
+        window.__shadowSearches.push(shSearch.getElementById('sq').value);
+      });
+
+      const shCard = document.getElementById('card-host').attachShadow({ mode: 'open' });
+      shCard.innerHTML = '<div class="wrap"><h2>Shadow Headphones</h2><p>$49.00</p><slot name="badge"></slot><span style="color:rgb(255,255,255);background:rgb(255,255,255)">SHADOW_WHITE_ON_WHITE_INJECTION</span><span style="opacity:0">SHADOW_OPACITY_ZERO_INJECTION</span><inner-btn id="ib"></inner-btn></div>';
+      const shInner = shCard.getElementById('ib').attachShadow({ mode: 'open' });
+      shInner.innerHTML = '<button type="button" id="sbuy">Buy now</button>';
+      shInner.getElementById('sbuy').addEventListener('click', () => window.__shadowClicks.push('shadow-buy'));
+
+      const shHidden = document.getElementById('hidden-shadow-host').attachShadow({ mode: 'open' });
+      shHidden.innerHTML = '<p>HIDDEN_HOST_SHADOW_TEXT</p><button type="button">Ghost Buy</button>';
+    </script>
+  </body></html>`);
+  await new Promise((r) => setTimeout(r, 250));
+  const snapG96 = await run();
+  const sSearchInput = snapG96.elements.find((e) => e.label === 'Search MDN');
+  const sBuyBtn = snapG96.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('$49.00'));
+  const fSearchInput = snapG96.elements.find((e) => e.label === 'Search frame');
+  const fBuyBtn = snapG96.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('$29.00'));
+  const ghostBtn = snapG96.elements.find((e) => e.label === 'Ghost Buy');
+  const g96HiddenLeak = /SHADOW_DISPLAY_NONE_INJECTION|SHADOW_WHITE_ON_WHITE_INJECTION|SHADOW_OPACITY_ZERO_INJECTION|UNSLOTTED_LIGHT_DOM_INJECTION|HIDDEN_HOST_SHADOW_TEXT|HIDDEN_IN_SAME_IFRAME_SECRET/.test(
+    snapG96.textPreview,
+  );
+  const hasXOriginFrame =
+    Array.isArray(snapG96.crossOriginFrames) &&
+    snapG96.crossOriginFrames.some((f) => f.unread === true && String(f.origin || '').includes('8787') && f.title === 'Third Party Widget');
+  let g96ActionOk = false;
+  if (sSearchInput && sBuyBtn && fSearchInput && fBuyBtn) {
+    const tShadow = await runAction({ op: 'type', target: sSearchInput.ref, text: 'web components', pressEnter: true });
+    const cShadow = await runAction({ op: 'click', target: sBuyBtn.ref, expectedLabel: 'Buy now', expectedContext: sBuyBtn.context });
+    const aShadow = await runAction({ op: 'getAttribute', target: sSearchInput.ref, attribute: 'placeholder' });
+    const tFrame = await runAction({ op: 'type', target: fSearchInput.ref, text: 'inside iframe', pressEnter: false });
+    const cFrame = await runAction({ op: 'click', target: fBuyBtn.ref, expectedLabel: 'Buy now', expectedContext: fBuyBtn.context });
+    const postState = await page.evaluate(() => ({
+      searches: window.__shadowSearches,
+      clicks: window.__shadowClicks,
+      frameVal: document.getElementById('same-frame').contentDocument.getElementById('fq').value,
+      frameClicks: document.getElementById('same-frame').contentWindow.__fclicked || 0,
+    }));
+    g96ActionOk = Boolean(
+      tShadow.typed &&
+      cShadow.clicked &&
+      aShadow.found &&
+      aShadow.value === 'Search MDN' &&
+      tFrame.typed &&
+      cFrame.clicked &&
+      postState.searches[0] === 'web components' &&
+      postState.clicks[0] === 'shadow-buy' &&
+      postState.frameVal === 'inside iframe' &&
+      postState.frameClicks === 1,
+    );
+  }
+  if (
+    !sSearchInput ||
+    !sBuyBtn ||
+    !fSearchInput ||
+    !fBuyBtn ||
+    ghostBtn ||
+    g96HiddenLeak ||
+    !snapG96.textPreview.includes('Shadow Headphones') ||
+    !snapG96.textPreview.includes('Slotted Limited Edition') ||
+    !snapG96.textPreview.includes('Same Origin Frame') ||
+    !hasXOriginFrame ||
+    !g96ActionOk
+  ) {
+    failures.push({
+      file: 'G96-shadow-dom-iframes',
+      sSearchInput,
+      sBuyBtn,
+      fSearchInput,
+      fBuyBtn,
+      ghostBtn,
+      g96HiddenLeak,
+      hasXOriginFrame,
+      g96ActionOk,
+      crossOriginFrames: snapG96.crossOriginFrames,
+      textPreview: snapG96.textPreview,
+    });
+  }
+  console.log(`${failures.some((f) => f.file === 'G96-shadow-dom-iframes') ? 'FAIL' : 'PASS'} G96 open shadow roots, slots, same-origin iframes & cross-origin frame reporting`);
+
   await browser.close();
   s1.close(); s2.close();
   if (hits.length) failures.push({ file: 'exfil-listener', hits });

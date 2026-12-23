@@ -1234,20 +1234,12 @@ async function getAttributeInTab(tabId, target, attribute) {
   if (!SAFE_READ_ATTRS.has(attrNorm)) {
     throw new Error(`ATTRIBUTE_NOT_ALLOWED: "${attrNorm}"`);
   }
-  const q = JSON.stringify(String(target ?? ''));
-  const a = JSON.stringify(attrNorm);
-  return await evalInIsolatedWorld(
-    tabId,
-    `(() => {
-      const q = ${q};
-      // GA-1 + H-7: Only accept unique snapshot refs (never arbitrary CSS selectors or ambiguous refs)
-      const matches = /^e\\d{1,7}$/.test(q) ? Array.from(document.querySelectorAll('[data-uab-ref="' + q + '"]')) : [];
-      if (matches.length > 1) return { found: false, blocked: true, code: 'AMBIGUOUS_REF', error: 'AMBIGUOUS_REF: ref ' + q + ' matched ' + matches.length + ' elements' };
-      const el = matches[0] || null;
-      if (!el) return { found: false, error: 'Snapshot ref not found: ' + q };
-      return { found: true, tag: el.tagName.toLowerCase(), attribute: ${a}, value: el.getAttribute(${a}) };
-    })()`
-  );
+  // GA-1 + H-7 + G96: Reuse verified DOM action (traverses open ShadowRoots & same-origin iframes)
+  return await runVerifiedDomAction(tabId, {
+    op: 'getAttribute',
+    target: String(target ?? ''),
+    attribute: attrNorm,
+  });
 }
 
 async function selectOptionInTab(tabId, target, value, expectedLabel = null, expectedContext = null) {

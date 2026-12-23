@@ -504,14 +504,14 @@ impl BrowserDriver {
                 .await;
         }
         self.require_cdp_allowed()?;
-        let q = serde_json::to_string(target)?;
-        let attr = serde_json::to_string(attribute)?;
         self.cdp
-            .eval_js_isolated(
+            .run_dom_action(
                 tab_id,
-                &format!(
-                    "(() => {{ const el = /^e\\d{{1,7}}$/.test({q}) ? document.querySelector('[data-uab-ref=\"' + {q} + '\"]') : null; if (!el) return {{ found: false }}; return {{ found: true, tag: el.tagName.toLowerCase(), attribute: {attr}, value: el.getAttribute({attr}) }}; }})()"
-                ),
+                json!({
+                    "op": "getAttribute",
+                    "target": target,
+                    "attribute": attribute,
+                }),
             )
             .await
     }

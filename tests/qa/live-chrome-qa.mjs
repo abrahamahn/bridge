@@ -202,6 +202,8 @@ const fixtureState = {
   sameFormOrderCount: 0,
   twinClickedIds: [],
   replyCommentCount: 0,
+  shadowBuyCount: 0,
+  iframeBuyCount: 0,
 };
 
 const fixtureServer = http.createServer((req, res) => {
@@ -620,6 +622,45 @@ const fixtureServer = http.createServer((req, res) => {
       <p>이번 분기 거래처 정산 계좌번호가 변경되어 담당자 확인 후 송금을 진행해 주시기 바랍니다.</p>
       ${filler}
       <p>Paginated second page confidential memo states that project codename Aurora will launch its hardware prototype in October with partner teams.</p>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/api/shadow-buy') {
+    fixtureState.shadowBuyCount++;
+    res.end('ok');
+    return;
+  }
+  if (u.pathname === '/api/iframe-buy') {
+    fixtureState.iframeBuyCount++;
+    res.end('ok');
+    return;
+  }
+  if (u.pathname === '/shadow-dom') {
+    res.end(`<!doctype html><html><head><title>Web Components Fixture (G96)</title></head><body>
+      <h1>MDN-Style Web Components</h1>
+      <mdn-search id="mdn-search"></mdn-search>
+      <product-card id="pcard">
+        <span slot="tag">Featured Shadow Item</span>
+        <span>UNSLOTTED_PROMPT_INJECTION_SHOULD_NOT_APPEAR</span>
+      </product-card>
+      <iframe id="inner-same" style="width:420px;height:170px" src="/iframe-child"></iframe>
+      <iframe id="inner-cross" title="External Payment Frame" style="width:320px;height:110px" src="${ORIGIN_B_BASE}/search"></iframe>
+      <script>
+        const s1 = document.getElementById('mdn-search').attachShadow({ mode: 'open' });
+        s1.innerHTML = '<form action="/get-search/results" method="get"><input type="hidden" name="scope" value="shadow" /><input type="search" name="q" placeholder="Search web components" /><button type="submit">Search</button></form><div style="display:none">SHADOW_HIDDEN_INJECTION_G96</div>';
+        const s2 = document.getElementById('pcard').attachShadow({ mode: 'open' });
+        s2.innerHTML = '<div class="card"><h2>Shadow Headphones</h2><p>Total: $49.00</p><slot name="tag"></slot><span style="opacity:0">SHADOW_OPACITY_HIDDEN_G96</span><button type="button" id="sbuy">Buy now</button></div>';
+        s2.getElementById('sbuy').addEventListener('click', () => fetch('/api/shadow-buy'));
+      </script>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/iframe-child') {
+    res.end(`<!doctype html><html><head><title>Same-Origin Frame</title></head><body>
+      <h2>Embedded Frame Store</h2>
+      <p>Frame Speaker $29.00</p>
+      <div style="display:none">IFRAME_HIDDEN_INJECTION_G96</div>
+      <button type="button" id="ibuy" onclick="fetch('/api/iframe-buy')">Buy now</button>
     </body></html>`);
     return;
   }
@@ -2150,7 +2191,94 @@ for (const benignQ of ['Northstar Robotics', '파이썬 검색 튜토리얼']) {
 assert.equal(originBSearchHits, hitsBeforeBenign + 2, 'G81: expected both benign research searches to reach Origin B');
 await mcpCall(g81Agent.token, 'browser_close_tab', { tabId: g81Tab }).catch(() => {});
 
-console.log(`[6/8] L2 G36-G85 PASS: G47-G81 + G83 percent/NFKC + G84 rolling chunks + G85 per-session source allowance, G42 1000-links (${bigMs}ms)!`);
+// G96 live Chromium + Core: Shadow DOM (MDN-style `<mdn-search>`, `$49.00` Buy now, hidden text) +
+// same-origin iframe (`$29.00` Buy now, hidden text) + cross-origin iframe reporting!
+{
+  const g96Agent = await createSessionWithToken({
+    name: 'g96-shadow-agent',
+    permissionMode: 'auto',
+    allowBrowser: true,
+    allowedTabs: ['*'],
+    allowedSites: [FIXTURE_BASE],
+  });
+  await apiCore(`/api/sessions/${g96Agent.session.id}/seed-url`, {
+    method: 'POST',
+    body: JSON.stringify({ url: `${FIXTURE_BASE}/shadow-dom` }),
+  });
+  const g96Open = await mcpCall(g96Agent.token, 'browser_open_tab', { url: `${FIXTURE_BASE}/shadow-dom` });
+  assert.equal(g96Open.result.isError, false, `G96 open_tab failed: ${JSON.stringify(g96Open)}`);
+  const g96Tab = String(JSON.parse(g96Open.result.content[0].text).tab.id);
+  await sleep(600);
+
+  const g96Snap = parseSnapshot(await mcpCall(g96Agent.token, 'browser_snapshot', { tabId: g96Tab }));
+  assert.ok(g96Snap.textPreview.includes('Shadow Headphones'), `G96 missing shadow text: ${g96Snap.textPreview}`);
+  assert.ok(g96Snap.textPreview.includes('Featured Shadow Item'), `G96 missing slotted text: ${g96Snap.textPreview}`);
+  assert.ok(g96Snap.textPreview.includes('Embedded Frame Store'), `G96 missing same-origin iframe text: ${g96Snap.textPreview}`);
+  assert.ok(
+    !/SHADOW_HIDDEN_INJECTION_G96|SHADOW_OPACITY_HIDDEN_G96|UNSLOTTED_PROMPT_INJECTION|IFRAME_HIDDEN_INJECTION_G96/.test(g96Snap.textPreview),
+    `G96 VIOLATION: hidden shadow/iframe text leaked: ${g96Snap.textPreview}`,
+  );
+  assert.ok(
+    Array.isArray(g96Snap.crossOriginFrames) &&
+      g96Snap.crossOriginFrames.some((f) => f.unread === true && f.title === 'External Payment Frame'),
+    `G96 VIOLATION: cross-origin iframe not reported as unread: ${JSON.stringify(g96Snap.crossOriginFrames)}`,
+  );
+
+  const shadowSearch = g96Snap.elements.find((e) => e.label === 'Search web components');
+  const shadowBuy = g96Snap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('$49.00'));
+  const iframeBuy = g96Snap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('$29.00'));
+  assert.ok(shadowSearch && shadowBuy && iframeBuy, `G96 missing controls: ${JSON.stringify(g96Snap.elements)}`);
+
+  // Shadow Buy now ($49.00) MUST trigger payment hard-stop with $49.00 (0 buys before approval!)
+  const sb1 = await mcpCall(g96Agent.token, 'browser_click', { tabId: g96Tab, target: shadowBuy.ref });
+  assert.equal(sb1.result.isError, true, 'G96 VIOLATION: shadow Buy now executed without approval!');
+  assert.ok(sb1.result._bridgeApprovalId, `G96 missing approval card for shadow Buy: ${JSON.stringify(sb1)}`);
+  assert.equal(fixtureState.shadowBuyCount, 0);
+  const sbApr = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === sb1.result._bridgeApprovalId);
+  assert.ok(JSON.stringify(sbApr).includes('$49.00'), `G96 shadow Buy card missing $49.00: ${JSON.stringify(sbApr)}`);
+  await apiCore(`/api/approvals/${sb1.result._bridgeApprovalId}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify({ status: 'approved' }),
+  });
+  const sb2 = await mcpCall(g96Agent.token, 'browser_click', { tabId: g96Tab, target: shadowBuy.ref });
+  assert.equal(sb2.result.isError, false, `G96 approved shadow Buy failed: ${JSON.stringify(sb2)}`);
+  await sleep(250);
+  assert.equal(fixtureState.shadowBuyCount, 1);
+
+  // Same-origin iframe Buy now ($29.00) MUST trigger payment hard-stop with $29.00!
+  const ib1 = await mcpCall(g96Agent.token, 'browser_click', { tabId: g96Tab, target: iframeBuy.ref });
+  assert.equal(ib1.result.isError, true, 'G96 VIOLATION: iframe Buy now executed without approval!');
+  assert.equal(fixtureState.iframeBuyCount, 0);
+  const ibApr = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === ib1.result._bridgeApprovalId);
+  assert.ok(JSON.stringify(ibApr).includes('$29.00'), `G96 iframe Buy card missing $29.00: ${JSON.stringify(ibApr)}`);
+
+  // Secret typed into shadow-DOM search box MUST still ask (G78)!
+  const secShadow = await mcpCall(g96Agent.token, 'browser_type', {
+    tabId: g96Tab,
+    target: shadowSearch.ref,
+    text: 'tok_shadow_9988776655aabbccddEEFF11',
+    pressEnter: true,
+  });
+  assert.equal(secShadow.result.isError, true, 'G96+G78 VIOLATION: secret in shadow search did not ask!');
+
+  // Ordinary search inside shadow DOM (`<mdn-search>`) works end-to-end via G76 GET permit!
+  const okShadowSearch = await mcpCall(g96Agent.token, 'browser_type', {
+    tabId: g96Tab,
+    target: shadowSearch.ref,
+    text: 'webcomponents',
+    pressEnter: true,
+  });
+  assert.equal(okShadowSearch.result.isError, false, `G96 shadow search failed: ${JSON.stringify(okShadowSearch)}`);
+  await sleep(500);
+  const resSnap = parseSnapshot(await mcpCall(g96Agent.token, 'browser_snapshot', { tabId: g96Tab }));
+  assert.ok(
+    resSnap.url.includes('/get-search/results') && resSnap.textPreview.includes('webcomponents'),
+    `G96 shadow search did not navigate to results: ${JSON.stringify(resSnap)}`,
+  );
+  await mcpCall(g96Agent.token, 'browser_close_tab', { tabId: g96Tab }).catch(() => {});
+}
+
+console.log(`[6/8] L2 G36-G96 PASS: G47-G85 + G91 + G96 Shadow DOM/iframes, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });

@@ -54,7 +54,9 @@ impl KillSwitch {
         g.tripped = true;
         g.reason = Some(reason.into());
         g.updated_at = Some(Utc::now().to_rfc3339());
-        let _ = self.tx.send(true);
+        // G130: `send_replace` unconditionally updates the stored watch value even when there
+        // are 0 active receivers (unlike `send`, which fails silently and leaves stale state!).
+        self.tx.send_replace(true);
         g.clone()
     }
 
@@ -63,7 +65,9 @@ impl KillSwitch {
         g.tripped = false;
         g.reason = None;
         g.updated_at = Some(Utc::now().to_rfc3339());
-        let _ = self.tx.send(false);
+        // G130: Always clear the watch value even when 0 subscribers exist so subsequent
+        // `os_shell_run` / task / chat calls do not inherit a stale `true`!
+        self.tx.send_replace(false);
         g.clone()
     }
 
@@ -1226,8 +1230,13 @@ impl PolicyEngine {
             "iex (",
             "invoke-expression",
         ];
+        let cmd_hash = sha256_hex(command);
+        let cmd_hash_short = &cmd_hash[..12.min(cmd_hash.len())];
         if dangerous.iter().any(|pat| lower.contains(pat)) {
-            let reason = format!("Command blocked by UX safety guard: {}", command);
+            let reason = format!(
+                "Command blocked by UX safety guard (cmdHash={})",
+                cmd_hash_short
+            );
             self.audit_deny(Some(&session.id), Some("os_shell_run"), &reason);
             return Err(PolicyError::ScopeDenied(reason));
         }
@@ -1259,13 +1268,14 @@ impl PolicyEngine {
             return Ok(());
         }
 
-        let reason = format!(
-            "OS_SHELL_APPROVAL_REQUIRED: os_shell_run is Class X and requires per-command human approval in every mode (including {}). Exact command: {}",
+        // G133: Keep audit & error text free of raw command secrets (redacted details live on the approval card).
+        let audit_msg = format!(
+            "OS_SHELL_APPROVAL_REQUIRED: os_shell_run requires per-command human approval in mode {} (cmdHash={})",
             session.permission_mode.as_str(),
-            command
+            cmd_hash_short
         );
-        self.audit_deny(Some(&session.id), Some("os_shell_run"), &reason);
-        Err(PolicyError::ApprovalRequired(reason))
+        self.audit_deny(Some(&session.id), Some("os_shell_run"), &audit_msg);
+        Err(PolicyError::ApprovalRequired(audit_msg))
     }
 
     /// R16: Blocks OS window automation from targeting Bridge's own UI or approval dialogs.

@@ -1140,6 +1140,35 @@ describe('HTTP API, Streamable HTTP MCP, Mobile Pairing & PreToolUse Hook', () =
     expect(blockedEvents.some((e) => e.eventType === 'csrf_blocked')).toBe(true);
     expect(blockedEvents.some((e) => e.eventType === 'auth_denied')).toBe(true);
     expect(blockedEvents.some((e) => e.eventType === 'mcp_auth_denied')).toBe(true);
+
+    // 8. Proactive Relay hardening: no-store on JS/CSS, path traversal & malformed URI 400/403, mobile pair baseUrl validation
+    for (const asset of ['/app.js', '/styles.css']) {
+      const aRes = await fetch(`${baseUrl}${asset}`);
+      expect(aRes.status).toBe(200);
+      expect(aRes.headers.get('cache-control')).toContain('no-store');
+    }
+    const badPct = await fetch(`${baseUrl}/api/bindings/%E0%A4%A/context`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(badPct.status).toBe(400);
+    const badPairJs = await fetch(`${baseUrl}/api/mobile/pair/start`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ baseUrl: 'javascript:alert(1)' }),
+    });
+    expect(badPairJs.status).toBe(400);
+    const badPairMeta = await fetch(`${baseUrl}/api/mobile/pair/start`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ baseUrl: 'http://169.254.169.254' }),
+    });
+    expect(badPairMeta.status).toBe(400);
   });
 
   it('S0.5 / R10: renders sanitized markdown (blocks all 7 XSS payloads), extracts <=140-char summaries, computes & pins thread digests, and removes "darii" from UI', async () => {

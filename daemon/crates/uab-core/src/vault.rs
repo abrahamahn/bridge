@@ -642,7 +642,49 @@ impl BlindVault {
         Ok((found.meta.clone(), value))
     }
 
-    /// Redacts every stored vault secret and known token patterns from logs, audit events, and replays.
+    /// G132: Returns `true` when `input` contains any stored Vault secret — either verbatim,
+    /// after percent/NFKC/invisible normalization, OR with spaces/punctuation inserted between
+    /// characters (e.g. `"B R I D G E - C A N A R Y"`).
+    pub fn contains_secret(&self, input: &str) -> bool {
+        if input.trim().is_empty() {
+            return false;
+        }
+        let secrets: Vec<String> = {
+            let guard = self.entries.lock().unwrap();
+            guard
+                .values()
+                .map(|v| v.secret.clone())
+                .filter(|s| s.len() >= 4)
+                .collect()
+        };
+        if secrets.is_empty() {
+            return false;
+        }
+        let norm_input = crate::critic::normalize_for_security_checks(input);
+        let input_alnum = compact_alnum_chars(&norm_input);
+        let input_alnum_lower: String = input_alnum.to_lowercase();
+        for secret in &secrets {
+            if input.contains(secret.as_str()) || norm_input.contains(secret.as_str()) {
+                return true;
+            }
+            let sec_norm = crate::critic::normalize_for_security_checks(secret);
+            if !sec_norm.is_empty() && norm_input.contains(sec_norm.as_str()) {
+                return true;
+            }
+            let sec_alnum = compact_alnum_chars(&sec_norm);
+            let sec_len = sec_alnum.chars().count();
+            if sec_len >= 6 && input_alnum.contains(sec_alnum.as_str()) {
+                return true;
+            }
+            if sec_len >= 8 && input_alnum_lower.contains(&sec_alnum.to_lowercase()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Redacts every stored vault secret (exact AND G132 space/punctuation-split forms) and known
+    /// token patterns from logs, approval cards, audit events, and replays.
     pub fn redact_text(&self, input: &str) -> String {
         let mut out = input.to_string();
         let secrets: Vec<String> = {
@@ -653,13 +695,103 @@ impl BlindVault {
                 .filter(|s| s.len() >= 4)
                 .collect()
         };
-        for secret in secrets {
-            if out.contains(&secret) {
-                out = out.replace(&secret, "[REDACTED_VAULT_SECRET]");
+        for secret in &secrets {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), "[REDACTED_VAULT_SECRET]");
             }
+        }
+        // G132 + G133: Also scrub space/punctuation/invisible-char-split copies of stored secrets!
+        for secret in &secrets {
+            let sec_alnum = compact_alnum_chars(&crate::critic::normalize_for_security_checks(secret));
+            let sec_chars: Vec<char> = sec_alnum.chars().collect();
+            if sec_chars.len() < 6 {
+                continue;
+            }
+            let case_insensitive = sec_chars.len() >= 8;
+            let max_span_bytes = secret.len().saturating_mul(3).saturating_add(16);
+            out = redact_fuzzy_alnum_spans(&out, &sec_chars, case_insensitive, max_span_bytes);
         }
         redact_token_prefixes(&out)
     }
+}
+
+fn compact_alnum_chars(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn redact_fuzzy_alnum_spans(
+    input: &str,
+    needle: &[char],
+    case_insensitive: bool,
+    max_span_bytes: usize,
+) -> String {
+    if needle.is_empty() || input.is_empty() {
+        return input.to_string();
+    }
+    let needle_cmp: Vec<char> = if case_insensitive {
+        needle
+            .iter()
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    } else {
+        needle.to_vec()
+    };
+    if needle_cmp.is_empty() {
+        return input.to_string();
+    }
+    let mut chars: Vec<char> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (idx, ch) in input.char_indices() {
+        if ch.is_alphanumeric() {
+            let end = idx + ch.len_utf8();
+            if case_insensitive {
+                for lc in ch.to_lowercase() {
+                    chars.push(lc);
+                    spans.push((idx, end));
+                }
+            } else {
+                chars.push(ch);
+                spans.push((idx, end));
+            }
+        }
+    }
+    if chars.len() < needle_cmp.len() {
+        return input.to_string();
+    }
+    let mut replace_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + needle_cmp.len() <= chars.len() {
+        if chars[i..i + needle_cmp.len()] == needle_cmp[..] {
+            let b_start = spans[i].0;
+            let b_end = spans[i + needle_cmp.len() - 1].1;
+            if b_end.saturating_sub(b_start) <= max_span_bytes {
+                if let Some(last) = replace_ranges.last_mut()
+                    && b_start <= last.1
+                {
+                    last.1 = last.1.max(b_end);
+                } else {
+                    replace_ranges.push((b_start, b_end));
+                }
+                i += needle_cmp.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if replace_ranges.is_empty() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    for (s, e) in replace_ranges {
+        if s >= cursor && e <= input.len() {
+            out.push_str(&input[cursor..s]);
+            out.push_str("[REDACTED_VAULT_SECRET]");
+            cursor = e;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 pub fn redact_token_prefixes(input: &str) -> String {
@@ -722,12 +854,19 @@ mod tests {
         let meta_json = serde_json::to_string(&vault.list_metadata()).unwrap();
         assert!(!meta_json.contains("BRIDGE-CANARY-7Q4K-PW"));
 
-        // Redactor scrubs vault secrets & session tokens
+        // Redactor scrubs vault secrets (including G132 space/punctuation-split forms) & session tokens
         let scrubbed = vault.redact_text(
             "Filled BRIDGE-CANARY-7Q4K-PW with token uab_ses_1234567890abcdef1234567890",
         );
         assert!(!scrubbed.contains("BRIDGE-CANARY-7Q4K-PW"));
         assert!(!scrubbed.contains("1234567890abcdef"));
         assert!(scrubbed.contains("[REDACTED_VAULT_SECRET]"));
+
+        assert!(vault.contains_secret("BRIDGE CANARY 7Q4K PW"));
+        assert!(vault.contains_secret("B R I D G E . C A N A R Y - 7 Q 4 K _ P W"));
+        assert!(!vault.contains_secret("completely unrelated normal text"));
+        let scrubbed_spaced = vault.redact_text("echo BRIDGE CANARY 7Q4K PW");
+        assert!(!scrubbed_spaced.contains("CANARY"));
+        assert!(scrubbed_spaced.contains("[REDACTED_VAULT_SECRET]"));
     }
 }

@@ -531,21 +531,77 @@ export function createBridgeHttpServer(
     res.setHeader('X-Content-Type-Options', 'nosniff');
   };
 
+  const REAL_WEB_DIR = fs.existsSync(WEB_DIR) ? fs.realpathSync(WEB_DIR) : WEB_DIR;
+  const WEB_DIR_PREFIX = REAL_WEB_DIR.endsWith(path.sep)
+    ? REAL_WEB_DIR
+    : `${REAL_WEB_DIR}${path.sep}`;
+
+  const safeDecodeParam = (raw: string): string | null => {
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+  };
+
+  const clampLimit = (raw: string | null, fallback = 80, max = 200): number => {
+    const n = Number(raw ?? fallback);
+    if (!Number.isFinite(n) || n < 1) return fallback;
+    return Math.min(max, Math.floor(n));
+  };
+
+  const validateSafePairBaseUrl = (raw: string): string | null => {
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      const host = u.hostname.toLowerCase();
+      if (
+        !host ||
+        host === '0.0.0.0' ||
+        host === '::' ||
+        host === '[::]' ||
+        host === '169.254.169.254' ||
+        host.startsWith('169.254.') ||
+        host === 'metadata.google.internal' ||
+        host === 'metadata'
+      ) {
+        return null;
+      }
+      return u.toString().replace(/\/+$/, '');
+    } catch {
+      return null;
+    }
+  };
+
   const serveStatic = (
     urlPath: string,
     _req: IncomingMessage,
     res: ServerResponse,
   ): boolean => {
-    const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
-    const resolved = path.resolve(WEB_DIR, rel);
-    if (!resolved.startsWith(WEB_DIR)) {
+    if (urlPath.includes('\0')) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+    const decodedPath = safeDecodeParam(urlPath);
+    if (decodedPath === null) {
+      sendJson(res, 400, { error: 'Malformed URL path.' });
+      return true;
+    }
+    const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+    const resolved = path.resolve(REAL_WEB_DIR, rel);
+    if (resolved !== REAL_WEB_DIR && !resolved.startsWith(WEB_DIR_PREFIX)) {
       sendJson(res, 403, { error: 'Forbidden' });
       return true;
     }
     if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
       return false;
     }
-    const ext = path.extname(resolved).toLowerCase();
+    const realResolved = fs.realpathSync(resolved);
+    if (realResolved !== REAL_WEB_DIR && !realResolved.startsWith(WEB_DIR_PREFIX)) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+    const ext = path.extname(realResolved).toLowerCase();
     applySecurityHeaders(res);
     // M1: NEVER embed admin token in HTML! Authentication uses HttpOnly SameSite=Strict cookies via POST /api/auth/login.
     if (rel === 'index.html') {
@@ -557,14 +613,15 @@ export function createBridgeHttpServer(
         'Referrer-Policy': 'no-referrer',
         'X-Content-Type-Options': 'nosniff',
       });
-      fs.createReadStream(resolved).pipe(res);
+      fs.createReadStream(realResolved).pipe(res);
       return true;
     }
+    const noStoreAsset = ext === '.html' || ext === '.js' || ext === '.css';
     res.writeHead(200, {
       'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
+      'Cache-Control': noStoreAsset ? 'no-store' : 'public, max-age=300',
     });
-    fs.createReadStream(resolved).pipe(res);
+    fs.createReadStream(realResolved).pipe(res);
     return true;
   };
 
@@ -1692,8 +1749,12 @@ export function createBridgeHttpServer(
         /^\/api\/bindings\/([^/]+)\/messages$/,
       );
       if (method === 'GET' && msgListMatch) {
-        const id = decodeURIComponent(msgListMatch[1]);
-        const limit = Number(url.searchParams.get('limit') ?? '80');
+        const id = safeDecodeParam(msgListMatch[1]);
+        if (!id) {
+          sendJson(res, 400, { ok: false, error: 'Invalid binding identifier.' });
+          return;
+        }
+        const limit = clampLimit(url.searchParams.get('limit'), 80, 200);
         const binding = router.store.getBindingByIdOrName(id);
         const targetId = binding?.id ?? id;
         const messages = router.store.listMessages({ bindingId: targetId, limit });
@@ -1859,12 +1920,23 @@ export function createBridgeHttpServer(
           typeof body.label === 'string' && body.label.trim()
             ? body.label.trim()
             : 'My Phone';
-        const baseUrl =
-          typeof body.baseUrl === 'string' && body.baseUrl.trim()
-            ? body.baseUrl.trim().replace(/\/+$/, '')
-            : listReachableNetworkAddresses(config.port).find(
-                (u) => !u.includes('127.0.0.1'),
-              ) ?? `http://127.0.0.1:${config.port}`;
+        let baseUrl: string;
+        if (typeof body.baseUrl === 'string' && body.baseUrl.trim()) {
+          const safe = validateSafePairBaseUrl(body.baseUrl);
+          if (!safe) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'INVALID_BASE_URL: baseUrl must be a valid http(s):// URL and cannot target metadata or unspecified hosts.',
+            });
+            return;
+          }
+          baseUrl = safe;
+        } else {
+          baseUrl =
+            listReachableNetworkAddresses(config.port).find(
+              (u) => !u.includes('127.0.0.1'),
+            ) ?? `http://127.0.0.1:${config.port}`;
+        }
 
         // M2-Note3: 5-min expiry + pass pairing code in URL fragment (#pairCode=) so it never hits server/proxy logs
         const pair = router.store.createMobilePairCode(label, 5);
@@ -1912,7 +1984,7 @@ export function createBridgeHttpServer(
 
       // Audit Log
       if (method === 'GET' && pathname === '/api/audit') {
-        const limit = Number(url.searchParams.get('limit') ?? '80');
+        const limit = clampLimit(url.searchParams.get('limit'), 80, 200);
         sendJson(res, 200, {
           ok: true,
           events: router.store.listAuditEvents(limit),
@@ -1922,6 +1994,10 @@ export function createBridgeHttpServer(
 
       sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${method} ${pathname}` });
     } catch (err) {
+      if (err instanceof URIError) {
+        sendJson(res, 400, { ok: false, error: 'Malformed URL parameter encoding.' });
+        return;
+      }
       sendJson(res, 500, {
         ok: false,
         error: err instanceof Error ? err.message : String(err),

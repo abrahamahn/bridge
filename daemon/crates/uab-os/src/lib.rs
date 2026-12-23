@@ -219,34 +219,53 @@ impl OsAgent {
             ]);
             c
         } else {
+            // G131: Avoid login/rc scripts so user profile secrets cannot leak into agent shells.
             let mut c = Command::new("bash");
-            c.args(["-lc", command]);
+            c.args(["--noprofile", "--norc", "-c", command]);
             c
         };
 
-        // Close stdin so Windows .exe interop never blocks in WSL2; kill_on_drop ensures clean teardown.
-        // Scrub Bridge-internal & sensitive API/cloud secret env vars from child shell environment.
+        // G131: Close stdin, isolate with `env_clear()`, and pass ONLY a short allowlist of safe
+        // baseline runtime variables — never inheriting host/IDE/API tokens such as
+        // `ANTIGRAVITY_CSRF_TOKEN`, `UAB_ADMIN_TOKEN`, or cloud keys.
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for secret_env in [
-            "UAB_ADMIN_TOKEN",
-            "UAB_SESSION_TOKEN",
-            "BRIDGE_ADMIN_TOKEN",
-            "BRIDGE_VAPID_PRIVATE_KEY",
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            "XAI_API_KEY",
-            "OPENROUTER_API_KEY",
-            "MOONSHOT_API_KEY",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "GITHUB_TOKEN",
-            "GH_TOKEN",
-        ] {
-            cmd.env_remove(secret_env);
+            .kill_on_drop(true)
+            .env_clear();
+        const SAFE_SHELL_ENV: &[&str] = &[
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "XDG_RUNTIME_DIR",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "WINDIR",
+            "PATHEXT",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+        ];
+        for key in SAFE_SHELL_ENV {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
         }
 
         // K1: Isolate child in its own process group so Kill Switch kills the ENTIRE process tree
@@ -905,5 +924,111 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn g130_g131_kill_switch_reset_recovers_shell_and_env_uses_strict_allowlist() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks.clone());
+        let os_agent = OsAgent::new(policy.clone());
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "g130-g131-shell".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_os_shell: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // G130: Trip kill switch while a shell command is running (so watch receiver sees `true`
+        // and then drops -> 0 active receivers), reset with 0 receivers, and prove `echo hi` runs!
+        let slow_cmd = "sleep 20";
+        policy.grant_shell_once(&ses.id, slow_cmd);
+        let ks_trip = ks.clone();
+        let tripper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            ks_trip.trip("G130 test trip");
+        });
+        let killed = os_agent
+            .shell_run(&ses, slow_cmd, "wsl", None, 20)
+            .await
+            .unwrap();
+        tripper.await.unwrap();
+        assert!(killed.killed_by_switch, "expected slow_cmd killed by switch");
+
+        // Now reset with ZERO active watch receivers!
+        ks.reset();
+        assert!(!ks.snapshot().tripped);
+
+        let echo_cmd = "echo hi";
+        policy.grant_shell_once(&ses.id, echo_cmd);
+        let after_reset = os_agent
+            .shell_run(&ses, echo_cmd, "wsl", None, 10)
+            .await
+            .unwrap();
+        assert!(
+            !after_reset.killed_by_switch,
+            "G130 VIOLATION: shell still killed after kill switch reset: {:?}",
+            after_reset
+        );
+        assert_eq!(after_reset.exit_code, Some(0));
+        assert_eq!(after_reset.stdout.trim(), "hi");
+
+        // G131: Verify agent shell inherits ONLY the strict allowlist (plus bash's own PWD/SHLVL/_),
+        // never host/IDE/agent tokens such as ANTIGRAVITY_CSRF_TOKEN!
+        let env_cmd = "env";
+        policy.grant_shell_once(&ses.id, env_cmd);
+        let env_out = os_agent
+            .shell_run(&ses, env_cmd, "wsl", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(env_out.exit_code, Some(0));
+        let allowed_vars: std::collections::HashSet<&str> = [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "XDG_RUNTIME_DIR",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "WINDIR",
+            "PATHEXT",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            // Set by bash itself
+            "PWD",
+            "SHLVL",
+            "_",
+            "OLDPWD",
+        ]
+        .into_iter()
+        .collect();
+        for line in env_out.stdout.lines() {
+            if let Some((name, _)) = line.split_once('=') {
+                assert!(
+                    allowed_vars.contains(name),
+                    "G131 VIOLATION: unexpected env var leaked to agent shell: {}",
+                    name
+                );
+                assert_ne!(name, "ANTIGRAVITY_CSRF_TOKEN");
+            }
+        }
     }
 }

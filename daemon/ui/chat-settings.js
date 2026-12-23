@@ -951,7 +951,8 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
           )
           .join('');
         connEl.querySelectorAll('[data-pin-approve]').forEach((b) => {
-          b.addEventListener('click', async () => {
+          b.addEventListener('click', async (ev) => {
+            if (!ev.isTrusted) return;
             try {
               await api(
                 `/api/connectors/${encodeURIComponent(b.dataset.pinApprove)}/pins/${encodeURIComponent(b.dataset.pinTool)}/approve`,
@@ -968,7 +969,8 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
           });
         });
         connEl.querySelectorAll('[data-pin-ro]').forEach((b) => {
-          b.addEventListener('click', async () => {
+          b.addEventListener('click', async (ev) => {
+            if (!ev.isTrusted) return;
             try {
               await api(
                 `/api/connectors/${encodeURIComponent(b.dataset.pinRo)}/pins/${encodeURIComponent(b.dataset.pinTool)}/approve`,

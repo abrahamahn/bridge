@@ -99,6 +99,16 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
+// P1a: Clear in-memory Blind Vault secrets for a tab whenever its top-level origin changes
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (typeof changeInfo?.url !== 'string' || !vaultFilledSecretsByTab.has(tabId)) return;
+  const nextOrigin = extractOriginSafe(changeInfo.url);
+  const prevOrigin = tabProvenance.get(tabId)?.origin || null;
+  if (!nextOrigin || (prevOrigin && nextOrigin !== prevOrigin)) {
+    vaultFilledSecretsByTab.delete(tabId);
+  }
+});
+
 // G104 + R13: Catch sibling popup tabs opened via `window.open` / `target="_blank"` from any
 // leased/attached agent tab (Chrome's per-tab `Target.setAutoAttach` only attaches subframes/workers,
 // NOT sibling popup tabs!). Close unprovenanced popups immediately, log `popup_provenance_denied`,
@@ -186,11 +196,28 @@ chrome.commands?.onCommand?.addListener(async (command) => {
 
 // ---------- Config & Connection Management ----------
 
+function normalizeLoopbackDaemonUrl(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const h = u.hostname.toLowerCase();
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
+      return null;
+    }
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
 async function loadConfig() {
   try {
     const saved = await chrome.storage.local.get(['daemonUrl', 'transportMode', 'adminToken']);
-    if (typeof saved.daemonUrl === 'string' && saved.daemonUrl.trim()) {
-      state.daemonUrl = saved.daemonUrl.trim().replace(/\/+$/, '');
+    const safeUrl = normalizeLoopbackDaemonUrl(saved.daemonUrl);
+    if (safeUrl) {
+      state.daemonUrl = safeUrl;
     }
     if (typeof saved.adminToken === 'string') {
       state.adminToken = saved.adminToken.trim();
@@ -657,6 +684,9 @@ async function navigateTab(tabId, url) {
   const norm = normalizeUrlSafe(url);
   if (norm) prov.links.add(norm);
   const orig = extractOriginSafe(url);
+  if (orig && prov.origin && orig !== prov.origin) {
+    vaultFilledSecretsByTab.delete(tabId);
+  }
   if (orig) prov.origin = orig;
   try {
     await ensureAttached(tabId);
@@ -946,7 +976,13 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
 
   if (method === 'Page.frameNavigated' && !source?.sessionId) {
     if (params?.frame && !params.frame.parentId && params.frame.id) {
-      getOrInitTabProv(tabId).mainFrameId = params.frame.id;
+      const prov = getOrInitTabProv(tabId);
+      prov.mainFrameId = params.frame.id;
+      const nextOrigin = extractOriginSafe(params.frame.url);
+      if (nextOrigin && prov.origin && nextOrigin !== prov.origin) {
+        vaultFilledSecretsByTab.delete(tabId);
+        prov.origin = nextOrigin;
+      }
     }
     return;
   }
@@ -1900,7 +1936,12 @@ async function maskVaultSecretsForScreenshot(tabId, secrets, fullPage) {
   })(${JSON.stringify(secrets)}, ${JSON.stringify(Boolean(fullPage))})`;
   try {
     return await evalInIsolatedWorld(tabId, expr);
-  } catch {
+  } catch (err) {
+    if (Array.isArray(secrets) && secrets.length > 0) {
+      throw new Error(
+        `VAULT_SCREENSHOT_MASK_FAILED: refused to capture screenshot while Blind Vault secret masking failed (${String(err?.message || err)})`
+      );
+    }
     return 0;
   }
 }
@@ -1940,8 +1981,17 @@ async function screenshotTab(tabId, fullPage) {
 // ---------- Side Panel Internal Messaging (R4 hardened: strictly own extension ID only) ----------
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  // Reject any message not originating from this exact extension (blocks R4 third-party extensions/pages)
-  if (!sender || sender.id !== chrome.runtime.id) {
+  // Reject any message not originating from this exact extension's own pages (blocks R4 third-party
+  // extensions/pages AND content-script isolated worlds whose sender.url is http(s)://, while
+  // allowing both sidepanel.html and options.html opened in a tab).
+  const ownOrigin = `chrome-extension://${chrome.runtime.id}`;
+  const fromExtensionPage =
+    Boolean(sender) &&
+    sender.id === chrome.runtime.id &&
+    typeof sender.url === 'string' &&
+    sender.url.startsWith(`${ownOrigin}/`) &&
+    (!sender.origin || sender.origin === ownOrigin);
+  if (!fromExtensionPage) {
     sendResponse({ ok: false, error: 'FORBIDDEN_SENDER' });
     return false;
   }
@@ -1952,7 +2002,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg?.type === 'uab:setConfig') {
       if (typeof msg.daemonUrl === 'string' && msg.daemonUrl.trim()) {
-        state.daemonUrl = msg.daemonUrl.trim().replace(/\/+$/, '');
+        const safeUrl = normalizeLoopbackDaemonUrl(msg.daemonUrl);
+        if (!safeUrl) {
+          sendResponse({
+            ok: false,
+            error: 'INVALID_DAEMON_URL: daemonUrl must be http(s) on 127.0.0.1, localhost, or [::1]',
+          });
+          return;
+        }
+        state.daemonUrl = safeUrl;
       }
       if (typeof msg.adminToken === 'string') {
         state.adminToken = msg.adminToken.trim();
@@ -1980,14 +2038,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg?.type === 'bridge:takeover-tab') {
-      // TK-1: ONLY our own extension pages (side panel or options) may request a takeover.
-      // Content scripts have sender.tab set and are unconditionally rejected!
-      const fromExtensionPage =
-        !sender.tab &&
-        typeof sender.url === 'string' &&
-        sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`);
       const tid = Number(msg.tabId);
-      if (!fromExtensionPage || !Number.isInteger(tid)) {
+      if (!Number.isInteger(tid)) {
         sendResponse({ ok: false, error: 'FORBIDDEN_TAKEOVER_SOURCE' });
         return;
       }

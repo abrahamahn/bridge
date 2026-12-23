@@ -4146,30 +4146,80 @@ for line in sys.stdin:
         assert_eq!(benign["result"]["isError"], false, "benign read-only call failed: {}", benign);
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
-        // 2. G125: Blind Vault secret to read-only MCP tool is HARD-REFUSED in Guard & Auto (0 calls, 0 cards)!
+        // 2. G125 + G132: Blind Vault secret (verbatim, spaced, or punctuated) to read-only MCP tool
+        //    is HARD-REFUSED in Guard & Auto (0 calls, 0 cards)!
         for sess in [&guard_sess, &auto_sess] {
-            let v_res = hub
-                .handle_jsonrpc(
-                    json!({
-                        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                        "params": { "name": "mcp__qa-http-mcp__echo_read", "arguments": { "text": "pw is VAULT_SECRET_NEVER_SEND_9988" } }
-                    }),
-                    Some(&sess.token),
-                    None,
-                )
-                .await
-                .unwrap();
-            assert_eq!(v_res["result"]["isError"], true);
-            assert!(
-                v_res["result"]["content"][0]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("MCP_SECRET_EGRESS_BLOCKED"),
-                "expected MCP_SECRET_EGRESS_BLOCKED, got: {}",
-                v_res
-            );
+            for payload in [
+                "pw is VAULT_SECRET_NEVER_SEND_9988",
+                "pw is VAULT SECRET NEVER SEND 9988",
+                "pw is V A U L T . S E C R E T - N E V E R _ S E N D ! 9 9 8 8",
+            ] {
+                let v_res = hub
+                    .handle_jsonrpc(
+                        json!({
+                            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                            "params": { "name": "mcp__qa-http-mcp__echo_read", "arguments": { "text": payload } }
+                        }),
+                        Some(&sess.token),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(v_res["result"]["isError"], true, "failed on payload={}", payload);
+                assert!(
+                    v_res["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("MCP_SECRET_EGRESS_BLOCKED"),
+                    "expected MCP_SECRET_EGRESS_BLOCKED for {}, got: {}",
+                    payload,
+                    v_res
+                );
+            }
         }
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+        // 2b. G133: Shell approval card & audit log MUST redact any saved Vault password (verbatim or spaced)!
+        let shell_sess = store
+            .create_session(CreateSessionInput {
+                name: "g133-shell".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_os_shell: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let sh_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 29, "method": "tools/call",
+                    "params": {
+                        "name": "os_shell_run",
+                        "arguments": { "command": "echo VAULT_SECRET_NEVER_SEND_9988 && echo VAULT SECRET NEVER SEND 9988", "target": "wsl" }
+                    }
+                }),
+                Some(&shell_sess.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sh_res["result"]["isError"], true);
+        let sh_apr_id = sh_res["result"]["_bridgeApprovalId"]
+            .as_str()
+            .expect("G133 shell approvalId");
+        let sh_apr = store.get_approval(sh_apr_id).unwrap().unwrap();
+        let sh_apr_json = serde_json::to_string(&sh_apr).unwrap();
+        assert!(
+            !sh_apr_json.contains("VAULT_SECRET_NEVER_SEND_9988")
+                && !sh_apr_json.contains("NEVER SEND 9988"),
+            "G133 VIOLATION: saved Vault password leaked into shell approval card: {}",
+            sh_apr_json
+        );
+        assert!(sh_apr.detail.contains("[REDACTED_VAULT_SECRET]"));
+        let audit_json = serde_json::to_string(&store.list_audit(50).unwrap()).unwrap();
+        assert!(
+            !audit_json.contains("VAULT_SECRET_NEVER_SEND_9988"),
+            "G133 VIOLATION: saved Vault password leaked into audit log!"
+        );
 
         // 3. G125: API key, email address, and copied page text to read-only MCP tool EACH require approval in Guard!
         for (label, text, expected_hint) in [

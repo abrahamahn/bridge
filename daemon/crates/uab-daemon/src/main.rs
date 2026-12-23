@@ -67,13 +67,28 @@ impl AuthRuntime {
 
     fn create_session_cookie(&self) -> (String, String) {
         let sid = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let exp = Utc::now().timestamp() + 86_400;
-        self.ui_sessions.lock().unwrap().insert(sid.clone(), exp);
+        let now = Utc::now().timestamp();
+        let exp = now + 86_400;
+        let mut map = self.ui_sessions.lock().unwrap();
+        map.retain(|_, v| *v > now);
+        map.insert(sid.clone(), exp);
         let header = format!(
             "bridge_core_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400",
             sid
         );
         (sid, header)
+    }
+
+    fn revoke_session_cookie(&self, headers: &HeaderMap) -> bool {
+        let Some(sid) = self.extract_session_cookie_id(headers) else {
+            return false;
+        };
+        let removed = self.ui_sessions.lock().unwrap().remove(&sid).is_some();
+        self.ws_tickets
+            .lock()
+            .unwrap()
+            .retain(|_, (_, bound)| bound.as_deref() != Some(sid.as_str()));
+        removed
     }
 
     fn extract_session_cookie_id(&self, headers: &HeaderMap) -> Option<String> {
@@ -686,7 +701,16 @@ async fn auth_login_handler(
     resp
 }
 
-async fn auth_logout_handler() -> Response {
+async fn auth_logout_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if state.auth.revoke_session_cookie(&headers) {
+        let _ = state.hub.store.record_audit(
+            "ui_logout",
+            None,
+            None,
+            true,
+            "Operator signed out and server-side session cookie was revoked",
+        );
+    }
     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
@@ -10342,6 +10366,51 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             .as_str()
             .unwrap()
             .contains("gw=https%3A%2F%2Fbridge.tail.ts.net"));
+
+        // 5. Server-side logout revocation: captured session cookie MUST immediately fail with 401 after POST /api/auth/logout!
+        let r_login = client
+            .post(format!("{}/api/auth/login", base))
+            .json(&json!({ "adminToken": admin_token }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_login.status(), StatusCode::OK);
+        let set_cookie = r_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie header")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let r_before_logout = client
+            .get(format!("{}/api/status", base))
+            .header(header::COOKIE, &set_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_before_logout.status(), StatusCode::OK);
+
+        let r_logout = client
+            .post(format!("{}/api/auth/logout", base))
+            .header(header::COOKIE, &set_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_logout.status(), StatusCode::OK);
+
+        let r_after_logout = client
+            .get(format!("{}/api/status", base))
+            .header(header::COOKIE, &set_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_after_logout.status(),
+            StatusCode::UNAUTHORIZED,
+            "Captured session cookie MUST be rejected server-side after POST /api/auth/logout!"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -3549,7 +3549,9 @@ impl UniversalMcpHub {
         };
         let norm_joined = uab_core::critic::normalize_for_security_checks(&joined_args);
 
-        let contains_vault_or_ide_secret = self.vault.redact_text(&joined_args) != joined_args
+        let contains_vault_or_ide_secret = self.vault.contains_secret(&joined_args)
+            || self.vault.contains_secret(&norm_joined)
+            || self.vault.redact_text(&joined_args) != joined_args
             || self.vault.redact_text(&norm_joined) != norm_joined
             || self.ide_guard.contains_secret(&joined_args)
             || self.ide_guard.contains_secret(&norm_joined);
@@ -5025,7 +5027,9 @@ impl UniversalMcpHub {
                     // R14 + R14-2 + C2 + G83 + R-IDE-4 Pre-Keystroke Class-E Egress Guard: ALWAYS runs BEFORE any "search/filter" label heuristic!
                     let normalized_text_for_secret =
                         uab_core::critic::normalize_for_security_checks(text);
-                    let contains_secret = self.vault.redact_text(text) != text
+                    let contains_secret = self.vault.contains_secret(text)
+                        || self.vault.contains_secret(&normalized_text_for_secret)
+                        || self.vault.redact_text(text) != text
                         || self.vault.redact_text(&normalized_text_for_secret)
                             != normalized_text_for_secret
                         || self.ide_guard.contains_secret(text)
@@ -6533,18 +6537,35 @@ impl UniversalMcpHub {
                         Ok(out) => Ok(serde_json::to_value(out)?),
                         Err(err) => {
                             let err_str = err.to_string();
-                            // S1 + G18: Create a structured per-command approval card bound to the exact command
+                            // S1 + G18 + G133: Create a structured per-command approval card bound
+                            // to the exact command while redacting any Vault or IDE secrets from
+                            // card detail, fields, and fullArgs!
                             if err_str.contains("OS_SHELL_APPROVAL_REQUIRED") {
-                                let (shell_fields, shell_full) = build_structured_args_fields(
+                                let safe_cmd = self
+                                    .ide_guard
+                                    .redact_secret(&self.vault.redact_text(cmd));
+                                let (mut shell_fields, shell_full) = build_structured_args_fields(
                                     &self.vault,
                                     &self.ide_guard,
                                     &args,
                                 );
+                                if self.vault.contains_secret(cmd)
+                                    || self.ide_guard.contains_secret(cmd)
+                                {
+                                    let warn_msg = "Command contains a saved Vault or IDE secret (redacted on this card).";
+                                    shell_fields.push(ApprovalField {
+                                        key: "critic".into(),
+                                        value: warn_msg.to_string(),
+                                        truncated: false,
+                                        total_chars: warn_msg.chars().count(),
+                                        priority: true,
+                                    });
+                                }
                                 if let Ok(apr) = self.store.create_approval_structured(
                                     &session.id,
                                     "shell_command",
                                     &format!("Approve shell command ({})", target),
-                                    &format!("Exact command: {}", cmd),
+                                    &format!("Exact command: {}", safe_cmd),
                                     Some(shell_fields),
                                     Some(shell_full),
                                 ) {
@@ -6750,7 +6771,9 @@ impl UniversalMcpHub {
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
                     // Block prompts containing Blind Vault secrets in ALL modes (including local)
-                    if self.vault.redact_text(prompt_txt) != prompt_txt {
+                    if self.vault.contains_secret(prompt_txt)
+                        || self.vault.redact_text(prompt_txt) != prompt_txt
+                    {
                         let reason = format!(
                             "SENSITIVE_EGRESS_BLOCKED: Refused bridge_ask_model to {} because prompt contains a Blind Vault secret.",
                             kind.as_str()

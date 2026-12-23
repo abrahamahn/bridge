@@ -1,3 +1,6 @@
+import { pathToFileURL } from 'node:url';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { AntigravityAdapter } from '../adapters/antigravity.js';
@@ -22,10 +25,13 @@ function getDaemonBaseUrl(defaultPort: number): string {
   return raw.replace(/\/+$/, '');
 }
 
-async function isDaemonReachable(baseUrl: string): Promise<boolean> {
+export async function isDaemonReachable(
+  baseUrl: string,
+  timeoutMs = 800,
+): Promise<boolean> {
   try {
     const res = await fetch(`${baseUrl}/api/health`, {
-      signal: AbortSignal.timeout(1200),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return res.ok;
   } catch {
@@ -33,7 +39,7 @@ async function isDaemonReachable(baseUrl: string): Promise<boolean> {
   }
 }
 
-function extractSseJsonPayloads(rawText: string): JSONRPCMessage[] {
+export function extractSseJsonPayloads(rawText: string): JSONRPCMessage[] {
   const results: JSONRPCMessage[] = [];
   for (const line of rawText.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -49,44 +55,142 @@ function extractSseJsonPayloads(rawText: string): JSONRPCMessage[] {
   return results;
 }
 
+export interface DynamicStdioBridgeOptions {
+  baseUrl: string;
+  role: McpRole;
+  getAdminToken: () => string;
+  extraHeaders?: Record<string, string>;
+  directOnly?: boolean;
+  healthTimeoutMs?: number;
+  createStandalone: () => {
+    server: McpServer;
+    close?: () => void | Promise<void>;
+  };
+  sendResponse: (msg: JSONRPCMessage) => Promise<void>;
+}
+
+export interface DynamicStdioBridge {
+  handleMessage: (message: JSONRPCMessage) => Promise<'proxy' | 'standalone'>;
+  getLastMode: () => 'proxy' | 'standalone' | null;
+  close: () => Promise<void>;
+}
+
+const INTERNAL_LAZY_INIT_ID = '__bridge_lazy_standalone_init__';
+
 /**
- * Proxies stdio JSON-RPC messages straight to the running local Bridge HTTP
- * daemon so Aside/Antigravity stdio MCP clients trigger real-time WebSocket
- * updates, Auto-Watcher coordination, and agentapi push delivery.
+ * G77: Per-call dynamic stdio <-> HTTP proxy dispatcher.
+ * - Rechecks `/api/health` on every incoming JSON-RPC message so a connector
+ *   started before the relay (e.g. after a reboot) automatically switches to
+ *   the live HTTP proxy as soon as the relay becomes reachable.
+ * - Never falls back to standalone after an HTTP POST has already been sent,
+ *   guaranteeing a message stored by the relay is never double-sent.
+ * - When the relay is unreachable before the call, routes to a lazily
+ *   initialized in-process standalone MCP server that queues the message once
+ *   in SQLite for the relay's DeliveryWorker to deliver once running.
  */
-async function runStdioHttpProxy(
-  baseUrl: string,
-  role: McpRole,
-  adminToken: string,
-): Promise<void> {
-  const endpoint = `${baseUrl}/mcp/${role}`;
-  const transport = new StdioServerTransport();
+export function createDynamicStdioBridge(
+  opts: DynamicStdioBridgeOptions,
+): DynamicStdioBridge {
+  const endpoint = `${opts.baseUrl.replace(/\/+$/, '')}/mcp/${opts.role}`;
+  const healthTimeoutMs = opts.healthTimeoutMs ?? 800;
 
-  const extraHeaders: Record<string, string> = {};
-  if (adminToken) {
-    extraHeaders['Authorization'] = `Bearer ${adminToken}`;
-  }
-  if (process.env.BRIDGE_CHANNEL_TOKEN?.trim()) {
-    extraHeaders['X-Bridge-Channel-Token'] =
-      process.env.BRIDGE_CHANNEL_TOKEN.trim();
-  }
-  if (process.env.ASIDE_SESSION_ID?.trim()) {
-    extraHeaders['X-Aside-Session-Id'] = process.env.ASIDE_SESSION_ID.trim();
-  }
-  if (process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()) {
-    extraHeaders['X-Antigravity-Conversation-Id'] =
-      process.env.ANTIGRAVITY_CONVERSATION_ID.trim();
-  }
+  let lastMode: 'proxy' | 'standalone' | null = null;
+  let savedInitParams: unknown = null;
+  let standaloneReady: Promise<{
+    clientTransport: InMemoryTransport;
+    initialized: boolean;
+    cleanup: () => Promise<void>;
+  }> | null = null;
+  let standaloneInitWaiter: (() => void) | null = null;
+  let standaloneInitialized = false;
 
-  transport.onmessage = async (message: JSONRPCMessage) => {
+  const ensureStandalone = async (incomingIsInit: boolean) => {
+    if (!standaloneReady) {
+      standaloneReady = (async () => {
+        const [clientTransport, serverTransport] =
+          InMemoryTransport.createLinkedPair();
+        const created = opts.createStandalone();
+        clientTransport.onmessage = (msg: JSONRPCMessage) => {
+          if (
+            'id' in msg &&
+            msg.id === INTERNAL_LAZY_INIT_ID
+          ) {
+            const done = standaloneInitWaiter;
+            standaloneInitWaiter = null;
+            done?.();
+            return;
+          }
+          void opts.sendResponse(msg);
+        };
+        await created.server.connect(serverTransport);
+        await clientTransport.start();
+        return {
+          clientTransport,
+          initialized: false,
+          cleanup: async () => {
+            try {
+              await clientTransport.close();
+            } catch {}
+            try {
+              await created.server.close();
+            } catch {}
+            try {
+              await created.close?.();
+            } catch {}
+          },
+        };
+      })();
+    }
+
+    const inst = await standaloneReady;
+    if (incomingIsInit) {
+      standaloneInitialized = true;
+      return inst;
+    }
+
+    if (!standaloneInitialized) {
+      standaloneInitialized = true;
+      await new Promise<void>((resolve) => {
+        standaloneInitWaiter = resolve;
+        const initMsg: JSONRPCMessage = {
+          jsonrpc: '2.0',
+          id: INTERNAL_LAZY_INIT_ID,
+          method: 'initialize',
+          params:
+            savedInitParams && typeof savedInitParams === 'object'
+              ? (savedInitParams as Record<string, unknown>)
+              : {
+                  protocolVersion: '2025-03-26',
+                  capabilities: {},
+                  clientInfo: { name: 'bridge-stdio-fallback', version: '0.1.0' },
+                },
+        };
+        void inst.clientTransport.send(initMsg);
+      });
+      await inst.clientTransport.send({
+        jsonrpc: '2.0',
+        method: 'notifications/initialized',
+      });
+    }
+
+    return inst;
+  };
+
+  const forwardHttp = async (message: JSONRPCMessage): Promise<void> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...(opts.extraHeaders ?? {}),
+    };
+    const token = opts.getAdminToken().trim();
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-          ...extraHeaders,
-        },
+        headers,
         body: JSON.stringify(message),
       });
 
@@ -100,49 +204,67 @@ async function runStdioHttpProxy(
 
       if (contentType.includes('text/event-stream')) {
         for (const parsed of extractSseJsonPayloads(rawText)) {
-          await transport.send(parsed);
+          await opts.sendResponse(parsed);
         }
         return;
       }
 
       try {
         const parsed = JSON.parse(rawText) as JSONRPCMessage;
-        await transport.send(parsed);
+        await opts.sendResponse(parsed);
       } catch {
         // ignore unparseable response on notifications
       }
     } catch (err) {
+      // G77: Never re-execute in standalone after HTTP transmission started, so a
+      // message already persisted by the relay is never duplicated!
       if ('id' in message && message.id !== undefined) {
-        await transport.send({
+        await opts.sendResponse({
           jsonrpc: '2.0',
           id: message.id,
           error: {
             code: -32603,
-            message: `AgAside Bridge relay daemon at ${baseUrl} is unreachable (${err instanceof Error ? err.message : String(err)}). Start the relay daemon to deliver live messages.`,
+            message: `Bridge relay at ${opts.baseUrl} interrupted mid-request (${err instanceof Error ? err.message : String(err)}). Check delivery status before retrying to avoid duplicate sends.`,
           },
         });
       }
     }
   };
 
-  await transport.start();
-}
+  return {
+    async handleMessage(message: JSONRPCMessage): Promise<'proxy' | 'standalone'> {
+      const isInit = 'method' in message && message.method === 'initialize';
+      if (isInit && 'params' in message) {
+        savedInitParams = message.params;
+      }
 
-async function runDirectStandalone(role: McpRole): Promise<void> {
-  const config = loadConfig();
-  const store = new BridgeStore(config.dbPath);
-  const aside = new AsideAdapter(config.asideBin, config.asideTimeoutMs);
-  const antigravity = new AntigravityAdapter(config.runtimeStatePath, store);
-  const router = new BridgeRouter(store, aside, antigravity);
+      const reachable =
+        !opts.directOnly && (await isDaemonReachable(opts.baseUrl, healthTimeoutMs));
+      if (reachable) {
+        lastMode = 'proxy';
+        await forwardHttp(message);
+        return 'proxy';
+      }
 
-  const server = createBridgeMcpServer(router, role, {
-    defaultConversationId: process.env.ANTIGRAVITY_CONVERSATION_ID,
-    defaultChannelToken: process.env.BRIDGE_CHANNEL_TOKEN,
-    defaultAsideSessionId: process.env.ASIDE_SESSION_ID,
-  });
+      lastMode = 'standalone';
+      const inst = await ensureStandalone(isInit);
+      await inst.clientTransport.send(message);
+      return 'standalone';
+    },
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+    getLastMode() {
+      return lastMode;
+    },
+
+    async close() {
+      if (standaloneReady) {
+        const inst = await standaloneReady;
+        await inst.cleanup();
+        standaloneReady = null;
+        standaloneInitialized = false;
+      }
+    },
+  };
 }
 
 async function main() {
@@ -159,18 +281,72 @@ async function main() {
     });
   }
 
-  if (
-    process.env.AGASIDE_STDIO_DIRECT !== '1' &&
-    (await isDaemonReachable(baseUrl))
-  ) {
-    await runStdioHttpProxy(baseUrl, role, config.adminToken);
-    return;
+  const extraHeaders: Record<string, string> = {};
+  if (process.env.BRIDGE_CHANNEL_TOKEN?.trim()) {
+    extraHeaders['X-Bridge-Channel-Token'] =
+      process.env.BRIDGE_CHANNEL_TOKEN.trim();
+  }
+  if (process.env.ASIDE_SESSION_ID?.trim()) {
+    extraHeaders['X-Aside-Session-Id'] = process.env.ASIDE_SESSION_ID.trim();
+  }
+  if (process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()) {
+    extraHeaders['X-Antigravity-Conversation-Id'] =
+      process.env.ANTIGRAVITY_CONVERSATION_ID.trim();
   }
 
-  await runDirectStandalone(role);
+  const transport = new StdioServerTransport();
+  const bridge = createDynamicStdioBridge({
+    baseUrl,
+    role,
+    // Re-read token dynamically in case the relay started/rotated it after stdio launched
+    getAdminToken: () => loadConfig().adminToken,
+    extraHeaders,
+    directOnly: process.env.AGASIDE_STDIO_DIRECT === '1',
+    createStandalone: () => {
+      const cfg = loadConfig();
+      const store = new BridgeStore(cfg.dbPath);
+      const aside = new AsideAdapter(cfg.asideBin, cfg.asideTimeoutMs);
+      const antigravity = new AntigravityAdapter(cfg.runtimeStatePath, store);
+      const router = new BridgeRouter(store, aside, antigravity);
+      const server = createBridgeMcpServer(router, role, {
+        defaultConversationId: process.env.ANTIGRAVITY_CONVERSATION_ID,
+        defaultChannelToken: process.env.BRIDGE_CHANNEL_TOKEN,
+        defaultAsideSessionId: process.env.ASIDE_SESSION_ID,
+      });
+      return {
+        server,
+        close: () => store.close(),
+      };
+    },
+    sendResponse: async (msg) => {
+      await transport.send(msg);
+    },
+  });
+
+  // Serialize incoming messages to preserve JSON-RPC ordering across dynamic mode switches
+  let queue = Promise.resolve();
+  transport.onmessage = (message: JSONRPCMessage) => {
+    queue = queue
+      .then(() => bridge.handleMessage(message))
+      .then(() => undefined)
+      .catch((err) => {
+        console.error('[agaside-mcp] message dispatch error:', err);
+      });
+  };
+  transport.onclose = () => {
+    void bridge.close();
+  };
+
+  await transport.start();
 }
 
-main().catch((err) => {
-  console.error('[agaside-mcp] fatal:', err);
-  process.exit(1);
-});
+const isEntryPoint =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isEntryPoint) {
+  main().catch((err) => {
+    console.error('[agaside-mcp] fatal:', err);
+    process.exit(1);
+  });
+}

@@ -755,6 +755,35 @@ impl ProvenanceTracker {
         )
     }
 
+    /// G78 + G80: Checks whether `value` contains a text snippet observed on a DIFFERENT origin
+    /// (stripping invisible/zero-width chars first), regardless of whether `page_url` is seeded.
+    pub fn contains_cross_origin_snippet(
+        &self,
+        session_id: &str,
+        page_url: &str,
+        value: &str,
+    ) -> Option<String> {
+        let cleaned = crate::critic::strip_invisible_chars(value);
+        let typed_lower = cleaned.trim().to_ascii_lowercase();
+        if typed_lower.len() < 10 {
+            return None;
+        }
+        let page_origin = extract_origin(page_url).unwrap_or_default();
+        if let Some(entry) = self.inner.lock().unwrap().get(session_id) {
+            for (orig, snippets) in &entry.observed_origin_snippets {
+                if !page_origin.is_empty() && orig.eq_ignore_ascii_case(&page_origin) {
+                    continue;
+                }
+                for snip in snippets {
+                    if snip.len() >= 10 && typed_lower.contains(&snip.to_ascii_lowercase()) {
+                        return Some(orig.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// R14 + R14-2 Class-E Pre-Keystroke Egress Guard for `browser_type`:
     /// Fires BEFORE the first character reaches the page (stopping `sendBeacon`/`fetch`/`img` keystroke exfil).
     /// Blocks:
@@ -798,22 +827,12 @@ impl ProvenanceTracker {
         let is_explicit_site = !explicit_sites.is_empty()
             && crate::policy::url_matches_allowed_sites(page_url, &explicit_sites);
 
-        // Check cross-origin snippet leakage into ANY page
-        let typed_lower = trimmed.to_ascii_lowercase();
-        if let Some(entry) = self.inner.lock().unwrap().get(&session.id) {
-            for (orig, snippets) in &entry.observed_origin_snippets {
-                if !page_origin.is_empty() && orig.eq_ignore_ascii_case(&page_origin) {
-                    continue;
-                }
-                for snip in snippets {
-                    if snip.len() >= 10 && typed_lower.contains(&snip.to_ascii_lowercase()) {
-                        return Some(format!(
-                            "EGRESS_TYPE_APPROVAL_REQUIRED: Typed value contains text copied from another origin ({}) into {}. Human approval required before typing (R14).",
-                            orig, page_origin
-                        ));
-                    }
-                }
-            }
+        // Check cross-origin snippet leakage into ANY page (G80: strip invisible chars first!)
+        if let Some(orig) = self.contains_cross_origin_snippet(&session.id, page_url, trimmed) {
+            return Some(format!(
+                "EGRESS_TYPE_APPROVAL_REQUIRED: Typed value contains text copied from another origin ({}) into {}. Human approval required before typing (R14).",
+                orig, page_origin
+            ));
         }
 
         if is_operator_origin || is_explicit_site {
@@ -821,27 +840,17 @@ impl ProvenanceTracker {
         }
 
         // Unprovenanced / non-task origin: detect PII shapes (email, phone, high-entropy token) BEFORE first char!
-        // G72: Inspect wrapped/embedded tokens (JSON, quotes, query joins, CJK/emoji wrappers) on the
-        // matched segment itself so padding cannot dilute Shannon entropy or bypass detection!
-        let looks_like_email = trimmed.split(|c: char| {
-            c.is_whitespace() || matches!(c, '"' | '\'' | '{' | '}' | '[' | ']' | '(' | ')' | '<' | '>' | ',' | ';')
-        })
-        .any(|tok| {
-            let mut parts = tok.split('@');
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some(local), Some(domain), None) => {
-                    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
-                }
-                _ => false,
-            }
-        });
-        let digits: usize = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
+        // G72 + G80: Strip invisible/zero-width characters and inspect wrapped/embedded tokens on the
+        // matched segment itself so padding or ZWSP cannot bypass detection!
+        let cleaned = crate::critic::strip_invisible_chars(trimmed);
+        let looks_like_email = crate::critic::contains_email_like_value(&cleaned);
+        let digits: usize = cleaned.chars().filter(|c| c.is_ascii_digit()).count();
         let looks_like_phone = (8..=15).contains(&digits)
-            && trimmed
+            && cleaned
                 .chars()
                 .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '+' | '(' | ')' | '.'));
-        let looks_like_token = crate::critic::find_token_like_segment(trimmed)
-            .is_some_and(|seg| seg.len() >= 18 && shannon_entropy(seg) >= 3.4);
+        let looks_like_token = crate::critic::find_token_like_segment(&cleaned)
+            .is_some_and(|seg| seg.len() >= 18 && shannon_entropy(&seg) >= 3.4);
 
         if looks_like_email || looks_like_phone || looks_like_token {
             let shape = if looks_like_email {
@@ -2085,6 +2094,7 @@ mod ga1_tests {
             "sk_live_1234567890abcdef😀",
             "sk_live_1234567890abcdef~",
             "aaaaaaaaaaaaaaaaaaaaaaaaaa sk_live_1234567890abcdef",
+            "sk_live_\u{200B}1234567890abcdef",
         ] {
             let hit = tracker.detect_typed_egress_with_field(
                 &session,

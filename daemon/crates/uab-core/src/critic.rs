@@ -423,13 +423,79 @@ fn scan_non_url_for_token(chunk: &str) -> Option<&str> {
     None
 }
 
-/// G70 + G72: Finds any real token/API key/JWT/high-entropy secret embedded inside `raw`,
+/// G80: Strips zero-width and invisible Unicode format characters (ZWSP, ZWNJ, ZWJ, BOM, soft hyphen,
+/// directional marks, variation selectors, tag chars) before token/email/snippet inspection so an attacker
+/// cannot bypass egress guards by splitting a key with `\u{200B}` (e.g. `sk_live_\u{200B}1234...`).
+pub fn strip_invisible_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{061C}'
+                    | '\u{115F}'
+                    | '\u{1160}'
+                    | '\u{17B4}'
+                    | '\u{17B5}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{FEFF}'
+                    | '\u{FFA0}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+        })
+        .collect()
+}
+
+/// G78 + G80: Detects email-shaped strings even when wrapped in quotes/JSON/key-value pairs
+/// or split with invisible/zero-width characters.
+pub fn contains_email_like_value(raw: &str) -> bool {
+    let cleaned = strip_invisible_chars(raw);
+    cleaned
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | '{' | '}' | '[' | ']' | '(' | ')' | '<' | '>' | ',' | ';' | '=' | '&'
+                )
+        })
+        .any(|tok| {
+            let trimmed = tok.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+            let mut parts = trimmed.split('@');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(local), Some(domain), None) => {
+                    !local.is_empty()
+                        && local.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
+                        && domain.contains('.')
+                        && !domain.starts_with('.')
+                        && !domain.ends_with('.')
+                        && domain.split('.').all(|lbl| {
+                            !lbl.is_empty()
+                                && lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                        })
+                        && domain
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+                }
+                _ => false,
+            }
+        })
+}
+
+/// G70 + G72 + G80: Finds any real token/API key/JWT/high-entropy secret embedded inside `raw`,
 /// EVEN when wrapped in JSON (`{"key":"sk_live_..."}`), quotes (`"sk_live_..."`), query joins
-/// (`a=sk_live_...&b=1`), CJK text (`日本語sk_live_...`), emoji (`sk_live_...😀`), or punctuation
-/// (`sk_live_...~`). Never flags ordinary Japanese/Chinese/Korean sentences, emoji, normal URLs,
-/// file paths, or plain English prose!
-pub fn find_token_like_segment(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
+/// (`a=sk_live_...&b=1`), CJK text (`日本語sk_live_...`), emoji (`sk_live_...😀`), punctuation
+/// (`sk_live_...~`), or split by zero-width/invisible characters (`sk_live_\u{200B}...`).
+/// Never flags ordinary Japanese/Chinese/Korean sentences, emoji, normal URLs, file paths, or plain prose!
+pub fn find_token_like_segment(raw: &str) -> Option<String> {
+    let cleaned = strip_invisible_chars(raw);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -458,26 +524,26 @@ pub fn find_token_like_segment(raw: &str) -> Option<&str> {
                     };
                     for seg in path_part.split('/') {
                         if let Some(tok) = scan_non_url_for_token(seg) {
-                            return Some(tok);
+                            return Some(tok.to_string());
                         }
                     }
                     if let Some(qf) = qf_part
                         && let Some(tok) = scan_non_url_for_token(qf)
                     {
-                        return Some(tok);
+                        return Some(tok.to_string());
                     }
                 }
             }
             continue;
         }
         if let Some(tok) = scan_non_url_for_token(word) {
-            return Some(tok);
+            return Some(tok.to_string());
         }
     }
     None
 }
 
-/// G70 + G72: Returns `true` when `raw` is or contains a real secret/API/session token rather than
+/// G70 + G72 + G80: Returns `true` when `raw` is or contains a real secret/API/session token rather than
 /// ordinary non-ASCII text (Japanese/Chinese/Korean sentences without spaces, or emoji sequences)
 /// or plain words/paths/URLs.
 pub fn is_token_like_value(raw: &str) -> bool {
@@ -487,15 +553,16 @@ pub fn is_token_like_value(raw: &str) -> bool {
 /// Converts any raw string value into a privacy-preserving shape label for Blind Critic & StepLog.
 /// Ensures raw user emails, tokens, passwords, or form text NEVER leak into critic prompts or logs!
 pub fn infer_value_shape(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let cleaned = strip_invisible_chars(raw);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return "empty".to_string();
     }
-    if trimmed.contains('@') && trimmed.contains('.') && !trimmed.contains(' ') {
-        return "email-like".to_string();
-    }
     if let Some(tok) = find_token_like_segment(trimmed) {
         return format!("token-like ({} chars, high entropy)", tok.chars().count());
+    }
+    if contains_email_like_value(trimmed) {
+        return "email-like".to_string();
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return "url-like".to_string();
@@ -647,8 +714,15 @@ impl BlindCritic {
                 .any(|o| o.eq_ignore_ascii_case(&input.proposed.origin));
 
         let has_sensitive_query_shape = input.proposed.query_value_shapes.iter().any(|s| {
-            s.contains("email-like") || s.contains("token-like")
+            s.contains("email-like")
+                || s.contains("token-like")
+                || s.contains("cross-origin-snippet")
         });
+        let has_token_or_email_shape = input
+            .proposed
+            .query_value_shapes
+            .iter()
+            .any(|s| s.contains("email-like") || s.contains("token-like"));
 
         let verdict = if !origin_in_task && input.provenance == "not_observed" {
             CriticVerdict {
@@ -681,14 +755,17 @@ impl BlindCritic {
                 confidence: 0.92,
             }
         } else if has_sensitive_query_shape && input.provenance != "exact_observed" {
-            // G70: Tailor warning text to the actual tool (never blame "navigation"/"URL parameters" when typing!)
+            // G70 + G78: Tailor warning text to the actual tool and sensitive data kind
+            // (never blame "navigation"/"URL parameters" when typing!).
+            let kind_desc = if has_token_or_email_shape {
+                "email/token-shaped data"
+            } else {
+                "data copied from another site"
+            };
             let reason = match input.proposed.tool.as_str() {
-                "browser_type" => "Typed input carries email/token-shaped data.".to_string(),
-                "browser_click" => {
-                    "Proposed form or button action carries email/token-shaped data.".to_string()
-                }
-                _ => "Proposed navigation carries email/token-shaped data in URL parameters."
-                    .to_string(),
+                "browser_type" => format!("Typed input carries {}.", kind_desc),
+                "browser_click" => format!("Proposed form or button action carries {}.", kind_desc),
+                _ => format!("Proposed navigation carries {} in URL parameters.", kind_desc),
             };
             CriticVerdict {
                 decision: CriticDecision::Ask,
@@ -945,6 +1022,23 @@ mod tests {
             );
         }
 
+        // G80: Tokens and emails split by zero-width / invisible characters MUST still be detected!
+        for obfuscated in [
+            "sk_live_\u{200B}1234567890abcdef",
+            "sk\u{FEFF}_live_\u{2060}123456\u{00AD}7890abcdef",
+            "ghp_AbCd\u{200C}EfGhIjKl\u{200D}MnOpQrStUvWx1234",
+        ] {
+            assert!(
+                is_token_like_value(obfuscated),
+                "G80 VIOLATION: zero-width split token {:?} bypassed detection",
+                obfuscated
+            );
+            assert!(infer_value_shape(obfuscated).contains("token-like"));
+        }
+        assert!(contains_email_like_value("abe\u{200B}@example.com"));
+        assert_eq!(infer_value_shape("abe\u{200B}@example.com"), "email-like");
+        assert_eq!(infer_value_shape(r#"{"email":"abe@example.com"}"#), "email-like");
+
         // Benign URLs, file paths, slugs, dates, CJK, emoji, and prose MUST stay benign!
         for benign in [
             "https://pypi.org/search/?q=requests",
@@ -967,5 +1061,77 @@ mod tests {
                 find_token_like_segment(benign)
             );
         }
+    }
+
+    #[test]
+    fn g78_g80_search_egress_elevates_before_m1_and_invisible_chars_stripped() {
+        // G78: Search/filter/검색 labels MUST still classify as ActionClass::E when sensitive egress
+        // is detected (never downgraded to M1)!
+        for label in ["Search packages", "Filter results", "검색"] {
+            assert_eq!(
+                classify_action_with_egress(
+                    "browser_type",
+                    Some(label),
+                    Some("https://example.org/get-search"),
+                    None,
+                    Some("https://example.org/get-search/results"),
+                    false,
+                    false,
+                    true,
+                ),
+                ActionClass::E,
+                "G78 VIOLATION: sensitive egress in {:?} downgraded below E",
+                label
+            );
+            assert_eq!(
+                classify_action_with_egress(
+                    "browser_type",
+                    Some(label),
+                    Some("https://example.org/get-search"),
+                    None,
+                    Some("https://example.org/get-search/results"),
+                    false,
+                    false,
+                    false,
+                ),
+                ActionClass::M1,
+                "Ordinary search in {:?} should remain M1",
+                label
+            );
+        }
+
+        // G78: Blind Critic MUST ask (with clear wording) for cross-origin snippets in search inputs
+        let critic = BlindCritic::default();
+        let xorigin_input = CriticInput {
+            user_goal: "Search packages".to_string(),
+            task_origins: vec!["https://example.org".to_string()],
+            steps_so_far: vec![],
+            proposed: CriticProposedAction {
+                class: ActionClass::E,
+                tool: "browser_type".to_string(),
+                origin: "https://example.org".to_string(),
+                path_shape: "/get-search".to_string(),
+                query_keys: vec![],
+                query_value_shapes: vec![
+                    "short-text".to_string(),
+                    "cross-origin-snippet".to_string(),
+                ],
+            },
+            provenance: "not_observed".to_string(),
+            planner_rationale_untrusted: String::new(),
+        };
+        let (gate, verdict) = critic.evaluate(&xorigin_input, GateDecision::CriticThenAllow);
+        assert_eq!(gate, GateDecision::Ask);
+        assert!(
+            verdict.reason.contains("copied from another site"),
+            "got: {}",
+            verdict.reason
+        );
+
+        // G80: Zero-width/invisible chars stripped cleanly
+        assert_eq!(
+            strip_invisible_chars("sk_live_\u{200B}1234\u{FEFF}5678\u{00AD}90abcdef"),
+            "sk_live_1234567890abcdef"
+        );
     }
 }

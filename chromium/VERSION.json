@@ -12,7 +12,9 @@
   "windows": {
     "minFreeDiskGb": 120,
     "recommendedRamGb": 16,
+    "minFreeRamForCompileGb": 8,
     "visualStudioMajor": 2022,
-    "windowsSdkVersion": "10.0.26100.0"
+    "supportedVisualStudioMajors": [2026, 2022],
+    "windowsSdkVersion": "10.0.28000.0"
   }
 }

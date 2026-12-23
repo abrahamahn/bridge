@@ -600,6 +600,7 @@ const chromeProc = spawn(
     '--disable-gpu',
     '--no-first-run',
     '--no-default-browser-check',
+    '--window-size=1280,900',
     '--remote-debugging-port=0',
     '--enable-unsafe-extension-debugging',
     `--user-data-dir=${CHROME_PROFILE}`,
@@ -1723,8 +1724,70 @@ assert.ok(
   `G76 VIOLATION: blocked nav stranded tab on ${afterBadSnap.url}`,
 );
 
-// Now press Enter in the same-origin GET search box -> MUST navigate cleanly to /get-search/results?scope=packages&q=python+requests+tutorial!
-const gsInput = afterBadSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+// G78 + G80: Typing a fake API key, email, or zero-width-space-split key into `/get-search` (labelled
+// "Search packages") MUST require human approval in BOTH Auto and Ask mode (0 navigation!), and clicking
+// the Search submit button when a key is already in the search input MUST ALSO require approval!
+async function assertSensitiveSearchBlocked(modeLabel, sessionId, tok, tId) {
+  let curSnap = await seedNavAndSnap(sessionId, tok, tId, '/get-search');
+  for (const [kind, payload] of [
+    ['api-key', 'sk_live_1234567890abcdef1234'],
+    ['email', 'secret-user@example.com'],
+    ['zwsp-split-key', 'sk_live_\u200B1234567890abcdef1234'],
+  ]) {
+    const sInput = curSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+    assert.ok(sInput?.ref, `G78 (${modeLabel}/${kind}): search input missing`);
+    const blockedSearch = await mcpCall(tok, 'browser_type', {
+      tabId: tId,
+      target: sInput.ref,
+      text: payload,
+      pressEnter: true,
+    });
+    assert.equal(
+      blockedSearch.result.isError,
+      true,
+      `G78/G80 VIOLATION (${modeLabel}/${kind}): sensitive search was NOT blocked: ${JSON.stringify(blockedSearch)}`,
+    );
+    assert.ok(
+      blockedSearch.result._bridgeApprovalId,
+      `G78/G80 (${modeLabel}/${kind}): expected approval card, got: ${JSON.stringify(blockedSearch)}`,
+    );
+    curSnap = parseSnapshot(await mcpCall(tok, 'browser_snapshot', { tabId: tId }));
+    assert.ok(
+      (curSnap.url || '').endsWith('/get-search'),
+      `G78/G80 VIOLATION (${modeLabel}/${kind}): tab navigated away to ${curSnap.url}`,
+    );
+  }
+
+  // Also test the button-click path: pre-fill a key in #search-q and click the "Search" button -> MUST ask, 0 nav!
+  const preBtn = curSnap.elements.find((e) => e.label === 'Search');
+  assert.ok(preBtn?.ref, `G78 (${modeLabel}): Search button missing`);
+  await evalInPageMatching(
+    '/get-search',
+    `document.getElementById('search-q').value = 'sk_live_button9876543210abcd';`,
+  );
+  const btnBlocked = await mcpCall(tok, 'browser_click', { tabId: tId, target: preBtn.ref });
+  assert.equal(
+    btnBlocked.result.isError,
+    true,
+    `G78 VIOLATION (${modeLabel} Search button): key submitted on button click without approval!`,
+  );
+  assert.ok(
+    btnBlocked.result._bridgeApprovalId,
+    `G78 (${modeLabel} Search button): expected approval card, got: ${JSON.stringify(btnBlocked)}`,
+  );
+  const afterBtnSnap = parseSnapshot(await mcpCall(tok, 'browser_snapshot', { tabId: tId }));
+  assert.ok(
+    (afterBtnSnap.url || '').endsWith('/get-search'),
+    `G78 VIOLATION (${modeLabel} Search button): navigated to ${afterBtnSnap.url}`,
+  );
+}
+
+await assertSensitiveSearchBlocked('Auto', agentA.session.id, agentA.token, tabA);
+
+// Now press Enter in the same-origin GET search box with an ordinary query -> MUST navigate cleanly to /get-search/results!
+// (This also moves tabA off `/get-search` before we test Ask mode on shopTab!)
+const gsCleanSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/get-search');
+const gsInput = gsCleanSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
 assert.ok(gsInput?.ref, 'G76: search input missing');
 assert.equal(gsInput.formGetParams, undefined, 'G62 VIOLATION: internal formGetParams leaked in agent snapshot!');
 const gsTypeRes = await mcpCall(agentA.token, 'browser_type', {
@@ -1744,7 +1807,10 @@ assert.ok(
   `G76 VIOLATION: GET search did not land on results page: url=${gsResultsSnap.url} text=${gsResultsSnap.textPreview}`,
 );
 
-console.log(`[6/8] L2 G36-G76 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G70, G72 wrapped tokens, G73 display:contents, G74 pagination, G76 GET search + honest nav-block, G42 1000-links (${bigMs}ms)!`);
+// Now verify G78 + G80 in Ask mode as well (shopTab is the only tab on `/get-search`)!
+await assertSensitiveSearchBlocked('Ask', askAgent.session.id, askAgent.token, shopTab);
+
+console.log(`[6/8] L2 G36-G80 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G70, G72 wrapped tokens, G73 display:contents, G74 pagination, G76 GET search + G78 search egress block + G80 ZWSP block, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });

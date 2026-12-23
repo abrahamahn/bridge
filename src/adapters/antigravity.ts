@@ -498,12 +498,16 @@ export class AntigravityAdapter {
     ok: boolean;
     stdout: string;
     stderr: string;
+    code?: number | null;
+    signal?: NodeJS.Signals | null;
   }> {
     if (!this.agentApiBin) {
       return Promise.resolve({
         ok: false,
         stdout: '',
         stderr: 'agentapi not found',
+        code: null,
+        signal: null,
       });
     }
     const bin = this.agentApiBin;
@@ -536,13 +540,32 @@ export class AntigravityAdapter {
       });
       child.on('error', (err) => {
         clearTimeout(timer);
-        resolve({ ok: false, stdout, stderr: err.message });
+        resolve({ ok: false, stdout, stderr: err.message, code: null, signal: null });
       });
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
         clearTimeout(timer);
-        resolve({ ok: code === 0, stdout: stdout.trim(), stderr: stderr.trim() });
+        resolve({
+          ok: code === 0,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          code,
+          signal: signal ?? null,
+        });
       });
     });
+  }
+
+  private formatExecFailure(res: {
+    stdout: string;
+    stderr: string;
+    code?: number | null;
+    signal?: NodeJS.Signals | null;
+  }): string {
+    if (res.stderr) return res.stderr.slice(0, 200);
+    if (res.stdout) return res.stdout.slice(0, 200);
+    if (res.signal) return `killed by ${res.signal}`;
+    if (typeof res.code === 'number') return `exit code ${res.code} (no stderr)`;
+    return 'unknown error';
   }
 
   /**
@@ -595,10 +618,13 @@ export class AntigravityAdapter {
       };
     }
 
+    const err1 = this.formatExecFailure(attempt1);
+    const err2 = this.formatExecFailure(attempt2);
+    const summary = err1 === err2 ? err2 : `sidecar: ${err1}; standalone: ${err2}`;
     return {
       delivered: false,
       mechanism: 'inbox_fallback',
-      detail: `agentapi push failed (${attempt2.stderr || attempt1.stderr}); message preserved in inbox for hook/MCP pull.`,
+      detail: `agentapi push failed (${summary}); message preserved in inbox for hook/MCP pull.`,
     };
   }
 }

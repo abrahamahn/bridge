@@ -1302,7 +1302,7 @@
           }
           if (f === el && (ftag === 'INPUT' || ftag === 'TEXTAREA' || ftag === 'SELECT')) continue;
           const fval = 'value' in f ? String(f.value ?? '') : '';
-          if (fval.length <= 256) pairs.push([fname, fval]);
+          pairs.push([fname, fval.length > 4096 ? fval.slice(0, 4096) : fval]);
           if (pairs.length >= 24) break;
         }
         formGetParams = pairs;

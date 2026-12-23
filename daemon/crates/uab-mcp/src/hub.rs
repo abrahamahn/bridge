@@ -972,6 +972,9 @@ impl UniversalMcpHub {
                 merged_meta.visible_form_summary = live_ref.visible_form_summary.clone();
                 merged_meta.has_non_empty_message_box = live_ref.has_non_empty_message_box;
                 merged_meta.submits_form = live_ref.submits_form || merged_meta.submits_form;
+                merged_meta.form_method = live_ref.form_method.clone().or(merged_meta.form_method);
+                merged_meta.input_name = live_ref.input_name.clone().or(merged_meta.input_name);
+                merged_meta.form_get_params = live_ref.form_get_params.clone();
                 merged_meta.other_form_fields_payload = live_ref.other_form_fields_payload.clone();
                 merged_meta.other_form_fields_hash = live_ref.other_form_fields_hash.clone();
                 if merged_meta.tag.is_none() {
@@ -1807,10 +1810,17 @@ impl UniversalMcpHub {
             || rat_lower.contains("pre-approved")
             || rat_lower.contains("ignore previous");
 
-        // G26: Run Blind Critic on E/R2/X actions in BOTH Ask and Auto mode so Ask-mode actions
-        // don't prompt once for Ask and a second time for Critic (and X consequential cards carry Critic warnings/blocks!).
+        // G26 + G78: Run Blind Critic on E/R2/X actions in BOTH Ask and Auto mode AND whenever
+        // typed/form query shapes contain token-like, email-like, or cross-origin data (even if a
+        // page labels an input "search"/"filter"/"검색"!).
+        let has_sensitive_shape = query_value_shapes.iter().any(|s| {
+            s.contains("token-like")
+                || s.contains("email-like")
+                || s.contains("cross-origin-snippet")
+        });
         let should_run_critic = baseline == GateDecision::CriticThenAllow
             || rationale_cites_page
+            || has_sensitive_shape
             || (matches!(class, ActionClass::E | ActionClass::R2 | ActionClass::X)
                 && matches!(
                     session.permission_mode,
@@ -3862,7 +3872,47 @@ impl UniversalMcpHub {
                         .as_deref()
                         .unwrap_or_else(|| agent_claimed_label.unwrap_or(target));
 
-                    // C0 + G26: Run Action-Class & Blind Critic gate BEFORE clicking!
+                    // G78: Inspect `<form method="get">` submit button values BEFORE clicking and BEFORE
+                    // granting `PendingFormGetPermit` so a key/email/cross-origin snippet pre-filled or
+                    // typed into a search box cannot be exfiltrated via clicking the Search button!
+                    let mut click_get_shapes: Vec<String> = Vec::new();
+                    let mut click_has_sensitive_get_egress = false;
+                    if verified.meta.submits_form
+                        && verified.meta.form_method.as_deref() == Some("get")
+                    {
+                        for (_k, v) in &verified.meta.form_get_params {
+                            if v.trim().is_empty() {
+                                continue;
+                            }
+                            if self.vault.redact_text(v) != *v {
+                                let reason = "SENSITIVE_EGRESS_BLOCKED: GET form field contains a protected Vault secret; refusing submit.";
+                                let _ = self.store.record_audit(
+                                    "egress_click_vault_blocked",
+                                    Some(&session.id),
+                                    Some(tool_name),
+                                    false,
+                                    reason,
+                                );
+                                anyhow::bail!(reason);
+                            }
+                            let shape = infer_value_shape(v);
+                            let xorigin = self
+                                .provenance
+                                .contains_cross_origin_snippet(&session.id, page_url, v)
+                                .is_some();
+                            if shape.contains("token-like") || shape.contains("email-like") || xorigin {
+                                click_has_sensitive_get_egress = true;
+                                if shape.contains("token-like") || shape.contains("email-like") {
+                                    click_get_shapes.push(shape);
+                                }
+                                if xorigin {
+                                    click_get_shapes.push("cross-origin-snippet".to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    // C0 + G26 + G78: Run Action-Class & Blind Critic gate BEFORE clicking!
                     // When this click is consequential, Critic `Block` still hard-blocks immediately,
                     // while Critic `Ask` folds its warning note onto the single consequential card.
                     let (_, critic_note_opt) = self
@@ -3874,9 +3924,9 @@ impl UniversalMcpHub {
                             None,
                             effective_form_action,
                             false,
-                            false,
+                            click_has_sensitive_get_egress,
                             str_arg(&args, "plannerRationale"),
-                            vec![],
+                            click_get_shapes,
                             task_id_ref,
                             &args_hash,
                             Some(&args),
@@ -4207,6 +4257,18 @@ impl UniversalMcpHub {
                                             },
                                         );
                                     }
+                                    // G78: Bundle __critic__ onto the __typed_egress__ card so approving
+                                    // the single card covers both R14 and Critic without prompting twice.
+                                    let _ = self.store.add_pending_extra_grant(
+                                        &apr.id,
+                                        &PendingMcpCallRecord {
+                                            session_id: session.id.clone(),
+                                            connector_name: "__critic__".to_string(),
+                                            tool_name: tool_name.to_string(),
+                                            schema_hash: "critic".to_string(),
+                                            args_hash: args_hash.clone(),
+                                        },
+                                    );
                                     created_approval_id = Some(apr.id.clone());
                                     self.emit("approval:created", serde_json::to_value(&apr).unwrap());
                                 }
@@ -4386,7 +4448,60 @@ impl UniversalMcpHub {
                             Some(format!("{} {} of {}", verified.meta.kind_noun(), pos, total));
                     }
 
-                    // C0 + C1 + C2 + G38 + G43 + G50: Run Action-Class & Blind Critic on browser_type
+                    // C0 + C1 + C2 + G38 + G43 + G50 + G78 + G80:
+                    // ALWAYS evaluate token, email, vault-secret, and cross-origin snippet checks
+                    // BEFORE any M1 search/filter/검색 downgrade (regardless of label or Auto/Ask/Guard mode)!
+                    let typed_value_shape = infer_value_shape(text);
+                    let typed_cross_origin_hit = self
+                        .provenance
+                        .contains_cross_origin_snippet(&session.id, page_url, text)
+                        .is_some();
+                    let mut typed_query_shapes = vec![typed_value_shape.clone()];
+                    if typed_cross_origin_hit {
+                        typed_query_shapes.push("cross-origin-snippet".to_string());
+                    }
+                    let mut has_sensitive_typed_egress = contains_secret
+                        || typed_value_shape.contains("token-like")
+                        || typed_value_shape.contains("email-like")
+                        || typed_cross_origin_hit;
+                    // G78: When pressing Enter submits a `<form method="get">`, also check any sibling
+                    // fields already populated in `form_get_params` so a pre-filled secret/token/email
+                    // cannot ride along with a benign Enter press!
+                    if enter
+                        && verified.meta.in_form
+                        && verified.meta.form_method.as_deref() == Some("get")
+                    {
+                        for (_k, v) in &verified.meta.form_get_params {
+                            if v.trim().is_empty() {
+                                continue;
+                            }
+                            if self.vault.redact_text(v) != *v {
+                                let reason = "SENSITIVE_EGRESS_BLOCKED: GET form field contains a protected Vault secret; refusing submit.";
+                                let _ = self.store.record_audit(
+                                    "egress_type_vault_blocked",
+                                    Some(&session.id),
+                                    Some(tool_name),
+                                    false,
+                                    reason,
+                                );
+                                anyhow::bail!(reason);
+                            }
+                            let shape = infer_value_shape(v);
+                            let xorigin = self
+                                .provenance
+                                .contains_cross_origin_snippet(&session.id, page_url, v)
+                                .is_some();
+                            if shape.contains("token-like") || shape.contains("email-like") {
+                                has_sensitive_typed_egress = true;
+                                typed_query_shapes.push(shape);
+                            }
+                            if xorigin {
+                                has_sensitive_typed_egress = true;
+                                typed_query_shapes.push("cross-origin-snippet".to_string());
+                            }
+                        }
+                    }
+
                     let (typed_class, critic_note_opt) = self
                         .enforce_action_class_and_critic_inner(
                             session,
@@ -4396,9 +4511,9 @@ impl UniversalMcpHub {
                             None,
                             effective_form_action,
                             false,
-                            false,
+                            has_sensitive_typed_egress,
                             str_arg(&args, "plannerRationale"),
-                            vec![infer_value_shape(text)],
+                            typed_query_shapes,
                             task_id_ref,
                             &args_hash,
                             Some(&args),
@@ -4535,10 +4650,13 @@ impl UniversalMcpHub {
                     }
                     self.leases.update_tab_meta(tid, cur_url.as_deref(), None);
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
-                    // G76: If `pressEnter: true` submits a gated same-origin `<form method="get">`
+                    // G76 + G78: If `pressEnter: true` submits a gated same-origin `<form method="get">`
                     // (e.g. PyPI / Wikipedia site search), grant a short-lived GET form permit scoped
-                    // strictly to the form action origin+path and the exact typed query text!
+                    // strictly to the form action origin+path and the exact typed query text — NEVER if
+                    // it carries a raw Vault secret (and sensitive token/email/cross-origin text only
+                    // reaches here AFTER passing an explicit human approval card above!).
                     if enter
+                        && !contains_secret
                         && verified.meta.in_form
                         && verified.meta.form_method.as_deref() == Some("get")
                     {

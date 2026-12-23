@@ -896,7 +896,7 @@ export class BridgeRouter extends EventEmitter {
         ? `Queued in ${appDisplayName(peer.app)} inbox.`
         : this.deliveryWorker
           ? `Queued for ${appDisplayName(peer.app)} delivery.`
-          : 'Queued in local store only — Bridge relay daemon is offline; start the relay to deliver.',
+          : 'Queued for delivery — the Bridge relay will deliver it once running.',
     });
     this.emitEvent('message:created', msg);
 
@@ -1064,7 +1064,7 @@ export class BridgeRouter extends EventEmitter {
           : 'Queued in Aside MCP inbox.'
         : this.deliveryWorker
           ? `Queued for ${appDisplayName(peer.app)} delivery.`
-          : 'Queued in local store only — Bridge relay daemon is offline; start the relay to deliver.',
+          : 'Queued for delivery — the Bridge relay will deliver it once running.',
     });
     this.emitEvent('message:created', msg);
 

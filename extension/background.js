@@ -670,22 +670,24 @@ async function waitForBlockedNavigation(tabId, startedAt, settleMs = 150) {
 const pendingGateChecks = new Map(); // reqId -> resolve({ allowed, reason })
 let gateReqCounter = 0;
 
-// E4: Single decision point — ask Rust Core over the authenticated WS/Native bridge with a 150ms fail-closed timeout!
-// Zero duplicate provenance/site_terms logic in the extension.
-async function askCoreNavigationGate({ tabId, pageUrl, targetUrl, isForm, isPopup, isOpenerNav }) {
-  if (!targetUrl || targetUrl === 'about:blank') {
-    return { allowed: true, reason: '' };
-  }
+// E4 + G79: Single decision point — ask Rust Core over the authenticated WS/Native bridge.
+// Uses a 1500ms timeout per attempt and ONE safe retry of the gate check (never resubmitting any
+// form) if the first check times out under tight host memory/CPU, staying strictly fail-closed!
+async function askCoreNavigationGateOnce({ tabId, pageUrl, targetUrl, isForm, isPopup, isOpenerNav }, timeoutMs) {
   const reqId = `g_${Date.now()}_${++gateReqCounter}`;
   return await new Promise((resolve) => {
     const timer = setTimeout(() => {
       pendingGateChecks.delete(reqId);
-      resolve({ allowed: false, reason: 'E4_CORE_GATE_TIMEOUT: Core did not respond within 150ms (fail-closed)' });
-    }, 150);
+      resolve({
+        allowed: false,
+        timedOut: true,
+        reason: `E4_CORE_GATE_TIMEOUT: Core did not respond within ${timeoutMs}ms (fail-closed)`,
+      });
+    }, timeoutMs);
 
     pendingGateChecks.set(reqId, (decision) => {
       clearTimeout(timer);
-      resolve(decision);
+      resolve({ ...decision, timedOut: false });
     });
 
     const sent = sendToDaemon({
@@ -701,9 +703,26 @@ async function askCoreNavigationGate({ tabId, pageUrl, targetUrl, isForm, isPopu
     if (!sent) {
       clearTimeout(timer);
       pendingGateChecks.delete(reqId);
-      resolve({ allowed: false, reason: 'E4_CORE_DISCONNECTED: Bridge Core unavailable (fail-closed)' });
+      resolve({
+        allowed: false,
+        timedOut: false,
+        reason: 'E4_CORE_DISCONNECTED: Bridge Core unavailable (fail-closed)',
+      });
     }
   });
+}
+
+async function askCoreNavigationGate(req) {
+  if (!req?.targetUrl || req.targetUrl === 'about:blank') {
+    return { allowed: true, reason: '' };
+  }
+  const first = await askCoreNavigationGateOnce(req, 1500);
+  if (!first.timedOut || !state.connected) {
+    return { allowed: first.allowed, reason: first.reason };
+  }
+  // G79: One safe retry of the read-only gate check while Fetch.requestPaused holds the request
+  const second = await askCoreNavigationGateOnce(req, 1500);
+  return { allowed: second.allowed, reason: second.reason };
 }
 
 // R11 + R13 + E1/E2/E3/E4 CDP navigation & popup interception:

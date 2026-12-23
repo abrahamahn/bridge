@@ -1117,65 +1117,76 @@ async fn handle_extension_ws(socket: WebSocket, state: AppState, transport: Stri
                         let info = state.hub.browser.extension.info().await;
                         state.emit("extension:status", serde_json::to_value(&info).unwrap());
                     } else if t == "gate_check" {
-                        // E4: Single Core decision point for extension Fetch.requestPaused / Target.attachedToTarget!
-                        let req_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        let tab_id = val.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
-                        let page_url = val.get("pageUrl").and_then(|v| v.as_str()).unwrap_or("");
-                        let target_url = val.get("targetUrl").and_then(|v| v.as_str()).unwrap_or("");
+                        // E4 + G79: Single Core decision point for extension Fetch.requestPaused /
+                        // Target.attachedToTarget — run off the WS receive loop via spawn_blocking
+                        // so a SQLite lock or audit write never stalls concurrent extension RPCs!
+                        let req_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let tab_id = val.get("tabId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let page_url = val.get("pageUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let target_url = val.get("targetUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let is_form = val.get("isForm").and_then(|v| v.as_bool()).unwrap_or(false);
                         let is_popup = val.get("isPopup").and_then(|v| v.as_bool()).unwrap_or(false);
                         let is_opener_nav = val
                             .get("isOpenerNav")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-
-                        let (allowed, reason) = if target_url.is_empty()
-                            || target_url.eq_ignore_ascii_case("about:blank")
-                        {
-                            (true, String::new())
-                        } else if let Some(lease) = state.hub.leases.get(tab_id) {
-                            if lease.human_takeover {
-                                (true, "human_takeover".to_string())
-                            } else if let Ok(Some(session)) =
-                                state.hub.store.get_session_by_id(&lease.session_id)
-                            {
-                                match state.hub.gate_triggered_navigation(
-                                    &session,
-                                    tab_id,
-                                    page_url,
-                                    target_url,
-                                    is_form,
-                                    is_popup,
-                                    is_opener_nav,
-                                ) {
-                                    Ok(()) => (true, String::new()),
-                                    Err(e) => (false, e.to_string()),
+                        let hub_for_gate = state.hub.clone();
+                        let tx_gate = tx_reply.clone();
+                        tokio::spawn(async move {
+                            let (allowed, reason) = tokio::task::spawn_blocking(move || {
+                                if target_url.is_empty()
+                                    || target_url.eq_ignore_ascii_case("about:blank")
+                                {
+                                    (true, String::new())
+                                } else if let Some(lease) = hub_for_gate.leases.get(&tab_id) {
+                                    if lease.human_takeover {
+                                        (true, "human_takeover".to_string())
+                                    } else if let Ok(Some(session)) =
+                                        hub_for_gate.store.get_session_by_id(&lease.session_id)
+                                    {
+                                        match hub_for_gate.gate_triggered_navigation(
+                                            &session,
+                                            &tab_id,
+                                            &page_url,
+                                            &target_url,
+                                            is_form,
+                                            is_popup,
+                                            is_opener_nav,
+                                        ) {
+                                            Ok(()) => (true, String::new()),
+                                            Err(e) => (false, e.to_string()),
+                                        }
+                                    } else {
+                                        (
+                                            false,
+                                            "E4_LEASE_SESSION_MISSING: leasing session not found".to_string(),
+                                        )
+                                    }
+                                } else {
+                                    // E3: Attached tab with no active lease/snapshot defaults to DENY
+                                    (
+                                        false,
+                                        format!(
+                                            "E3_UNSEEDED_TAB_DENIED: tab {} has no active agent lease/provenance",
+                                            tab_id
+                                        ),
+                                    )
                                 }
-                            } else {
-                                (
-                                    false,
-                                    "E4_LEASE_SESSION_MISSING: leasing session not found".to_string(),
-                                )
-                            }
-                        } else {
-                            // E3: Attached tab with no active lease/snapshot defaults to DENY
-                            (
-                                false,
-                                format!(
-                                    "E3_UNSEEDED_TAB_DENIED: tab {} has no active agent lease/provenance",
-                                    tab_id
-                                ),
-                            )
-                        };
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                (false, format!("E4_CORE_GATE_PANIC: {}", e))
+                            });
 
-                        let reply = json!({
-                            "type": "gate_result",
-                            "id": req_id,
-                            "allowed": allowed,
-                            "reason": reason,
-                        })
-                        .to_string();
-                        let _ = tx_reply.send(reply);
+                            let reply = json!({
+                                "type": "gate_result",
+                                "id": req_id,
+                                "allowed": allowed,
+                                "reason": reason,
+                            })
+                            .to_string();
+                            let _ = tx_gate.send(reply);
+                        });
                     } else if t == "security_event" {
                         let ev_type = val
                             .get("eventType")

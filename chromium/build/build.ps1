@@ -13,6 +13,9 @@ param(
   [ValidateSet("Dev", "Release")]
   [string]$Config = "Dev",
   [string]$Target = "chrome",
+  [int]$Jobs = 0,
+  [double]$MinFreeRamGb = 8.0,
+  [switch]$AllowBattery,
   [switch]$SkipSync,
   [switch]$SkipPatches,
   [switch]$GenOnly
@@ -35,9 +38,13 @@ if ((Test-Path $DepotToolsDir) -and ($env:Path -notlike "$DepotToolsDir*")) {
 $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-if ((Test-Path $vswhere) -and (-not $env:vs2022_install)) {
+if (Test-Path $vswhere) {
   $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) | Select-Object -First 1
-  if ($vsPath) { $env:vs2022_install = $vsPath }
+  $vsVer = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion) | Select-Object -First 1
+  $vsEnvName = if ($vsVer -match '^18\.') { "vs2026_install" } else { "vs2022_install" }
+  if ($vsPath -and -not (Get-Item -Path "Env:$vsEnvName" -ErrorAction SilentlyContinue)) {
+    Set-Item -Path "Env:$vsEnvName" -Value $vsPath
+  }
 }
 
 if (-not $SkipSync) {
@@ -80,9 +87,23 @@ try {
     exit 0
   }
 
-  Write-Host "--> Building target '$Target' with autoninja (first build can take several hours; keep laptop plugged in)..." -ForegroundColor Cyan
-  & autoninja.bat -C "out\$Config" $Target
-  if ($LASTEXITCODE -ne 0) { throw "autoninja build failed (exit $LASTEXITCODE)" }
+  # Safety guards: never starve laptop RAM or drain battery during multi-hour Chromium compiles
+  $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ((-not $AllowBattery) -and $bat -and $bat.BatteryStatus -eq 1) {
+    throw "Refusing to start autoninja while on battery ($($bat.EstimatedChargeRemaining)%). Plug in AC power or pass -AllowBattery."
+  }
+  $osMem = Get-CimInstance Win32_OperatingSystem
+  $freeRamGb = [math]::Round($osMem.FreePhysicalMemory / 1MB, 2)
+  if ($freeRamGb -lt $MinFreeRamGb) {
+    throw "Refusing to start autoninja with only $freeRamGb GB free RAM (minimum $MinFreeRamGb GB). Close heavy apps or lower -MinFreeRamGb."
+  }
+  $effectiveJobs = if ($Jobs -gt 0) { $Jobs } else { [math]::Max(2, [math]::Min(4, [math]::Floor($freeRamGb / 2.5))) }
+
+  Write-Host "--> Building target '$Target' with autoninja (-j $effectiveJobs, BelowNormal priority, $freeRamGb GB free RAM)..." -ForegroundColor Cyan
+  $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "autoninja.bat -C out\$Config -j $effectiveJobs $Target" -NoNewWindow -PassThru
+  try { $proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
+  $proc.WaitForExit()
+  if ($proc.ExitCode -ne 0) { throw "autoninja build failed (exit $($proc.ExitCode))" }
 
   $exe = Join-Path $outDir "chrome.exe"
   if (Test-Path $exe) {

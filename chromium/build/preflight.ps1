@@ -78,40 +78,44 @@ if ($lp -eq 1) {
   Add-Check "Windows Long Paths" "FAIL" "LongPathsEnabled = $lp" 'Run elevated PowerShell: Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -Value 1'
 }
 
-# 4. Visual Studio 2022 + C++ + ATL/MFC
+# 4. Visual Studio 2026 / 2022 + C++ + ATL/MFC (Chromium 159 supports 2026 [18.0] & 2022 [17.0])
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsInstallPath = ""
+$vsMajor = ""
 $vsSetupExe = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
 if (Test-Path $vswhere) {
   $vsInstallPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) | Select-Object -First 1
+  $vsVer = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion) | Select-Object -First 1
+  if ($vsVer -match '^18\.') { $vsMajor = "2026" } elseif ($vsVer -match '^17\.') { $vsMajor = "2022" }
   if ($vsInstallPath) {
-    Add-Check "Visual Studio 2022 C++" "PASS" $vsInstallPath
+    Add-Check "Visual Studio C++ ($vsMajor)" "PASS" "$vsInstallPath ($vsVer)"
   } else {
-    Add-Check "Visual Studio 2022 C++" "FAIL" "VS Installer found, but VC.Tools.x86.x64 missing" 'Install "Desktop development with C++" in Visual Studio Installer.'
+    Add-Check "Visual Studio C++" "FAIL" "VS Installer found, but VC.Tools.x86.x64 missing" 'Install "Desktop development with C++" in Visual Studio Installer.'
   }
 
   $atlmfcPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath) | Select-Object -First 1
   if ($atlmfcPath) {
-    Add-Check "VS 2022 ATL/MFC (VC.ATLMFC)" "PASS" "Installed"
+    Add-Check "VS ATL/MFC (VC.ATLMFC)" "PASS" "Installed"
   } else {
     $fixCmd = if ($vsInstallPath -and (Test-Path $vsSetupExe)) {
       "& `"$vsSetupExe`" modify --installPath `"$vsInstallPath`" --add Microsoft.VisualStudio.Component.VC.ATLMFC --passive --norestart"
     } else {
-      "Open Visual Studio Installer -> Modify -> Individual components -> check 'C++ ATL for latest v143 build tools (x86 & x64)' and 'C++ MFC for latest v143 build tools (x86 & x64)'."
+      "Open Visual Studio Installer -> Modify -> Individual components -> check 'C++ ATL' and 'C++ MFC'."
     }
-    Add-Check "VS 2022 ATL/MFC (VC.ATLMFC)" "FAIL" "Missing Microsoft.VisualStudio.Component.VC.ATLMFC" $fixCmd
+    Add-Check "VS ATL/MFC (VC.ATLMFC)" "FAIL" "Missing Microsoft.VisualStudio.Component.VC.ATLMFC" $fixCmd
   }
 } else {
-  Add-Check "Visual Studio 2022 C++" "FAIL" "Visual Studio not installed" "winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override `"--add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.ATLMFC --includeRecommended --passive`""
-  Add-Check "VS 2022 ATL/MFC (VC.ATLMFC)" "FAIL" "Visual Studio not installed" "Included in Visual Studio install command above."
+  Add-Check "Visual Studio C++" "FAIL" "Visual Studio not installed" "winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override `"--add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.ATLMFC --includeRecommended --passive`""
+  Add-Check "VS ATL/MFC (VC.ATLMFC)" "FAIL" "Visual Studio not installed" "Included in Visual Studio install command above."
 }
 
-# 5. Windows 11 SDK
+# 5. Windows 11 SDK (matches Chromium build/vs_toolchain.py SDK_VERSION)
 $sdkInclude = "${env:ProgramFiles(x86)}\Windows Kits\10\Include\$targetSdk"
+$sdkShort = ($targetSdk -split '\.')[0..2] -join '.'
 if (Test-Path $sdkInclude) {
   Add-Check "Windows SDK $targetSdk" "PASS" $sdkInclude
 } else {
-  Add-Check "Windows SDK $targetSdk" "FAIL" "Missing $sdkInclude" "Install Windows 11 SDK ($targetSdk) via Visual Studio Installer or winget install Microsoft.WindowsSDK.10.0.26100"
+  Add-Check "Windows SDK $targetSdk" "FAIL" "Missing $sdkInclude" "winget install --id Microsoft.WindowsSDK.$sdkShort -e"
 }
 
 # 6. Debugging Tools for Windows (x64) — required by Chromium build/vs_toolchain.py
@@ -141,12 +145,27 @@ if ($env:DEPOT_TOOLS_WIN_TOOLCHAIN -eq "0") {
   Add-Check "DEPOT_TOOLS_WIN_TOOLCHAIN" "FAIL" "Not set to 0 (current: '$($env:DEPOT_TOOLS_WIN_TOOLCHAIN)')" "[Environment]::SetEnvironmentVariable('DEPOT_TOOLS_WIN_TOOLCHAIN', '0', 'User')"
 }
 
-if ($vsInstallPath -match "BuildTools") {
-  if ($env:vs2022_install -eq $vsInstallPath) {
-    Add-Check "vs2022_install (BuildTools)" "PASS" $env:vs2022_install
+if ($vsInstallPath) {
+  $vsEnvName = if ($vsMajor -eq "2026") { "vs2026_install" } else { "vs2022_install" }
+  $curVal = [Environment]::GetEnvironmentVariable($vsEnvName)
+  if ($curVal -eq $vsInstallPath) {
+    Add-Check "$vsEnvName" "PASS" $curVal
   } else {
-    Add-Check "vs2022_install (BuildTools)" "WARN" "Not set to BuildTools path (helps Chromium vs_toolchain.py locate BuildTools)" "[Environment]::SetEnvironmentVariable('vs2022_install', '$vsInstallPath', 'User')" $false
+    Add-Check "$vsEnvName" "WARN" "Not set (helps Chromium vs_toolchain.py locate VS $vsMajor)" "[Environment]::SetEnvironmentVariable('$vsEnvName', '$vsInstallPath', 'User')" $false
   }
+}
+
+# 8b. Power & live free RAM (informational guard for full compile)
+$osMem = Get-CimInstance Win32_OperatingSystem
+$freeMemGb = [math]::Round($osMem.FreePhysicalMemory / 1MB, 1)
+$bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+$onBattery = ($bat -and $bat.BatteryStatus -eq 1)
+if ($onBattery) {
+  Add-Check "Power & Free RAM" "WARN" "On battery ($($bat.EstimatedChargeRemaining)%) | $freeMemGb GB free RAM" "Plug in AC power before running autoninja (build.ps1 blocks compile on battery by default)." $false
+} elseif ($freeMemGb -lt 8) {
+  Add-Check "Power & Free RAM" "WARN" "AC power | $freeMemGb GB free RAM (< 8 GB)" "Close heavy builds/apps before autoninja or lower -Jobs." $false
+} else {
+  Add-Check "Power & Free RAM" "PASS" "AC power | $freeMemGb GB free RAM"
 }
 
 # 9. Git, Node.js, and optional Windows Rust

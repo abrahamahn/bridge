@@ -51,20 +51,23 @@ function Invoke-Step($Desc, [scriptblock]$Block) {
   }
 }
 
-# Auto-detect VS 2022 install path for vs2022_install
+# Auto-detect VS 2026 (18.x) or VS 2022 (17.x) install path
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsInstallPath = ""
+$vsEnvName = "vs2022_install"
 if (Test-Path $vswhere) {
   $vsInstallPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) | Select-Object -First 1
+  $vsVer = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion) | Select-Object -First 1
+  if ($vsVer -match '^18\.') { $vsEnvName = "vs2026_install" }
 }
 
 if ($InstallDepotTools) {
-  Invoke-Step "Configure DEPOT_TOOLS_WIN_TOOLCHAIN=0 and vs2022_install" {
+  Invoke-Step "Configure DEPOT_TOOLS_WIN_TOOLCHAIN=0 and $vsEnvName" {
     $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
     [Environment]::SetEnvironmentVariable("DEPOT_TOOLS_WIN_TOOLCHAIN", "0", "User")
     if ($vsInstallPath) {
-      $env:vs2022_install = $vsInstallPath
-      [Environment]::SetEnvironmentVariable("vs2022_install", $vsInstallPath, "User")
+      Set-Item -Path "Env:$vsEnvName" -Value $vsInstallPath
+      [Environment]::SetEnvironmentVariable($vsEnvName, $vsInstallPath, "User")
     }
   }
 
@@ -97,8 +100,8 @@ if ((Test-Path $DepotToolsDir) -and ($env:Path -notlike "$DepotToolsDir*")) {
   $env:Path = "$DepotToolsDir;$env:Path"
 }
 $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
-if ($vsInstallPath -and -not $env:vs2022_install) {
-  $env:vs2022_install = $vsInstallPath
+if ($vsInstallPath -and -not (Get-Item -Path "Env:$vsEnvName" -ErrorAction SilentlyContinue)) {
+  Set-Item -Path "Env:$vsEnvName" -Value $vsInstallPath
 }
 
 if ($Fetch) {

@@ -64,9 +64,76 @@ pub fn strip_internal_snapshot_fields(snap: &Value) -> Value {
     cleaned
 }
 
-/// G98: Shrinks the agent-returned `browser_snapshot` JSON by default (~5x smaller on dense sites
-/// like Hacker News!) while Core keeps the full rich snapshot internally for ALL security gates.
-/// - Drops duplicate `resolvedHref` (keeps one canonical `href`), per-element `context`/`displayContext`,
+/// G101: Formats a concise human-readable distinguishing context (<= 72 chars) for elements whose
+/// labels repeat in a compact snapshot (e.g. two `"Buy now"`, `"Place order"`, or `"Delete item"`
+/// buttons), preserving tail prices/times (G53) while stripping internal `~<hash>` / `action=` noise.
+fn format_compact_disambiguation_context(eo: &serde_json::Map<String, Value>) -> String {
+    let raw = eo
+        .get("displayContext")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            eo.get("context")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("");
+    if raw.is_empty() {
+        return String::new();
+    }
+    // Drop internal `action=...` / `href=...` segments when readable segments exist, and strip `~<hex>` tail hashes.
+    let mut readable: Vec<String> = Vec::new();
+    for seg in raw.split('|') {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // Strip trailing ` ~<8..16 hex>` dedup hash appended by G53
+        let cleaned_seg = if let Some((head, tail)) = s.rsplit_once('~')
+            && (8..=16).contains(&tail.len())
+            && tail.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            head.trim()
+        } else {
+            s
+        };
+        if cleaned_seg.is_empty() {
+            continue;
+        }
+        let low = cleaned_seg.to_ascii_lowercase();
+        if low.starts_with("action=") || low.starts_with("href=") || low.starts_with("form=") {
+            continue;
+        }
+        // Collapse internal whitespace
+        let collapsed = cleaned_seg
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !collapsed.is_empty() {
+            readable.push(collapsed);
+        }
+    }
+    let joined = readable.join(" | ");
+    let chars: Vec<char> = joined.chars().collect();
+    if chars.len() <= 72 {
+        return joined;
+    }
+    // Preserve tail price/time segment (e.g. `... | $50 10:30`) when truncating long rows!
+    if let Some((head, tail)) = joined.rsplit_once(" | ") {
+        let tail_chars: Vec<char> = tail.chars().collect();
+        if tail_chars.len() <= 28 {
+            let head_budget = 72usize.saturating_sub(tail_chars.len() + 4);
+            let head_part: String = head.chars().take(head_budget).collect();
+            return format!("{}… | {}", head_part.trim_end(), tail);
+        }
+    }
+    let prefix: String = chars.into_iter().take(71).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+/// G98 + G101: Compacts a `browser_snapshot` JSON payload before returning it to agents.
+/// - Drops duplicate `resolvedHref` (emitting one canonical `href`), per-element `context`/`displayContext`
+///   (EXCEPT on repeated-label elements per G101, which get a concise distinguishing `context`!),
 ///   `x`/`y`, internal form fields, top-level `links`, and `axTree` unless `verbose == true`.
 /// - Always runs `strip_internal_snapshot_fields` first so G62 hidden form payloads NEVER leak even
 ///   when `verbose == true`.
@@ -117,8 +184,45 @@ pub fn compact_snapshot_for_agent(snap: &Value, verbose: bool) -> Value {
         .get("elements")
         .and_then(|v| v.as_array())
         .map(|arr| {
+            // G101 pass 1: Count normalized non-empty labels so ONLY repeated labels get short context.
+            let mut label_counts: HashMap<String, usize> = HashMap::new();
+            for el in arr {
+                if let Some(lbl) = el.get("label").and_then(|v| v.as_str()) {
+                    let norm = lbl.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        *label_counts.entry(norm).or_insert(0) += 1;
+                    }
+                }
+            }
+            // G101 pass 2: For repeated labels, compute short contexts and count identical `(label, ctx)`
+            // pairs so genuine twins (e.g. two identical "Delete item" or top/bottom "Place order"
+            // buttons) ALSO get an unambiguous `1 of 2` / `2 of 2` ordinal!
+            let mut short_ctxs: Vec<Option<String>> = Vec::with_capacity(arr.len());
+            let mut pair_totals: HashMap<(String, String), usize> = HashMap::new();
+            for el in arr {
+                let Some(eo) = el.as_object() else {
+                    short_ctxs.push(None);
+                    continue;
+                };
+                let norm_lbl = eo
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !norm_lbl.is_empty() && label_counts.get(&norm_lbl).copied().unwrap_or(0) >= 2 {
+                    let ctx = format_compact_disambiguation_context(eo);
+                    let key = (norm_lbl, ctx.to_ascii_lowercase());
+                    *pair_totals.entry(key).or_insert(0) += 1;
+                    short_ctxs.push(Some(ctx));
+                } else {
+                    short_ctxs.push(None);
+                }
+            }
+            let mut pair_seen: HashMap<(String, String), usize> = HashMap::new();
+
             arr.iter()
-                .filter_map(|el| {
+                .enumerate()
+                .filter_map(|(idx, el)| {
                     let eo = el.as_object()?;
                     let mut c = serde_json::Map::new();
                     if let Some(v) = eo.get("ref") {
@@ -133,10 +237,26 @@ pub fn compact_snapshot_for_agent(snap: &Value, verbose: bool) -> Value {
                     if let Some(v) = eo.get("role").filter(|v| !v.is_null()) {
                         c.insert("role".to_string(), v.clone());
                     }
+                    let mut norm_lbl = String::new();
                     if let Some(v) = eo.get("label").and_then(|v| v.as_str())
                         && !v.is_empty()
                     {
+                        norm_lbl = v.trim().to_ascii_lowercase();
                         c.insert("label".to_string(), Value::String(v.to_string()));
+                    }
+                    if let Some(Some(raw_ctx)) = short_ctxs.get(idx) {
+                        let key = (norm_lbl, raw_ctx.to_ascii_lowercase());
+                        let total = pair_totals.get(&key).copied().unwrap_or(1);
+                        let ord = pair_seen.entry(key).or_insert(0);
+                        *ord += 1;
+                        let disambig = if raw_ctx.is_empty() {
+                            format!("{} of {}", *ord, total)
+                        } else if total >= 2 {
+                            format!("{} ({} of {})", raw_ctx, *ord, total)
+                        } else {
+                            raw_ctx.clone()
+                        };
+                        c.insert("context".to_string(), Value::String(disambig));
                     }
                     if let Some(href) = eo
                         .get("resolvedHref")

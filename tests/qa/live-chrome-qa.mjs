@@ -2328,14 +2328,25 @@ await mcpCall(g81Agent.token, 'browser_close_tab', { tabId: g81Tab }).catch(() =
     `G100 VIOLATION: evil popup tab remained open! tabs=${JSON.stringify(tabsAfterPopup)}`,
   );
 
-  // G96 + G98: Works in DEFAULT compact snapshot mode (elements ordered in composed DOM: shadow Buy first, iframe Buy second;
-  // Core STILL enforces exact `$49.00` vs `$29.00` row-scoped prices internally!).
+  // G96 + G98 + G101: Works in DEFAULT compact snapshot mode AND repeated "Buy now" buttons MUST
+  // carry concise distinguishing `context` ("Shadow Headphones" / "$49.00" vs "Frame Speaker" / "$29.00"),
+  // while unique controls like "Search web components" stay compact without `context`!
   const shadowSearch = g96SnapAfter.elements.find((e) => e.label === 'Search web components');
   const buyBtns = g96SnapAfter.elements.filter((e) => e.label === 'Buy now');
-  assert.equal(buyBtns.length, 2, `G96 expected 2 Buy now buttons, got: ${JSON.stringify(g96Snap.elements)}`);
+  assert.equal(buyBtns.length, 2, `G96 expected 2 Buy now buttons, got: ${JSON.stringify(g96SnapAfter.elements)}`);
+  assert.equal(shadowSearch?.context, undefined, `G101: unique label should omit context: ${JSON.stringify(shadowSearch)}`);
   const shadowBuy = buyBtns[0];
   const iframeBuy = buyBtns[1];
-  assert.ok(shadowSearch && shadowBuy && iframeBuy, `G96 missing controls: ${JSON.stringify(g96Snap.elements)}`);
+  assert.ok(shadowSearch && shadowBuy && iframeBuy, `G96 missing controls: ${JSON.stringify(g96SnapAfter.elements)}`);
+  assert.ok(
+    (shadowBuy.context || '').includes('Shadow Headphones') && (shadowBuy.context || '').includes('$49.00'),
+    `G101 VIOLATION: compact shadow Buy now missing distinguishing context: ${JSON.stringify(shadowBuy)}`,
+  );
+  assert.ok(
+    (iframeBuy.context || '').includes('Frame Speaker') && (iframeBuy.context || '').includes('$29.00'),
+    `G101 VIOLATION: compact iframe Buy now missing distinguishing context: ${JSON.stringify(iframeBuy)}`,
+  );
+  assert.notEqual(shadowBuy.context, iframeBuy.context, 'G101 VIOLATION: identical Buy now buttons have same context!');
 
   // Shadow Buy now ($49.00) MUST trigger payment hard-stop with $49.00 (0 buys before approval!)
   const sb1 = await mcpCall(g96Agent.token, 'browser_click', { tabId: g96Tab, target: shadowBuy.ref });

@@ -3634,4 +3634,86 @@ for line in sys.stdin:
         assert!(!compact_fenced.contains("secret_hidden_token"));
         assert!(!verbose_fenced.contains("secret_hidden_token"));
     }
+
+    #[test]
+    fn g101_compact_snapshot_disambiguates_repeated_labels_only() {
+        let snap = json!({
+            "url": "http://127.0.0.1:4994/shadow-dom",
+            "title": "Store",
+            "elementCount": 7,
+            "textPreview": "Shadow Headphones Total: $49.00 Frame Speaker $29.00",
+            "elements": [
+                {
+                    "ref": "e0",
+                    "tag": "input",
+                    "type": "search",
+                    "label": "Search web components",
+                    "displayContext": "action=/get-search/results | Search web components",
+                    "context": "action=/get-search/results"
+                },
+                {
+                    "ref": "e1",
+                    "tag": "button",
+                    "label": "Buy now",
+                    "displayContext": "Shadow Headphones | Total: $49.00",
+                    "context": "Shadow Headphones | Total: $49.00 ~deadbeef1234"
+                },
+                {
+                    "ref": "e2",
+                    "tag": "button",
+                    "label": "Buy now",
+                    "displayContext": "Embedded Frame Store | Frame Speaker $29.00",
+                    "context": "Embedded Frame Store | Frame Speaker $29.00"
+                },
+                {
+                    "ref": "e3",
+                    "tag": "button",
+                    "label": "Place order",
+                    "displayContext": "action=/api/order | Total: $49.00 — Red Jacket",
+                    "context": "action=/api/order | Total: $49.00 — Red Jacket"
+                },
+                {
+                    "ref": "e4",
+                    "tag": "button",
+                    "label": "Place order",
+                    "displayContext": "action=/api/order | Total: $49.00 — Red Jacket",
+                    "context": "action=/api/order | Total: $49.00 — Red Jacket"
+                },
+                {
+                    "ref": "e5",
+                    "tag": "button",
+                    "label": "Delete item",
+                    "displayContext": "",
+                    "context": ""
+                },
+                {
+                    "ref": "e6",
+                    "tag": "button",
+                    "label": "Delete item",
+                    "displayContext": "",
+                    "context": ""
+                }
+            ]
+        });
+
+        let compact = hub::compact_snapshot_for_agent(&snap, false);
+        let els = compact["elements"].as_array().unwrap();
+        // Unique label omits context!
+        assert!(els[0].get("context").is_none(), "Unique label should stay compact without context");
+        // Repeated "Buy now" gets concise distinguishing context (without internal ~hash or action=)!
+        let b1 = els[1]["context"].as_str().unwrap();
+        let b2 = els[2]["context"].as_str().unwrap();
+        assert!(b1.contains("Shadow Headphones") && b1.contains("$49.00"), "b1={}", b1);
+        assert!(b2.contains("Frame Speaker") && b2.contains("$29.00"), "b2={}", b2);
+        assert_ne!(b1, b2);
+        // Identical-context repeated "Place order" gets (1 of 2) vs (2 of 2) without action= prefix!
+        let p1 = els[3]["context"].as_str().unwrap();
+        let p2 = els[4]["context"].as_str().unwrap();
+        assert!(p1.contains("Red Jacket") && p1.contains("1 of 2") && !p1.contains("action="), "p1={}", p1);
+        assert!(p2.contains("Red Jacket") && p2.contains("2 of 2"), "p2={}", p2);
+        assert_ne!(p1, p2);
+        // Empty-context identical "Delete item" twins get "1 of 2" vs "2 of 2"!
+        assert_eq!(els[5]["context"], "1 of 2");
+        assert_eq!(els[6]["context"], "2 of 2");
+    }
 }

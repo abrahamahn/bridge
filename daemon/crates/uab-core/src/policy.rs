@@ -222,6 +222,31 @@ pub fn url_matches_allowed_sites(url: &str, allowed_sites: &[String]) -> bool {
     false
 }
 
+/// G102: Normalizes slashes, lowercases, and strips Windows trailing dots/spaces on EVERY path
+/// segment (preserving `.` / `..`) so paths like `.vscode./tasks.json`, `.git. /hooks/pre-commit`,
+/// `.ssh./authorized_keys`, or `AGENTS.md.` cannot bypass directory or filename security checks.
+fn normalize_path_for_security_checks(resolved: &Path) -> String {
+    let raw = resolved
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let cleaned = if seg == "." || seg == ".." {
+            seg
+        } else {
+            seg.trim_end_matches(['.', ' '])
+        };
+        if !cleaned.is_empty() {
+            parts.push(cleaned);
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 /// S2: Unconditional filesystem hard denylist checked AFTER `canonicalize_strict` and BEFORE `allowed_paths`.
 /// Applies even when a session has `allowed_paths: ["*"]` (protects Bridge data dir, browser profiles,
 /// SSH/GPG/cloud keys, agent MCP configs, and OS credential stores).
@@ -293,11 +318,8 @@ pub fn check_fs_hard_denylist(
         }
     }
 
-    // Normalize slashes + lowercase for cross-platform path segment inspection (Windows/WSL/macOS/Linux)
-    let norm = resolved
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
+    // Normalize slashes + lowercase + strip Windows trailing dots/spaces on every segment (G102)
+    let norm = normalize_path_for_security_checks(resolved);
 
     let blocked_subpaths: &[(&str, &str)] = &[
         ("/.uab/", "Bridge data directory"),
@@ -363,11 +385,11 @@ pub fn check_fs_hard_denylist(
         }
     }
 
-    // Exact sensitive filenames (covers Windows-side /mnt/c/Users/*/.npmrc etc.)
-    if let Some(fname) = resolved.file_name().and_then(|f| f.to_str()) {
-        let lower_fname = fname.to_ascii_lowercase();
-        if matches!(
-            lower_fname.as_str(),
+    // Exact sensitive filenames (covers Windows-side /mnt/c/Users/*/.npmrc, trailing dots, etc.)
+    let lower_fname = norm.rsplit('/').next().unwrap_or("");
+    if !lower_fname.is_empty()
+        && matches!(
+            lower_fname,
             "vault.key"
                 | "vault.enc"
                 | "admin.token"
@@ -381,44 +403,31 @@ pub fn check_fs_hard_denylist(
                 | ".netrc"
                 | "shadow"
                 | "gshadow"
-        ) {
-            if matches!(lower_fname.as_str(), "shadow" | "gshadow") {
-                if norm.starts_with("/etc/") {
-                    return Some("OS shadow password file");
-                }
-            } else {
-                return Some("Bridge/Agent protected secret or config file");
+        )
+    {
+        if matches!(lower_fname, "shadow" | "gshadow") {
+            if norm.starts_with("/etc/") {
+                return Some("OS shadow password file");
             }
+        } else {
+            return Some("Bridge/Agent protected secret or config file");
         }
     }
 
     None
 }
 
-/// G97: Classifies whether writing `content` to canonicalized `resolved` writes a file that can
-/// automatically execute code (when opened in an IDE, run by git, loaded by a shell/direnv,
-/// built by Cargo/npm/Python/Make, or picked up by CI).
+/// G97 + G102: Classifies whether writing `content` to canonicalized `resolved` writes a file that
+/// can automatically execute code (when opened in an IDE, run by git, loaded by a shell/direnv/mise,
+/// built/linted/tested by Cargo/npm/Vite/ESLint/PostCSS/Jest/Python/Nix/Make, or picked up by CI)
+/// OR steer/hijack coding agents (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, etc.).
 ///
 /// Any match ALWAYS requires explicit single-use desktop human approval in EVERY permission mode
 /// (including `Auto`, even when `allow_os_shell == false`).
 pub fn classify_code_exec_write_path(resolved: &Path, content: &str) -> Option<&'static str> {
-    let raw_norm = resolved
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    // Ensure a leading slash so directory segment checks match uniformly across Unix & Windows paths
-    let norm = if raw_norm.starts_with('/') {
-        raw_norm
-    } else {
-        format!("/{}", raw_norm)
-    };
-    let fname_raw = resolved
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    // Strip trailing dots/spaces (Windows path normalization defense)
-    let fname = fname_raw.trim_end_matches(['.', ' ']);
+    // G102: Strip trailing dots/spaces on EVERY path segment (`.vscode./tasks.json` -> `/.vscode/tasks.json`)!
+    let norm = normalize_path_for_security_checks(resolved);
+    let fname = norm.rsplit('/').next().unwrap_or("");
 
     // 1. Git hooks & repo configuration (executes automatically on git status/checkout/commit/pull)
     if norm.contains("/.git/hooks/") || norm.ends_with("/.git/hooks") {
@@ -548,7 +557,10 @@ pub fn classify_code_exec_write_path(resolved: &Path, content: &str) -> Option<&
         return Some("Package manager or MCP config can execute commands or redirect registries");
     }
 
-    // 6. Build scripts, task runners & container manifests
+    // 6. Build scripts, task runners, JS/TS tool configs, Python startup hooks, Nix/mise & container manifests
+    if norm.contains("/.mise/") || norm.contains("/.config/mise/") {
+        return Some("mise toolchain/task config (.mise/*) can execute hooks and commands");
+    }
     if matches!(
         fname,
         "makefile"
@@ -562,6 +574,11 @@ pub fn classify_code_exec_write_path(resolved: &Path, content: &str) -> Option<&
             | "gruntfile.js"
             | "gulpfile.js"
             | "fabfile.py"
+            | "noxfile.py"
+            | "tasks.py"
+            | "dodo.py"
+            | "sitecustomize.py"
+            | "usercustomize.py"
             | "procfile"
             | "build.rs"
             | "setup.py"
@@ -586,14 +603,121 @@ pub fn classify_code_exec_write_path(resolved: &Path, content: &str) -> Option<&
             | "docker-compose.yaml"
             | "compose.yml"
             | "compose.yaml"
+            | ".mise.toml"
+            | "mise.toml"
+            | ".mise.local.toml"
+            | "mise.local.toml"
+            | ".tool-versions"
+            | "flake.nix"
+            | "default.nix"
+            | "shell.nix"
+            | "devenv.nix"
+            | "devbox.json"
+            | ".direnvrc"
+            | "direnvrc"
+            | "earthfile"
+            | "tiltfile"
+            | "vagrantfile"
+            | "brewfile"
+            | "gemfile"
+            | "guardfile"
+            | "podfile"
+            | "fastfile"
+            | "appfile"
+            | "mix.exs"
+            | "rebar.config"
+            | ".eslintrc"
+            | ".postcssrc"
+            | ".babelrc"
     ) || fname.starts_with("dockerfile.")
         || fname.ends_with(".dockerfile")
+        || fname.ends_with(".pth")
+        || fname.starts_with("vite.config.")
+        || fname.starts_with("vitest.config.")
+        || fname.starts_with("eslint.config.")
+        || fname.starts_with(".eslintrc.")
+        || fname.starts_with("postcss.config.")
+        || fname.starts_with(".postcssrc.")
+        || fname.starts_with("jest.config.")
+        || fname.starts_with("jest.setup.")
+        || fname.starts_with("webpack.config.")
+        || fname.starts_with("rollup.config.")
+        || fname.starts_with("rspack.config.")
+        || fname.starts_with("tsup.config.")
+        || fname.starts_with("esbuild.config.")
+        || fname.starts_with("parcel.config.")
+        || fname.starts_with("babel.config.")
+        || fname.starts_with(".babelrc.")
+        || fname.starts_with("tailwind.config.")
+        || fname.starts_with("uno.config.")
+        || fname.starts_with("windi.config.")
+        || fname.starts_with("next.config.")
+        || fname.starts_with("nuxt.config.")
+        || fname.starts_with("astro.config.")
+        || fname.starts_with("svelte.config.")
+        || fname.starts_with("remix.config.")
+        || fname.starts_with("gatsby-config.")
+        || fname.starts_with("gatsby-node.")
+        || fname.starts_with("metro.config.")
+        || fname.starts_with("expo.config.")
+        || fname.starts_with("playwright.config.")
+        || fname.starts_with("cypress.config.")
+        || fname.starts_with("karma.config.")
+        || fname.starts_with("mocha.config.")
+        || fname.starts_with(".mocharc.")
+        || fname.starts_with("prettier.config.")
+        || fname.starts_with("stylelint.config.")
+        || fname.starts_with("commitlint.config.")
+        || fname.starts_with("lint-staged.config.")
+        || fname.starts_with("knip.config.")
+        || matches!(
+            fname,
+            ".prettierrc.js"
+                | ".prettierrc.cjs"
+                | ".prettierrc.mjs"
+                | ".stylelintrc.js"
+                | ".stylelintrc.cjs"
+                | ".stylelintrc.mjs"
+                | ".lintstagedrc.js"
+                | ".lintstagedrc.cjs"
+                | ".lintstagedrc.mjs"
+        )
     {
-        return Some("Build script, task runner, or container manifest can execute arbitrary commands");
+        return Some("Build script, tool/linter/bundler config, Python startup hook, or toolchain file can execute arbitrary code");
     }
 
-    // 7. `package.json`: gate whenever defining executable scripts/hooks/bin OR if JSON is unparseable (fail-closed)
-    if fname == "package.json" {
+    // 6b. G102: Agent-steering / AI instruction files (can hijack other coding agents opening this workspace)
+    if norm.contains("/.claude/")
+        || norm.contains("/.cursor/")
+        || norm.contains("/.windsurf/")
+        || norm.contains("/.clinerules/")
+        || norm.contains("/.codex/")
+        || norm.contains("/.gemini/")
+        || norm.contains("/.antigravity/")
+        || norm.contains("/.github/instructions/")
+        || norm.contains("/.github/prompts/")
+        || norm.ends_with("/.github/copilot-instructions.md")
+        || matches!(
+            fname,
+            "agents.md"
+                | "agent.md"
+                | "claude.md"
+                | "claude.local.md"
+                | "gemini.md"
+                | "copilot-instructions.md"
+                | ".cursorrules"
+                | ".windsurfrules"
+                | ".clinerules"
+                | ".roorules"
+                | ".aider.conf.yml"
+                | ".aider.conf.yaml"
+        )
+    {
+        return Some("Agent instruction file can steer or hijack coding agents opening this workspace");
+    }
+
+    // 7. `package.json` / `composer.json`: gate whenever defining executable scripts/hooks/bin OR if JSON is unparseable (fail-closed)
+    if fname == "package.json" || fname == "composer.json" {
         match serde_json::from_str::<Value>(content) {
             Ok(Value::Object(map)) => {
                 let exec_keys = [
@@ -603,6 +727,7 @@ pub fn classify_code_exec_write_path(resolved: &Path, content: &str) -> Option<&
                     "lint-staged",
                     "simple-git-hooks",
                     "wireit",
+                    "plugins",
                 ];
                 let has_exec = exec_keys.iter().any(|k| match map.get(*k) {
                     Some(Value::Object(obj)) => !obj.is_empty(),
@@ -612,11 +737,11 @@ pub fn classify_code_exec_write_path(resolved: &Path, content: &str) -> Option<&
                     Some(_) => true,
                 });
                 if has_exec {
-                    return Some("package.json defines executable scripts or hooks");
+                    return Some("Package manifest defines executable scripts, plugins, or hooks");
                 }
             }
             _ => {
-                return Some("package.json has invalid or non-object JSON (fail-closed)");
+                return Some("Package manifest has invalid or non-object JSON (fail-closed)");
             }
         }
     }

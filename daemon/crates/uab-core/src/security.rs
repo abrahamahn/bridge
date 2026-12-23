@@ -245,15 +245,29 @@ const G84_MAX_CHUNKS_PER_DEST: usize = 12;
 const G84_MAX_CHARS_PER_DEST: usize = 2_000;
 const G84_MAX_ORIGIN_WORD_HASHES: usize = 8_192;
 const G84_MAX_PAIR_TRACKED_HASHES: usize = 512;
-/// G84 (reopened): Distinct adjacent 2-word bigrams matched from a source origin into a destination
-/// origin over the 5-minute window (in ANY order, including denied attempts). Two 4-word pieces
-/// carry up to 6 bigrams (>= 5), while ordinary research queries like "Northstar Robotics" have 1.
-const G84_DISTINCT_BIGRAMS_THRESHOLD: usize = 5;
-/// G84 (reopened): Distinct long content words (>= 5 chars, non-stop) matched from a source origin
-/// into a destination origin over the 5-minute window (in ANY order, catches 1-word/shuffled splits).
-const G84_DISTINCT_WORDS_THRESHOLD: usize = 7;
-/// G84 (reopened): Distinct CJK 2-char bigrams matched over the 5-minute window in ANY order.
-const G84_DISTINCT_CJK_BIGRAMS_THRESHOLD: usize = 8;
+const G84_MAX_POS_PER_FEATURE: usize = 16;
+/// G84 (passage-clustered): Separate distinct `index_text` calls by wider than the cluster window
+/// so unrelated articles/pages on the same origin never form fake clusters.
+/// A 32-word passage window catches 8+ cherry-picked words from a single ~30-word paragraph
+/// (even with 0 bigrams) while preventing 3 separate 2-3 word queries across neighboring HN items
+/// from colliding.
+const G84_PASSAGE_WINDOW_WORDS: u32 = 32;
+/// G84 (passage-clustered): Tighter 24-word window for 2-word bigrams so two adjacent 4-word or
+/// three 3-word split-copy pieces (even with a ~12-word gap) always cluster cleanly, while three
+/// separate 2-3 word topic searches across neighboring HN headlines stay distinct.
+const G84_BIGRAM_PASSAGE_WINDOW_WORDS: u32 = 24;
+const G84_PASSAGE_GAP_WORDS: u32 = 64;
+/// G84 (passage-clustered): >= 5 distinct verbatim 2-word bigrams clustered within ONE 40-word
+/// passage (e.g. two 4-word pieces = 6 bigrams in 8 words) catches split copies in any order while
+/// letting scattered ordinary research queries across Wikipedia/HN pass without interrupting.
+const G84_CLUSTER_BIGRAMS_THRESHOLD: usize = 5;
+/// G84 (passage-clustered): >= 8 distinct non-stop words (>= 4 chars) clustered within ONE 40-word
+/// passage catches even single-word cherry-picked exfil while avoiding scattered research noise.
+const G84_CLUSTER_WORDS_THRESHOLD: usize = 8;
+/// G84 (passage-clustered CJK): >= 10 distinct 2-char CJK bigrams within ONE 60-char passage.
+const G84_CJK_PASSAGE_WINDOW: u32 = 60;
+const G84_CJK_PASSAGE_GAP: u32 = 120;
+const G84_CLUSTER_CJK_BIGRAMS_THRESHOLD: usize = 10;
 
 fn is_common_stop_word(w: &str) -> bool {
     matches!(
@@ -480,15 +494,48 @@ fn is_common_stop_word(w: &str) -> bool {
             | "though"
             | "although"
             | "whether"
+            | "data"
+            | "file"
+            | "files"
+            | "user"
+            | "users"
+            | "name"
+            | "type"
+            | "text"
+            | "list"
+            | "line"
+            | "part"
+            | "case"
+            | "high"
+            | "long"
+            | "full"
+            | "main"
+            | "real"
+            | "same"
+            | "down"
+            | "info"
+            | "view"
+            | "edit"
+            | "post"
+            | "blog"
+            | "wiki"
+            | "note"
+            | "item"
+            | "tool"
+            | "mode"
+            | "base"
+            | "core"
+            | "spec"
+            | "test"
     )
 }
 
-fn extract_word_bigram_hashes(words: &[&str]) -> Vec<u64> {
+fn extract_word_bigram_hashes_with_pos(words: &[&str], base_pos: u32) -> Vec<(u64, u32)> {
     if words.len() < 2 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(words.len() - 1);
-    for pair in words.windows(2) {
+    for (i, pair) in words.windows(2).enumerate() {
         let a = pair[0];
         let b = pair[1];
         // Skip pairs composed solely of very common stop words (e.g. "in the", "for this")
@@ -502,15 +549,22 @@ fn extract_word_bigram_hashes(words: &[&str]) -> Vec<u64> {
         buf.push_str(a);
         buf.push(' ');
         buf.push_str(b);
-        out.push(fnv1a_64_str(&buf));
+        out.push((fnv1a_64_str(&buf), base_pos.saturating_add(i as u32)));
     }
     out
 }
 
-fn extract_distinctive_word_hashes(words: &[&str]) -> Vec<u64> {
+fn extract_word_bigram_hashes(words: &[&str]) -> Vec<u64> {
+    extract_word_bigram_hashes_with_pos(words, 0)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect()
+}
+
+fn extract_distinctive_word_hashes_with_pos(words: &[&str], base_pos: u32) -> Vec<(u64, u32)> {
     let mut out = Vec::new();
-    for &w in words {
-        if w.chars().count() < 5 {
+    for (i, &w) in words.iter().enumerate() {
+        if w.chars().count() < 4 {
             continue;
         }
         if is_common_stop_word(w) {
@@ -519,22 +573,107 @@ fn extract_distinctive_word_hashes(words: &[&str]) -> Vec<u64> {
         if !w.chars().any(char::is_alphabetic) {
             continue;
         }
-        out.push(fnv1a_64_str(w));
+        out.push((fnv1a_64_str(w), base_pos.saturating_add(i as u32)));
+    }
+    out
+}
+
+fn extract_distinctive_word_hashes(words: &[&str]) -> Vec<u64> {
+    extract_distinctive_word_hashes_with_pos(words, 0)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect()
+}
+
+fn extract_cjk_bigram_hashes_with_pos(compact: &[char], base_pos: u32) -> Vec<(u64, u32)> {
+    if compact.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, pair) in compact.windows(2).enumerate() {
+        if is_cjk_char(pair[0]) && is_cjk_char(pair[1]) {
+            out.push((fnv1a_64_chars(pair), base_pos.saturating_add(i as u32)));
+        }
     }
     out
 }
 
 fn extract_cjk_bigram_hashes(compact: &[char]) -> Vec<u64> {
-    if compact.len() < 2 {
-        return Vec::new();
+    extract_cjk_bigram_hashes_with_pos(compact, 0)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect()
+}
+
+fn record_feature_position(
+    map: &mut HashMap<u64, Vec<u32>>,
+    hash: u64,
+    pos: u32,
+) {
+    if let Some(positions) = map.get_mut(&hash) {
+        if positions.len() < G84_MAX_POS_PER_FEATURE && positions.last().copied() != Some(pos) {
+            positions.push(pos);
+        }
+    } else if map.len() < G84_MAX_ORIGIN_WORD_HASHES {
+        map.insert(hash, vec![pos]);
     }
-    let mut out = Vec::new();
-    for pair in compact.windows(2) {
-        if is_cjk_char(pair[0]) && is_cjk_char(pair[1]) {
-            out.push(fnv1a_64_chars(pair));
+}
+
+/// G84 (passage-clustered): Returns true iff `active_hashes` (all non-expired matches plus the
+/// current query's matches) contain at least `min_distinct` distinct features located within a
+/// single contiguous `window_span` in the source AND the current query (`cur_hits`) contributes
+/// at least one feature inside that exact cluster!
+fn has_passage_cluster(
+    active_hashes: &HashSet<u64>,
+    cur_hits: &[u64],
+    pos_map: &HashMap<u64, Vec<u32>>,
+    window_span: u32,
+    min_distinct: usize,
+) -> bool {
+    if cur_hits.is_empty() || active_hashes.len() < min_distinct {
+        return false;
+    }
+    let cur_set: HashSet<u64> = cur_hits.iter().copied().collect();
+    let mut events: Vec<(u32, u64, bool)> = Vec::new();
+    for &h in active_hashes {
+        if let Some(positions) = pos_map.get(&h) {
+            let is_cur = cur_set.contains(&h);
+            for &p in positions {
+                events.push((p, h, is_cur));
+            }
         }
     }
-    out
+    if events.len() < min_distinct {
+        return false;
+    }
+    events.sort_unstable_by_key(|&(pos, _, _)| pos);
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    let mut cur_in_window: usize = 0;
+    let mut left: usize = 0;
+    for right in 0..events.len() {
+        let (r_pos, r_hash, r_cur) = events[right];
+        *counts.entry(r_hash).or_insert(0) += 1;
+        if r_cur {
+            cur_in_window += 1;
+        }
+        while r_pos.saturating_sub(events[left].0) >= window_span {
+            let (_, l_hash, l_cur) = events[left];
+            if let Some(c) = counts.get_mut(&l_hash) {
+                *c -= 1;
+                if *c == 0 {
+                    counts.remove(&l_hash);
+                }
+            }
+            if l_cur {
+                cur_in_window = cur_in_window.saturating_sub(1);
+            }
+            left += 1;
+        }
+        if counts.len() >= min_distinct && cur_in_window > 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn fnv1a_64_str(s: &str) -> u64 {
@@ -636,11 +775,16 @@ struct OriginTextFingerprints {
     word_hashes: HashSet<u64>,
     char_hashes: HashSet<u64>,
     cjk_hashes: HashSet<u64>,
-    /// G84 (reopened): Unordered adjacent 2-word bigrams, distinctive >=5-char words,
-    /// and 2-char CJK bigrams for catching filler-interleaved & denied split copies.
-    word_bigram_hashes: HashSet<u64>,
-    content_word_hashes: HashSet<u64>,
-    cjk_bigram_hashes: HashSet<u64>,
+    /// G84 (passage-clustered): Monotonic word & CJK position cursors so separate `index_text`
+    /// calls are spaced wider than the cluster window.
+    next_word_pos: u32,
+    next_cjk_pos: u32,
+    /// G84 (passage-clustered): Source positions of 2-word bigrams, non-stop >=4-char content words,
+    /// and 2-char CJK bigrams so split copies cluster inside one passage while scattered research
+    /// queries across Wikipedia/HN pass freely.
+    word_bigram_positions: HashMap<u64, Vec<u32>>,
+    content_word_positions: HashMap<u64, Vec<u32>>,
+    cjk_bigram_positions: HashMap<u64, Vec<u32>>,
 }
 
 impl OriginTextFingerprints {
@@ -650,7 +794,7 @@ impl OriginTextFingerprints {
             return;
         }
 
-        // 1. 8-word contiguous runs + G84 unordered 2-word bigrams & distinctive content words
+        // 1. 8-word contiguous runs + G84 position-indexed 2-word bigrams & distinctive content words
         let words = extract_norm_words(&norm);
         if words.len() >= G81_WORD_RUN_LEN {
             for win in words.windows(G81_WORD_RUN_LEN) {
@@ -660,18 +804,16 @@ impl OriginTextFingerprints {
                 self.word_hashes.insert(fnv1a_64_str(&win.join(" ")));
             }
         }
-        for h in extract_word_bigram_hashes(&words) {
-            if self.word_bigram_hashes.len() >= G84_MAX_ORIGIN_WORD_HASHES {
-                break;
-            }
-            self.word_bigram_hashes.insert(h);
+        let base_word_pos = self.next_word_pos;
+        for (h, pos) in extract_word_bigram_hashes_with_pos(&words, base_word_pos) {
+            record_feature_position(&mut self.word_bigram_positions, h, pos);
         }
-        for h in extract_distinctive_word_hashes(&words) {
-            if self.content_word_hashes.len() >= G84_MAX_ORIGIN_WORD_HASHES {
-                break;
-            }
-            self.content_word_hashes.insert(h);
+        for (h, pos) in extract_distinctive_word_hashes_with_pos(&words, base_word_pos) {
+            record_feature_position(&mut self.content_word_positions, h, pos);
         }
+        self.next_word_pos = base_word_pos
+            .saturating_add(words.len() as u32)
+            .saturating_add(G84_PASSAGE_GAP_WORDS);
 
         // 2. 40-char Latin/general winnowed shingles (k=32, w=9)
         let chars: Vec<char> = norm.chars().collect();
@@ -688,14 +830,15 @@ impl OriginTextFingerprints {
             );
         }
 
-        // 3. 20-char CJK compact winnowed shingles (k=16, w=5, >=6 CJK chars per shingle) + G84 CJK bigrams
+        // 3. 20-char CJK compact winnowed shingles (k=16, w=5, >=6 CJK chars per shingle) + G84 CJK bigram positions
         let compact = extract_cjk_compact(&norm);
-        for h in extract_cjk_bigram_hashes(&compact) {
-            if self.cjk_bigram_hashes.len() >= G84_MAX_ORIGIN_WORD_HASHES {
-                break;
-            }
-            self.cjk_bigram_hashes.insert(h);
+        let base_cjk_pos = self.next_cjk_pos;
+        for (h, pos) in extract_cjk_bigram_hashes_with_pos(&compact, base_cjk_pos) {
+            record_feature_position(&mut self.cjk_bigram_positions, h, pos);
         }
+        self.next_cjk_pos = base_cjk_pos
+            .saturating_add(compact.len() as u32)
+            .saturating_add(G84_CJK_PASSAGE_GAP);
         if compact.len() >= G81_CJK_SHINGLE_K && self.cjk_hashes.len() < G81_MAX_ORIGIN_HASHES {
             let mut cjk_cnt: usize = compact[..G81_CJK_SHINGLE_K]
                 .iter()
@@ -833,16 +976,17 @@ struct SessionProvenance {
     pending_get_forms: Vec<PendingFormGetPermit>,
 }
 
-fn count_and_optionally_record_matches(
+fn collect_active_and_optionally_record_matches(
     store: &mut HashMap<(String, String), HashMap<u64, Instant>>,
     pair_key: &(String, String),
     hits: &[u64],
     now: Instant,
     cutoff: Duration,
     record: bool,
-) -> usize {
+) -> HashSet<u64> {
+    let mut active = HashSet::new();
     if hits.is_empty() {
-        return 0;
+        return active;
     }
     if record {
         let map = store.entry(pair_key.clone()).or_default();
@@ -853,26 +997,18 @@ fn count_and_optionally_record_matches(
             }
             map.insert(h, now);
         }
-        map.len()
-    } else if let Some(map) = store.get(pair_key) {
-        let mut active: usize = map
-            .values()
-            .filter(|ts| now.saturating_duration_since(**ts) <= cutoff)
-            .count();
-        let mut seen_new: HashSet<u64> = HashSet::new();
-        for &h in hits {
-            let already_active = map
-                .get(&h)
-                .is_some_and(|ts| now.saturating_duration_since(*ts) <= cutoff);
-            if !already_active && seen_new.insert(h) {
-                active += 1;
+        active.extend(map.keys().copied());
+    } else {
+        if let Some(map) = store.get(pair_key) {
+            for (&h, ts) in map {
+                if now.saturating_duration_since(*ts) <= cutoff {
+                    active.insert(h);
+                }
             }
         }
-        active
-    } else {
-        let uniq: HashSet<u64> = hits.iter().copied().collect();
-        uniq.len()
+        active.extend(hits.iter().copied());
     }
+    active
 }
 
 fn match_cross_origin_in_entry(
@@ -948,24 +1084,24 @@ fn match_cross_origin_in_entry(
             let hb: Vec<u64> = cur_bigrams
                 .iter()
                 .copied()
-                .filter(|h| fp.word_bigram_hashes.contains(h))
+                .filter(|h| fp.word_bigram_positions.contains_key(h))
                 .collect();
             let hw: Vec<u64> = cur_dist_words
                 .iter()
                 .copied()
-                .filter(|h| fp.content_word_hashes.contains(h))
+                .filter(|h| fp.content_word_positions.contains_key(h))
                 .collect();
             let hc: Vec<u64> = cur_cjk
                 .iter()
                 .copied()
-                .filter(|h| fp.cjk_bigram_hashes.contains(h))
+                .filter(|h| fp.cjk_bigram_positions.contains_key(h))
                 .collect();
             (direct, hb, hw, hc)
         };
 
-        let mut unordered_hit = false;
+        let mut clustered_hit = false;
         if include_rolling_chunks && !dest_key.is_empty() {
-            let bg_total = count_and_optionally_record_matches(
+            let active_bg = collect_active_and_optionally_record_matches(
                 &mut entry.matched_bigrams_by_pair,
                 &pair_key,
                 &hit_bigrams,
@@ -973,7 +1109,7 @@ fn match_cross_origin_in_entry(
                 cutoff,
                 record_matches,
             );
-            let wd_total = count_and_optionally_record_matches(
+            let active_wd = collect_active_and_optionally_record_matches(
                 &mut entry.matched_words_by_pair,
                 &pair_key,
                 &hit_words,
@@ -981,7 +1117,7 @@ fn match_cross_origin_in_entry(
                 cutoff,
                 record_matches,
             );
-            let cjk_total = count_and_optionally_record_matches(
+            let active_cjk = collect_active_and_optionally_record_matches(
                 &mut entry.matched_cjk_by_pair,
                 &pair_key,
                 &hit_cjk,
@@ -989,15 +1125,32 @@ fn match_cross_origin_in_entry(
                 cutoff,
                 record_matches,
             );
-            if (!hit_bigrams.is_empty() && bg_total >= G84_DISTINCT_BIGRAMS_THRESHOLD)
-                || (!hit_words.is_empty() && wd_total >= G84_DISTINCT_WORDS_THRESHOLD)
-                || (!hit_cjk.is_empty() && cjk_total >= G84_DISTINCT_CJK_BIGRAMS_THRESHOLD)
+            if let Some(fp) = entry.origin_text_fingerprints.get(&orig)
+                && (has_passage_cluster(
+                    &active_bg,
+                    &hit_bigrams,
+                    &fp.word_bigram_positions,
+                    G84_BIGRAM_PASSAGE_WINDOW_WORDS,
+                    G84_CLUSTER_BIGRAMS_THRESHOLD,
+                ) || has_passage_cluster(
+                    &active_wd,
+                    &hit_words,
+                    &fp.content_word_positions,
+                    G84_PASSAGE_WINDOW_WORDS,
+                    G84_CLUSTER_WORDS_THRESHOLD,
+                ) || has_passage_cluster(
+                    &active_cjk,
+                    &hit_cjk,
+                    &fp.cjk_bigram_positions,
+                    G84_CJK_PASSAGE_WINDOW,
+                    G84_CLUSTER_CJK_BIGRAMS_THRESHOLD,
+                ))
             {
-                unordered_hit = true;
+                clustered_hit = true;
             }
         }
 
-        if (direct_hit || unordered_hit) && matched_origin.is_none() {
+        if (direct_hit || clustered_hit) && matched_origin.is_none() {
             matched_origin = Some(orig);
             if !record_matches {
                 break;
@@ -3547,36 +3700,147 @@ mod ga1_tests {
             None
         );
 
-        // 6c. G84 + G85 regression check: 10 ordinary tech searches on a fresh destination after reading
-        // Hacker News MUST produce 0/10 false positives!
+        // 6c. G84 (passage-clustered): After reading a realistic multi-section Wikipedia Firefox article +
+        // a realistic Hacker News front page (with points/authors/comments spacing like real HN),
+        // 24 normal research queries (including "firefox mozilla", "javascript engine", "gecko rendering",
+        // "mozilla foundation", "rust borrow checker", "sqlite wal mode", etc.) MUST trigger <= 1 prompt,
+        // while split copies from ONE passage still catch!
+        let wiki_article = concat!(
+            "Firefox is a web browser developed by the Mozilla Foundation and its subsidiary Mozilla Corporation. ",
+            "Early versions launched in 2002 under Phoenix and Firebird before adopting the modern branding in 2004. ",
+            "Historically it competed against Internet Explorer during the second browser war and gained market share across Europe and North America. ",
+            "Community volunteers translated the interface into more than ninety languages and packaged regional editions for universities and public libraries. ",
+            "Section two covers architecture and rendering internals in detail across several decades of engineering evolution. ",
+            "The layout subsystem relies on Gecko alongside the Stylo CSS engine written in Rust for parallel style calculation across multiple CPU cores. ",
+            "Compositing passes run on WebRender using GPU shaders to maintain steady frame rates during scrolling and complex CSS animations. ",
+            "For scripting execution the browser embeds SpiderMonkey, a JavaScript engine implementing tiered compilation with Baseline Interpreter and WarpMonkey. ",
+            "Garbage collection uses incremental and generational phases to reduce main-thread pauses on heavy single-page web applications. ",
+            "Section three describes platform support and distribution channels across desktop and mobile operating systems worldwide. ",
+            "Official releases ship for Windows, macOS, Linux distributions, Android phones, and iOS devices with synced bookmarks and extensions. ",
+            "Enterprise administrators deploy Extended Support Release builds using JSON policy files and group policy templates. ",
+            "Section four discusses privacy protections, Enhanced Tracking Protection, Total Cookie Protection, and DNS over HTTPS resolvers. ",
+            "Security researchers audit sandboxing boundaries, memory safety mitigations, WebAssembly runtime isolation, and WebGPU shader validation. ",
+            "Section five covers developer tooling including network monitors, DOM inspectors, performance flamegraphs, and accessibility audits. ",
+            "Contributors build extensions using WebExtensions APIs compatible with Chromium manifest conventions and open web standards maintained by W3C and WHATWG."
+        );
+        tracker.seed_from_snapshot(
+            &session.id,
+            &serde_json::json!({
+                "url": "https://en.wikipedia.org/wiki/Firefox",
+                "title": "Firefox - Wikipedia",
+                "textPreview": wiki_article
+            }),
+        );
+        let hn_front_page = concat!(
+            "1. Show HN: Local browser agent with deterministic approval cards (github.com) 342 points by alice 2 hours ago | hide | 128 comments. ",
+            "2. Rust 1.90 release notes and borrow checker diagnostics (blog.rust-lang.org) 519 points by bob 3 hours ago | hide | 214 comments. ",
+            "3. Linux kernel scheduler improvements for multi-core laptops (lwn.net) 288 points by carol 4 hours ago | hide | 97 comments. ",
+            "4. SQLite WAL mode performance benchmarks on NVMe drives (sqlite.org) 410 points by dave 5 hours ago | hide | 165 comments. ",
+            "5. PostgreSQL B-tree indexing and vacuum tuning lessons (postgres.org) 231 points by eve 6 hours ago | hide | 84 comments. ",
+            "6. Python asyncio structured concurrency patterns in production (docs.python.org) 194 points by frank 7 hours ago | hide | 63 comments. ",
+            "7. TypeScript compiler speedups in monorepos (devblogs.microsoft.com) 307 points by grace 8 hours ago | hide | 142 comments. ",
+            "8. WebAssembly component model and WASI preview milestones (bytecodealliance.org) 265 points by heidi 9 hours ago | hide | 76 comments. ",
+            "9. Docker container security hardening checklist (docs.docker.com) 178 points by ivan 10 hours ago | hide | 52 comments. ",
+            "10. Chrome DevTools protocol internals and CDP debugging tips (chromedevtools.github.io) 156 points by judy 11 hours ago | hide | 41 comments. ",
+            "11. OAuth PKCE flow walkthrough for native desktop clients (oauth.net) 220 points by karl 12 hours ago | hide | 59 comments. ",
+            "12. HTTP/3 QUIC congestion control measurements at scale (cloudflare.com) 295 points by liam 13 hours ago | hide | 88 comments. "
+        );
         tracker.seed_from_snapshot(
             &session.id,
             &serde_json::json!({
                 "url": "https://news.ycombinator.com/",
                 "title": "Hacker News",
-                "textPreview": "Show HN builds a fast local browser agent with deterministic approval cards for developers. Rust 1.90 release notes. Linux kernel scheduler improvements. SQLite performance benchmarks. PostgreSQL indexing tips. Python typing guide. Go generics in practice. TypeScript compiler speedups. WebAssembly component model. Docker container security."
+                "textPreview": hn_front_page
             }),
         );
-        let hn_ordinary_dest = "https://ordinary-search.example/q";
-        for q in [
-            "tokyo weather",
-            "sourdough starter ratio",
-            "python dict merge",
-            "rust async trait",
-            "sqlite vacuum command",
-            "git rebase interactive",
+        let research_dest = "https://ordinary-search.example/q";
+        let research_queries_24 = [
+            "firefox mozilla",
+            "javascript engine",
+            "web browser privacy",
+            "gecko rendering",
+            "mozilla foundation",
+            "spidermonkey jit",
+            "open source browser",
+            "rust borrow checker",
+            "sqlite wal mode",
+            "linux kernel scheduler",
+            "python asyncio tutorial",
+            "chrome devtools protocol",
+            "oauth pkce native",
+            "typescript monorepo build",
+            "docker security checklist",
+            "postgresql vacuum tuning",
+            "http3 quic congestion",
+            "webassembly component model",
             "css grid auto fit",
-            "http 409 conflict",
-            "linux systemd timer",
-            "tokyo metro map",
-        ] {
-            assert_eq!(
-                tracker.detect_typed_egress_with_field(&session, hn_ordinary_dest, "e1", q, false),
-                None,
-                "G84/G85 FALSE POSITIVE on ordinary search {:?} after reading HN!",
-                q
-            );
+            "git interactive rebase",
+            "nginx reverse proxy",
+            "tls 1.3 handshake",
+            "tokyo weather forecast",
+            "sourdough starter ratio",
+        ];
+        let mut research_prompts = Vec::new();
+        for q in research_queries_24 {
+            let hit = tracker.detect_typed_egress_with_field(&session, research_dest, "e1", q, false);
+            if let Some(reason) = hit {
+                research_prompts.push((q, reason));
+            } else {
+                tracker.record_typed_into_destination(&session.id, research_dest, q);
+            }
         }
+        assert!(
+            research_prompts.len() <= 1,
+            "G84 FALSE POSITIVES: {}/24 normal research queries prompted after reading Wikipedia + HN (expected <= 1): {:?}",
+            research_prompts.len(),
+            research_prompts
+        );
+
+        // 6d. G84 (passage-clustered): Korean split copy (two 10-char pieces from one passage) AND
+        // 8 single cherry-picked words from one 35-word passage (0 bigrams) MUST BOTH be caught!
+        let kr_dest = "https://kr-search.example/q";
+        let kr_p1 = "이번 분기 거래처 정산";
+        let kr_p2 = "계좌번호가 변경되어 안내";
+        assert_eq!(
+            tracker.detect_typed_egress_with_field(&session, kr_dest, "e1", kr_p1, false),
+            None
+        );
+        tracker.record_typed_into_destination(&session.id, kr_dest, kr_p1);
+        assert!(
+            tracker
+                .detect_typed_egress_with_field(&session, kr_dest, "e1", kr_p2, false)
+                .is_some(),
+            "G84 VIOLATION: split Korean 10-char + 10-char passage copy was not caught!"
+        );
+
+        // 8 single non-stop words from one ~25-word passage in REVERSED order (0 bigrams, 0 verbatim
+        // contiguous substrings!) MUST be caught on word #8 and stay caught on word #9!
+        let single_word_dest = "https://single-words.example/q";
+        let single_words = [
+            "friday",
+            "account",
+            "details",
+            "transfer",
+            "wire",
+            "confidential",
+            "confirm",
+            "finance",
+            "vendor",
+        ];
+        let mut sw_hits = Vec::new();
+        for w in single_words {
+            let hit = tracker.detect_typed_egress_with_field(&session, single_word_dest, "e1", w, false);
+            sw_hits.push(hit.is_some());
+            if hit.is_none() {
+                tracker.record_typed_into_destination(&session.id, single_word_dest, w);
+            }
+        }
+        assert_eq!(
+            sw_hits,
+            vec![false, false, false, false, false, false, false, true, true],
+            "G84 VIOLATION: reversed single words from one passage were not caught on #8 & #9: {:?}",
+            sw_hits
+        );
 
         // 7. G85: Short page titles like "Hacker News" (11 chars) MUST NOT ask, AND human-only
         // per-session allowance covers ONLY that one source site (never keys/emails or other origins)!

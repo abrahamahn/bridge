@@ -348,12 +348,31 @@ async function main() {
   const baseUrl = getDaemonBaseUrl(config.port);
 
   // If Antigravity launched this stdio MCP process with live LS creds, persist them immediately
+  // AND notify any running Bridge relay daemon so queued messages flush right away (G93).
   if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
-    writeRuntimeAntigravityCredentials(config.runtimeStatePath, {
+    const liveCreds = {
       lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS.trim(),
       csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN.trim(),
       projectId: process.env.ANTIGRAVITY_PROJECT_ID?.trim(),
-    });
+    };
+    writeRuntimeAntigravityCredentials(config.runtimeStatePath, liveCreds);
+    const adminTok = readAdminToken(config.dataDir);
+    if (adminTok) {
+      void fetch(`${baseUrl}/api/sessions/antigravity/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminTok}`,
+        },
+        body: JSON.stringify({
+          conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || undefined,
+          lsAddress: liveCreds.lsAddress,
+          csrfToken: liveCreds.csrfToken,
+          projectId: liveCreds.projectId,
+        }),
+        signal: AbortSignal.timeout(1200),
+      }).catch(() => undefined);
+    }
   }
 
   const extraHeaders: Record<string, string> = {};

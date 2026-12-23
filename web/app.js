@@ -1911,7 +1911,7 @@ function renderSetup() {
       </div>
       <div class="health-item">
         <span>Antigravity API</span>
-        <span class="status-chip"><i class="dot ${s.antigravity.conversationServiceConnected ? 'green' : 'amber'}"></i>${s.antigravity.conversationServiceConnected ? 'OK' : 'Fallback'}</span>
+        <span class="status-chip"><i class="dot ${s.antigravity.conversationServiceConnected ? 'green' : s.antigravity.antigravityRunning === false ? 'red' : 'amber'}"></i>${s.antigravity.conversationServiceConnected ? 'OK' : esc(s.antigravity.statusNotice || (s.antigravity.antigravityRunning === false ? 'Antigravity is not running' : 'Fallback'))}</span>
       </div>
       <div class="health-item">
         <span>Push Wake</span>

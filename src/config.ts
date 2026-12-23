@@ -219,20 +219,24 @@ export function readRuntimeAntigravityCredentials(
     csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN?.trim() || undefined,
     projectId: process.env.ANTIGRAVITY_PROJECT_ID?.trim() || undefined,
   };
-  if (fromEnv.lsAddress && fromEnv.csrfToken) {
-    return fromEnv;
-  }
   try {
     if (fs.existsSync(runtimeStatePath)) {
       const parsed = JSON.parse(
         fs.readFileSync(runtimeStatePath, 'utf8'),
       ) as RuntimeAntigravityCredentials;
-      return {
-        lsAddress: fromEnv.lsAddress ?? parsed.lsAddress,
-        csrfToken: fromEnv.csrfToken ?? parsed.csrfToken,
-        projectId: fromEnv.projectId ?? parsed.projectId,
-        updatedAt: parsed.updatedAt,
-      };
+      // G93: Prefer fresher credentials persisted in `runtime.json` (updated by hooks, sidecar,
+      // MCP stdio, or rediscovery) over potentially stale process-startup `process.env`!
+      const fileLs = parsed.lsAddress?.trim() || undefined;
+      const fileCsrf = parsed.csrfToken?.trim() || undefined;
+      const fileProj = parsed.projectId?.trim() || undefined;
+      if (fileLs || fileCsrf) {
+        return {
+          lsAddress: fileLs ?? fromEnv.lsAddress,
+          csrfToken: fileCsrf ?? fromEnv.csrfToken,
+          projectId: fileProj ?? fromEnv.projectId,
+          updatedAt: parsed.updatedAt,
+        };
+      }
     }
   } catch {
     // ignore malformed runtime file

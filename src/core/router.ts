@@ -101,6 +101,38 @@ export class BridgeRouter extends EventEmitter {
     await this.watcher.inspectAsideSessionById(asideSessionId);
   }
 
+  /**
+   * G93: Called whenever a hook, sidecar, or Antigravity MCP process checks in with fresh
+   * `lsAddress` / `csrfToken`. Clears stale/backoff timers on queued Antigravity messages
+   * and immediately flushes the DeliveryWorker with zero manual intervention.
+   */
+  handleAntigravityCheckIn(creds: {
+    lsAddress?: string;
+    csrfToken?: string;
+    projectId?: string;
+  }): void {
+    if (creds.lsAddress || creds.csrfToken || creds.projectId) {
+      this.antigravity.refreshCredentials(creds);
+    }
+    const pending = this.store.listPendingDeliveries();
+    let released = 0;
+    for (const msg of pending) {
+      if (msg.deliveryState !== 'queued') continue;
+      if (msg.recipient !== 'antigravity' && msg.recipient !== 'both') continue;
+      const updated = this.store.updateDelivery(msg.id, {
+        nextAttemptAt: null,
+        deliveryDetail: 'Antigravity reconnected — delivering queued message.',
+      });
+      if (updated) {
+        released += 1;
+        this.emitEvent('message:updated', updated);
+      }
+    }
+    if (released > 0 || pending.length > 0) {
+      void this.deliveryWorker?.tick();
+    }
+  }
+
   alertOperatorFailedDelivery(msg: BridgeMessage, reason: string): void {
     const binding = this.store.getBindingById(msg.bindingId);
     const audit = this.store.recordAudit({

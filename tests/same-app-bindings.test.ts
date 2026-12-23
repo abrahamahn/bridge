@@ -750,7 +750,10 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     agy1.checkConversationLiveness = async () => ({ state: 'unknown' });
     const router1 = new BridgeRouter(store1, aside1, agy1);
     const worker1 = new DeliveryWorker(router1, 60_000);
-    const watcher1 = new VerificationAutoWatcher(router1, 60_000);
+    const watcher1 = new VerificationAutoWatcher(router1, 60_000, {
+      unmatchedOwnerGraceTicks: 1,
+      notifyAsideOnUnmatched: false,
+    });
     router1.attachWatcher(watcher1);
 
     const aChan = router1.createBinding({
@@ -1249,6 +1252,8 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     const watcher = new VerificationAutoWatcher(router, 60_000, {
       seedBaselinesOnFirstPoll: true,
       autoRelayReplies: true,
+      unmatchedOwnerGraceTicks: 1,
+      notifyAsideOnUnmatched: false,
     });
     router.attachWatcher(watcher);
 

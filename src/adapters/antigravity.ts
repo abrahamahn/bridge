@@ -15,6 +15,38 @@ export interface AntigravityPushResult {
   delivered: boolean;
   mechanism: 'agentapi' | 'inbox_fallback';
   detail: string;
+  offline?: boolean;
+}
+
+/**
+ * G93: Detects connection-refused / unreachable errors indicating a stale or closed Antigravity
+ * language server port (distinct from HTTP auth/RPC errors).
+ */
+export function isAntigravityConnectionRefusedError(err?: string): boolean {
+  if (!err) return false;
+  return /econnrefused|connection refused|connect:\s*connection refused|fetch failed|failed to connect|unable to connect|dial tcp[^\n]*refused/i.test(
+    err,
+  );
+}
+
+export interface AntigravityAdapterOptions {
+  /** G93: Optional hook to rediscover a live Antigravity language server after `ECONNREFUSED`. */
+  discoverLiveServer?: (
+    failedAddress?: string,
+  ) => Promise<RuntimeAntigravityCredentials | null>;
+  /** Optional custom `agentapi` runner (primarily for deterministic unit testing). */
+  agentApiRunner?: (
+    args: string[],
+    creds: RuntimeAntigravityCredentials,
+  ) => Promise<{
+    ok: boolean;
+    stdout: string;
+    stderr: string;
+    code?: number | null;
+    signal?: NodeJS.Signals | null;
+  }>;
+  /** Optional explicit agentapi path override. */
+  agentApiBin?: string | null;
 }
 
 /**
@@ -95,12 +127,25 @@ function detectAntigravityArchivedOrDeleted(
 
 export class AntigravityAdapter {
   private agentApiBin: string | null;
+  private readonly staleAddresses = new Set<string>();
+  private offlineNotified = false;
+  private statusNotice: string | null = null;
+  private readonly discoverLiveServerHook?: (
+    failedAddress?: string,
+  ) => Promise<RuntimeAntigravityCredentials | null>;
+  private readonly agentApiRunner?: AntigravityAdapterOptions['agentApiRunner'];
 
   constructor(
     private readonly runtimeStatePath: string,
     private readonly store: BridgeStore,
+    options: AntigravityAdapterOptions = {},
   ) {
-    this.agentApiBin = this.discoverAgentApi();
+    this.agentApiBin =
+      options.agentApiBin !== undefined
+        ? options.agentApiBin
+        : this.discoverAgentApi();
+    this.discoverLiveServerHook = options.discoverLiveServer;
+    this.agentApiRunner = options.agentApiRunner;
   }
 
   private discoverAgentApi(): string | null {
@@ -129,8 +174,16 @@ export class AntigravityAdapter {
   }
 
   refreshCredentials(creds: RuntimeAntigravityCredentials): void {
-    if (creds.lsAddress || creds.csrfToken || creds.projectId) {
-      writeRuntimeAntigravityCredentials(this.runtimeStatePath, creds);
+    const cleanAddr = creds.lsAddress?.trim();
+    if (cleanAddr) {
+      this.staleAddresses.delete(cleanAddr);
+    }
+    if (cleanAddr || creds.csrfToken || creds.projectId) {
+      writeRuntimeAntigravityCredentials(this.runtimeStatePath, {
+        ...creds,
+        lsAddress: cleanAddr,
+      });
+      this.markOnline(cleanAddr);
     }
   }
 
@@ -138,11 +191,180 @@ export class AntigravityAdapter {
     return readRuntimeAntigravityCredentials(this.runtimeStatePath);
   }
 
+  /** G93: Marks a dead `lsAddress` stale so future lookups skip it until refreshed. */
+  markAddressStale(address?: string): void {
+    const clean = address?.trim();
+    if (clean) {
+      this.staleAddresses.add(clean);
+    }
+  }
+
+  isAddressStale(address?: string): boolean {
+    const clean = address?.trim();
+    return Boolean(clean && this.staleAddresses.has(clean));
+  }
+
+  getStatusNotice(): string | null {
+    return this.statusNotice;
+  }
+
+  isOffline(): boolean {
+    return this.offlineNotified;
+  }
+
+  private markOffline(failedAddress?: string): void {
+    this.statusNotice = 'Antigravity is not running';
+    if (!this.offlineNotified) {
+      this.offlineNotified = true;
+      this.store.recordAudit({
+        eventType: 'antigravity_offline',
+        actor: 'antigravity_adapter',
+        allowed: false,
+        reason: 'Antigravity is not running',
+        details: {
+          failedAddress: failedAddress ?? null,
+        },
+      });
+    }
+  }
+
+  private markOnline(lsAddress?: string): void {
+    this.statusNotice = null;
+    if (this.offlineNotified) {
+      this.offlineNotified = false;
+      this.store.recordAudit({
+        eventType: 'antigravity_online',
+        actor: 'antigravity_adapter',
+        allowed: true,
+        reason: 'Antigravity reconnected',
+        details: { lsAddress: lsAddress ?? null },
+      });
+    }
+  }
+
+  private async probeConversationEndpoint(
+    lsAddress: string,
+    csrfToken?: string,
+  ): Promise<boolean> {
+    if (!lsAddress || !csrfToken) return false;
+    try {
+      const res = await fetch(
+        `http://${lsAddress}/product.v1.ConversationService/ListConversations`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': csrfToken,
+          },
+          body: JSON.stringify({ pageSize: 1, includeArchived: false }),
+          signal: AbortSignal.timeout(2000),
+        },
+      );
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * G93: Attempts to rediscover a live Antigravity language server after `ECONNREFUSED`:
+   * 1. Runs any injected `discoverLiveServer` hook.
+   * 2. Re-reads `runtime.json`, sibling documented Bridge data dirs (only when using the default
+   *    home dir), and `process.env.ANTIGRAVITY_LS_ADDRESS` for any non-stale live candidate.
+   */
+  async rediscoverServer(
+    failedAddress?: string,
+  ): Promise<RuntimeAntigravityCredentials | null> {
+    if (failedAddress) {
+      this.markAddressStale(failedAddress);
+    }
+    const existing = this.getCredentials();
+
+    if (this.discoverLiveServerHook) {
+      try {
+        const found = await this.discoverLiveServerHook(failedAddress);
+        const foundAddr = found?.lsAddress?.trim();
+        if (foundAddr && foundAddr !== failedAddress) {
+          const merged: RuntimeAntigravityCredentials = {
+            lsAddress: foundAddr,
+            csrfToken: found?.csrfToken?.trim() || existing.csrfToken,
+            projectId: found?.projectId?.trim() || existing.projectId,
+          };
+          this.refreshCredentials(merged);
+          return merged;
+        }
+      } catch {
+        // fall through to offline handling
+      }
+      return null;
+    }
+
+    const candidates: RuntimeAntigravityCredentials[] = [];
+    // 1. Re-read own runtime.json (a hook or MCP stdio startup may have written a fresher port)
+    const freshFile = readRuntimeAntigravityCredentials(this.runtimeStatePath);
+    if (freshFile.lsAddress) candidates.push(freshFile);
+
+    // 2. Check current process env in case it differs from the failed address
+    if (process.env.ANTIGRAVITY_LS_ADDRESS?.trim()) {
+      candidates.push({
+        lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS.trim(),
+        csrfToken:
+          process.env.ANTIGRAVITY_CSRF_TOKEN?.trim() || existing.csrfToken,
+        projectId:
+          process.env.ANTIGRAVITY_PROJECT_ID?.trim() || existing.projectId,
+      });
+    }
+
+    // 3. If using a default home Bridge data dir, check sibling documented data dirs
+    //    (`~/.bridge`, `~/.darii`, `~/.agaside-bridge`) for fresher `runtime.json` written by hooks.
+    const home = os.homedir();
+    const defaultDirs = [
+      path.join(home, '.bridge'),
+      path.join(home, '.darii'),
+      path.join(home, '.agaside-bridge'),
+    ];
+    const myDir = path.dirname(path.resolve(this.runtimeStatePath));
+    if (defaultDirs.some((d) => path.resolve(d) === myDir)) {
+      for (const dir of defaultDirs) {
+        const p = path.join(dir, 'runtime.json');
+        if (path.resolve(p) === path.resolve(this.runtimeStatePath)) continue;
+        if (!fs.existsSync(p)) continue;
+        const sib = readRuntimeAntigravityCredentials(p);
+        if (sib.lsAddress) candidates.push(sib);
+      }
+    }
+
+    const tried = new Set<string>();
+    for (const cand of candidates) {
+      const addr = cand.lsAddress?.trim();
+      const token = cand.csrfToken?.trim() || existing.csrfToken;
+      if (!addr || addr === failedAddress || this.staleAddresses.has(addr)) continue;
+      if (tried.has(addr)) continue;
+      tried.add(addr);
+      if (await this.probeConversationEndpoint(addr, token)) {
+        const merged: RuntimeAntigravityCredentials = {
+          lsAddress: addr,
+          csrfToken: token,
+          projectId: cand.projectId ?? existing.projectId,
+        };
+        this.refreshCredentials(merged);
+        return merged;
+      }
+    }
+    return null;
+  }
+
   private async callConversationService<T>(
     method: string,
     body: Record<string, unknown>,
-  ): Promise<{ ok: boolean; data?: T; error?: string }> {
-    const creds = this.getCredentials();
+    allowRediscover = true,
+  ): Promise<{ ok: boolean; data?: T; error?: string; offline?: boolean }> {
+    let creds = this.getCredentials();
+    if (creds.lsAddress && this.isAddressStale(creds.lsAddress) && allowRediscover) {
+      const found = await this.rediscoverServer(creds.lsAddress);
+      if (found) creds = found;
+    }
     if (!creds.lsAddress || !creds.csrfToken) {
       return {
         ok: false,
@@ -173,31 +395,57 @@ export class AntigravityAdapter {
         };
       }
       const data = (await res.json()) as T;
+      this.markOnline(creds.lsAddress);
       return { ok: true, data };
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const causeCode =
+        err instanceof Error && typeof (err.cause as { code?: unknown } | undefined)?.code === 'string'
+          ? String((err.cause as { code: string }).code)
+          : '';
+      const combinedErr = causeCode ? `${errMsg} (${causeCode})` : errMsg;
+      if (isAntigravityConnectionRefusedError(combinedErr)) {
+        this.markAddressStale(creds.lsAddress);
+        if (allowRediscover) {
+          const rediscovered = await this.rediscoverServer(creds.lsAddress);
+          if (rediscovered?.lsAddress) {
+            return this.callConversationService<T>(method, body, false);
+          }
+        }
+        this.markOffline(creds.lsAddress);
+        return {
+          ok: false,
+          offline: true,
+          error: `Antigravity is not running (${combinedErr})`,
+        };
+      }
       return {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: combinedErr,
       };
     }
   }
 
   async checkHealth(): Promise<{
     conversationServiceConnected: boolean;
+    antigravityRunning: boolean;
+    statusNotice: string | null;
     agentApiAvailable: boolean;
     agentApiPath: string | null;
     lsAddress: string | null;
     error?: string;
   }> {
     this.agentApiBin = this.agentApiBin ?? this.discoverAgentApi();
-    const creds = this.getCredentials();
     const ping = await this.callConversationService<{ conversations?: unknown[] }>(
       'ListConversations',
       { pageSize: 1, includeArchived: false },
     );
+    const creds = this.getCredentials();
     return {
       conversationServiceConnected: ping.ok,
-      agentApiAvailable: Boolean(this.agentApiBin),
+      antigravityRunning: !ping.offline && !this.offlineNotified,
+      statusNotice: ping.ok ? null : this.statusNotice,
+      agentApiAvailable: Boolean(this.agentApiBin || this.agentApiRunner),
       agentApiPath: this.agentApiBin,
       lsAddress: creds.lsAddress ?? null,
       error: ping.error,
@@ -494,13 +742,20 @@ export class AntigravityAdapter {
     return { state: 'active' };
   }
 
-  private execAgentApi(args: string[]): Promise<{
+  private execAgentApi(
+    args: string[],
+    overrideCreds?: RuntimeAntigravityCredentials,
+  ): Promise<{
     ok: boolean;
     stdout: string;
     stderr: string;
     code?: number | null;
     signal?: NodeJS.Signals | null;
   }> {
+    const creds = overrideCreds ?? this.getCredentials();
+    if (this.agentApiRunner) {
+      return this.agentApiRunner(args, creds);
+    }
     if (!this.agentApiBin) {
       return Promise.resolve({
         ok: false,
@@ -511,7 +766,6 @@ export class AntigravityAdapter {
       });
     }
     const bin = this.agentApiBin;
-    const creds = this.getCredentials();
     return new Promise((resolve) => {
       let stdout = '';
       let stderr = '';
@@ -570,15 +824,16 @@ export class AntigravityAdapter {
 
   /**
    * Pushes a message directly into an existing Antigravity conversation using
-   * `agentapi send-message`, falling back cleanly to inbox+hook delivery
-   * if agentapi is unavailable.
+   * `agentapi send-message`, auto-rediscovering on `ECONNREFUSED` (G93) and falling
+   * back cleanly to inbox+hook delivery if Antigravity is unavailable.
    */
   async pushMessage(
     conversationId: string,
     prompt: string,
+    allowRediscover = true,
   ): Promise<AntigravityPushResult> {
     this.agentApiBin = this.agentApiBin ?? this.discoverAgentApi();
-    if (!this.agentApiBin) {
+    if (!this.agentApiBin && !this.agentApiRunner) {
       return {
         delivered: false,
         mechanism: 'inbox_fallback',
@@ -587,16 +842,23 @@ export class AntigravityAdapter {
       };
     }
 
+    let creds = this.getCredentials();
+    if (creds.lsAddress && this.isAddressStale(creds.lsAddress) && allowRediscover) {
+      const found = await this.rediscoverServer(creds.lsAddress);
+      if (found) {
+        creds = found;
+      }
+    }
+
     // Verified syntax:
     // 1. Sidecar mode: `agentapi send-message --as-user <recipient_id> <content>` (note: --title cannot be used with --as-user)
     // 2. Standalone mode: `agentapi send-message --title=... <recipient_id> <content>` (delivers immediately as HIGH priority message)
-    const attempt1 = await this.execAgentApi([
-      'send-message',
-      '--as-user',
-      conversationId,
-      prompt,
-    ]);
+    const attempt1 = await this.execAgentApi(
+      ['send-message', '--as-user', conversationId, prompt],
+      creds,
+    );
     if (attempt1.ok) {
+      this.markOnline(creds.lsAddress);
       return {
         delivered: true,
         mechanism: 'agentapi',
@@ -604,13 +866,32 @@ export class AntigravityAdapter {
       };
     }
 
-    const attempt2 = await this.execAgentApi([
-      'send-message',
-      '--title=Darii',
-      conversationId,
-      prompt,
-    ]);
+    const err1 = this.formatExecFailure(attempt1);
+    // G93: If attempt 1 failed with connection refused, DO NOT waste a second doomed call on the
+    // dead port — immediately mark stale, rediscover the live server, and retry ONCE on the new port!
+    if (isAntigravityConnectionRefusedError(err1)) {
+      this.markAddressStale(creds.lsAddress);
+      if (allowRediscover) {
+        const rediscovered = await this.rediscoverServer(creds.lsAddress);
+        if (rediscovered?.lsAddress) {
+          return this.pushMessage(conversationId, prompt, false);
+        }
+      }
+      this.markOffline(creds.lsAddress);
+      return {
+        delivered: false,
+        mechanism: 'inbox_fallback',
+        offline: true,
+        detail: 'Antigravity is not running',
+      };
+    }
+
+    const attempt2 = await this.execAgentApi(
+      ['send-message', '--title=Darii', conversationId, prompt],
+      creds,
+    );
     if (attempt2.ok) {
+      this.markOnline(creds.lsAddress);
       return {
         delivered: true,
         mechanism: 'agentapi',
@@ -618,8 +899,24 @@ export class AntigravityAdapter {
       };
     }
 
-    const err1 = this.formatExecFailure(attempt1);
     const err2 = this.formatExecFailure(attempt2);
+    if (isAntigravityConnectionRefusedError(err2)) {
+      this.markAddressStale(creds.lsAddress);
+      if (allowRediscover) {
+        const rediscovered = await this.rediscoverServer(creds.lsAddress);
+        if (rediscovered?.lsAddress) {
+          return this.pushMessage(conversationId, prompt, false);
+        }
+      }
+      this.markOffline(creds.lsAddress);
+      return {
+        delivered: false,
+        mechanism: 'inbox_fallback',
+        offline: true,
+        detail: 'Antigravity is not running',
+      };
+    }
+
     const summary = err1 === err2 ? err2 : `sidecar: ${err1}; standalone: ${err2}`;
     return {
       delivered: false,

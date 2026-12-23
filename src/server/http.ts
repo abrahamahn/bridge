@@ -1383,7 +1383,7 @@ export function createBridgeHttpServer(
           typeof body.lsAddress === 'string' ||
           typeof body.csrfToken === 'string'
         ) {
-          router.antigravity.refreshCredentials({
+          router.handleAntigravityCheckIn({
             lsAddress:
               typeof body.lsAddress === 'string' ? body.lsAddress : undefined,
             csrfToken:

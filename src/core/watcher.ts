@@ -1,5 +1,6 @@
 import {
   classifyAsideSessionLiveness,
+  extractAssistantAnswersFromInspect,
   extractLastTurnPromptFromInspect,
 } from '../adapters/aside.js';
 import {
@@ -163,6 +164,8 @@ export class VerificationAutoWatcher {
   private readonly baselines = new Map<string, SessionBaseline>();
   private readonly rejectedReplyTags = new Set<string>();
   private readonly unmatchedIdleTicks = new Map<string, number>();
+  /** G94: Tracks message IDs for which a one-time unmatched-reply resend hint was sent to Aside. */
+  private readonly unmatchedHintSentForMsgIds = new Set<string>();
   private readonly lastRelayFailureKey = new Map<string, string>();
   /** G17: Saved verified replies whose `sendFromAside` failed, so a subsequent Aside turn never overwrites them. */
   private readonly pendingFailedReplies = new Map<
@@ -174,6 +177,8 @@ export class VerificationAutoWatcher {
   /** G75: Apps currently inside a mass-failure circuit-breaker outage (dedup audit logging). */
   private readonly activeMassFailureApps = new Set<'aside' | 'antigravity'>();
   private readonly minConsecutiveDeadChecks: number;
+  private readonly unmatchedOwnerGraceTicks: number;
+  private readonly notifyAsideOnUnmatched: boolean;
 
   constructor(
     private readonly router: BridgeRouter,
@@ -182,9 +187,15 @@ export class VerificationAutoWatcher {
       seedBaselinesOnFirstPoll?: boolean;
       autoRelayReplies?: boolean;
       minConsecutiveDeadChecks?: number;
+      /** G94: Idle polls to keep turn owner open before closing as unmatched (default 3). */
+      unmatchedOwnerGraceTicks?: number;
+      /** G94: Notify Aside once during grace period when latest answer lacked `[re msg_...]` (default true). */
+      notifyAsideOnUnmatched?: boolean;
     } = {},
   ) {
     this.minConsecutiveDeadChecks = Math.max(1, options.minConsecutiveDeadChecks ?? 3);
+    this.unmatchedOwnerGraceTicks = Math.max(1, options.unmatchedOwnerGraceTicks ?? 3);
+    this.notifyAsideOnUnmatched = options.notifyAsideOnUnmatched !== false;
   }
 
   start(): void {
@@ -729,36 +740,73 @@ export class VerificationAutoWatcher {
       }
     }
 
-    if (autoRelay && status !== 'running' && Boolean(answer)) {
-      const replyTag = extractAsideReplyTag(answer);
-      if (replyTag) {
-        const verified = resolveVerifiedDbMessage(replyTag.messageId);
-        if (verified.status === 'valid') {
-          await relayVerifiedAnswer(verified.dbMsg, verified.match, replyTag.body);
-          return { verificationsCreated, repliesRelayed };
-        }
-        if (verified.status === 'invalid') {
-          const rejKey = `${asideSessionId}|${replyTag.messageId}`;
-          if (!this.rejectedReplyTags.has(rejKey)) {
-            this.rejectedReplyTags.add(rejKey);
-            this.router.store.recordAudit({
-              eventType: 'aside_reply_tag_rejected',
-              actor: 'watcher',
-              sessionId: asideSessionId,
-              allowed: false,
-              reason: `Rejected [re ${replyTag.messageId}] reply tag (${verified.reason}); answer not relayed.`,
-              details: { messageId: replyTag.messageId, reason: verified.reason },
-            });
+    if (autoRelay && status !== 'running' && (Boolean(answer) || promptInfo.hasTranscript)) {
+      // G94: When Aside exposes multi-turn transcript/messages history, scan EVERY assistant answer
+      // oldest -> newest so a tagged `[re msg_...]` reply is NEVER hidden by a second untagged turn
+      // finishing in the same poll window (and untagged answers are NEVER relayed!).
+      const history = extractAssistantAnswersFromInspect(inspected);
+      if (history.hasMultiAnswerHistory && history.answers.length > 0) {
+        let matchedAnyTag = false;
+        for (const histAns of history.answers) {
+          const histTag = extractAsideReplyTag(histAns);
+          if (!histTag) continue;
+          const verified = resolveVerifiedDbMessage(histTag.messageId);
+          if (verified.status === 'valid') {
+            matchedAnyTag = true;
+            await relayVerifiedAnswer(verified.dbMsg, verified.match, histTag.body);
+          } else if (verified.status === 'invalid') {
+            const rejKey = `${asideSessionId}|${histTag.messageId}`;
+            if (!this.rejectedReplyTags.has(rejKey)) {
+              this.rejectedReplyTags.add(rejKey);
+              this.router.store.recordAudit({
+                eventType: 'aside_reply_tag_rejected',
+                actor: 'watcher',
+                sessionId: asideSessionId,
+                allowed: false,
+                reason: `Rejected [re ${histTag.messageId}] reply tag (${verified.reason}); answer not relayed.`,
+                details: { messageId: histTag.messageId, reason: verified.reason },
+              });
+            }
           }
         }
-        this.baselines.set(asideSessionId, { revision, answer });
-        this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
-        return { verificationsCreated, repliesRelayed };
+        if (matchedAnyTag) {
+          this.baselines.set(asideSessionId, { revision, answer });
+          this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
+          return { verificationsCreated, repliesRelayed };
+        }
+      }
+
+      if (answer) {
+        const replyTag = extractAsideReplyTag(answer);
+        if (replyTag) {
+          const verified = resolveVerifiedDbMessage(replyTag.messageId);
+          if (verified.status === 'valid') {
+            await relayVerifiedAnswer(verified.dbMsg, verified.match, replyTag.body);
+            return { verificationsCreated, repliesRelayed };
+          }
+          if (verified.status === 'invalid') {
+            const rejKey = `${asideSessionId}|${replyTag.messageId}`;
+            if (!this.rejectedReplyTags.has(rejKey)) {
+              this.rejectedReplyTags.add(rejKey);
+              this.router.store.recordAudit({
+                eventType: 'aside_reply_tag_rejected',
+                actor: 'watcher',
+                sessionId: asideSessionId,
+                allowed: false,
+                reason: `Rejected [re ${replyTag.messageId}] reply tag (${verified.reason}); answer not relayed.`,
+                details: { messageId: replyTag.messageId, reason: verified.reason },
+              });
+            }
+          }
+          this.baselines.set(asideSessionId, { revision, answer });
+          this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
+          return { verificationsCreated, repliesRelayed };
+        }
       }
 
       // Transcript-present fallback (for any Aside build that includes user prompt transcript):
       // attribute strictly from `[Bridge msg <id>` at the start of the user prompt, verified in SQLite.
-      if (promptInfo.hasTranscript && promptInfo.bridgeMessageId) {
+      if (answer && promptInfo.hasTranscript && promptInfo.bridgeMessageId) {
         const verified = resolveVerifiedDbMessage(promptInfo.bridgeMessageId);
         const answerChanged =
           !prev ||
@@ -780,10 +828,11 @@ export class VerificationAutoWatcher {
         return { verificationsCreated, repliesRelayed };
       }
 
-      // G17 Fail-Closed: No `[re <msgId>]` tag and no transcript match -> NEVER relay!
-      // Private answers can never leak. Once a started Bridge turn is idle without a matching tag
-      // (including the very first reply where baselineAnswer was null, or an identical repeated
-      // untagged reply), mark it "No matched reply" (zero answer text leaked) and clear the owner.
+      // G17 + G94 Fail-Closed with Grace Period:
+      // No `[re <msgId>]` tag and no transcript match -> NEVER relay untagged text!
+      // When Aside only exposes the latest answer (no multi-turn history), keep the turn owner
+      // open for `unmatchedOwnerGraceTicks` polls and notify the Aside session ONCE so it can
+      // resend if a second turn overwrote its tagged reply between polls.
       if (persistedOwner) {
         const ownerMsg = persistedOwner.messageId
           ? this.router.store.getMessageById(persistedOwner.messageId)
@@ -797,7 +846,40 @@ export class VerificationAutoWatcher {
         if (turnAlreadyStarted) {
           this.unmatchedIdleTicks.set(asideSessionId, ticks);
         }
-        if (turnAlreadyStarted && (answerDiffersFromBaseline || ticks >= 2)) {
+        const effectiveGrace = answerDiffersFromBaseline
+          ? this.unmatchedOwnerGraceTicks
+          : Math.max(2, this.unmatchedOwnerGraceTicks);
+
+        if (
+          turnAlreadyStarted &&
+          ticks < effectiveGrace &&
+          answerDiffersFromBaseline &&
+          persistedOwner.messageId &&
+          !persistedOwner.suppressAutoRelay &&
+          !this.router.store.isAsideMessageAnswered(persistedOwner.messageId) &&
+          !this.unmatchedHintSentForMsgIds.has(persistedOwner.messageId)
+        ) {
+          this.unmatchedHintSentForMsgIds.add(persistedOwner.messageId);
+          const ownerBinding = this.router.store.getBindingById(persistedOwner.bindingId);
+          const channelLabel = ownerBinding?.name ?? persistedOwner.bindingId;
+          const updated = this.router.store.updateDelivery(persistedOwner.messageId, {
+            deliveryDetail: `Waiting in grace window: Aside answer lacked [re ${persistedOwner.messageId}] tag; notified Aside to resend if a later turn replaced it.`,
+          });
+          if (updated) this.router.emitEvent('message:updated', updated);
+          if (this.notifyAsideOnUnmatched && this.router.aside.getBinaryPath()) {
+            const resendHint =
+              `[Bridge Notice: Your reply for msg ${persistedOwner.messageId} on channel "${channelLabel}" was not matched ` +
+              `(either it lacked \`[re ${persistedOwner.messageId}]\` on line 1, or a later turn replaced the latest answer before Bridge polled). ` +
+              `If you already replied for ${persistedOwner.messageId}, please resend it starting with \`[re ${persistedOwner.messageId}]\` alone on line 1 ` +
+              `(or call bridge_send_to_antigravity). Otherwise you can ignore this notice.]`;
+            await this.router.aside
+              .run(
+                ['session', 'resume', '--json', '--timeout', '5s', asideSessionId, resendHint],
+                15_000,
+              )
+              .catch(() => undefined);
+          }
+        } else if (turnAlreadyStarted && ticks >= effectiveGrace) {
           if (
             persistedOwner.messageId &&
             !this.router.store.isAsideMessageAnswered(persistedOwner.messageId)
@@ -825,7 +907,7 @@ export class VerificationAutoWatcher {
               sessionId: asideSessionId,
               bindingId: persistedOwner.bindingId,
               allowed: false,
-              reason: `Aside finished without a [re ${persistedOwner.messageId}] tag; skipped relay to prevent private-turn leak.`,
+              reason: `Aside finished without a [re ${persistedOwner.messageId}] tag after grace window; skipped relay to prevent private-turn leak.`,
               details: { messageId: persistedOwner.messageId },
             });
           }

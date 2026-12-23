@@ -142,6 +142,89 @@ export function extractLastTurnPromptFromInspect(inspected: {
 }
 
 /**
+ * G94: Extracts ALL assistant answers (oldest -> newest) exposed in an Aside `inspectSession`
+ * payload (`transcript`, `messages`, `turns`, `answers`, or `Assistant:` text blocks) so a
+ * tagged `[re msg_...]` reply is NEVER lost when a second untagged turn finishes in the same poll.
+ */
+export function extractAssistantAnswersFromInspect(inspected: {
+  ok: boolean;
+  session?: Record<string, unknown>;
+  answer?: string;
+  raw?: Record<string, unknown>;
+}): {
+  hasMultiAnswerHistory: boolean;
+  answers: string[];
+} {
+  if (!inspected.ok) {
+    return { hasMultiAnswerHistory: false, answers: [] };
+  }
+  const session = inspected.session;
+  const raw = inspected.raw;
+  const candidates: unknown[] = [
+    raw?.transcript,
+    raw?.messages,
+    raw?.turns,
+    raw?.answers,
+    session?.transcript,
+    session?.messages,
+    session?.turns,
+    session?.answers,
+  ].filter((c) => c !== undefined && c !== null);
+
+  for (const c of candidates) {
+    if (Array.isArray(c)) {
+      const extracted: string[] = [];
+      for (const item of c) {
+        if (typeof item === 'string') {
+          const t = item.trim();
+          if (t) extracted.push(t);
+          continue;
+        }
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          if (typeof obj.answer === 'string' && obj.answer.trim()) {
+            extracted.push(obj.answer.trim());
+            continue;
+          }
+          const role = String(obj.role ?? obj.sender ?? '').toLowerCase();
+          if (role === 'assistant' || role === 'agent' || role === 'model') {
+            const txt = extractMessageText(obj).trim();
+            if (txt) extracted.push(txt);
+          }
+        }
+      }
+      if (extracted.length > 0) {
+        const latest = (inspected.answer ?? '').trim();
+        if (latest && extracted[extracted.length - 1] !== latest) {
+          extracted.push(latest);
+        }
+        return { hasMultiAnswerHistory: true, answers: extracted };
+      }
+    } else if (typeof c === 'string') {
+      const trimmed = c.trim();
+      if (!trimmed) continue;
+      const matches = Array.from(
+        trimmed.matchAll(/(?:^|\n)Assistant:\s*([\s\S]*?)(?=\n(?:User|Human|Assistant):|$)/gi),
+      );
+      if (matches.length > 0) {
+        const extracted = matches.map((m) => m[1].trim()).filter(Boolean);
+        const latest = (inspected.answer ?? '').trim();
+        if (latest && extracted[extracted.length - 1] !== latest) {
+          extracted.push(latest);
+        }
+        return { hasMultiAnswerHistory: true, answers: extracted };
+      }
+    }
+  }
+
+  const single = (inspected.answer ?? '').trim();
+  return {
+    hasMultiAnswerHistory: false,
+    answers: single ? [single] : [],
+  };
+}
+
+/**
  * G71: Match ONLY Aside's specific session-not-found / deleted / archived errors (NEVER bare
  * HTTP "404" or generic "invalid session" which can come from auth/CLI/endpoint changes).
  */

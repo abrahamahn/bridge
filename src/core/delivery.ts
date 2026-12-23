@@ -736,7 +736,10 @@ export class DeliveryWorker {
       return;
     }
 
-    this.scheduleRetry([head.msg], push.detail || 'Antigravity push failed', now);
+    this.scheduleRetry([head.msg], push.detail || 'Antigravity push failed', now, {
+      offline: Boolean(push.offline),
+      offlineLabel: push.offline ? 'Antigravity is not running' : undefined,
+    });
   }
 
   private markItemsComplete(
@@ -817,26 +820,31 @@ export class DeliveryWorker {
     batch: BridgeMessage[],
     err: string,
     now: number,
-    opts?: { offline?: boolean },
+    opts?: { offline?: boolean; offlineLabel?: string },
   ): void {
     const isOffline = Boolean(opts?.offline);
+    const offlinePrefix = opts?.offlineLabel || 'Aside offline';
     for (const m of batch) {
       const fresh = this.router.store.getMessageById(m.id) ?? m;
       const attempts = (fresh.attempts ?? 0) + 1;
 
-      // G23: While Aside is offline/unreachable, keep messages safely queued without burning
-      // the give-up clock, and surface an explicit "Aside offline" status until it reconnects.
+      // G23 + G93: While Aside or Antigravity is offline/not running, keep messages safely queued
+      // without burning the give-up clock, and surface a clear status until it reconnects.
       if (isOffline) {
         const delayMs =
           DELIVERY_BACKOFF_MS[
             Math.min(attempts - 1, Math.min(2, DELIVERY_BACKOFF_MS.length - 1))
           ];
+        const detail =
+          offlinePrefix === 'Antigravity is not running'
+            ? `Antigravity is not running — waiting to reconnect (retry #${attempts} in ${Math.round(delayMs / 1000)}s).`
+            : `${offlinePrefix} — waiting to reconnect (retry #${attempts} in ${Math.round(delayMs / 1000)}s): ${err}`;
         const updated = this.router.store.updateDelivery(fresh.id, {
           deliveryState: 'queued',
           deliveryStatus: 'queued',
           attempts,
           nextAttemptAt: now + delayMs,
-          deliveryDetail: `Aside offline — waiting to reconnect (retry #${attempts} in ${Math.round(delayMs / 1000)}s): ${err}`,
+          deliveryDetail: detail,
         });
         if (updated) this.router.emitEvent('message:updated', updated);
         continue;

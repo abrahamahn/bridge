@@ -77,9 +77,7 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
   function isLocalFreeProvider(id) {
     const p = findProviderById(id);
     if (!p) return false;
-    if (p.backendKind === 'local' || p.kind === 'ollama' || p.kind === 'lmstudio') return true;
-    const base = String(p.baseUrl || '');
-    return /^https?:\/\/(127\.|localhost(?::|\/|$)|\[::1\])/i.test(base);
+    return p.backendKind === 'local' || p.kind === 'ollama' || p.kind === 'lmstudio';
   }
 
   // ---------- Refresh Models, Agents Catalog & Threads ----------

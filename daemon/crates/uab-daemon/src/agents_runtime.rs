@@ -1683,20 +1683,9 @@ async fn run_agent_chat_with_cli_dir(
                 .unwrap_or(default_model);
             let api_key = resolve_byo_api_key(hub, kind, &base_url, saved_id);
             let is_local_free = kind == LlmProviderKind::Ollama
-                || saved_provider.as_ref().is_some_and(|sp| {
-                    sp.kind == "lmstudio"
-                        || (api_key.is_none()
-                            && uab_core::parse_safe_http_url(&base_url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(str::to_string))
-                                .is_some_and(|h| {
-                                    let lh = h.trim_matches(['[', ']']).to_ascii_lowercase();
-                                    lh == "localhost"
-                                        || lh.ends_with(".localhost")
-                                        || lh == "::1"
-                                        || lh.starts_with("127.")
-                                }))
-                });
+                || saved_provider
+                    .as_ref()
+                    .is_some_and(|sp| sp.kind == "ollama" || sp.kind == "lmstudio");
 
             let client = ByoLlmClient::new(LlmConfig {
                 provider: kind,

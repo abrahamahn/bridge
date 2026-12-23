@@ -164,17 +164,6 @@ fn saved_kind_to_llm(kind: &str) -> LlmProviderKind {
     }
 }
 
-fn is_loopback_endpoint(base_url: &str) -> bool {
-    let Ok(u) = uab_core::parse_safe_http_url(base_url) else {
-        return false;
-    };
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    h == "localhost" || h.ends_with(".localhost") || h == "::1" || h.starts_with("127.")
-}
-
 /// Resolves a real, runnable BYO or local LLM client for autonomous task execution.
 /// G1e: If the operator selected a specific default provider (`defaults.default_model.provider_id`),
 /// NEVER silently fall back to a different (especially paid cloud!) provider when it is unavailable.
@@ -212,9 +201,7 @@ async fn resolve_runnable_task_llm(
                     .unwrap_or_else(|| kind.default_chat_model().to_string())
             };
             let api_key = resolve_byo_api_key(hub, kind, &base_url, Some(&sp.id));
-            let is_local_free = kind == LlmProviderKind::Ollama
-                || sp.kind == "lmstudio"
-                || (api_key.is_none() && is_loopback_endpoint(&base_url));
+            let is_local_free = kind == LlmProviderKind::Ollama || sp.kind == "lmstudio";
             let ready = if kind == LlmProviderKind::Ollama || sp.kind == "lmstudio" {
                 probe_local_endpoint_reachable(kind, &base_url).await
             } else {
@@ -286,9 +273,7 @@ async fn resolve_runnable_task_llm(
             .clone()
             .unwrap_or_else(|| kind.default_chat_model().to_string());
         let api_key = resolve_byo_api_key(hub, kind, &base_url, Some(&sp.id));
-        let is_local_free = kind == LlmProviderKind::Ollama
-            || sp.kind == "lmstudio"
-            || (api_key.is_none() && is_loopback_endpoint(&base_url));
+        let is_local_free = kind == LlmProviderKind::Ollama || sp.kind == "lmstudio";
         let ready = if kind == LlmProviderKind::Ollama || sp.kind == "lmstudio" {
             probe_local_endpoint_reachable(kind, &base_url).await
         } else {
@@ -1749,7 +1734,7 @@ mod tests {
             .upsert_model_provider(UpsertModelProviderInput {
                 id: Some("mp_stand-in".into()),
                 name: "Stand-In Local (QA)".into(),
-                kind: "openai_compatible".into(),
+                kind: "lmstudio".into(),
                 base_url: Some(local_url),
                 default_model: Some("stand-in".into()),
                 account_label: None,

@@ -348,8 +348,7 @@ impl IdeManager {
         Self::build_stopped_status(bin_opt, version, version_ok)
     }
 
-    /// Non-blocking cached status snapshot for tests (production HTTP routes use `status_async`).
-    #[cfg(test)]
+    /// Non-blocking cached status snapshot (never spawns subprocesses — safe on Kill Switch hot path!).
     pub fn status(&self) -> IdeStatus {
         if let Some(st) = self.running_status_if_alive() {
             return st;
@@ -744,7 +743,8 @@ impl IdeManager {
             }
         }
         self.guard.clear_port();
-        Ok(self.status_async().await)
+        // L4: NEVER spawn `code-server --version` on stop / Kill Switch hot path!
+        Ok(self.status())
     }
 }
 
@@ -873,6 +873,14 @@ fn find_supervisor_binary() -> Option<PathBuf> {
             if up.exists() && up.is_file() {
                 return Some(up);
             }
+        }
+    }
+    #[cfg(test)]
+    {
+        let manifest_target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug/uab-ide-supervisor");
+        if manifest_target.exists() && manifest_target.is_file() {
+            return Some(manifest_target);
         }
     }
     None
@@ -1779,7 +1787,14 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
 
         mgr.stop().await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!pid_is_alive(sleep_pid_1), "G87 VIOLATION: setsid nohup sleep 9999 survived stop()!");
+        if pid_is_alive(sleep_pid_1) {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", sleep_pid_1)).unwrap_or_default();
+            let sup = find_supervisor_binary();
+            panic!(
+                "G87 VIOLATION: setsid nohup sleep 9999 (pid={}) survived stop()! sup={:?}, stat={:?}",
+                sleep_pid_1, sup, stat
+            );
+        }
         assert!(!data_dir.join("ide").join("code-server.yaml").exists());
 
         // 2. Simulate Core dying by SIGKILL (`kill -9` on parent holding supervisor stdin pipe)!

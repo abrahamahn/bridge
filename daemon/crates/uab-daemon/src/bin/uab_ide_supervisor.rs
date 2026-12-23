@@ -157,8 +157,9 @@ fn collect_descendants(root_pid: u32) -> Vec<(u32, i32)> {
 fn teardown_descendants(my_pid: u32, direct_child_pid: u32) {
     let my_pgid = unsafe { libc::getpgrp() };
     let mut direct_alive = true;
+    let mut clean_sweeps = 0u8;
 
-    for _round in 0..35 {
+    for _round in 0..45 {
         #[cfg(target_os = "linux")]
         let mut targets = collect_descendants(my_pid);
         #[cfg(not(target_os = "linux"))]
@@ -174,7 +175,6 @@ fn teardown_descendants(my_pid: u32, direct_child_pid: u32) {
         }
 
         if targets.is_empty() {
-            // Reap any lingering zombies before confirming zero survivors
             loop {
                 let mut st: libc::c_int = 0;
                 let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
@@ -182,15 +182,18 @@ fn teardown_descendants(my_pid: u32, direct_child_pid: u32) {
                     break;
                 }
             }
-            #[cfg(target_os = "linux")]
-            if collect_descendants(my_pid).is_empty() {
+            clean_sweeps += 1;
+            // Confirm 3 consecutive clean sweeps so any mid-reparenting grandchild is caught
+            if clean_sweeps >= 3 {
                 break;
             }
-            #[cfg(not(target_os = "linux"))]
-            break;
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
         }
 
-        // Freeze first (prevents fork races), then SIGKILL every descendant & its distinct pgid
+        clean_sweeps = 0;
+
+        // Freeze ALL descendants BEFORE sending SIGKILL (prevents fork & reparenting races!)
         for &(pid, _) in &targets {
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGSTOP);
@@ -221,6 +224,19 @@ fn teardown_descendants(my_pid: u32, direct_child_pid: u32) {
     }
 }
 
+#[cfg(unix)]
+fn install_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_term_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -231,16 +247,14 @@ fn main() {
     };
 
     #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGTERM, handle_term_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, handle_term_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGHUP, handle_term_signal as *const () as libc::sighandler_t);
+    {
+        install_signal_handlers();
         #[cfg(target_os = "linux")]
-        {
-            // G87: Become subreaper so `setsid`/`nohup` orphaned terminal jobs reparent to US,
-            // AND request SIGTERM if our parent dies unexpectedly.
+        unsafe {
+            // G87: Become subreaper so `setsid`/`nohup` orphaned terminal jobs reparent to US!
+            // (We rely on the process-scoped stdin death-pipe EOF for Core SIGKILL detection so
+            // multi-threaded Tokio worker exits never spuriously trigger PR_SET_PDEATHSIG.)
             libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
         }
     }
 
@@ -349,12 +363,14 @@ fn main() {
         std::thread::sleep(Duration::from_millis(40));
     }
 
-    // Teardown: wipe config/socket/pidfile AND kill every descendant (including `setsid nohup`!)
+    // Teardown: wipe config/socket/pidfile AND freeze+SIGKILL every descendant BEFORE killing
+    // direct child alone, so no grandchild can slip out during reparenting!
     cleanup_files(&args);
     #[cfg(unix)]
     {
-        let _ = child.kill();
         teardown_descendants(my_pid, child_pid);
+        let _ = child.kill();
+        let _ = child.wait();
     }
     #[cfg(not(unix))]
     {

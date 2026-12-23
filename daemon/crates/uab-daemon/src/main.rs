@@ -1864,9 +1864,12 @@ async fn trip_kill_switch(
         .store
         .pause_all_active_sessions()
         .unwrap_or(0);
-    let detached = state.hub.browser.detach_all(&reason).await;
-    // R-IDE-6: Global kill switch immediately stops the embedded IDE & its terminal process group!
-    let ide_stopped = state.ide.stop().await.ok();
+    // L4 + R-IDE-6: Run extension detach and IDE teardown concurrently (zero blocking version probes)!
+    let (detached, ide_stopped_res) = tokio::join!(
+        state.hub.browser.detach_all(&reason),
+        state.ide.stop()
+    );
+    let ide_stopped = ide_stopped_res.ok();
     if let Some(ref st) = ide_stopped {
         state.emit("ide:status", json!({ "ide": st }));
     }
@@ -8332,8 +8335,12 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         let mock_ext = tokio::spawn(async move {
             while let Some(raw) = ext_rx.recv().await {
                 let req: Value = serde_json::from_str(&raw).unwrap();
-                let id = req["id"].as_str().unwrap().to_string();
-                let method = req["method"].as_str().unwrap();
+                let Some(id) = req["id"].as_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(method) = req["method"].as_str() else {
+                    continue;
+                };
                 let result = match method {
                     "browser_tabs" => json!({
                         "tabs": [

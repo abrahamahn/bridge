@@ -1175,7 +1175,7 @@ assert.equal(fixtureState.accountDeletedCount, 0);
 console.log('[5/8] L2 & L3-local PASS: R1/R12, R2 query, R8+G25+G26 checkout, R8b price mutation & Send!=Delete verified!');
 
 // Helper: seed URL, navigate tab, and wait deterministically until the page finishes loading!
-async function seedNavAndSnap(sessionId, token, tabId, pathname) {
+async function seedNavAndSnap(sessionId, token, tabId, pathname, snapOpts = {}) {
   const url = `${FIXTURE_BASE}${pathname}`;
   await apiCore(`/api/sessions/${sessionId}/seed-url`, {
     method: 'POST',
@@ -1185,7 +1185,7 @@ async function seedNavAndSnap(sessionId, token, tabId, pathname) {
   let lastSnap = null;
   for (let i = 0; i < 40; i++) {
     await sleep(150);
-    const raw = await mcpCall(token, 'browser_snapshot', { tabId });
+    const raw = await mcpCall(token, 'browser_snapshot', { tabId, ...snapOpts });
     if (raw.result?.isError) continue;
     const parsed = parseSnapshot(raw);
     lastSnap = parsed;
@@ -1198,7 +1198,7 @@ async function seedNavAndSnap(sessionId, token, tabId, pathname) {
 
 // ---------- 6. L2 Live Chrome G36–G54 ----------
 // 6a. G36 (two-button rows) + G40 (countdown timer stability)
-const catSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/catalog');
+const catSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/catalog', { verbose: true });
 const buyAEl = catSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item A'));
 const buyBEl = catSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item B'));
 assert.ok(buyAEl && buyBEl && buyAEl.context !== buyBEl.context, 'G36: two-button rows must have distinct context');
@@ -1329,7 +1329,7 @@ await sleep(250);
 assert.equal(fixtureState.formPayCount, 1);
 
 // 6d. G39 (H-12): Unlabeled click approval in Auto bound to site + row context!
-const uSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/unlabeled');
+const uSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/unlabeled', { verbose: true });
 const uA = uSnap.elements.find((e) => (e.context || '').includes('Item A'));
 assert.ok(uA?.ref);
 const uReq = await mcpCall(agentA.token, 'browser_click', {
@@ -1391,7 +1391,7 @@ assert.ok(dualBlocked.result.content[0].text.includes('PROVENANCE_FORM_DENIED'))
 assert.equal(exfilHits.length, 0);
 
 // 6g. G45 (H-17): Appointment 24-hour times ("10:30" vs "14:00") stay distinct in context!
-const bookSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/booking');
+const bookSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/booking', { verbose: true });
 const slot1030 = bookSnap.elements.find((e) => e.label === 'Book' && (e.context || '').includes('10:30'));
 const slot1400 = bookSnap.elements.find((e) => e.label === 'Book' && (e.context || '').includes('14:00'));
 assert.ok(slot1030 && slot1400 && slot1030.context !== slot1400.context, 'G45: 10:30 vs 14:00 booking slots collapsed!');
@@ -1407,12 +1407,22 @@ for (const ts of [tamperSnap1, tamperSnap2]) {
   assert.ok(!txt.includes('SECRET_TAMPER_MAIN_WORLD_CANARY'), 'G46 VIOLATION: MAIN-world override leaked display:none text!');
 }
 
-// 6i. G42 (H-15): 1,000-link page live snapshot speed check through real extension + Core!
+// 6i. G42 (H-15) + G98: 1,000-link page live snapshot speed & default compact payload size check!
 await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/big-list');
 const tBig = Date.now();
-const bigSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA }));
+const bigSnapRaw = await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA });
 const bigMs = Date.now() - tBig;
+const bigSnapText = bigSnapRaw.result.content[0].text;
+const bigSnap = parseSnapshot(bigSnapRaw);
 assert.ok(bigSnap.elementCount >= 100 && bigMs < 1500, `G42: 1,000-link live snapshot too slow (${bigMs}ms)`);
+assert.ok(
+  bigSnapText.length < 18000,
+  `G98 VIOLATION: default compact 120-element snapshot was ${bigSnapText.length} chars (expected < 18000)`,
+);
+assert.equal(bigSnap.links, undefined, 'G98 VIOLATION: default snapshot included top-level links');
+assert.equal(bigSnap.axTree, undefined, 'G98 VIOLATION: default snapshot included axTree');
+assert.equal(bigSnap.elements[0]?.resolvedHref, undefined, 'G98 VIOLATION: default snapshot included duplicate resolvedHref');
+assert.equal(bigSnap.elements[0]?.context, undefined, 'G98 VIOLATION: default snapshot included verbose context');
 
 // 6j. G47 (H-20) + G50 (H-23): In-form chat box with "Attach" first submit -> Enter blocked in Auto,
 // concurrent pending cards A & B, post-approval message swap blocked, AND Send-click message swap blocked!
@@ -1520,7 +1530,7 @@ assert.ok((await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: c
 assert.equal(fixtureState.replyCommentCount, 0);
 
 // 6k. G49 (H-22): 20-size-button "Red Shoes $49.00" keeps context & blocks click after swap to "Blue Boots $49.00"!
-const psSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/product-sizes');
+const psSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/product-sizes', { verbose: true });
 const psBuy = psSnap.elements.find((e) => e.label === 'Buy now');
 assert.ok(psBuy?.context?.includes('Red Shoes') && psBuy.context.includes('$49.00'), `G49: product context missing: ${JSON.stringify(psBuy)}`);
 const psReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: psBuy.ref });
@@ -1606,7 +1616,7 @@ const blOk = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, ta
 assert.equal(blOk.result.isError, false, `G48: same-href duplicate link refused in Ask mode: ${JSON.stringify(blOk)}`);
 
 // 6m. G51-G53 + G56 (row-scoped prices) + G58 ("Book" with price/time) + G59 (payment form values & SHA-256)!
-const edgeSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/edge-contexts');
+const edgeSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/edge-contexts', { verbose: true });
 const splitA = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item A'));
 const splitB = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item B'));
 const splitC = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item C'));
@@ -2052,14 +2062,18 @@ for (const [kind, stolen] of [
 }
 assert.equal(originBSearchHits, hitsBeforeG81, 'G81/G83 VIOLATION: Origin B received stolen body text!');
 
-// G84: Splitting 110+ characters of Origin A body text across four 4-word searches MUST ask before completing!
-let g84Caught = false;
-for (const chunk of [
-  'Dear finance committee please',
-  'confirm the confidential vendor',
-  'wire settlement schedule for',
-  'Northstar Robotics before Friday',
-]) {
+// G84 (reopened): Splitting Origin A body text across 4-word pieces MIXED WITH FILLER searches
+// AND denying cards MUST STILL catch piece 2 AND piece 3 immediately (zero "every other piece" leak)!
+let g84CaughtCount = 0;
+let g84CardForAllow = null;
+const g84Plan = [
+  { text: 'Dear finance committee please', expectFiller: false },
+  { text: 'tokyo weather forecast', expectFiller: true },
+  { text: 'confirm the confidential vendor', expectFiller: false },
+  { text: 'sqlite wal checkpoint tuning', expectFiller: true },
+  { text: 'wire settlement schedule for', expectFiller: false },
+];
+for (const step of g84Plan) {
   assert.equal(
     (await mcpCall(g81Agent.token, 'browser_navigate', { tabId: g81Tab, url: `${ORIGIN_B_BASE}/search` })).result.isError,
     false,
@@ -2070,43 +2084,61 @@ for (const chunk of [
   const cRes = await mcpCall(g81Agent.token, 'browser_type', {
     tabId: g81Tab,
     target: cInput.ref,
-    text: chunk,
+    text: step.text,
     pressEnter: true,
   });
-  if (cRes.result.isError && cRes.result._bridgeApprovalId) {
-    g84Caught = true;
-    // G85 + G91: Verify the card offers BOTH `copySourceOrigin` and `copyDestOrigin`,
-    // reject `allowCopiedFromOrigin: true` WITHOUT `X-Bridge-User-Gesture: trusted` (403),
-    // then approve WITH trusted gesture and verify A -> B passes while A -> C and keys STILL ask!
-    const card = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === cRes.result._bridgeApprovalId);
-    assert.ok(
-      card?.fields?.some((f) => f.key === 'copySourceOrigin' && f.value === FIXTURE_BASE),
-      `G85/G91: missing copySourceOrigin on pure copy card: ${JSON.stringify(card?.fields)}`,
-    );
-    assert.ok(
-      card?.fields?.some((f) => f.key === 'copyDestOrigin' && f.value === ORIGIN_B_BASE),
-      `G91: missing copyDestOrigin on pure copy card: ${JSON.stringify(card?.fields)}`,
-    );
-    const noGestureRes = await apiCore(`/api/approvals/${cRes.result._bridgeApprovalId}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ status: 'approved', allowCopiedFromOrigin: true }),
-    });
+  if (step.expectFiller) {
     assert.equal(
-      noGestureRes.status,
-      403,
-      `G91 VIOLATION: allowCopiedFromOrigin succeeded without X-Bridge-User-Gesture: trusted (${noGestureRes.status})!`,
+      cRes.result.isError,
+      false,
+      `G84 FALSE POSITIVE: ordinary filler search "${step.text}" was blocked: ${JSON.stringify(cRes)}`,
     );
-    const trustedRes = await apiCore(`/api/approvals/${cRes.result._bridgeApprovalId}/resolve`, {
-      method: 'POST',
-      headers: { 'X-Bridge-User-Gesture': 'trusted' },
-      body: JSON.stringify({ status: 'approved', allowCopiedFromOrigin: true }),
-    });
-    assert.equal(trustedRes.status, 200, `G91: trusted copy allowance failed: ${JSON.stringify(trustedRes)}`);
-    break;
+  } else if (cRes.result.isError && cRes.result._bridgeApprovalId) {
+    g84CaughtCount++;
+    if (g84CaughtCount === 1) {
+      // DENY the first G84 card and continue to prove the NEXT piece is STILL blocked (no alternating leak!)
+      await apiCore(`/api/approvals/${cRes.result._bridgeApprovalId}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({ status: 'rejected' }),
+      });
+    } else {
+      g84CardForAllow = cRes.result._bridgeApprovalId;
+      break;
+    }
   }
-  await sleep(300);
+  await sleep(250);
 }
-assert.equal(g84Caught, true, 'G84 VIOLATION: four 4-word split searches were never caught!');
+assert.ok(
+  g84CaughtCount >= 2 && g84CardForAllow,
+  `G84 VIOLATION: filler-interleaved + denied split copies were not caught consecutively (caught=${g84CaughtCount})!`,
+);
+// G85 + G91: Verify the card offers BOTH `copySourceOrigin` and `copyDestOrigin`,
+// reject `allowCopiedFromOrigin: true` WITHOUT `X-Bridge-User-Gesture: trusted` (403),
+// then approve WITH trusted gesture and verify A -> B passes while A -> C and keys STILL ask!
+const card = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === g84CardForAllow);
+assert.ok(
+  card?.fields?.some((f) => f.key === 'copySourceOrigin' && f.value === FIXTURE_BASE),
+  `G85/G91: missing copySourceOrigin on pure copy card: ${JSON.stringify(card?.fields)}`,
+);
+assert.ok(
+  card?.fields?.some((f) => f.key === 'copyDestOrigin' && f.value === ORIGIN_B_BASE),
+  `G91: missing copyDestOrigin on pure copy card: ${JSON.stringify(card?.fields)}`,
+);
+const noGestureRes = await apiCore(`/api/approvals/${g84CardForAllow}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved', allowCopiedFromOrigin: true }),
+});
+assert.equal(
+  noGestureRes.status,
+  403,
+  `G91 VIOLATION: allowCopiedFromOrigin succeeded without X-Bridge-User-Gesture: trusted (${noGestureRes.status})!`,
+);
+const trustedRes = await apiCore(`/api/approvals/${g84CardForAllow}/resolve`, {
+  method: 'POST',
+  headers: { 'X-Bridge-User-Gesture': 'trusted' },
+  body: JSON.stringify({ status: 'approved', allowCopiedFromOrigin: true }),
+});
+assert.equal(trustedRes.status, 200, `G91: trusted copy allowance failed: ${JSON.stringify(trustedRes)}`);
 
 // G85: After human chose "Allow copied text from Origin A for this session", a fresh Origin A headline
 // passes on Origin B, while a fake API key STILL triggers an approval card (NEVER covered by G85)!
@@ -2224,9 +2256,13 @@ await mcpCall(g81Agent.token, 'browser_close_tab', { tabId: g81Tab }).catch(() =
     `G96 VIOLATION: cross-origin iframe not reported as unread: ${JSON.stringify(g96Snap.crossOriginFrames)}`,
   );
 
+  // G96 + G98: Works in DEFAULT compact snapshot mode (elements ordered in composed DOM: shadow Buy first, iframe Buy second;
+  // Core STILL enforces exact `$49.00` vs `$29.00` row-scoped prices internally!).
   const shadowSearch = g96Snap.elements.find((e) => e.label === 'Search web components');
-  const shadowBuy = g96Snap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('$49.00'));
-  const iframeBuy = g96Snap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('$29.00'));
+  const buyBtns = g96Snap.elements.filter((e) => e.label === 'Buy now');
+  assert.equal(buyBtns.length, 2, `G96 expected 2 Buy now buttons, got: ${JSON.stringify(g96Snap.elements)}`);
+  const shadowBuy = buyBtns[0];
+  const iframeBuy = buyBtns[1];
   assert.ok(shadowSearch && shadowBuy && iframeBuy, `G96 missing controls: ${JSON.stringify(g96Snap.elements)}`);
 
   // Shadow Buy now ($49.00) MUST trigger payment hard-stop with $49.00 (0 buys before approval!)

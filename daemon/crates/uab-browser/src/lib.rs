@@ -39,6 +39,8 @@ pub struct SnapshotOpts {
     pub text_limit: Option<u64>,
     pub element_offset: Option<u64>,
     pub element_limit: Option<u64>,
+    /// G98: Only fetch the CDP Accessibility tree when explicitly requested (`verbose: true`).
+    pub include_ax_tree: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +254,9 @@ impl BrowserDriver {
             }
             if let Some(v) = opts.element_limit {
                 params["elementLimit"] = json!(v);
+            }
+            if opts.include_ax_tree {
+                params["includeAxTree"] = json!(true);
             }
             return self
                 .extension

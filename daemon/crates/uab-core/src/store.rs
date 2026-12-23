@@ -1561,19 +1561,21 @@ impl Store {
     /// H-4: Cancels all pending approval cards and wipes their persisted pending grants (used on Global Kill Switch).
     pub fn cancel_all_pending_approvals(&self, reason: &str) -> Result<usize> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let tx = conn.unchecked_transaction()?;
         let now = now_iso();
         let ids: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT id FROM approvals WHERE status = 'pending'")?;
+            let mut stmt = tx.prepare("SELECT id FROM approvals WHERE status = 'pending'")?;
             stmt.query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?
         };
         let mut cancelled = 0usize;
         for aid in ids {
-            if Self::cancel_approval_locked(&conn, &aid, reason, &now)? {
+            if Self::cancel_approval_locked(&tx, &aid, reason, &now)? {
                 cancelled += 1;
             }
         }
-        conn.execute("DELETE FROM task_pending_actions", [])?;
+        tx.execute("DELETE FROM task_pending_actions", [])?;
+        tx.commit()?;
         Ok(cancelled)
     }
 

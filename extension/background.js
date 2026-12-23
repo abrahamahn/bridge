@@ -1044,6 +1044,7 @@ async function snapshotTab(tabId, opts = null) {
   const textLimit = opts && typeof opts.textLimit === 'number' && opts.textLimit > 0 ? Math.floor(opts.textLimit) : undefined;
   const elementOffset = opts && typeof opts.elementOffset === 'number' && opts.elementOffset > 0 ? Math.floor(opts.elementOffset) : undefined;
   const elementLimit = opts && typeof opts.elementLimit === 'number' && opts.elementLimit > 0 ? Math.floor(opts.elementLimit) : undefined;
+  const includeAxTree = Boolean(opts && opts.includeAxTree);
   const hasCustomOpts =
     preserveRefs ||
     refStart > 0 ||
@@ -1078,10 +1079,10 @@ async function snapshotTab(tabId, opts = null) {
     domSnap = await evalInIsolatedWorld(tabId, expr);
   }
 
-  // Filter AXTree nodes so R1 hidden/offscreen/tiny/same-color text cannot leak back via accessibility labels.
-  // Skip AXTree on internal `preserveRefs` verification checks to keep pre-action latency minimal.
+  // G98: Only capture the CDP Accessibility tree when explicitly requested (`includeAxTree: true`, i.e.
+  // `verbose: true`), eliminating wasted IPC + ~20 KB of duplicate AX nodes on default snapshots!
   let axTree = [];
-  if (!preserveRefs) {
+  if (!preserveRefs && includeAxTree) {
     const visibleLower = String(domSnap?.textPreview || '').toLowerCase();
     const titleLower = String(domSnap?.title || '').toLowerCase();
     try {
@@ -1113,8 +1114,7 @@ async function snapshotTab(tabId, opts = null) {
   return {
     tabId: String(tabId),
     ...(domSnap || {}),
-    axNodeCount: axTree.length,
-    axTree,
+    ...(includeAxTree ? { axNodeCount: axTree.length, axTree } : {}),
   };
 }
 

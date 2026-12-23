@@ -490,6 +490,10 @@ impl IdeManager {
         ] {
             std::fs::create_dir_all(dir)?;
         }
+        // G99: Disable built-in Copilot/Chat panel & automatic port forwarding/listing by default
+        // (preserving any custom keys the user may later add in settings.json).
+        ensure_clean_ide_settings(&user_data_dir)
+            .context("failed to initialize clean default IDE settings.json (G99)")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -815,6 +819,43 @@ fn cleanup_start_files(
     if let Some(d) = temp_sock_dir {
         let _ = std::fs::remove_dir_all(d);
     }
+}
+
+/// G99: Writes clean default VS Code settings into BOTH `user-data/User/settings.json` AND
+/// `user-data/Machine/settings.json` on IDE start, disabling the built-in Copilot/Chat panel
+/// and automatic port forwarding/listing from other projects while preserving any user-customized keys.
+fn ensure_clean_ide_settings(user_data_dir: &Path) -> Result<()> {
+    let defaults: &[(&str, serde_json::Value)] = &[
+        ("chat.disableAIFeatures", serde_json::json!(true)),
+        ("chat.commandCenter.enabled", serde_json::json!(false)),
+        ("github.copilot.enable", serde_json::json!({ "*": false })),
+        ("workbench.secondarySideBar.defaultVisibility", serde_json::json!("hidden")),
+        ("remote.autoForwardPorts", serde_json::json!(false)),
+        ("remote.restoreForwardedPorts", serde_json::json!(false)),
+        (
+            "remote.otherPortsAttributes",
+            serde_json::json!({ "onAutoForward": "ignore" }),
+        ),
+        ("telemetry.telemetryLevel", serde_json::json!("off")),
+    ];
+    for subdir in ["User", "Machine"] {
+        let dir = user_data_dir.join(subdir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("settings.json");
+        let mut obj = if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            map
+        } else {
+            serde_json::Map::new()
+        };
+        for (k, v) in defaults {
+            obj.entry((*k).to_string()).or_insert_with(|| v.clone());
+        }
+        let body = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+        write_file_0600(&path, body.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1629,6 +1670,22 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(!cfg_text.contains(&pw), "G89 VIOLATION: plaintext password on disk!");
         assert!(cfg_text.contains(&format!("hashed-password: {}", pw_hash)));
+
+        // G99: Both User/settings.json and Machine/settings.json disable Copilot/Chat & auto port forwarding by default!
+        for sub in ["User", "Machine"] {
+            let s_path = data_dir.join("ide").join("user-data").join(sub).join("settings.json");
+            let s_json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&s_path).unwrap()).unwrap();
+            assert_eq!(s_json["chat.disableAIFeatures"], serde_json::json!(true));
+            assert_eq!(s_json["github.copilot.enable"]["*"], serde_json::json!(false));
+            assert_eq!(s_json["remote.autoForwardPorts"], serde_json::json!(false));
+            assert_eq!(s_json["remote.restoreForwardedPorts"], serde_json::json!(false));
+            assert_eq!(
+                s_json["remote.otherPortsAttributes"]["onAutoForward"],
+                serde_json::json!("ignore")
+            );
+            assert_eq!(s_json["telemetry.telemetryLevel"], serde_json::json!("off"));
+        }
 
         let argv_text = std::fs::read_to_string(&argv_log).unwrap();
         assert!(!argv_text.contains(&pw), "R-IDE-4: password leaked into argv!");

@@ -3524,4 +3524,93 @@ for line in sys.stdin:
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn g98_compact_snapshot_drops_duplicate_href_context_links_and_ax_tree() {
+        let mut elements = Vec::new();
+        let mut links = Vec::new();
+        for i in 0..120 {
+            let href = format!("https://news.ycombinator.com/item?id={}", 40_000_000 + i);
+            links.push(serde_json::Value::String(href.clone()));
+            elements.push(json!({
+                "ref": format!("e{}", i),
+                "tag": "a",
+                "label": format!("Show HN: Compact local browser agent story #{}", i),
+                "context": format!("123 points by hacker{} 2 hours ago | 45 comments | href=/item?id={}", i, 40_000_000 + i),
+                "displayContext": format!("123 points by hacker{} 2 hours ago | 45 comments | href=/item?id={}", i, 40_000_000 + i),
+                "href": href,
+                "resolvedHref": href,
+                "composerPayload": "h:csrf=secret_hidden_token",
+                "composerHash": "deadbeef",
+                "x": 120,
+                "y": 40 + i * 24,
+            }));
+        }
+        let ax_tree: Vec<serde_json::Value> = (0..120)
+            .map(|i| json!({ "role": "link", "name": format!("Show HN: Compact local browser agent story #{}", i) }))
+            .collect();
+        let raw_snap = json!({
+            "url": "https://news.ycombinator.com/",
+            "title": "Hacker News",
+            "elementCount": 120,
+            "nextRefId": 120,
+            "elements": elements,
+            "links": links,
+            "axNodeCount": 120,
+            "axTree": ax_tree,
+            "crossOriginFrames": [{ "src": "https://thirdparty.example/embed", "origin": "https://thirdparty.example", "unread": true }],
+            "hiddenNodesStripped": 0,
+            "textPreview": "Hacker News ".repeat(200),
+            "truncated": true,
+            "textOffset": 0,
+            "textLimit": 2500,
+            "textReturnedChars": 2400,
+            "textTruncated": true,
+            "nextTextOffset": 2400,
+            "textTotalChars": null,
+            "elementOffset": 0,
+            "elementLimit": 120,
+            "elementsTruncated": true,
+            "nextElementOffset": 120,
+            "elementsTotal": null,
+        });
+
+        let verbose_fenced = uab_core::fence_untrusted_data(
+            "https://news.ycombinator.com/",
+            "WEB",
+            &hub::compact_snapshot_for_agent(&raw_snap, true),
+            None,
+        );
+        let compact_val = hub::compact_snapshot_for_agent(&raw_snap, false);
+        let compact_fenced = uab_core::fence_untrusted_data_compact(
+            "https://news.ycombinator.com/",
+            "WEB",
+            &compact_val,
+            None,
+        );
+
+        assert!(verbose_fenced.len() > 55_000, "sanity check: verbose HN fixture was {} bytes", verbose_fenced.len());
+        assert!(
+            compact_fenced.len() < 20_500 && compact_fenced.len() * 3 < verbose_fenced.len(),
+            "G98 VIOLATION: compact 120-element HN snapshot still too large ({} chars vs verbose {} chars)",
+            compact_fenced.len(),
+            verbose_fenced.len()
+        );
+        // Must drop verbose/duplicate fields while preserving ref, tag, label, href, pagination, and crossOriginFrames!
+        assert!(compact_val.get("links").is_none());
+        assert!(compact_val.get("axTree").is_none());
+        assert!(compact_val.get("crossOriginFrames").is_some());
+        let first = &compact_val["elements"][0];
+        assert_eq!(first["ref"], "e0");
+        assert_eq!(first["tag"], "a");
+        assert!(first["label"].as_str().unwrap().contains("Show HN"));
+        assert_eq!(first["href"], "https://news.ycombinator.com/item?id=40000000");
+        assert!(first.get("resolvedHref").is_none());
+        assert!(first.get("context").is_none());
+        assert!(first.get("displayContext").is_none());
+        assert!(first.get("x").is_none());
+        // G62 hidden payload MUST stay stripped in BOTH compact AND verbose modes!
+        assert!(!compact_fenced.contains("secret_hidden_token"));
+        assert!(!verbose_fenced.contains("secret_hidden_token"));
+    }
 }

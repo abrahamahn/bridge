@@ -16,7 +16,7 @@ use uab_core::{
     ProvenanceTracker, ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager,
     TaskStepRecord, VaultError, classify_consequential_action_with_context,
     evaluate_critic_monotonic, extract_observed_checkout_for_target, extract_origin,
-    fence_untrusted_data,
+    fence_untrusted_data, fence_untrusted_data_compact,
     guard_attribute_value, has_query_or_fragment, infer_path_shape, infer_value_shape,
     is_canonical_provider_origin, is_snapshot_ref, make_untrusted_mcp_wrapper,
     mode_matrix_decision, parse_safe_http_url, redact_for_replay, sha256_hex,
@@ -62,6 +62,105 @@ pub fn strip_internal_snapshot_fields(snap: &Value) -> Value {
         }
     }
     cleaned
+}
+
+/// G98: Shrinks the agent-returned `browser_snapshot` JSON by default (~5x smaller on dense sites
+/// like Hacker News!) while Core keeps the full rich snapshot internally for ALL security gates.
+/// - Drops duplicate `resolvedHref` (keeps one canonical `href`), per-element `context`/`displayContext`,
+///   `x`/`y`, internal form fields, top-level `links`, and `axTree` unless `verbose == true`.
+/// - Always runs `strip_internal_snapshot_fields` first so G62 hidden form payloads NEVER leak even
+///   when `verbose == true`.
+pub fn compact_snapshot_for_agent(snap: &Value, verbose: bool) -> Value {
+    let cleaned = strip_internal_snapshot_fields(snap);
+    if verbose {
+        return cleaned;
+    }
+    let Some(obj) = cleaned.as_object() else {
+        return cleaned;
+    };
+    let mut out = serde_json::Map::new();
+    for key in [
+        "url",
+        "title",
+        "elementCount",
+        "textPreview",
+        "truncated",
+        "textOffset",
+        "textLimit",
+        "textReturnedChars",
+        "textTruncated",
+        "nextTextOffset",
+        "textTotalChars",
+        "elementOffset",
+        "elementLimit",
+        "elementsTruncated",
+        "nextElementOffset",
+        "elementsTotal",
+    ] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+        {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    if let Some(frames) = obj.get("crossOriginFrames").and_then(|v| v.as_array())
+        && !frames.is_empty()
+    {
+        out.insert("crossOriginFrames".to_string(), Value::Array(frames.clone()));
+    }
+    if let Some(stripped) = obj.get("hiddenNodesStripped").and_then(|v| v.as_u64())
+        && stripped > 0
+    {
+        out.insert("hiddenNodesStripped".to_string(), json!(stripped));
+    }
+    let compact_elements: Vec<Value> = obj
+        .get("elements")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|el| {
+                    let eo = el.as_object()?;
+                    let mut c = serde_json::Map::new();
+                    if let Some(v) = eo.get("ref") {
+                        c.insert("ref".to_string(), v.clone());
+                    }
+                    if let Some(v) = eo.get("tag") {
+                        c.insert("tag".to_string(), v.clone());
+                    }
+                    if let Some(v) = eo.get("type").filter(|v| !v.is_null()) {
+                        c.insert("type".to_string(), v.clone());
+                    }
+                    if let Some(v) = eo.get("role").filter(|v| !v.is_null()) {
+                        c.insert("role".to_string(), v.clone());
+                    }
+                    if let Some(v) = eo.get("label").and_then(|v| v.as_str())
+                        && !v.is_empty()
+                    {
+                        c.insert("label".to_string(), Value::String(v.to_string()));
+                    }
+                    if let Some(href) = eo
+                        .get("resolvedHref")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| eo.get("href").and_then(|v| v.as_str()))
+                        && !href.is_empty()
+                    {
+                        c.insert("href".to_string(), Value::String(href.to_string()));
+                    }
+                    if eo.get("attrMismatch").and_then(|v| v.as_bool()) == Some(true) {
+                        c.insert("attrMismatch".to_string(), Value::Bool(true));
+                    }
+                    if let Some(files) = eo.get("attachedFiles").and_then(|v| v.as_array())
+                        && !files.is_empty()
+                    {
+                        c.insert("attachedFiles".to_string(), Value::Array(files.clone()));
+                    }
+                    Some(Value::Object(c))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.insert("elements".to_string(), Value::Array(compact_elements));
+    Value::Object(out)
 }
 
 /// G37 (H-10) + G38 (H-11) + G43 (H-16) + G44 (H-18) + G45 (H-17) + G47 (H-20) + G48 (H-21):
@@ -2616,13 +2715,14 @@ impl UniversalMcpHub {
                 ),
                 tool_schema(
                     "browser_snapshot",
-                    "Extract Accessibility tree + interactive element refs (e0, e1...) and page text via chrome.debugger. Reports explicit truncation flags (`textTruncated`, `elementsTruncated`, `nextTextOffset`, `nextElementOffset`) and supports optional pagination (`textOffset`, `textLimit`, `elementOffset`, `elementLimit`).",
+                    "Extract interactive element refs (e0, e1...) and visible page text (including open Shadow DOM & same-origin iframes). Compact by default (ref, tag, label, href); pass `verbose: true` for full per-element context, links list, and AX tree. Reports explicit truncation flags (`textTruncated`, `elementsTruncated`, `nextTextOffset`, `nextElementOffset`) and supports pagination (`textOffset`, `textLimit`, `elementOffset`, `elementLimit`).",
                     json!({
                         "tabId": { "type": "string" },
                         "textOffset": { "type": "integer", "minimum": 0 },
                         "textLimit": { "type": "integer", "minimum": 100, "maximum": 12000 },
                         "elementOffset": { "type": "integer", "minimum": 0 },
-                        "elementLimit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                        "elementLimit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "verbose": { "type": "boolean" }
                     }),
                 ),
                 tool_schema(
@@ -3818,6 +3918,10 @@ impl UniversalMcpHub {
                         .authorize_browser(session, tool_name, Some(tid), cur_url.as_deref(), false)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
+                    let verbose = args
+                        .get("verbose")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let ref_start = *self.tab_next_ref.lock().unwrap().get(tid).unwrap_or(&0);
                     let snap_opts = SnapshotOpts {
                         ref_start,
@@ -3826,6 +3930,7 @@ impl UniversalMcpHub {
                         text_limit: args.get("textLimit").and_then(|v| v.as_u64()),
                         element_offset: args.get("elementOffset").and_then(|v| v.as_u64()),
                         element_limit: args.get("elementLimit").and_then(|v| v.as_u64()),
+                        include_ax_tree: verbose,
                     };
                     let snap = self
                         .browser
@@ -3878,15 +3983,16 @@ impl UniversalMcpHub {
                     } else {
                         None
                     };
-                    // G62: Strip internal raw form payloads & hashes (which hold hidden input values)
-                    // before serializing the snapshot back to the agent!
-                    let agent_snap = strip_internal_snapshot_fields(&snap);
-                    let fenced = self.ide_guard.redact_secret(&fence_untrusted_data(
-                        page_url,
-                        "WEB",
-                        &agent_snap,
-                        r2_warn,
-                    ));
+                    // G62 + G98: Strip internal raw form payloads & hashes AND drop duplicate href,
+                    // per-element context, coordinates, top-level links, and AX tree by default
+                    // (while Core keeps full metadata internally for all security checks!).
+                    let agent_snap = compact_snapshot_for_agent(&snap, verbose);
+                    let fenced_raw = if verbose {
+                        fence_untrusted_data(page_url, "WEB", &agent_snap, r2_warn)
+                    } else {
+                        fence_untrusted_data_compact(page_url, "WEB", &agent_snap, r2_warn)
+                    };
+                    let fenced = self.ide_guard.redact_secret(&fenced_raw);
                     Ok(json!({
                         "content": [{ "type": "text", "text": fenced }],
                         "isError": false

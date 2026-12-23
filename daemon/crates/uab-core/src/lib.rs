@@ -33,7 +33,8 @@ pub use security::{
     TabLeaseManager, classify_consequential_action, classify_consequential_action_with_context,
     compute_tool_schema_hash, extract_observed_checkout_for_target,
     extract_observed_checkout_from_snapshot, extract_origin, fence_untrusted_data,
-    guard_attribute_value, has_query_or_fragment, is_snapshot_ref, make_untrusted_mcp_wrapper,
+    fence_untrusted_data_compact, guard_attribute_value, has_query_or_fragment, is_snapshot_ref,
+    make_untrusted_mcp_wrapper,
     normalize_url, parse_and_fence_ics, parse_safe_http_url, sha256_hex,
 };
 pub use site_terms::{SitePolicyDecision, SiteTermsGuard};

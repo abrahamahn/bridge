@@ -2560,6 +2560,45 @@ impl UniversalMcpHub {
         self.enforce_site_policy(session, "navigation_gate", target_url, Some(tab_id), is_form)
     }
 
+    /// G100: Gate embedded iframe / subframe requests WITHOUT applying popup rules or closing the
+    /// parent tab. Blocks ONLY local IDE origin attempts, Vault secrets, or copied cross-origin text.
+    pub fn gate_subframe_request(
+        &self,
+        session: Option<&AgentSession>,
+        tab_id: &str,
+        target_url: &str,
+        post_data: Option<&str>,
+    ) -> Result<()> {
+        let decoded_url = uab_core::critic::normalize_for_security_checks(target_url);
+        let mut contains_secret = self.vault.redact_text(target_url) != target_url
+            || self.vault.redact_text(&decoded_url) != decoded_url;
+        if !contains_secret
+            && let Some(pd) = post_data
+            && !pd.is_empty()
+        {
+            let decoded_pd = uab_core::critic::normalize_for_security_checks(pd);
+            contains_secret = self.vault.redact_text(pd) != pd
+                || self.vault.redact_text(&decoded_pd) != decoded_pd;
+        }
+        if let Err(reason) = self.provenance.check_subframe_request(
+            session.map(|s| s.id.as_str()),
+            target_url,
+            post_data,
+            contains_secret,
+        ) {
+            let safe_reason = self.vault.redact_text(&reason);
+            let _ = self.store.record_audit(
+                "subframe_exfil_denied",
+                session.map(|s| s.id.as_str()),
+                Some("navigation_gate"),
+                false,
+                &format!("tab={}: {}", tab_id, safe_reason),
+            );
+            anyhow::bail!(safe_reason);
+        }
+        Ok(())
+    }
+
     pub fn emit(&self, event_type: &str, payload: Value) {
         let _ = self.events.send(LiveEvent {
             event_type: event_type.to_string(),

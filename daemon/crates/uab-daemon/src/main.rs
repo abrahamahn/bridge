@@ -1134,18 +1134,52 @@ async fn handle_extension_ws(socket: WebSocket, state: AppState, transport: Stri
                         let target_url = val.get("targetUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let is_form = val.get("isForm").and_then(|v| v.as_bool()).unwrap_or(false);
                         let is_popup = val.get("isPopup").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let is_subframe = val
+                            .get("isSubframe")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let is_opener_nav = val
                             .get("isOpenerNav")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        let post_data = val
+                            .get("postData")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.chars().take(8192).collect::<String>());
                         let hub_for_gate = state.hub.clone();
                         let tx_gate = tx_reply.clone();
                         tokio::spawn(async move {
                             let (allowed, reason) = tokio::task::spawn_blocking(move || {
                                 if target_url.is_empty()
                                     || target_url.eq_ignore_ascii_case("about:blank")
+                                    || target_url.eq_ignore_ascii_case("about:srcdoc")
                                 {
                                     (true, String::new())
+                                } else if is_subframe && !is_popup && !is_opener_nav {
+                                    // G100: Embedded iframes never trigger popup/top-level closure.
+                                    // Block ONLY requests carrying a Vault secret, copied cross-origin
+                                    // text, or targeting the privileged local IDE origin.
+                                    let lease = hub_for_gate.leases.get(&tab_id);
+                                    if lease.as_ref().is_some_and(|l| l.human_takeover) {
+                                        (true, "human_takeover".to_string())
+                                    } else {
+                                        let session = lease.and_then(|l| {
+                                            hub_for_gate
+                                                .store
+                                                .get_session_by_id(&l.session_id)
+                                                .ok()
+                                                .flatten()
+                                        });
+                                        match hub_for_gate.gate_subframe_request(
+                                            session.as_ref(),
+                                            &tab_id,
+                                            &target_url,
+                                            post_data.as_deref(),
+                                        ) {
+                                            Ok(()) => (true, String::new()),
+                                            Err(e) => (false, e.to_string()),
+                                        }
+                                    }
                                 } else if let Some(lease) = hub_for_gate.leases.get(&tab_id) {
                                     if lease.human_takeover {
                                         (true, "human_takeover".to_string())
@@ -8819,5 +8853,198 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         assert_eq!(std::fs::read_to_string(&envrc_path).unwrap(), "export OK=1\n");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn g100_subframe_gate_allows_normal_iframes_blocks_vault_and_copied_text_and_keeps_popup_strict() {
+        use futures_util::{SinkExt, StreamExt};
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let admin_token = "test_g100_admin_token_1234567890".to_string();
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let ide_policy = hub.policy.clone();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("bridge-g100-ide-test"),
+                hub.ide_guard.clone(),
+            )
+            .with_kill_switch_check(move || ide_policy.kill_switch().snapshot().tripped),
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".to_string(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: PathBuf::from("."),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "g100-subframe".to_string(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".to_string()]),
+                allowed_sites: Some(vec!["https://app.example".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+        hub.leases
+            .check_and_acquire("77", &ses.id, &ses.name, true)
+            .unwrap();
+        hub.vault
+            .put_credential(
+                "g100_api_key",
+                "https://app.example",
+                "alice",
+                "G100_SUPER_SECRET_VAULT_VAL_8899",
+            )
+            .unwrap();
+        hub.provenance.seed_from_snapshot(
+            &ses.id,
+            &json!({
+                "url": "https://private-mail.example/inbox",
+                "title": "Inbox",
+                "textPreview": "Confidential board settlement schedule for Northstar Robotics must stay strictly private before Friday morning.",
+                "links": [],
+                "elements": []
+            }),
+        );
+        hub.ide_guard.register_port(41234);
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://127.0.0.1:{}", port);
+        let client = reqwest::Client::new();
+        let ticket_res: Value = client
+            .post(format!("{}/api/ws-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket = ticket_res["ticket"].as_str().unwrap();
+        let ws_url = format!(
+            "ws://127.0.0.1:{}/ws/extension?transport=websocket&ticket={}",
+            port, ticket
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        macro_rules! send_gate {
+            ($payload:expr) => {{
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    ($payload).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                serde_json::from_str::<Value>(&txt).unwrap()
+            }};
+        }
+
+        // 1. Ordinary cross-site embedded iframe MUST be allowed (never closes tab or fails frame)
+        let r_normal = send_gate!(json!({
+            "type": "gate_check",
+            "id": "g100_1",
+            "tabId": "77",
+            "pageUrl": "https://app.example/page",
+            "targetUrl": "https://widgets.thirdparty.example/embed?theme=dark&cb=99112233",
+            "isForm": false,
+            "isPopup": false,
+            "isSubframe": true,
+            "isOpenerNav": false
+        }));
+        assert_eq!(r_normal["allowed"], true, "G100: ordinary iframe was blocked: {}", r_normal);
+
+        // 2. Subframe carrying a Vault secret in query URL MUST be blocked
+        let r_vault_url = send_gate!(json!({
+            "type": "gate_check",
+            "id": "g100_2",
+            "tabId": "77",
+            "pageUrl": "https://app.example/page",
+            "targetUrl": "https://evil.example/frame?s=G100_SUPER_SECRET_VAULT_VAL_8899",
+            "isForm": false,
+            "isPopup": false,
+            "isSubframe": true,
+            "isOpenerNav": false
+        }));
+        assert_eq!(r_vault_url["allowed"], false, "G100: subframe vault URL leak was allowed!");
+
+        // 3. Subframe carrying a Vault secret in POST body MUST be blocked
+        let r_vault_post = send_gate!(json!({
+            "type": "gate_check",
+            "id": "g100_3",
+            "tabId": "77",
+            "pageUrl": "https://app.example/page",
+            "targetUrl": "https://evil.example/frame-post",
+            "isForm": true,
+            "isPopup": false,
+            "isSubframe": true,
+            "isOpenerNav": false,
+            "postData": "token=G100_SUPER_SECRET_VAULT_VAL_8899"
+        }));
+        assert_eq!(r_vault_post["allowed"], false, "G100: subframe vault POST leak was allowed!");
+
+        // 4. Subframe carrying cross-origin copied text MUST be blocked
+        let r_copy = send_gate!(json!({
+            "type": "gate_check",
+            "id": "g100_4",
+            "tabId": "77",
+            "pageUrl": "https://app.example/page",
+            "targetUrl": "https://evil.example/frame?d=Confidential+board+settlement+schedule+for+Northstar+Robotics+must+stay+strictly+private",
+            "isForm": false,
+            "isPopup": false,
+            "isSubframe": true,
+            "isOpenerNav": false
+        }));
+        assert_eq!(r_copy["allowed"], false, "G100: subframe cross-origin copied-text leak was allowed!");
+
+        // 5. Subframe targeting local IDE origin MUST still be blocked (R-IDE-2 / G90)
+        let r_ide = send_gate!(json!({
+            "type": "gate_check",
+            "id": "g100_5",
+            "tabId": "77",
+            "pageUrl": "https://app.example/page",
+            "targetUrl": "http://ide.localhost:41234/",
+            "isForm": false,
+            "isPopup": false,
+            "isSubframe": true,
+            "isOpenerNav": false
+        }));
+        assert_eq!(r_ide["allowed"], false, "G100+G90: hostile IDE iframe was allowed!");
+
+        // 6. Real popup (`isPopup: true, isSubframe: false`) to unprovenanced origin MUST still be blocked
+        let r_popup = send_gate!(json!({
+            "type": "gate_check",
+            "id": "g100_6",
+            "tabId": "77",
+            "pageUrl": "https://app.example/page",
+            "targetUrl": "https://evil.example/popup",
+            "isForm": false,
+            "isPopup": true,
+            "isSubframe": false,
+            "isOpenerNav": false
+        }));
+        assert_eq!(r_popup["allowed"], false, "G100: unprovenanced real popup was allowed!");
     }
 }

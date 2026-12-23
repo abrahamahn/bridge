@@ -1692,6 +1692,117 @@ impl ProvenanceTracker {
         }
     }
 
+    /// G100: Gate embedded iframe / subframe requests WITHOUT applying top-level popup rules or
+    /// closing the host tab. Blocks ONLY:
+    /// 1. Local IDE origin targets (R-IDE-2 / G90)
+    /// 2. Requests carrying a protected Vault secret
+    /// 3. Requests carrying unapproved cross-origin copied text in URL query/fragment or POST body
+    pub fn check_subframe_request(
+        &self,
+        session_id: Option<&str>,
+        target_url: &str,
+        post_data: Option<&str>,
+        vault_redacted_changed: bool,
+    ) -> Result<(), String> {
+        let trimmed = target_url.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("about:blank")
+            || trimmed.eq_ignore_ascii_case("about:srcdoc")
+        {
+            return Ok(());
+        }
+        // R-IDE-2 / G90: Hostile web pages may never load or probe the embedded IDE in an iframe.
+        self.ide_guard.check_url(trimmed)?;
+
+        if vault_redacted_changed {
+            return Err(
+                "SUBFRAME_VAULT_SECRET_DENIED: embedded frame request carries a protected vault secret"
+                    .to_string(),
+            );
+        }
+
+        if let Some(sid) = session_id
+            && let Ok(parsed) = url::Url::parse(trimmed)
+            && matches!(parsed.scheme(), "http" | "https")
+        {
+            let target_origin = parsed.origin().ascii_serialization().to_ascii_lowercase();
+            let mut map = self.inner.lock().unwrap();
+            if let Some(entry) = map.get_mut(sid) {
+                for (_k, v) in parsed.query_pairs() {
+                    if let Some(orig) =
+                        match_cross_origin_in_entry(entry, &target_origin, &v, false, false)
+                    {
+                        return Err(format!(
+                            "SUBFRAME_COPIED_TEXT_DENIED: embedded frame request carries text copied from another origin ({}) into {}",
+                            orig, target_origin
+                        ));
+                    }
+                }
+                if let Some(q) = parsed.query()
+                    && let Some(orig) =
+                        match_cross_origin_in_entry(entry, &target_origin, q, false, false)
+                {
+                    return Err(format!(
+                        "SUBFRAME_COPIED_TEXT_DENIED: embedded frame query carries text copied from another origin ({}) into {}",
+                        orig, target_origin
+                    ));
+                }
+                if let Some(frag) = parsed.fragment() {
+                    let decoded = url::form_urlencoded::parse(frag.as_bytes())
+                        .map(|(_, v)| v.into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if let Some(orig) =
+                        match_cross_origin_in_entry(entry, &target_origin, frag, false, false)
+                            .or_else(|| {
+                                match_cross_origin_in_entry(
+                                    entry,
+                                    &target_origin,
+                                    &decoded,
+                                    false,
+                                    false,
+                                )
+                            })
+                    {
+                        return Err(format!(
+                            "SUBFRAME_COPIED_TEXT_DENIED: embedded frame fragment carries text copied from another origin ({}) into {}",
+                            orig, target_origin
+                        ));
+                    }
+                }
+                if let Some(body) = post_data.filter(|b| !b.trim().is_empty()) {
+                    if let Some(orig) =
+                        match_cross_origin_in_entry(entry, &target_origin, body, false, false)
+                    {
+                        return Err(format!(
+                            "SUBFRAME_COPIED_TEXT_DENIED: embedded frame POST body carries text copied from another origin ({}) into {}",
+                            orig, target_origin
+                        ));
+                    }
+                    let decoded_body = url::form_urlencoded::parse(body.as_bytes())
+                        .map(|(_, v)| v.into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !decoded_body.trim().is_empty()
+                        && let Some(orig) = match_cross_origin_in_entry(
+                            entry,
+                            &target_origin,
+                            &decoded_body,
+                            false,
+                            false,
+                        )
+                    {
+                        return Err(format!(
+                            "SUBFRAME_COPIED_TEXT_DENIED: embedded frame POST payload carries text copied from another origin ({}) into {}",
+                            orig, target_origin
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// G84: Clears the rolling contiguous typed buffer for `dest_url` after an explicitly human-approved copy
     /// finishes (while preserving unordered pair counters so further unapproved split chunks stay caught).
     pub fn clear_typed_history_for_dest(&self, session_id: &str, dest_url: &str) {

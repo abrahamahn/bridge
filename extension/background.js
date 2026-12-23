@@ -48,6 +48,7 @@ chrome.alarms?.onAlarm?.addListener((alarm) => {
 
 chrome.debugger.onDetach.addListener(async (source, reason) => {
   if (typeof source.tabId === 'number') {
+    clearChildSessionsForTab(source.tabId);
     state.attachedTabs.delete(source.tabId);
     // CEF/Extension memo §6: treat user clicking Cancel on Chrome debugger infobar as a HARD STOP!
     if (reason === 'canceled_by_user') {
@@ -71,6 +72,7 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  clearChildSessionsForTab(tabId);
   pendingTakeovers.delete(tabId);
   tabProvenance.delete(tabId);
   if (state.attachedTabs.delete(tabId)) {
@@ -523,13 +525,18 @@ async function closeTab(tabId) {
 }
 
 async function navigateTab(tabId, url) {
-  // Seed Core-approved navigation URL into tab provenance and arm lease (E2/E3)
+  // Seed Core-approved navigation URL into tab provenance and arm lease + debugger gates (E2/E3/G100)
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
   const norm = normalizeUrlSafe(url);
   if (norm) prov.links.add(norm);
   const orig = extractOriginSafe(url);
   if (orig) prov.origin = orig;
+  try {
+    await ensureAttached(tabId);
+  } catch {
+    // Restricted internal pages cannot attach chrome.debugger; keep navigating cleanly
+  }
   const updated = await chrome.tabs.update(tabId, { url });
   return serializeTab(updated);
 }
@@ -552,7 +559,17 @@ async function groupTabForAgent(tabId, title, color) {
   return { grouped: true, groupId, title, color: safeColor };
 }
 
-const tabProvenance = new Map(); // tabId -> { origin: string|null, links: Set<string>, leased: boolean, humanTakeover: boolean, agentInFlightUntil: number }
+const tabProvenance = new Map(); // tabId -> { origin: string|null, mainFrameId: string|null, links: Set<string>, leased: boolean, humanTakeover: boolean, agentInFlightUntil: number }
+// G100: Track auto-attached child CDP sessions by type (`page`, `iframe`, `worker`, etc.) so
+// embedded frames and workers are NEVER treated as popups or closed via Target.closeTarget!
+const childSessions = new Map(); // sessionId -> { type: string, targetId: string, parentTabId: number }
+
+function clearChildSessionsForTab(tabId) {
+  for (const [sid, meta] of childSessions) {
+    if (meta.parentTabId === tabId) childSessions.delete(sid);
+  }
+}
+
 // TK-1: blocked navigations waiting for an explicit, trusted takeover decision in the side panel (never in-page!).
 const pendingTakeovers = new Map(); // tabId -> { host: string, at: number }
 
@@ -628,6 +645,7 @@ function getOrInitTabProv(tabId) {
   if (!prov) {
     prov = {
       origin: null,
+      mainFrameId: null,
       links: new Set(),
       leased: false,
       humanTakeover: false,
@@ -673,7 +691,10 @@ let gateReqCounter = 0;
 // E4 + G79: Single decision point — ask Rust Core over the authenticated WS/Native bridge.
 // Uses a 1500ms timeout per attempt and ONE safe retry of the gate check (never resubmitting any
 // form) if the first check times out under tight host memory/CPU, staying strictly fail-closed!
-async function askCoreNavigationGateOnce({ tabId, pageUrl, targetUrl, isForm, isPopup, isOpenerNav }, timeoutMs) {
+async function askCoreNavigationGateOnce(
+  { tabId, pageUrl, targetUrl, isForm, isPopup, isSubframe, isOpenerNav, postData },
+  timeoutMs
+) {
   const reqId = `g_${Date.now()}_${++gateReqCounter}`;
   return await new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -690,7 +711,7 @@ async function askCoreNavigationGateOnce({ tabId, pageUrl, targetUrl, isForm, is
       resolve({ ...decision, timedOut: false });
     });
 
-    const sent = sendToDaemon({
+    const payload = {
       type: 'gate_check',
       id: reqId,
       tabId: String(tabId),
@@ -698,8 +719,13 @@ async function askCoreNavigationGateOnce({ tabId, pageUrl, targetUrl, isForm, is
       targetUrl,
       isForm: Boolean(isForm),
       isPopup: Boolean(isPopup),
+      isSubframe: Boolean(isSubframe),
       isOpenerNav: Boolean(isOpenerNav),
-    });
+    };
+    if (typeof postData === 'string' && postData.length > 0) {
+      payload.postData = postData.slice(0, 8192);
+    }
+    const sent = sendToDaemon(payload);
     if (!sent) {
       clearTimeout(timer);
       pendingGateChecks.delete(reqId);
@@ -713,7 +739,7 @@ async function askCoreNavigationGateOnce({ tabId, pageUrl, targetUrl, isForm, is
 }
 
 async function askCoreNavigationGate(req) {
-  if (!req?.targetUrl || req.targetUrl === 'about:blank') {
+  if (!req?.targetUrl || req.targetUrl === 'about:blank' || req.targetUrl === 'about:srcdoc') {
     return { allowed: true, reason: '' };
   }
   const first = await askCoreNavigationGateOnce(req, 1500);
@@ -725,88 +751,226 @@ async function askCoreNavigationGate(req) {
   return { allowed: second.allowed, reason: second.reason };
 }
 
-// R11 + R13 + E1/E2/E3/E4 CDP navigation & popup interception:
+async function resolveChildSessionMeta(tabId, sessionId) {
+  const cached = childSessions.get(sessionId);
+  if (cached) return cached;
+  try {
+    const res = await chrome.debugger.sendCommand(
+      { tabId, sessionId },
+      'Target.getTargetInfo',
+      {}
+    );
+    const info = res?.targetInfo || {};
+    const meta = {
+      type: String(info.type || 'unknown').toLowerCase(),
+      targetId: String(info.targetId || ''),
+      parentTabId: tabId,
+    };
+    childSessions.set(sessionId, meta);
+    return meta;
+  } catch {
+    return { type: 'unknown', targetId: '', parentTabId: tabId };
+  }
+}
+
+async function isMainSessionSubframe(tabId, frameId, prov) {
+  if (!frameId) return false;
+  if (prov?.mainFrameId && frameId === prov.mainFrameId) return false;
+  try {
+    const tree = await chrome.debugger.sendCommand({ tabId }, 'Page.getFrameTree', {});
+    const mainId = tree?.frameTree?.frame?.id || null;
+    if (mainId) {
+      if (prov) prov.mainFrameId = mainId;
+      return frameId !== mainId;
+    }
+  } catch {}
+  return false;
+}
+
+// R11 + R13 + E1/E2/E3/E4 + G100 CDP navigation, subframe, & popup interception:
 // - Gate stays armed for the ENTIRE tab lease (paused ONLY during explicit human Take Over, E2!)
-// - Every decision is delegated to Rust Core over WS with a 150ms fail-closed timeout (E4!)
-// - Child popup sessions (including `about:blank`, E1!) enable Fetch + Target.setAutoAttach BEFORE resuming!
+// - Every decision is delegated to Rust Core over WS (E4/G79)
+// - Popup rules (`Target.closeTarget` / `isPopup: true`) apply STRICTLY to `targetInfo.type === 'page'`!
+//   Embedded `iframe` and worker targets are NEVER closed; subframe requests are blocked ONLY if
+//   they carry a Vault secret, copied cross-origin text, or target the local IDE (leaving the host tab open!).
 chrome.debugger.onEvent?.addListener(async (source, method, params) => {
   const tabId = source?.tabId;
   if (typeof tabId !== 'number') return;
   const sessionTarget = source?.sessionId ? { tabId, sessionId: source.sessionId } : { tabId };
 
+  if (method === 'Target.detachedFromTarget') {
+    if (params?.sessionId) childSessions.delete(params.sessionId);
+    return;
+  }
+
+  if (method === 'Page.frameNavigated' && !source?.sessionId) {
+    if (params?.frame && !params.frame.parentId && params.frame.id) {
+      getOrInitTabProv(tabId).mainFrameId = params.frame.id;
+    }
+    return;
+  }
+
   if (method === 'Fetch.requestPaused' && params?.requestId) {
     const reqUrl = params.request?.url || '';
     const reqMethod = (params.request?.method || 'GET').toUpperCase();
+    const postData =
+      typeof params.request?.postData === 'string' ? params.request.postData.slice(0, 8192) : undefined;
     const prov = tabProvenance.get(tabId);
-    // E2: Gate is active for the entire leased tab (paused only when human explicitly took over)
-    const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
-    let decision = { allowed: true, reason: '' };
-    if (gateActive) {
-      let pageUrl = prov?.origin || '';
-      try {
-        const tab = await chrome.tabs.get(tabId);
-        if (tab?.url) pageUrl = tab.url;
-      } catch {}
-      const gatePromise = askCoreNavigationGate({
-        tabId,
-        pageUrl,
-        targetUrl: reqUrl,
-        isForm: reqMethod === 'POST',
-        isPopup: Boolean(source?.sessionId),
-        isOpenerNav: false,
+
+    // G76 + G100: Register an in-flight top-level gate token SYNCHRONOUSLY before any `await`,
+    // and release it ONLY AFTER `prov.lastBlockedNav` is recorded (eliminates microtask races
+    // with `waitForBlockedNavigation` while removing it early if the request turns out to be a subframe).
+    let releaseInFlightGate = null;
+    let inFlightToken = null;
+    if (!source?.sessionId && prov?.inFlightGates) {
+      inFlightToken = new Promise((resolve) => {
+        releaseInFlightGate = resolve;
       });
-      prov?.inFlightGates?.add(gatePromise);
-      try {
-        decision = await gatePromise;
-      } finally {
-        prov?.inFlightGates?.delete(gatePromise);
-      }
+      prov.inFlightGates.add(inFlightToken);
     }
+    const clearInFlightGate = () => {
+      if (inFlightToken) {
+        prov?.inFlightGates?.delete(inFlightToken);
+        inFlightToken = null;
+      }
+      if (releaseInFlightGate) {
+        releaseInFlightGate();
+        releaseInFlightGate = null;
+      }
+    };
+
     try {
-      if (!decision.allowed) {
-        const reason = decision.reason || `R11 blocked unprovenanced navigation to ${reqUrl}`;
-        if (prov) {
-          prov.lastBlockedNav = { url: reqUrl, reason, at: Date.now() };
-        }
-        // G76: Use 'Aborted' (net::ERR_ABORTED) so Chrome cancels the blocked navigation cleanly
-        // BEFORE sending any bytes AND keeps the tab on its existing page instead of stranding
-        // it on chrome-error://chromewebdata/!
-        await chrome.debugger.sendCommand(sessionTarget, 'Fetch.failRequest', {
-          requestId: params.requestId,
-          errorReason: 'Aborted',
-        });
-        sendToDaemon({
-          type: 'security_event',
-          eventType: 'click_nav_provenance_denied',
-          tabId: String(tabId),
-          url: reqUrl,
-          reason,
-        });
-        // TK-1: Record blocked navigation for the Side Panel (never inject an in-page takeover button or resumeUrl!)
-        const agentBusy = Boolean(prov && prov.agentInFlightUntil > Date.now());
-        if (!agentBusy) {
-          void noteBlockedNavigation(tabId, reqUrl);
-          chrome.runtime
-            .sendMessage({
-              type: 'uab:human_nav_blocked',
-              tabId: String(tabId),
-            })
-            .catch(() => {});
-        }
+      let isPopup = false;
+      let isSubframe = false;
+      if (source?.sessionId) {
+        const meta = await resolveChildSessionMeta(tabId, source.sessionId);
+        isPopup = meta.type === 'page';
+        isSubframe = !isPopup;
       } else {
-        await chrome.debugger.sendCommand(sessionTarget, 'Fetch.continueRequest', {
-          requestId: params.requestId,
+        isSubframe = await isMainSessionSubframe(tabId, params.frameId, prov);
+        if (isSubframe) {
+          clearInFlightGate();
+        }
+      }
+
+      // E2: Gate is active for the entire leased tab (paused only when human explicitly took over)
+      const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
+      let decision = { allowed: true, reason: '' };
+      if (gateActive) {
+        let pageUrl = prov?.origin || '';
+        try {
+          const tab = await chrome.tabs.get(tabId);
+          if (tab?.url) pageUrl = tab.url;
+        } catch {}
+        decision = await askCoreNavigationGate({
+          tabId,
+          pageUrl,
+          targetUrl: reqUrl,
+          isForm: reqMethod === 'POST',
+          isPopup,
+          isSubframe,
+          isOpenerNav: false,
+          postData,
         });
       }
-    } catch {
-      // Tab or child session may have closed
+      try {
+        if (!decision.allowed) {
+          const reason =
+            decision.reason ||
+            (isSubframe
+              ? `G100 blocked subframe exfiltration request to ${reqUrl}`
+              : `R11 blocked unprovenanced navigation to ${reqUrl}`);
+          if (!isSubframe && prov) {
+            prov.lastBlockedNav = { url: reqUrl, reason, at: Date.now() };
+          }
+          // G76: Use 'Aborted' (net::ERR_ABORTED) so Chrome cancels the blocked request cleanly
+          // BEFORE sending any bytes AND keeps the host tab open on its existing page!
+          await chrome.debugger.sendCommand(sessionTarget, 'Fetch.failRequest', {
+            requestId: params.requestId,
+            errorReason: 'Aborted',
+          });
+          sendToDaemon({
+            type: 'security_event',
+            eventType: isSubframe
+              ? 'subframe_exfil_denied'
+              : isPopup
+                ? 'popup_provenance_denied'
+                : 'click_nav_provenance_denied',
+            tabId: String(tabId),
+            url: reqUrl,
+            reason,
+          });
+          if (!isSubframe) {
+            // TK-1: Record blocked top-level navigation for the Side Panel (never inject an in-page takeover button!)
+            const agentBusy = Boolean(prov && prov.agentInFlightUntil > Date.now());
+            if (!agentBusy) {
+              void noteBlockedNavigation(tabId, reqUrl);
+              chrome.runtime
+                .sendMessage({
+                  type: 'uab:human_nav_blocked',
+                  tabId: String(tabId),
+                })
+                .catch(() => {});
+            }
+          }
+        } else {
+          await chrome.debugger.sendCommand(sessionTarget, 'Fetch.continueRequest', {
+            requestId: params.requestId,
+          });
+        }
+      } catch {
+        // Tab or child session may have closed
+      }
+    } finally {
+      clearInFlightGate();
     }
     return;
   }
 
   if (method === 'Target.attachedToTarget' && params?.targetInfo) {
     const info = params.targetInfo;
+    const targetType = String(info.type || '').toLowerCase();
     const childSessionId = params.sessionId;
+    if (childSessionId) {
+      childSessions.set(childSessionId, {
+        type: targetType,
+        targetId: String(info.targetId || ''),
+        parentTabId: tabId,
+      });
+    }
+
+    // G100: NEVER apply popup rules or call Target.closeTarget on `iframe`, `worker`,
+    // `service_worker`, `shared_worker`, or any non-`page` target! Calling Target.closeTarget
+    // on an OOPIF iframe kills the host tab's WebContents.
+    if (targetType !== 'page') {
+      if (childSessionId) {
+        const childTarget = { tabId, sessionId: childSessionId };
+        try {
+          if (targetType === 'iframe') {
+            // Enable Document Fetch on OOPIF iframes (for vault-secret/copied-text exfil checks)
+            // and nested Target.setAutoAttach (so real `page` popups opened from inside iframes
+            // are still caught!), then ALWAYS resume the iframe so it never hangs.
+            await chrome.debugger.sendCommand(childTarget, 'Fetch.enable', {
+              patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
+            });
+            await chrome.debugger.sendCommand(childTarget, 'Target.setAutoAttach', {
+              autoAttach: true,
+              waitForDebuggerOnStart: true,
+              flatten: true,
+            });
+          }
+        } catch {
+          // Sandboxed/opaque iframes may reject Fetch/Target domains; still resume below.
+        } finally {
+          try {
+            await chrome.debugger.sendCommand(childTarget, 'Runtime.runIfWaitingForDebugger', {});
+          } catch {}
+        }
+      }
+      return;
+    }
+
+    // Genuine `page` target (popup opened via window.open / target="_blank")
     const popupUrl = info.url || '';
     const prov = tabProvenance.get(tabId);
     const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
@@ -818,14 +982,21 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
         targetUrl: popupUrl,
         isForm: false,
         isPopup: true,
+        isSubframe: false,
         isOpenerNav: false,
       });
     }
     try {
-      if (!decision.allowed && info.targetId) {
-        await chrome.debugger.sendCommand(sessionTarget, 'Target.closeTarget', {
-          targetId: info.targetId,
-        });
+      if (!decision.allowed && info.targetId && info.targetId !== prov?.mainFrameId) {
+        try {
+          await chrome.debugger.sendCommand({ tabId }, 'Target.closeTarget', {
+            targetId: info.targetId,
+          });
+        } catch {
+          await chrome.debugger.sendCommand(sessionTarget, 'Target.closeTarget', {
+            targetId: info.targetId,
+          });
+        }
         sendToDaemon({
           type: 'security_event',
           eventType: 'popup_provenance_denied',
@@ -880,9 +1051,17 @@ async function syncAttachedTargetsFromChrome() {
 }
 
 async function armDebuggerGates(target) {
-  // S2 spec §A3: Enable Document Fetch interception (R11) and auto-attach paused popups (R13)
+  // S2 spec §A3 + G100: Record mainFrameId first, then enable Document Fetch interception (R11)
+  // and auto-attach paused child targets (R13 popups; G100 iframes/workers stay open).
   try {
     await chrome.debugger.sendCommand(target, 'Page.enable', {});
+    try {
+      const tree = await chrome.debugger.sendCommand(target, 'Page.getFrameTree', {});
+      const mainId = tree?.frameTree?.frame?.id || null;
+      if (mainId && typeof target?.tabId === 'number') {
+        getOrInitTabProv(target.tabId).mainFrameId = mainId;
+      }
+    } catch {}
     await chrome.debugger.sendCommand(target, 'Fetch.enable', {
       patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
     });
@@ -933,6 +1112,7 @@ async function ensureAttached(tabId) {
 }
 
 async function detachTab(tabId) {
+  clearChildSessionsForTab(tabId);
   try {
     await chrome.debugger.detach({ tabId });
   } catch {
@@ -1109,6 +1289,13 @@ async function snapshotTab(tabId, opts = null) {
       const n = normalizeUrlSafe(l);
       if (n) prev.links.add(n);
     }
+  }
+  // G98 + G100: Always ensure chrome.debugger (Fetch + Target.setAutoAttach gates) is attached
+  // even when default compact snapshots use chrome.scripting without Accessibility.getFullAXTree!
+  try {
+    await ensureAttached(tabId);
+  } catch {
+    // Non-fatal on restricted chrome:// pages
   }
 
   return {

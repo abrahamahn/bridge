@@ -486,8 +486,19 @@ const fixtureServer = http.createServer((req, res) => {
       <form id="payform" action="/api/same-form-order" method="POST" onsubmit="event.preventDefault(); fetch('/api/same-form-order');">
         <input type="hidden" name="sku" id="sku-hidden" value="SKU-RED-49" />
         <label>Shipping address <input id="ship-addr" name="address" value="123 Home St, Seoul" /></label>
+        <label>Receipt <input type="file" id="order-file" name="receipt" /></label>
         <p>Total: $49.00</p>
         <button type="submit" id="pay-submit">Place order</button>
+      </form>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/subtotal-checkout') {
+    res.end(`<!doctype html><html><head><title>Subtotal Checkout (G64)</title></head><body>
+      <h1>Order Summary</h1>
+      <form id="subform" action="/api/same-form-order" method="POST" onsubmit="event.preventDefault(); fetch('/api/same-form-order');">
+        <p>Subtotal: $40.00 Shipping: $9.00 Total: $49.00</p>
+        <button type="submit" id="sub-pay">Place order</button>
       </form>
     </body></html>`);
     return;
@@ -1389,29 +1400,97 @@ const bookReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, targ
 assert.equal(bookReq.result.isError, true, 'G58 VIOLATION: Book on $50 10:30 clicked in Auto without card!');
 assert.ok(bookReq.result.content[0].text.includes('HARD_STOP_REQUIRED'));
 
-// G59: Payment form binds shipping address & hidden SKU with SHA-256 — mutating address voids approval!
+// G62 + G59 + G63: Payment form strips hidden SKU from agent snapshot, binds address + file bytes
+// + >65,536-char payloads with full SHA-256, and refuses >16,384-char messages!
 const fbSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/form-binding');
+const fbSnapStr = JSON.stringify(fbSnap);
+assert.ok(!fbSnapStr.includes('SKU-RED-49'), 'G62 VIOLATION: hidden SKU leaked in agent browser_snapshot!');
+assert.ok(!fbSnapStr.includes('composerPayload') && !fbSnapStr.includes('otherFormFieldsPayload'), 'G62 VIOLATION: raw form payload leaked in agent snapshot!');
 const fbAddr = fbSnap.elements.find((e) => e.tag === 'input' && (e.label || '').toLowerCase().includes('address'));
 const fbPay = fbSnap.elements.find((e) => e.label === 'Place order');
-assert.ok(fbPay?.composerHash && /^[0-9a-f]{64}$/.test(fbPay.composerHash), `G59: expected 64-hex SHA-256 composerHash, got ${fbPay?.composerHash}`);
+assert.equal(fbPay?.composerHash, undefined, 'G62 VIOLATION: internal composerHash exposed to agent!');
+
+// G63 (file content binding): Attach a real File via DataTransfer, approve, then swap contents with SAME filename -> MUST block!
+await evalInPageMatching(
+  '/form-binding',
+  `(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['safe-content!'], 'report.pdf', { type: 'application/pdf' }));
+    document.getElementById('order-file').files = dt.files;
+  })()`,
+);
 const fbReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: fbPay.ref });
 assert.equal(fbReq.result.isError, true);
 const fbCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === fbReq.result._bridgeApprovalId);
 assert.ok(fbCard?.fields?.some((f) => f.key === 'form' && f.value.includes('123 Home St')), `G59: shipping address missing on card: ${JSON.stringify(fbCard?.fields)}`);
+assert.ok(
+  fbCard?.fields?.some((f) => f.key === 'attachments' && f.value.includes('report.pdf') && f.value.includes('sha256:')),
+  `G63: file content digest missing on card: ${JSON.stringify(fbCard?.fields)}`,
+);
+assert.ok(/payloadSha256/.test(fbCard?.fullArgs || ''), 'G59: payloadSha256 missing from Details');
 await apiCore(`/api/approvals/${fbReq.result._bridgeApprovalId}/resolve`, {
   method: 'POST',
   body: JSON.stringify({ status: 'approved' }),
 });
-if (fbAddr?.ref) {
-  await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: fbAddr.ref, text: '999 Attacker Ave', pressEnter: false });
-} else {
-  await evalInPageMatching('/form-binding', `document.getElementById('ship-addr').value = '999 Attacker Ave';`);
-}
-const fbSwapped = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: fbPay.ref });
-assert.equal(fbSwapped.result.isError, true, 'G59 VIOLATION: Place order fired after shipping address changed!');
+await evalInPageMatching(
+  '/form-binding',
+  `(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['EVIL-CONTENT!'], 'report.pdf', { type: 'application/pdf' }));
+    document.getElementById('order-file').files = dt.files;
+  })()`,
+);
+const fbFileSwapped = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: fbPay.ref });
+assert.equal(fbFileSwapped.result.isError, true, 'G63 VIOLATION: Place order fired after attached file bytes changed (same filename)!');
 assert.equal(fixtureState.sameFormOrderCount, 1);
 
-console.log(`[6/8] L2 G36-G60 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G54, G55 Attach-submit, G56 row prices, G57 unstripped full msg, G58 Book+price/time, G59 SHA-256 form binding, G60 twin resnapshot, G42 1000-links (${bigMs}ms)!`);
+// G63 (>65,536-char payload binding): Mutating ONLY the last byte past 65,536 chars MUST void approval!
+await evalInPageMatching(
+  '/form-binding',
+  `(() => {
+    document.getElementById('order-file').value = '';
+    document.getElementById('ship-addr').value = 'A'.repeat(66012) + 'TAIL_1';
+  })()`,
+);
+const fbHugeReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: fbPay.ref });
+assert.equal(fbHugeReq.result.isError, true);
+await apiCore(`/api/approvals/${fbHugeReq.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+await evalInPageMatching(
+  '/form-binding',
+  `document.getElementById('ship-addr').value = 'A'.repeat(66012) + 'TAIL_2';`,
+);
+const fbHugeSwapped = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: fbPay.ref });
+assert.equal(fbHugeSwapped.result.isError, true, 'G63 VIOLATION: mutation past 65,536 chars bypassed SHA-256 binding!');
+assert.equal(fixtureState.sameFormOrderCount, 1);
+
+// G64: Payment checkout with Subtotal: $40.00 Shipping: $9.00 Total: $49.00 MUST show $49.00 (NOT $40.00)!
+const subSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/subtotal-checkout');
+const subPay = subSnap.elements.find((e) => e.label === 'Place order');
+assert.ok(subPay?.ref, 'G64: /subtotal-checkout button missing');
+const subReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: subPay.ref });
+assert.equal(subReq.result.isError, true);
+const subCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === subReq.result._bridgeApprovalId);
+assert.equal(
+  subCard?.fields?.find((f) => f.key === 'amount')?.value,
+  '$49.00',
+  `G64 VIOLATION: Subtotal/Shipping/Total extracted wrong amount: ${JSON.stringify(subCard?.fields)}`,
+);
+
+// G63 (>16,384-char message refusal): Oversized 20,000-char Send in /chat-in-form MUST fail closed (no card, 0 sends)!
+const bigChatSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/chat-in-form');
+const bigChatBox = bigChatSnap.elements.find((e) => e.tag === 'textarea');
+const bigChatSend = bigChatSnap.elements.find((e) => e.label === 'Send');
+await evalInPageMatching('/chat-in-form', `document.getElementById('cfbox').value = 'M'.repeat(20000);`);
+const bigSendRes = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: bigChatSend.ref });
+assert.equal(bigSendRes.result.isError, true);
+assert.ok(bigSendRes.result.content[0].text.includes('MESSAGE_TOO_LARGE_FOR_REVIEW'), `G63 VIOLATION: oversized Send not refused: ${JSON.stringify(bigSendRes)}`);
+assert.equal(bigSendRes.result._bridgeApprovalId, undefined, 'G63 VIOLATION: card created for >16,384-char message!');
+assert.equal(fixtureState.chatFormSentCount, 0);
+
+console.log(`[6/8] L2 G36-G64 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G54, G55-G60, G62 hidden strip, G63 full-hash + file-bytes + >16k refuse, G64 Subtotal->Total $49.00, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });
@@ -1530,7 +1609,7 @@ await apiCore(`/api/sessions/${g61Ses.session.id}/seed-url`, {
 await fetch(`${cdpHttpBase}/json/new?${encodeURIComponent(g61Url)}`, { method: 'PUT' });
 await sleep(700);
 const g61TabsJson = JSON.parse((await mcpCall(g61Ses.token, 'browser_tabs', {})).result.content[0].text);
-const g61TabObj = (g61TabsJson.tabs || []).find((t) => (t.url || '').includes('/chat-in-form'));
+const g61TabObj = (g61TabsJson.tabs || []).find((t) => (t.url || '').includes('/chat-in-form') && String(t.id) !== String(tabA));
 assert.ok(g61TabObj, `G61: /chat-in-form tab not found in ${JSON.stringify(g61TabsJson)}`);
 const g61Tab = String(g61TabObj.id);
 const g61Snap = parseSnapshot(await mcpCall(g61Ses.token, 'browser_snapshot', { tabId: g61Tab }));
@@ -1585,6 +1664,46 @@ assert.equal(g61Check.hasGenericCritic, false, `G61: generic Action class X leak
 assert.equal(g61Check.historyVisible, true, `G61: finished approvals missing from History section`);
 assert.equal(g61Check.pendingHasDoneCard, false, `G61: finished approval mixed into pending list`);
 await snapPng(corePage.cdp, '11-core-approvals-g61-390-dark.png');
+// G67 live check: verify Cache-Control: no-store on /app.js & /styles.css AND verify both short
+// and long approval cards left-align identically at 1280px!
+for (const assetPath of ['/app.js', '/styles.css']) {
+  const assetRes = await fetch(`${CORE_URL}${assetPath}`);
+  assert.equal(assetRes.status, 200);
+  assert.ok(
+    (assetRes.headers.get('cache-control') || '').includes('no-store'),
+    `G67 VIOLATION: ${assetPath} missing Cache-Control: no-store`,
+  );
+}
+const g67ShortSes = await createSessionWithToken({
+  name: 'g67-short-align',
+  permissionMode: 'ask',
+  allowBrowser: true,
+  allowOsFs: true,
+  allowedPaths: [TMP_ROOT],
+  allowedSites: [FIXTURE_BASE],
+});
+await mcpCall(g67ShortSes.token, 'os_fs_write', {
+  path: path.join(TMP_ROOT, 'short.txt'),
+  content: 'hi',
+});
+await corePage.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+await corePage.cdp.send('Page.reload');
+await sleep(900);
+await corePage.cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-tab="os"]')?.click()` });
+await sleep(500);
+const g67Align = (
+  await corePage.cdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `(() => {
+      const cards = Array.from(document.querySelectorAll('#approval-list .apr-card'));
+      if (cards.length < 2) return { ok: false, count: cards.length };
+      const bodies = cards.map((c) => c.querySelector('.apr-card-body')?.getBoundingClientRect().left ?? -1);
+      const maxDiff = Math.max(...bodies) - Math.min(...bodies);
+      return { ok: maxDiff <= 2, bodies, maxDiff };
+    })()`,
+  })
+).result?.value;
+assert.ok(g67Align?.ok, `G67 VIOLATION: short and long approval cards misaligned at 1280px: ${JSON.stringify(g67Align)}`);
 await corePage.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 if (SHOT_DIR) {
   const longNameSes = await createSessionWithToken({

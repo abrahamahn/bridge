@@ -882,14 +882,99 @@ fn extract_all_currency_amounts(text: &str) -> Vec<String> {
     out
 }
 
+/// G64: Whole-word, final-total currency extraction.
+/// - Never matches `"total"` inside `"subtotal"` / `"sub-total"` / `"sub total"`.
+/// - Prefers explicit final-total phrases (`grand total`, `order total`, `total due`, `amount due`,
+///   `balance due`, `final total`, `to pay`, `결제금액`, `합계`, `총액`) and falls back to standalone
+///   whole-word `"total"`.
+/// - Takes the LAST valid match whose currency amount follows before another unrelated label, so
+///   `"Subtotal: $40.00 Shipping: $9.00 Total: $49.00"` always returns `Some("$49.00")`.
 fn extract_explicit_total_amount(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
-    let idx = lower
-        .find("total:")
-        .or_else(|| lower.find("total "))
-        .or_else(|| lower.find("합계:"))
-        .or_else(|| lower.find("결제금액"))?;
-    extract_all_currency_amounts(&text[idx..]).into_iter().next()
+
+    fn find_last_marker_amount(
+        text: &str,
+        lower: &str,
+        markers: &[&str],
+        exclude_sub_prefix: bool,
+    ) -> Option<(usize, String)> {
+        let mut best: Option<(usize, String)> = None;
+        for &marker in markers {
+            let is_ascii_marker = marker.is_ascii();
+            for (idx, _) in lower.match_indices(marker) {
+                if is_ascii_marker {
+                    let prev_ch = lower[..idx].chars().next_back();
+                    let next_ch = lower[idx + marker.len()..].chars().next();
+                    let prev_ok = prev_ch
+                        .map(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                        .unwrap_or(true);
+                    let next_ok = next_ch
+                        .map(|c| !c.is_ascii_alphanumeric() && c != '_')
+                        .unwrap_or(true);
+                    if !prev_ok || !next_ok {
+                        continue;
+                    }
+                    if exclude_sub_prefix {
+                        let before_trimmed = lower[..idx].trim_end();
+                        if let Some(stripped) = before_trimmed.strip_suffix("sub") {
+                            let before_sub_ch = stripped.chars().next_back();
+                            if before_sub_ch
+                                .map(|c| !c.is_ascii_alphanumeric())
+                                .unwrap_or(true)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let after = &text[idx + marker.len()..];
+                // Strip optional leading punctuation like ":" / "-" / whitespace right after the marker.
+                let after_clean = after.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—' | '=')
+                });
+                // Inspect only up to the next label (a `:` after text) or 40 chars so `"Total items: 2 ..."`
+                // doesn't accidentally steal an amount from a later unrelated field.
+                let mut window_end = after_clean.len();
+                for (ci, ch) in after_clean.char_indices() {
+                    if ci >= 40 || ch == '\n' || ch == ':' {
+                        window_end = ci;
+                        break;
+                    }
+                }
+                let window = &after_clean[..window_end];
+                if let Some(amt) = extract_all_currency_amounts(window).into_iter().next()
+                    && best.as_ref().map(|(pos, _)| idx >= *pos).unwrap_or(true)
+                {
+                    best = Some((idx, amt));
+                }
+            }
+        }
+        best
+    }
+
+    // 1. High-priority final-total labels (always win over generic "total")
+    let strong_markers = [
+        "grand total",
+        "order total",
+        "final total",
+        "total due",
+        "amount due",
+        "balance due",
+        "total price",
+        "total cost",
+        "to pay",
+        "최종 결제금액",
+        "총 결제금액",
+        "결제금액",
+        "합계",
+        "총액",
+    ];
+    if let Some((_, amt)) = find_last_marker_amount(text, &lower, &strong_markers, false) {
+        return Some(amt);
+    }
+
+    // 2. Standalone whole-word "total" (excluding "subtotal", "sub-total", "sub total")
+    find_last_marker_amount(text, &lower, &["total"], true).map(|(_, amt)| amt)
 }
 
 fn extract_currency_amount(text: &str) -> Option<String> {
@@ -1727,5 +1812,68 @@ mod ga1_tests {
         assert!(ConsequentialActionGuard::states_match(&twin1_old, &twin1_resnapped));
         assert!(!ConsequentialActionGuard::states_match(&twin1_old, &twin2_resnapped));
         assert!(!ConsequentialActionGuard::states_match(&twin1_old, &twin1_of_3));
+    }
+
+    #[test]
+    fn g64_subtotal_shipping_total_whole_word_and_final_total() {
+        // Classic Subtotal + Shipping + Total breakdown MUST return final Total ($49.00), NEVER Subtotal ($40.00)!
+        let (amt1, _) = extract_observed_checkout_for_target(
+            "Place order",
+            Some("Subtotal: $40.00 Shipping: $9.00 Total: $49.00"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(amt1.as_deref(), Some("$49.00"));
+
+        // Sub-total + Tax + Grand Total
+        let (amt2, _) = extract_observed_checkout_for_target(
+            "Pay now",
+            Some("Sub-total: $40.00 Tax: $3.20 Grand Total: $43.20"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(amt2.as_deref(), Some("$43.20"));
+
+        // Spaced "Sub total" + "Order Total"
+        let (amt3, _) = extract_observed_checkout_for_target(
+            "Place order",
+            Some("Sub total $40.00 Shipping $9.00 Order Total $49.00"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(amt3.as_deref(), Some("$49.00"));
+
+        // Unrelated "Total items: 3" before real "Total: $49.00"
+        let (amt4, _) = extract_observed_checkout_for_target(
+            "Place order",
+            Some("Total items: 3 Subtotal: $40.00 Total: $49.00"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(amt4.as_deref(), Some("$49.00"));
+
+        // Only Subtotal + Shipping with NO final Total -> unclear (None), NEVER guesses $40.00!
+        let (amt5, _) = extract_observed_checkout_for_target(
+            "Place order",
+            Some("Subtotal: $40.00 Shipping: $9.00"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(amt5, None);
+
+        // Korean breakdown: 소계 + 배송비 + 결제금액 -> ₩43,000
+        let (amt6, _) = extract_observed_checkout_for_target(
+            "결제하기",
+            Some("소계: ₩40,000 배송비: ₩3,000 결제금액: ₩43,000"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(amt6.as_deref(), Some("₩43,000"));
     }
 }

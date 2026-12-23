@@ -577,6 +577,13 @@ async fn security_middleware(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // G67: Never let browsers cache stale Core UI scripts/styles across daemon upgrades
+    if !resp.headers().contains_key(header::CACHE_CONTROL) {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
     if let Some(ref origin) = origin_header
         && origin_allowed
             && let Ok(val) = HeaderValue::from_str(origin) {
@@ -2366,7 +2373,10 @@ async fn browser_snapshot(
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
     match state.hub.browser.snapshot_interactive(&id).await {
-        Ok(snap) => (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))),
+        Ok(snap) => {
+            let safe_snap = uab_mcp::strip_internal_snapshot_fields(&snap);
+            (StatusCode::OK, Json(json!({ "ok": true, "snapshot": safe_snap })))
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -7435,5 +7445,312 @@ mod tests {
         let tw2_after_resnap = mcp_call("browser_click", json!({ "tabId": "42", "target": "e9" })).await;
         assert_eq!(tw2_after_resnap["result"]["isError"], true, "G48/G60 VIOLATION: twin 2 clicked after twin 1 grant!");
         assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn g62_g63_g64_g67_hardening() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:1");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (ev_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser.clone(), os, external, ev_tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let admin_token = "adm_g62_g67_test_0123456789abcdef".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            events: ev_tx,
+            cdp_endpoint: "http://127.0.0.1:1".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+        let app = build_router(state);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let client = reqwest::Client::new();
+
+        // G67: Core UI static assets MUST return Cache-Control: no-store
+        for path in ["/app.js", "/styles.css"] {
+            let resp = client.get(format!("{}{}", base, path)).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "Expected 200 for {}", path);
+            let cc = resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                cc.contains("no-store"),
+                "G67 VIOLATION: {} missing Cache-Control: no-store (got {:?})",
+                path,
+                cc
+            );
+        }
+
+        let huge_tail_a = format!("{}END_A", "x".repeat(66_012));
+        let huge_tail_b = format!("{}END_B", "x".repeat(66_012));
+        let payload_pay_a = format!(
+            "v:note={}\u{001f}f:report.pdf:13:aaaa1111\u{001f}h:sku=SKU-RED-49",
+            huge_tail_a
+        );
+        let payload_pay_b = format!(
+            "v:note={}\u{001f}f:report.pdf:13:aaaa1111\u{001f}h:sku=SKU-RED-49",
+            huge_tail_b
+        );
+        let payload_file_swapped = format!(
+            "v:note={}\u{001f}f:report.pdf:13:bbbb2222\u{001f}h:sku=SKU-RED-49",
+            huge_tail_a
+        );
+
+        struct MockPage {
+            url: String,
+            title: String,
+            text_preview: String,
+            templates: Vec<Value>,
+            assigned: Vec<Value>,
+        }
+        let page = std::sync::Arc::new(std::sync::Mutex::new(MockPage {
+            url: "https://shop.example/checkout".into(),
+            title: "Checkout".into(),
+            text_preview: "Subtotal: $40.00 Shipping: $9.00 Total: $49.00".into(),
+            templates: vec![
+                // e0: Payment button with hidden SKU + 66,012-char payload + Subtotal/Shipping/Total
+                json!({
+                    "tag": "button",
+                    "label": "Place order",
+                    "context": "Subtotal: $40.00 Shipping: $9.00 Total: $49.00",
+                    "displayContext": "Subtotal: $40.00 Shipping: $9.00 Total: $49.00",
+                    "inForm": true,
+                    "submitsForm": true,
+                    "formKey": "f0",
+                    "formAction": "https://shop.example/pay",
+                    "composerPayload": payload_pay_a,
+                    "composerHash": uab_core::sha256_hex(&payload_pay_a),
+                    "attachedFiles": ["report.pdf (13 B, sha256:aaaa1111)"],
+                    "visibleFormSummary": "address: 123 Home St"
+                }),
+                // e1: Form input carrying otherFormFieldsPayload with hidden SKU
+                json!({
+                    "tag": "input",
+                    "type": "text",
+                    "label": "Shipping address",
+                    "inForm": true,
+                    "formKey": "f0",
+                    "otherFormFieldsPayload": "h:sku=SKU-RED-49",
+                    "otherFormFieldsHash": uab_core::sha256_hex("h:sku=SKU-RED-49")
+                }),
+                // e2: Send button with >16,384-char message (MUST fail closed!)
+                json!({
+                    "tag": "button",
+                    "label": "Send",
+                    "inForm": true,
+                    "submitsForm": true,
+                    "hasNonEmptyMessageBox": true,
+                    "formKey": "f1",
+                    "formAction": "https://shop.example/send",
+                    "composerPreview": "a".repeat(16_384),
+                    "composerTotalChars": 66_012,
+                    "composerPayload": format!("v:msg={}", "a".repeat(66_012))
+                }),
+                // e3: Send button with unhashable file attachment (MUST fail closed!)
+                json!({
+                    "tag": "button",
+                    "label": "Send",
+                    "inForm": true,
+                    "submitsForm": true,
+                    "hasNonEmptyMessageBox": true,
+                    "formKey": "f2",
+                    "formAction": "https://shop.example/send",
+                    "composerPreview": "hello",
+                    "composerTotalChars": 5,
+                    "fileHashError": "Unable to hash attached file \"huge.bin\" (exceeds 25 MB content-hash limit)"
+                }),
+            ],
+            assigned: vec![],
+        }));
+
+        let clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ext_tx, mut ext_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _cid = browser.extension.register(ext_tx, "ws").await;
+        let bridge_clone = browser.extension.clone();
+        let page_bg = page.clone();
+        let clicks_bg = clicks.clone();
+        tokio::spawn(async move {
+            while let Some(raw) = ext_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                if let Some(id) = req.get("id").and_then(|v| v.as_str()) {
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let params = req.get("params").cloned().unwrap_or(json!({}));
+                    let result = match method {
+                        "browser_tabs" => {
+                            let st = page_bg.lock().unwrap();
+                            json!({ "tabs": [{ "id": "42", "title": st.title, "url": st.url }] })
+                        }
+                        "browser_snapshot" => {
+                            let preserve = params.get("preserveRefs").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let ref_start = params.get("refStart").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let mut st = page_bg.lock().unwrap();
+                            if !preserve {
+                                let mut next = ref_start;
+                                let mut built = Vec::new();
+                                for tmpl in &st.templates {
+                                    let mut obj = tmpl.clone();
+                                    obj["ref"] = json!(format!("e{}", next));
+                                    next += 1;
+                                    built.push(obj);
+                                }
+                                st.assigned = built;
+                                json!({ "url": st.url, "title": st.title, "nextRefId": next, "elements": st.assigned, "textPreview": st.text_preview })
+                            } else {
+                                let mut live = Vec::new();
+                                for (i, existing) in st.assigned.iter().enumerate() {
+                                    let mut obj = existing.clone();
+                                    if let Some(tmpl) = st.templates.get(i) {
+                                        for k in ["composerPreview", "composerPayload", "composerHash", "composerTotalChars", "attachedFiles", "fileHashError", "visibleFormSummary"] {
+                                            if let Some(v) = tmpl.get(k) {
+                                                obj[k] = v.clone();
+                                            }
+                                        }
+                                    }
+                                    live.push(obj);
+                                }
+                                json!({ "url": st.url, "title": st.title, "nextRefId": 0, "elements": live, "textPreview": st.text_preview })
+                            }
+                        }
+                        "browser_click" => {
+                            clicks_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "clicked": true })
+                        }
+                        _ => json!({ "ok": true }),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    bridge_clone.handle_incoming(&resp).await;
+                }
+            }
+        });
+
+        let ses = store
+            .create_session(uab_core::CreateSessionInput {
+                name: "qa-g62-auto".into(),
+                permission_mode: Some(uab_core::PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let mcp_call = |name: &'static str, args: Value| {
+            let hub = hub.clone();
+            let tok = ses.token.clone();
+            async move {
+                hub.handle_jsonrpc(
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+                    Some(&tok),
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // 1. G62: Agent snapshot MUST NOT contain hidden SKU or internal raw payload/hash fields!
+        let snap_res = mcp_call("browser_snapshot", json!({ "tabId": "42" })).await;
+        let snap_text = snap_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!snap_text.contains("SKU-RED-49"), "G62 VIOLATION: hidden field leaked to agent snapshot!");
+        assert!(!snap_text.contains("composerPayload"), "G62 VIOLATION: composerPayload leaked to agent!");
+        assert!(!snap_text.contains("otherFormFieldsPayload"), "G62 VIOLATION: otherFormFieldsPayload leaked to agent!");
+        assert!(!snap_text.contains("composerHash"), "G62 VIOLATION: composerHash leaked to agent!");
+        assert!(!snap_text.contains("otherFormFieldsHash"), "G62 VIOLATION: otherFormFieldsHash leaked to agent!");
+
+        // 2. G64 + G63 (>65,536-char hash binding & file-content binding):
+        //    Payment card MUST show $49.00 (NOT $40.00!), and mutating byte 66,016 OR swapping file
+        //    content digest (same filename!) after approval MUST fail with APPROVAL_STATE_CHANGED!
+        let pay_req = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0" })).await;
+        assert_eq!(pay_req["result"]["isError"], true);
+        let pay_id = pay_req["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        let pay_card = store.list_approvals(false, 20).unwrap().into_iter().find(|a| a.id == pay_id).unwrap();
+        let pfields = pay_card.fields.as_ref().unwrap();
+        assert!(
+            pfields.iter().any(|f| f.key == "amount" && f.value == "$49.00"),
+            "G64 VIOLATION: expected $49.00 final total, got {:?}",
+            pfields
+        );
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, pay_id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        // Mutate tail past 65,536 bytes -> MUST be blocked!
+        {
+            let mut st = page.lock().unwrap();
+            st.templates[0]["composerPayload"] = json!(payload_pay_b);
+            st.templates[0]["composerHash"] = json!(uab_core::sha256_hex(&payload_pay_b));
+        }
+        let tail_mut = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0" })).await;
+        assert_eq!(tail_mut["result"]["isError"], true, "G63 VIOLATION: mutation past 65,536 chars allowed click!");
+        assert!(tail_mut["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Re-approve on payload_pay_a, then swap attached file SHA-256 while keeping same filename -> MUST be blocked!
+        {
+            let mut st = page.lock().unwrap();
+            st.templates[0]["composerPayload"] = json!(payload_pay_a);
+            st.templates[0]["composerHash"] = json!(uab_core::sha256_hex(&payload_pay_a));
+        }
+        let pay_req2 = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0" })).await;
+        let pay_id2 = pay_req2["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, pay_id2))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .header("X-Bridge-User-Gesture", "trusted")
+                .json(&json!({ "status": "approved" }))
+                .send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        {
+            let mut st = page.lock().unwrap();
+            st.templates[0]["composerPayload"] = json!(payload_file_swapped);
+            st.templates[0]["composerHash"] = json!(uab_core::sha256_hex(&payload_file_swapped));
+        }
+        let file_mut = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0" })).await;
+        assert_eq!(file_mut["result"]["isError"], true, "G63 VIOLATION: file content swap with same filename allowed click!");
+        assert!(file_mut["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. G63: Oversized (>16,384-char) Send click MUST fail closed with MESSAGE_TOO_LARGE_FOR_REVIEW (no card!)
+        let big_send = mcp_call("browser_click", json!({ "tabId": "42", "target": "e2" })).await;
+        assert_eq!(big_send["result"]["isError"], true);
+        assert!(
+            big_send["result"]["content"][0]["text"].as_str().unwrap().contains("MESSAGE_TOO_LARGE_FOR_REVIEW"),
+            "G63 VIOLATION: oversized message was not refused: {}",
+            big_send
+        );
+        assert!(big_send["result"]["_bridgeApprovalId"].is_null(), "G63 VIOLATION: truncated card created for >16384-char message!");
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 4. G63: Unhashable file attachment MUST fail closed with UNHASHABLE_FILE_ATTACHMENT!
+        let unhash_send = mcp_call("browser_click", json!({ "tabId": "42", "target": "e3" })).await;
+        assert_eq!(unhash_send["result"]["isError"], true);
+        assert!(
+            unhash_send["result"]["content"][0]["text"].as_str().unwrap().contains("UNHASHABLE_FILE_ATTACHMENT"),
+            "G63 VIOLATION: unhashable file attachment was not refused: {}",
+            unhash_send
+        );
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

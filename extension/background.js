@@ -119,6 +119,7 @@ async function loadConfig() {
 
 async function initAndConnect() {
   await loadConfig();
+  await syncAttachedTargetsFromChrome();
   setupKeepalive();
   connectDaemon();
 }
@@ -783,18 +784,31 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
   }
 });
 
-async function ensureAttached(tabId) {
-  if (state.attachedTabs.has(tabId)) return;
-  const target = { tabId };
+// G66: Reconcile debugger attachments on SW wake-up so Chrome restarting an idle/evicted
+// MV3 service worker never leaves `state.attachedTabs` desynced from Chrome's debugger state.
+async function syncAttachedTargetsFromChrome() {
+  if (!chrome.debugger?.getTargets) return;
   try {
-    await chrome.debugger.attach(target, CDP_VERSION);
-  } catch (err) {
-    const msg = String(err?.message || err);
-    if (!msg.includes('Already attached')) {
-      throw err;
+    const targets = await chrome.debugger.getTargets();
+    for (const t of targets || []) {
+      if (t?.attached && typeof t.tabId === 'number') {
+        try {
+          await chrome.debugger.sendCommand({ tabId: t.tabId }, 'Runtime.evaluate', {
+            expression: '1',
+            returnByValue: true,
+          });
+          state.attachedTabs.add(t.tabId);
+        } catch {
+          // Attached to a different client (e.g. external DevTools), not our extension
+        }
+      }
     }
+  } catch {
+    // Non-fatal
   }
-  state.attachedTabs.add(tabId);
+}
+
+async function armDebuggerGates(target) {
   // S2 spec §A3: Enable Document Fetch interception (R11) and auto-attach paused popups (R13)
   try {
     await chrome.debugger.sendCommand(target, 'Page.enable', {});
@@ -809,6 +823,41 @@ async function ensureAttached(tabId) {
   } catch {
     // Some internal pages disallow Fetch/Target domains; keep debugger attached
   }
+}
+
+async function ensureAttached(tabId) {
+  const target = { tabId };
+  if (state.attachedTabs.has(tabId)) return;
+  try {
+    await chrome.debugger.attach(target, CDP_VERSION);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (/already attached/i.test(msg)) {
+      // G66: Case-insensitive recovery when Chrome reports "Another debugger is already attached"
+      // (commonly after MV3 SW eviction/restart while our own extension session stayed attached).
+      let reusable = false;
+      try {
+        await chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
+          expression: '1',
+          returnByValue: true,
+        });
+        reusable = true;
+      } catch {
+        // Stale session or transient lock: try a clean detach + re-attach once.
+        try {
+          await chrome.debugger.detach(target);
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+        await chrome.debugger.attach(target, CDP_VERSION);
+        reusable = true;
+      }
+      if (!reusable) throw err;
+    } else {
+      throw err;
+    }
+  }
+  state.attachedTabs.add(tabId);
+  await armDebuggerGates(target);
   publishExtensionStatus();
 }
 
@@ -832,7 +881,18 @@ async function detachAll(reason = '') {
 
 async function sendCdp(tabId, method, params = {}) {
   await ensureAttached(tabId);
-  return await chrome.debugger.sendCommand({ tabId }, method, params);
+  try {
+    return await chrome.debugger.sendCommand({ tabId }, method, params);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (/not attached|detached/i.test(msg)) {
+      // G66: Recover transparently if Chrome dropped the debugger session between calls
+      state.attachedTabs.delete(tabId);
+      await ensureAttached(tabId);
+      return await chrome.debugger.sendCommand({ tabId }, method, params);
+    }
+    throw err;
+  }
 }
 
 async function evalInTab(tabId, expression) {

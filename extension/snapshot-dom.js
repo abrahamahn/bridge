@@ -721,8 +721,7 @@
     }
     return new Uint8Array(out);
   };
-  const sha256Hex = (str) => {
-    const data = utf8Bytes(str);
+  const sha256Bytes = (data) => {
     const bitLenHi = Math.floor((data.length * 8) / 0x100000000);
     const bitLenLo = (data.length * 8) >>> 0;
     const padLen = ((data.length + 9 + 63) & ~63);
@@ -758,6 +757,54 @@
     }
     return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('');
   };
+  const sha256Hex = (str) => sha256Bytes(utf8Bytes(str));
+
+  // G63: Pre-hash attached `<input type="file">` byte contents (up to 25 MB per file) so swapping a
+  // file's bytes while keeping the same filename invalidates approval. Fast-paths synchronously when
+  // no files are attached so synchronous tests and file-free pages pay zero async overhead.
+  const MAX_HASHABLE_FILE_BYTES = 25 * 1024 * 1024;
+  let activeFileDigests = new WeakMap();
+  const collectAttachedFileObjects = () => {
+    const out = [];
+    const inputs = document.querySelectorAll('input[type="file"]');
+    for (const inp of inputs) {
+      if (inp.files && inp.files.length > 0) {
+        for (const f of inp.files) out.push(f);
+      }
+    }
+    return out;
+  };
+  const computeFileDigestsAsync = async (files) => {
+    const map = new WeakMap();
+    for (const file of files) {
+      const name = String(file && file.name ? file.name : 'file').trim() || 'file';
+      const size = typeof file.size === 'number' ? file.size : 0;
+      if (size > MAX_HASHABLE_FILE_BYTES) {
+        map.set(file, { name, size, sha256: null, reason: 'exceeds 25 MB content-hash limit' });
+        continue;
+      }
+      try {
+        let bytes;
+        if (typeof file.arrayBuffer === 'function') {
+          bytes = new Uint8Array(await file.arrayBuffer());
+        } else if (typeof FileReader !== 'undefined') {
+          bytes = await new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(new Uint8Array(r.result));
+            r.onerror = () => reject(r.error || new Error('FileReader failed'));
+            r.readAsArrayBuffer(file);
+          });
+        } else {
+          map.set(file, { name, size, sha256: null, reason: 'file reading API unavailable' });
+          continue;
+        }
+        map.set(file, { name, size: bytes.length, sha256: sha256Bytes(bytes), reason: null });
+      } catch {
+        map.set(file, { name, size, sha256: null, reason: 'failed to read file bytes' });
+      }
+    }
+    return map;
+  };
 
   // G47 (H-20) + G55 + G57 + G59: Collect current non-password field values (plus attached files and
   // hidden inputs for forms) from an owning `<form>` or nearest enclosing composer container.
@@ -777,6 +824,7 @@
       hash: undefined,
       totalChars: undefined,
       attachedFiles: undefined,
+      fileHashError: undefined,
       visibleFormSummary: undefined,
       hasNonEmptyMessageBox: false,
     };
@@ -807,6 +855,8 @@
     const visiblePairs = [];
     const hiddenPairs = [];
     const attachedFiles = [];
+    const filePayloadParts = [];
+    let fileHashError;
     const nonEmptyEntries = [];
     let hasNonEmptyMessageBox = false;
     for (const f of rawFields) {
@@ -829,17 +879,36 @@
           continue;
         }
         if (itype === 'file') {
-          const names = Array.from(f.files || [])
-            .map((file) => String(file && file.name ? file.name : '').trim())
-            .filter(Boolean);
-          if (names.length === 0 && f.value) {
+          const fileObjs = Array.from(f.files || []);
+          const tokenParts = [];
+          if (fileObjs.length > 0) {
+            for (const file of fileObjs) {
+              const info = activeFileDigests.get(file);
+              const fname = String(info?.name || file?.name || 'file').trim() || 'file';
+              if (info && info.sha256) {
+                attachedFiles.push(fname + ' (' + info.size + ' B, sha256:' + info.sha256.slice(0, 12) + ')');
+                const tok = fname + ':' + info.size + ':' + info.sha256;
+                filePayloadParts.push(tok);
+                tokenParts.push(tok);
+              } else {
+                const reason = info?.reason || 'content hash unavailable';
+                if (!fileHashError) fileHashError = 'Unable to hash attached file "' + fname + '" (' + reason + ')';
+                attachedFiles.push(fname + ' (unhashable)');
+                const tok = fname + ':unhashable';
+                filePayloadParts.push(tok);
+                tokenParts.push(tok);
+              }
+            }
+          } else if (f.value) {
             const base = String(f.value).replace(/^.*[\\/]/, '').trim();
-            if (base) names.push(base);
+            if (base) {
+              attachedFiles.push(base);
+              const tok = base + ':no-filelist';
+              filePayloadParts.push(tok);
+              tokenParts.push(tok);
+            }
           }
-          for (const nm of names) {
-            attachedFiles.push(nm);
-          }
-          visiblePairs.push([key || 'file', names.join(',')]);
+          visiblePairs.push([key || 'file', tokenParts.join(',')]);
           continue;
         }
       }
@@ -882,13 +951,16 @@
     }
     const payloadParts = [];
     for (const [k, v] of visiblePairs) payloadParts.push('v:' + k + '=' + v);
-    if (attachedFiles.length > 0) payloadParts.push('f:' + attachedFiles.join('\u001e'));
+    if (filePayloadParts.length > 0) payloadParts.push('f:' + filePayloadParts.join('\u001e'));
     for (const [k, v] of hiddenPairs) payloadParts.push('h:' + k + '=' + v);
     const canonical = payloadParts.join('\u001f');
-    const safeCanonical = canonical.length > 65536 ? canonical.slice(0, 65536) : canonical;
+    // G63: Hash the ENTIRE untruncated payload (zero 65,536-char cutoff!), and send up to 2 MB
+    // to Core (which strips raw payloads before returning snapshots to agents per G62).
+    const fullHash = sha256Hex(canonical);
+    const transportPayload = canonical.length <= 2 * 1024 * 1024 ? canonical : undefined;
 
-    // G57: NEVER strip user text before colons! Preserve verbatim full message text up to 16384 chars
-    // and report the exact true total character count.
+    // G57 + G63: NEVER strip user text before colons! Preserve verbatim full message text up to
+    // 16384 chars and report exact true totalChars so Core refuses any message exceeding full review.
     let preview;
     let totalChars;
     if (nonEmptyEntries.length === 1) {
@@ -916,10 +988,11 @@
 
     return {
       preview,
-      payload: safeCanonical,
-      hash: sha256Hex(safeCanonical),
+      payload: transportPayload,
+      hash: fullHash,
       totalChars,
       attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
+      fileHashError,
       visibleFormSummary,
       hasNonEmptyMessageBox,
     };
@@ -1176,6 +1249,7 @@
     let composerHash;
     let composerTotalChars;
     let attachedFiles;
+    let fileHashError;
     let visibleFormSummary;
     let hasNonEmptyMessageBox = false;
     let otherFormFieldsPayload;
@@ -1191,6 +1265,7 @@
       composerHash = payload.hash;
       composerTotalChars = payload.totalChars;
       attachedFiles = payload.attachedFiles;
+      fileHashError = payload.fileHashError;
       visibleFormSummary = payload.visibleFormSummary;
       hasNonEmptyMessageBox = Boolean(payload.hasNonEmptyMessageBox);
     } else if (ownerForm && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
@@ -1198,6 +1273,7 @@
       otherFormFieldsPayload = other.payload;
       otherFormFieldsHash = other.hash;
       attachedFiles = other.attachedFiles;
+      fileHashError = other.fileHashError;
       visibleFormSummary = other.visibleFormSummary;
     }
     return {
@@ -1221,6 +1297,7 @@
       composerHash,
       composerTotalChars,
       attachedFiles,
+      fileHashError,
       visibleFormSummary,
       otherFormFieldsPayload,
       otherFormFieldsHash,
@@ -1229,6 +1306,9 @@
     };
   };
 
+  // Wrap main action/snapshot execution so attached File byte digests are awaited first ONLY when
+  // at least one `<input type="file">` has selected files (preserving 100% sync execution otherwise).
+  const executeBody = () => {
   // G33-G36: Verified DOM action mode (click / type / select) reusing the EXACT same visibility,
   // unique-ref, label, and context logic as snapshots (zero drift, untamperable lexical closure).
   const __uabAction = typeof __BRIDGE_ACTION__ !== 'undefined' ? __BRIDGE_ACTION__ : null;
@@ -1536,6 +1616,7 @@
         composerHash: meta.composerHash,
         composerTotalChars: meta.composerTotalChars,
         attachedFiles: meta.attachedFiles,
+        fileHashError: meta.fileHashError,
         visibleFormSummary: meta.visibleFormSummary,
         otherFormFieldsPayload: meta.otherFormFieldsPayload,
         otherFormFieldsHash: meta.otherFormFieldsHash,
@@ -1585,6 +1666,7 @@
         composerHash: meta.composerHash,
         composerTotalChars: meta.composerTotalChars,
         attachedFiles: meta.attachedFiles,
+        fileHashError: meta.fileHashError,
         visibleFormSummary: meta.visibleFormSummary,
         otherFormFieldsPayload: meta.otherFormFieldsPayload,
         otherFormFieldsHash: meta.otherFormFieldsHash,
@@ -1625,4 +1707,14 @@
     hiddenNodesStripped,
     textPreview,
   };
+  }; // end executeBody
+
+  const attachedFileObjs = collectAttachedFileObjects();
+  if (attachedFileObjs.length > 0) {
+    return computeFileDigestsAsync(attachedFileObjs).then((digestMap) => {
+      activeFileDigests = digestMap;
+      return executeBody();
+    });
+  }
+  return executeBody();
 })();

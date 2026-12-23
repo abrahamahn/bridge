@@ -39,6 +39,30 @@ pub struct ToolExecContext {
     pub mode_override: Option<PermissionMode>,
 }
 
+/// G63: Hard upper bound on message size that can be shown in full on an approval card.
+/// Messages longer than this cannot be reviewed in full by the user, so Core fails closed.
+pub const MAX_APPROVAL_MESSAGE_CHARS: usize = 16_384;
+
+/// G62: Strip internal Core-only payload/hash fields (`composerPayload`, `otherFormFieldsPayload`,
+/// `composerHash`, `otherFormFieldsHash`, `fileHashError`) from any snapshot before returning it
+/// to an agent or REST caller so hidden `<input type="hidden">` values (e.g. CSRF/security tokens)
+/// never leak outside Core!
+pub fn strip_internal_snapshot_fields(snap: &Value) -> Value {
+    let mut cleaned = snap.clone();
+    if let Some(elements) = cleaned.get_mut("elements").and_then(|v| v.as_array_mut()) {
+        for el in elements {
+            if let Some(obj) = el.as_object_mut() {
+                obj.remove("composerPayload");
+                obj.remove("otherFormFieldsPayload");
+                obj.remove("composerHash");
+                obj.remove("otherFormFieldsHash");
+                obj.remove("fileHashError");
+            }
+        }
+    }
+    cleaned
+}
+
 /// G37 (H-10) + G38 (H-11) + G43 (H-16) + G44 (H-18) + G45 (H-17) + G47 (H-20) + G48 (H-21):
 /// Per-ref metadata from `browser_snapshot`.
 #[derive(Debug, Clone, Default)]
@@ -65,6 +89,7 @@ struct ObservedRefMeta {
     composer_hash: Option<String>,
     composer_total_chars: Option<usize>,
     attached_files: Vec<String>,
+    file_hash_error: Option<String>,
     visible_form_summary: Option<String>,
     other_form_fields_payload: Option<String>,
     other_form_fields_hash: Option<String>,
@@ -557,6 +582,11 @@ impl UniversalMcpHub {
                             .collect()
                     })
                     .unwrap_or_default();
+                let file_hash_error = el
+                    .get("fileHashError")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
                 let visible_form_summary = el
                     .get("visibleFormSummary")
                     .and_then(|v| v.as_str())
@@ -577,36 +607,34 @@ impl UniversalMcpHub {
                     || form_action.is_some()
                     || form_own_action.is_some()
                     || form_submit_label.is_some();
+                let default_submits_form = in_form
+                    && match tag.as_deref() {
+                        Some("button") => {
+                            !matches!(input_type.as_deref(), Some("button" | "reset"))
+                        }
+                        Some("input") => {
+                            matches!(input_type.as_deref(), Some("submit" | "image"))
+                        }
+                        _ => false,
+                    };
                 let submits_form = el
                     .get("submitsForm")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| {
-                        in_form
-                            && match tag.as_deref() {
-                                Some("button") => {
-                                    !matches!(input_type.as_deref(), Some("button" | "reset"))
-                                }
-                                Some("input") => {
-                                    matches!(input_type.as_deref(), Some("submit" | "image"))
-                                }
-                                _ => false,
-                            }
-                    });
+                    .unwrap_or(default_submits_form);
                 let has_non_empty_message_box = el
                     .get("hasNonEmptyMessageBox")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let default_multiline_or_editable = tag.as_deref() == Some("textarea")
+                    || el
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .map(|r| r.eq_ignore_ascii_case("textbox"))
+                        .unwrap_or(false);
                 let is_multiline_or_editable = el
                     .get("isMultilineOrEditable")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| {
-                        tag.as_deref() == Some("textarea")
-                            || el
-                                .get("role")
-                                .and_then(|v| v.as_str())
-                                .map(|r| r.eq_ignore_ascii_case("textbox"))
-                                .unwrap_or(false)
-                    });
+                    .unwrap_or(default_multiline_or_editable);
                 refs.insert(
                     r.to_string(),
                     ObservedRefMeta {
@@ -632,6 +660,7 @@ impl UniversalMcpHub {
                         composer_hash,
                         composer_total_chars,
                         attached_files,
+                        file_hash_error,
                         visible_form_summary,
                         other_form_fields_payload,
                         other_form_fields_hash,
@@ -901,6 +930,7 @@ impl UniversalMcpHub {
                 merged_meta.composer_hash = live_ref.composer_hash.clone();
                 merged_meta.composer_total_chars = live_ref.composer_total_chars;
                 merged_meta.attached_files = live_ref.attached_files.clone();
+                merged_meta.file_hash_error = live_ref.file_hash_error.clone();
                 merged_meta.visible_form_summary = live_ref.visible_form_summary.clone();
                 merged_meta.has_non_empty_message_box = live_ref.has_non_empty_message_box;
                 merged_meta.submits_form = live_ref.submits_form || merged_meta.submits_form;
@@ -3654,7 +3684,10 @@ impl UniversalMcpHub {
                     } else {
                         None
                     };
-                    let fenced = fence_untrusted_data(page_url, "WEB", &snap, r2_warn);
+                    // G62: Strip internal raw form payloads & hashes (which hold hidden input values)
+                    // before serializing the snapshot back to the agent!
+                    let agent_snap = strip_internal_snapshot_fields(&snap);
+                    let fenced = fence_untrusted_data(page_url, "WEB", &agent_snap, r2_warn);
                     Ok(json!({
                         "content": [{ "type": "text", "text": fenced }],
                         "isError": false
@@ -3806,6 +3839,24 @@ impl UniversalMcpHub {
                     } else {
                         None
                     };
+                    // G63: Fail closed when an attached file cannot be content-hashed OR when a
+                    // message exceeds MAX_APPROVAL_MESSAGE_CHARS and cannot be displayed in full!
+                    if conseq_kind.is_some()
+                        && let Some(ref f_err) = verified.meta.file_hash_error
+                    {
+                        let reason = format!(
+                            "UNHASHABLE_FILE_ATTACHMENT: {} — cannot bind attached file contents safely.",
+                            f_err
+                        );
+                        let _ = self.store.record_audit(
+                            "hard_stop_unhashable_file",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
                     let click_message_preview = if conseq_kind == Some("send") {
                         verified.meta.composer_preview.clone()
                     } else {
@@ -3816,6 +3867,29 @@ impl UniversalMcpHub {
                     } else {
                         None
                     };
+                    if conseq_kind == Some("send") {
+                        let preview_chars = click_message_preview
+                            .as_deref()
+                            .map(|s| s.chars().count())
+                            .unwrap_or(0);
+                        let total_chars = click_message_total_chars.unwrap_or(preview_chars);
+                        if total_chars > MAX_APPROVAL_MESSAGE_CHARS
+                            || (total_chars > 0 && preview_chars < total_chars)
+                        {
+                            let reason = format!(
+                                "MESSAGE_TOO_LARGE_FOR_REVIEW: Message is {} characters (limit {} so the full message can be reviewed on the approval card). Shorten the message or send it yourself.",
+                                total_chars, MAX_APPROVAL_MESSAGE_CHARS
+                            );
+                            let _ = self.store.record_audit(
+                                "hard_stop_message_too_large",
+                                Some(&session.id),
+                                Some(tool_name),
+                                false,
+                                &reason,
+                            );
+                            anyhow::bail!(reason);
+                        }
+                    }
                     let click_visible_form_summary = verified.meta.visible_form_summary.as_deref();
                     if let Some((pos, total)) = verified.live_twin_info {
                         ask_mode_position_hint =
@@ -4246,6 +4320,39 @@ impl UniversalMcpHub {
                         )
                         .await?;
 
+                    if enter_conseq_kind.is_some()
+                        && let Some(ref f_err) = verified.meta.file_hash_error
+                    {
+                        let reason = format!(
+                            "UNHASHABLE_FILE_ATTACHMENT: {} — cannot bind attached file contents safely.",
+                            f_err
+                        );
+                        let _ = self.store.record_audit(
+                            "hard_stop_unhashable_file",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
+                    if is_send_enter {
+                        let msg_len = text.chars().count();
+                        if msg_len > MAX_APPROVAL_MESSAGE_CHARS {
+                            let reason = format!(
+                                "MESSAGE_TOO_LARGE_FOR_REVIEW: Message is {} characters (limit {} so the full message can be reviewed on the approval card). Shorten the message or send it yourself.",
+                                msg_len, MAX_APPROVAL_MESSAGE_CHARS
+                            );
+                            let _ = self.store.record_audit(
+                                "hard_stop_message_too_large",
+                                Some(&session.id),
+                                Some(tool_name),
+                                false,
+                                &reason,
+                            );
+                            anyhow::bail!(reason);
+                        }
+                    }
                     if let Some(action_kind) = enter_conseq_kind {
                         self.enforce_consequential_hard_stop(
                             session,

@@ -400,6 +400,24 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 9px 11px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); flex-wrap: wrap;
 }
+/* G67: Keep higher specificity after .row-item so short and long approval cards BOTH left-align cleanly at 1280px+ */
+.row-item.apr-card {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  width: 100%;
+  box-sizing: border-box;
+}
+.row-item.apr-card .apr-card-body {
+  width: 100%;
+  align-items: stretch;
+  text-align: left;
+}
+.row-item.apr-card .apr-actions {
+  width: 100%;
+  justify-content: flex-end;
+}
 .row-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .el-row {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;

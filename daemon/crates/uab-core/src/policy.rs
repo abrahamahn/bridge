@@ -103,31 +103,53 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Canonicalizes a path strictly — even when the leaf does not exist yet — by resolving
-/// the nearest existing ancestor via `std::fs::canonicalize` (defeats symlink/junction escapes, §5.8).
+/// Canonicalizes a path strictly — even when the leaf does not exist yet OR passes through
+/// dangling symlinks — by resolving the deepest symlink (`symlink_metadata` + `read_link`, up to
+/// 16 hops) and canonicalizing the nearest existing ancestor (defeats symlink/junction escapes, §5.8 & G97).
 fn canonicalize_strict(path: &Path) -> PathBuf {
-    let lex = normalize_lexical(path);
-    if lex.exists()
-        && let Ok(canon) = std::fs::canonicalize(&lex) {
+    let mut current = normalize_lexical(path);
+    for _ in 0..16 {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
             return canon;
         }
-    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = lex.as_path();
-    while !cur.exists() {
-        let Some(name) = cur.file_name() else {
-            return lex;
-        };
-        missing_tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return lex;
-        };
-        cur = parent;
+        let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = current.as_path();
+        loop {
+            if let Ok(meta) = std::fs::symlink_metadata(cur) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(link_target) = std::fs::read_link(cur) {
+                        let base_dir = cur.parent().unwrap_or_else(|| Path::new("/"));
+                        let mut next = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            base_dir.join(link_target)
+                        };
+                        for part in missing_tail.into_iter().rev() {
+                            next.push(part);
+                        }
+                        current = normalize_lexical(&next);
+                        break;
+                    }
+                } else if cur.exists() {
+                    let mut resolved =
+                        std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+                    for part in missing_tail.into_iter().rev() {
+                        resolved.push(part);
+                    }
+                    return resolved;
+                }
+            }
+            let Some(name) = cur.file_name() else {
+                return current;
+            };
+            missing_tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                return current;
+            };
+            cur = parent;
+        }
     }
-    let mut resolved = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
-    for part in missing_tail.into_iter().rev() {
-        resolved.push(part);
-    }
-    resolved
+    current
 }
 
 /// H2-hardened WHATWG URL allowlist matcher:
@@ -367,6 +389,260 @@ pub fn check_fs_hard_denylist(
             } else {
                 return Some("Bridge/Agent protected secret or config file");
             }
+        }
+    }
+
+    None
+}
+
+/// G97: Classifies whether writing `content` to canonicalized `resolved` writes a file that can
+/// automatically execute code (when opened in an IDE, run by git, loaded by a shell/direnv,
+/// built by Cargo/npm/Python/Make, or picked up by CI).
+///
+/// Any match ALWAYS requires explicit single-use desktop human approval in EVERY permission mode
+/// (including `Auto`, even when `allow_os_shell == false`).
+pub fn classify_code_exec_write_path(resolved: &Path, content: &str) -> Option<&'static str> {
+    let raw_norm = resolved
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    // Ensure a leading slash so directory segment checks match uniformly across Unix & Windows paths
+    let norm = if raw_norm.starts_with('/') {
+        raw_norm
+    } else {
+        format!("/{}", raw_norm)
+    };
+    let fname_raw = resolved
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // Strip trailing dots/spaces (Windows path normalization defense)
+    let fname = fname_raw.trim_end_matches(['.', ' ']);
+
+    // 1. Git hooks & repo configuration (executes automatically on git status/checkout/commit/pull)
+    if norm.contains("/.git/hooks/") || norm.ends_with("/.git/hooks") {
+        return Some("Git hook (.git/hooks/*) runs automatically on git commands");
+    }
+    if norm.ends_with("/.git/config") || fname == ".gitconfig" {
+        return Some("Git config (.git/config) can configure executable hooks, fsmonitor, or sshCommand");
+    }
+    if fname == ".gitmodules" {
+        return Some("Git submodules config (.gitmodules)");
+    }
+    if norm.contains("/.githooks/") || norm.ends_with("/.githooks") {
+        return Some("Git hooks directory (.githooks/*)");
+    }
+    if norm.contains("/.husky/") || norm.ends_with("/.husky") {
+        return Some("Husky git hook (.husky/*) runs automatically on git commands");
+    }
+    if matches!(
+        fname,
+        ".pre-commit-config.yaml"
+            | ".pre-commit-config.yml"
+            | "lefthook.yml"
+            | "lefthook.yaml"
+            | ".lefthook.yml"
+            | ".lefthook.yaml"
+            | "lefthook-local.yml"
+            | "lefthook-local.yaml"
+    ) {
+        return Some("Git pre-commit hook configuration");
+    }
+
+    // 2. IDE / editor workspace configurations (tasks, settings, launch, MCP servers, devcontainers)
+    if norm.contains("/.vscode/") || norm.ends_with("/.vscode") {
+        return Some("VS Code workspace config (.vscode/*) can run tasks, terminals, or extensions");
+    }
+    if fname.ends_with(".code-workspace") {
+        return Some("VS Code workspace file (*.code-workspace) can define tasks and settings");
+    }
+    if norm.contains("/.idea/") || norm.ends_with("/.idea") {
+        return Some("JetBrains IDE config (.idea/*) can define executable run configs or watchers");
+    }
+    if norm.contains("/.devcontainer/") || norm.ends_with("/.devcontainer") {
+        return Some("Dev Container config (.devcontainer/*) can run lifecycle commands");
+    }
+    if matches!(
+        fname,
+        ".vimrc" | ".exrc" | ".nvimrc" | ".nvim.lua" | ".emacs" | ".dir-locals.el"
+    ) {
+        return Some("Editor startup/directory-local config can execute code on file open");
+    }
+
+    // 3. Shell / direnv / desktop / service autostart files
+    if matches!(fname, ".envrc" | ".envrc.local") {
+        return Some("direnv file (.envrc) runs shell code automatically on cd");
+    }
+    if matches!(
+        fname,
+        ".bashrc"
+            | ".bash_profile"
+            | ".bash_login"
+            | ".bash_logout"
+            | ".profile"
+            | ".zshrc"
+            | ".zshenv"
+            | ".zprofile"
+            | ".zlogin"
+            | ".kshrc"
+            | ".cshrc"
+            | ".tcshrc"
+            | "config.fish"
+            | "profile.ps1"
+            | "microsoft.powershell_profile.ps1"
+    ) {
+        return Some("Shell startup dotfile runs automatically when a terminal opens");
+    }
+    if norm.contains("/.config/autostart/")
+        || norm.contains("/.config/systemd/user/")
+        || norm.contains("/.local/share/applications/")
+        || norm.contains("/library/launchagents/")
+        || norm.contains("/library/launchdaemons/")
+        || norm.contains("/start menu/programs/startup/")
+    {
+        return Some("OS autostart / launcher configuration");
+    }
+
+    // 4. CI/CD workflows & GitHub Actions
+    if norm.contains("/.github/workflows/")
+        || norm.contains("/.github/actions/")
+        || norm.contains("/.circleci/")
+        || norm.contains("/.buildkite/")
+    {
+        return Some("CI/CD workflow definition executes code in automation");
+    }
+    if matches!(
+        fname,
+        ".gitlab-ci.yml"
+            | ".gitlab-ci.yaml"
+            | "azure-pipelines.yml"
+            | "azure-pipelines.yaml"
+            | "jenkinsfile"
+    ) || fname.starts_with("jenkinsfile.")
+    {
+        return Some("CI/CD pipeline file executes code in automation");
+    }
+
+    // 5. Package manager, MCP & toolchain configs
+    if norm.ends_with("/.cargo/config") || norm.ends_with("/.cargo/config.toml") {
+        return Some("Cargo config (.cargo/config.toml) can override rustc/runner commands");
+    }
+    if matches!(
+        fname,
+        ".npmrc"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | ".yarnrc.yaml"
+            | ".pnpmfile.cjs"
+            | "pnpmfile.cjs"
+            | ".pnpmfile.mjs"
+            | "pnpmfile.mjs"
+            | ".bowerrc"
+            | ".pypirc"
+            | "pip.conf"
+            | "pip.ini"
+            | ".mcp.json"
+            | "mcp.json"
+    ) {
+        return Some("Package manager or MCP config can execute commands or redirect registries");
+    }
+
+    // 6. Build scripts, task runners & container manifests
+    if matches!(
+        fname,
+        "makefile"
+            | "gnumakefile"
+            | "bsdmakefile"
+            | "justfile"
+            | ".justfile"
+            | "taskfile.yml"
+            | "taskfile.yaml"
+            | "rakefile"
+            | "gruntfile.js"
+            | "gulpfile.js"
+            | "fabfile.py"
+            | "procfile"
+            | "build.rs"
+            | "setup.py"
+            | "pyproject.toml"
+            | "conftest.py"
+            | "cmakelists.txt"
+            | "meson.build"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "pom.xml"
+            | "build.sbt"
+            | "build.zig"
+            | "build"
+            | "build.bazel"
+            | "workspace"
+            | "workspace.bazel"
+            | "module.bazel"
+            | "dockerfile"
+            | "docker-compose.yml"
+            | "docker-compose.yaml"
+            | "compose.yml"
+            | "compose.yaml"
+    ) || fname.starts_with("dockerfile.")
+        || fname.ends_with(".dockerfile")
+    {
+        return Some("Build script, task runner, or container manifest can execute arbitrary commands");
+    }
+
+    // 7. `package.json`: gate whenever defining executable scripts/hooks/bin OR if JSON is unparseable (fail-closed)
+    if fname == "package.json" {
+        match serde_json::from_str::<Value>(content) {
+            Ok(Value::Object(map)) => {
+                let exec_keys = [
+                    "scripts",
+                    "bin",
+                    "husky",
+                    "lint-staged",
+                    "simple-git-hooks",
+                    "wireit",
+                ];
+                let has_exec = exec_keys.iter().any(|k| match map.get(*k) {
+                    Some(Value::Object(obj)) => !obj.is_empty(),
+                    Some(Value::Array(arr)) => !arr.is_empty(),
+                    Some(Value::String(s)) => !s.trim().is_empty(),
+                    Some(Value::Null) | None => false,
+                    Some(_) => true,
+                });
+                if has_exec {
+                    return Some("package.json defines executable scripts or hooks");
+                }
+            }
+            _ => {
+                return Some("package.json has invalid or non-object JSON (fail-closed)");
+            }
+        }
+    }
+
+    // 8. `Cargo.toml`: gate if configuring a custom build script (`build = ...`) or proc-macro
+    if fname == "cargo.toml" {
+        let low = content.to_ascii_lowercase();
+        let has_build_override = low.lines().any(|line| {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            if let Some(rest) = trimmed.strip_prefix("build") {
+                let r = rest.trim_start();
+                if let Some(val) = r.strip_prefix('=') {
+                    let v = val.trim();
+                    return v != "false";
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("proc-macro") {
+                let r = rest.trim_start();
+                if let Some(val) = r.strip_prefix('=') {
+                    return val.trim() == "true";
+                }
+            }
+            false
+        });
+        if has_build_override {
+            return Some("Cargo.toml configures a build script or proc-macro");
         }
     }
 

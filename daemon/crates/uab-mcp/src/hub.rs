@@ -5381,8 +5381,213 @@ impl UniversalMcpHub {
                 "os_fs_write" => {
                     let p = req_str(&args, "path")?;
                     let content = req_str(&args, "content")?;
-                    // H-5: Consume single-use Ask grant BEFORE writing so a failed write cannot keep its grant
-                    // and concurrent calls cannot double-execute!
+                    // G97: Resolve canonical path and enforce kill switch, allow_os_fs, S2 hard
+                    // denylist, allowed_paths, and Guard mode BEFORE checking code-exec approval.
+                    let resolved_path = self
+                        .policy
+                        .authorize_fs(session, "os_fs_write", Path::new(p), false)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    if session.permission_mode == uab_core::PermissionMode::Guard {
+                        let reason = format!(
+                            "SCOPE_DENIED: Session \"{}\" is in Guard (read-only) mode; \"os_fs_write\" ({}) is blocked",
+                            session.name,
+                            resolved_path.display()
+                        );
+                        let _ = self.store.record_audit(
+                            "policy_denied",
+                            Some(&session.id),
+                            Some("os_fs_write"),
+                            false,
+                            &reason,
+                        );
+                        anyhow::bail!(reason);
+                    }
+                    // G97: Files that can execute code (git hooks/config, .vscode/*, .envrc,
+                    // .husky/*, package.json scripts, CI workflows, build scripts, shell dotfiles)
+                    // ALWAYS require explicit single-use desktop human approval in ALL modes
+                    // (including Auto, even when allow_os_shell == false)!
+                    if let Some(exec_reason) =
+                        uab_core::classify_code_exec_write_path(&resolved_path, content)
+                    {
+                        let resolved_str = resolved_path.display().to_string();
+                        let bound_hash = PolicyEngine::canonical_mcp_args_hash(&json!({
+                            "path": resolved_str,
+                            "contentSha256": uab_core::sha256_hex(content),
+                        }));
+                        if self
+                            .policy
+                            .peek_mcp_once(
+                                &session.id,
+                                "__code_exec_write__",
+                                "os_fs_write",
+                                "code_exec_write",
+                                &bound_hash,
+                            )
+                            .is_some()
+                        {
+                            peeked_grants.push(PendingMcpCallRecord {
+                                session_id: session.id.clone(),
+                                connector_name: "__code_exec_write__".to_string(),
+                                tool_name: "os_fs_write".to_string(),
+                                schema_hash: "code_exec_write".to_string(),
+                                args_hash: bound_hash,
+                            });
+                        } else {
+                            let apr_id_out = if let Some(existing_id) = self
+                                .store
+                                .find_open_pending_mcp_call(
+                                    &session.id,
+                                    "__code_exec_write__",
+                                    "os_fs_write",
+                                    "code_exec_write",
+                                    &bound_hash,
+                                    MCP_APPROVAL_TTL_SECS,
+                                )
+                                .ok()
+                                .flatten()
+                            {
+                                existing_id
+                            } else {
+                                let (_, full_args) = build_structured_args_fields(
+                                    &self.vault,
+                                    &self.ide_guard,
+                                    &args,
+                                );
+                                let fname = resolved_path
+                                    .file_name()
+                                    .and_then(|f| f.to_str())
+                                    .unwrap_or(&resolved_str);
+                                let session_display = if session.name.trim().is_empty() {
+                                    session.id.clone()
+                                } else {
+                                    session.name.clone()
+                                };
+                                let safe_content = self
+                                    .ide_guard
+                                    .redact_secret(&self.vault.redact_text(content));
+                                let total_chars = safe_content.chars().count();
+                                let preview_limit = 4000usize;
+                                let (preview_val, preview_truncated) = if total_chars > preview_limit
+                                {
+                                    let head: String =
+                                        safe_content.chars().take(preview_limit).collect();
+                                    (
+                                        format!(
+                                            "{}\n… [truncated {} more chars; see Details]",
+                                            head,
+                                            total_chars - preview_limit
+                                        ),
+                                        true,
+                                    )
+                                } else {
+                                    (safe_content, false)
+                                };
+                                let action_txt = "Write code-executing file".to_string();
+                                let fields = vec![
+                                    ApprovalField {
+                                        key: "action".into(),
+                                        value: action_txt.clone(),
+                                        truncated: false,
+                                        total_chars: action_txt.chars().count(),
+                                        priority: true,
+                                    },
+                                    ApprovalField {
+                                        key: "path".into(),
+                                        value: resolved_str.clone(),
+                                        truncated: false,
+                                        total_chars: resolved_str.chars().count(),
+                                        priority: true,
+                                    },
+                                    ApprovalField {
+                                        key: "reason".into(),
+                                        value: exec_reason.to_string(),
+                                        truncated: false,
+                                        total_chars: exec_reason.chars().count(),
+                                        priority: true,
+                                    },
+                                    ApprovalField {
+                                        key: "message".into(),
+                                        value: preview_val,
+                                        truncated: preview_truncated,
+                                        total_chars,
+                                        priority: true,
+                                    },
+                                    ApprovalField {
+                                        key: "session".into(),
+                                        value: session_display.clone(),
+                                        truncated: false,
+                                        total_chars: session_display.chars().count(),
+                                        priority: true,
+                                    },
+                                ];
+                                let detail = format!(
+                                    "CODE_EXEC_WRITE_APPROVAL_REQUIRED: Writing \"{}\" ({}) requires explicit desktop approval in every mode (including {}).",
+                                    resolved_str,
+                                    exec_reason,
+                                    session.permission_mode.as_str()
+                                );
+                                if let Ok(apr) = self.store.create_approval_structured(
+                                    &session.id,
+                                    "code_exec_write",
+                                    &format!("Write executable file: {}", fname),
+                                    &detail,
+                                    Some(fields),
+                                    Some(full_args),
+                                ) {
+                                    let _ = self.store.save_pending_mcp_call(
+                                        &apr.id,
+                                        &PendingMcpCallRecord {
+                                            session_id: session.id.clone(),
+                                            connector_name: "__code_exec_write__".to_string(),
+                                            tool_name: "os_fs_write".to_string(),
+                                            schema_hash: "code_exec_write".to_string(),
+                                            args_hash: bound_hash,
+                                        },
+                                    );
+                                    // G26: Bundle Ask-mode grant so Ask sessions only approve ONCE!
+                                    if ask_mode_ungranted {
+                                        let _ = self.store.add_pending_extra_grant(
+                                            &apr.id,
+                                            &PendingMcpCallRecord {
+                                                session_id: session.id.clone(),
+                                                connector_name: "__builtin__".to_string(),
+                                                tool_name: "os_fs_write".to_string(),
+                                                schema_hash: "ask_mode".to_string(),
+                                                args_hash: args_hash.clone(),
+                                            },
+                                        );
+                                    }
+                                    self.emit(
+                                        "approval:created",
+                                        serde_json::to_value(&apr).unwrap(),
+                                    );
+                                    apr.id
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            let reason = format!(
+                                "CODE_EXEC_WRITE_APPROVAL_REQUIRED: Writing \"{}\" ({}) requires explicit desktop human approval in every mode (including {}). [approvalId={}]",
+                                resolved_str,
+                                exec_reason,
+                                session.permission_mode.as_str(),
+                                apr_id_out
+                            );
+                            let _ = self.store.record_audit(
+                                "code_exec_write_blocked",
+                                Some(&session.id),
+                                Some("os_fs_write"),
+                                false,
+                                &reason,
+                            );
+                            if !apr_id_out.is_empty() {
+                                created_approval_id = Some(apr_id_out);
+                            }
+                            anyhow::bail!(reason);
+                        }
+                    }
+                    // H-5: Consume single-use Ask / code-exec grants BEFORE writing so a failed write
+                    // cannot keep its grant and concurrent calls cannot double-execute!
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let written = self.os.fs_write(session, Path::new(p), content)?;
                     Ok(json!({ "written": written.display().to_string(), "bytes": content.len() }))

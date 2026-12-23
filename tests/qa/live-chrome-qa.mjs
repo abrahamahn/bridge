@@ -703,6 +703,90 @@ let relayLog = '';
 relayProc.stdout.on('data', (d) => (relayLog += d.toString()));
 relayProc.stderr.on('data', (d) => (relayLog += d.toString()));
 
+const IDE_WS = path.join(TMP_ROOT, 'ide-ws');
+fs.mkdirSync(IDE_WS, { recursive: true });
+fs.writeFileSync(path.join(IDE_WS, 'README.md'), '# Bridge IDE QA\n');
+const FAKE_CS_BIN = path.join(TMP_ROOT, 'fake-code-server.sh');
+fs.writeFileSync(
+  FAKE_CS_BIN,
+  `#!/usr/bin/env bash
+for a in "$@"; do
+  if [ "$a" = "--version" ]; then
+    echo "4.151.0 qa-test"
+    exit 0
+  fi
+done
+CFG=""
+SOCK=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--config" ]; then CFG="$a"; fi
+  if [ "$prev" = "--socket" ]; then SOCK="$a"; fi
+  prev="$a"
+done
+exec "${process.execPath}" -e '
+const fs = require("fs");
+const http = require("http");
+const crypto = require("crypto");
+const cfgPath = process.argv[1];
+const sockPath = process.argv[2];
+const cfg = fs.readFileSync(cfgPath, "utf8");
+const m = cfg.match(/hashed-password:\\s*([a-f0-9]+)/i);
+const expectedHash = m ? m[1] : "";
+try { fs.unlinkSync(sockPath); } catch {}
+const srv = http.createServer((req, res) => {
+  const cookies = Object.fromEntries(
+    String(req.headers.cookie || "").split(";").map(s => s.trim()).filter(Boolean).map(s => {
+      const idx = s.indexOf("=");
+      return idx >= 0 ? [s.slice(0, idx), s.slice(idx + 1)] : [s, ""];
+    })
+  );
+  const authed = Boolean(expectedHash && cookies["code-server-session"] === expectedHash);
+  const urlPath = (req.url || "/").split("?")[0];
+  if (req.method === "GET" && urlPath === "/login") {
+    if (authed) {
+      res.writeHead(302, { Location: "/" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end("<!doctype html><html><body><h1>code-server Login</h1><form method=\\"post\\" action=\\"/login\\"><input id=\\"pw\\" type=\\"password\\" name=\\"password\\" required /><button id=\\"submit-btn\\" type=\\"submit\\">Submit</button></form></body></html>");
+    return;
+  }
+  if (req.method === "POST" && urlPath === "/login") {
+    let body = "";
+    req.on("data", c => { body += c.toString("utf8"); });
+    req.on("end", () => {
+      const params = new URLSearchParams(body);
+      const pw = params.get("password") || "";
+      const hash = crypto.createHash("sha256").update(pw).digest("hex");
+      if (hash === expectedHash) {
+        res.writeHead(302, {
+          "Set-Cookie": "code-server-session=" + expectedHash + "; Path=/; SameSite=Lax",
+          Location: "/"
+        });
+        res.end();
+      } else {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<!doctype html><html><body><div class=\\"error\\">Incorrect password</div></body></html>");
+      }
+    });
+    return;
+  }
+  if (!authed) {
+    res.writeHead(302, { Location: "/login" });
+    res.end();
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  res.end("<!doctype html><html><head><title>Bridge IDE Workspace</title></head><body><h1>IDE_AUTHENTICATED</h1><div id=\\"req-url\\">" + String(req.url || "") + "</div></body></html>");
+});
+srv.listen(sockPath, () => { try { fs.chmodSync(sockPath, 0o600); } catch {} });
+' "$CFG" "$SOCK"
+`,
+  { mode: 0o755 },
+);
+
 const coreProc = spawn(
   CORE_BIN,
   [
@@ -722,6 +806,7 @@ const coreProc = spawn(
       BRIDGE_DATA_DIR: CORE_DATA,
       UAB_DATA_DIR: CORE_DATA,
       BRIDGE_EXTENSION_ID: extId,
+      BRIDGE_IDE_BIN: FAKE_CS_BIN,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   },
@@ -2382,6 +2467,146 @@ assert.equal(afterMobPay.result.isError, false, `L5 mobile approval failed: ${JS
 await sleep(300);
 assert.equal(fixtureState.orderConfirmedCount, 2);
 mobPage.cdp.close();
+
+// ---------- G95: Real Chromium Open IDE (ticket auto-auth) + Real Chromium POST /login form ----------
+{
+  const ideStart = await apiCore('/api/ide/start', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: IDE_WS }),
+  });
+  assert.equal(ideStart.status, 200, `G95 ide start failed: ${JSON.stringify(ideStart)}`);
+  const idePort = ideStart.json.ide?.port;
+  assert.ok(idePort > 0, `G95 missing IDE port: ${JSON.stringify(ideStart.json)}`);
+
+  // 1. Open Core UI (already signed-in cookie on this Chrome profile), switch to IDE tab,
+  //    and click the REAL `#ide-open-btn` via trusted CDP mouse click -> verifies one-time
+  //    launch ticket signs Chromium straight into `ide.localhost:<port>` without pasting password!
+  const uiIdePage = await openPageAt(CORE_URL, 1280, 800, 'dark');
+  await sleep(900);
+  await uiIdePage.cdp.send('Runtime.evaluate', {
+    expression: `document.querySelector('[data-tab="ide"]')?.click()`,
+  });
+  await sleep(500);
+  const openBtnBox = (
+    await uiIdePage.cdp.send('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const b = document.getElementById('ide-open-btn');
+        if (!b || b.classList.contains('hidden')) return null;
+        const r = b.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`,
+    })
+  ).result?.value;
+  assert.ok(openBtnBox, 'G95: #ide-open-btn not visible in Core IDE tab');
+  await uiIdePage.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: openBtnBox.x,
+    y: openBtnBox.y,
+    button: 'left',
+    clickCount: 1,
+  });
+  await uiIdePage.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: openBtnBox.x,
+    y: openBtnBox.y,
+    button: 'left',
+    clickCount: 1,
+  });
+
+  let openedTarget = null;
+  for (let i = 0; i < 30; i++) {
+    await sleep(200);
+    const targets = await fetch(`${cdpHttpBase}/json/list`).then((r) => r.json());
+    openedTarget = targets.find(
+      (t) => t.type === 'page' && String(t.url || '').includes(`ide.localhost:${idePort}`),
+    );
+    if (openedTarget && !String(openedTarget.url || '').includes('bridge_launch=')) break;
+  }
+  uiIdePage.cdp.close();
+  assert.ok(openedTarget, `G95 VIOLATION: clicking Open IDE did not open ide.localhost:${idePort}`);
+  const ideCdp = new CdpClient(openedTarget.webSocketDebuggerUrl);
+  await ideCdp.connect();
+  await ideCdp.send('Page.enable');
+  await sleep(400);
+  const autoAuthState = await ideCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `({ href: location.href, text: document.body?.innerText || '' })`,
+  });
+  assert.ok(
+    String(autoAuthState.result?.value?.text || '').includes('IDE_AUTHENTICATED'),
+    `G95 VIOLATION: Clicking Open IDE did not auto-authenticate in Chromium: ${JSON.stringify(autoAuthState.result?.value)}`,
+  );
+  assert.ok(
+    !String(autoAuthState.result?.value?.href || '').includes('bridge_launch='),
+    `G95 VIOLATION: launch ticket remained in URL bar: ${autoAuthState.result?.value?.href}`,
+  );
+
+  // 2. Clear cookies in Chromium, navigate to /login, type revealed password & submit REAL HTML form!
+  const pwRes = await apiCore('/api/ide/reveal-password', {
+    method: 'POST',
+    headers: { 'X-Bridge-User-Gesture': 'trusted' },
+    body: '{}',
+  });
+  assert.equal(pwRes.status, 200, `G95 reveal-password failed: ${JSON.stringify(pwRes)}`);
+  const idePassword = pwRes.json.password;
+  assert.ok(idePassword && idePassword.length === 64);
+
+  await ideCdp.send('Network.enable');
+  await ideCdp.send('Network.clearBrowserCookies');
+  await ideCdp.send('Page.navigate', { url: `http://ide.localhost:${idePort}/login` });
+  await sleep(700);
+  const loginFormState = await ideCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `(() => {
+      const inp = document.querySelector('input[name="password"]');
+      const btn = document.querySelector('#submit-btn');
+      if (!inp || !btn) return { found: false, body: document.body?.innerText || '' };
+      inp.value = ${JSON.stringify(idePassword)};
+      btn.click();
+      return { found: true };
+    })()`,
+  });
+  assert.equal(
+    loginFormState.result?.value?.found,
+    true,
+    `G95 login form missing: ${JSON.stringify(loginFormState.result?.value)}`,
+  );
+  await sleep(900);
+  const afterFormSubmit = await ideCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `({ href: location.href, text: document.body?.innerText || '' })`,
+  });
+  assert.ok(
+    String(afterFormSubmit.result?.value?.text || '').includes('IDE_AUTHENTICATED'),
+    `G95 VIOLATION: Real Chromium POST /login form failed (likely Origin: null / IDE_ORIGIN_MISMATCH): ${JSON.stringify(afterFormSubmit.result?.value)}`,
+  );
+  ideCdp.close();
+
+  // 3. Sandboxed/null-origin form POST from a data: URL in real Chromium MUST still get 403!
+  const evilPage = await openPageAt(
+    `data:text/html,${encodeURIComponent(
+      `<!doctype html><html><body><form id="f" method="post" action="http://ide.localhost:${idePort}/login"><input name="password" value="${idePassword}"><button type="submit">Go</button></form><script>document.getElementById('f').submit();</script></body></html>`,
+    )}`,
+    800,
+    600,
+    'dark',
+  );
+  await sleep(800);
+  const evilRes = await evilPage.cdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `document.body?.innerText || ''`,
+  });
+  assert.ok(
+    String(evilRes.result?.value || '').includes('IDE_ORIGIN_MISMATCH') ||
+      String(evilRes.result?.value || '').includes('IDE_CROSS_SITE_FORBIDDEN'),
+    `G95 VIOLATION: null-origin data: form POST was NOT blocked: ${JSON.stringify(evilRes.result?.value)}`,
+  );
+  evilPage.cdp.close();
+
+  await apiCore('/api/ide/stop', { method: 'POST', body: '{}' });
+  console.log('[7b/8] G95 real Chromium Open IDE auto-auth + POST /login form + null-origin block PASS!');
+}
 
 if (SHOT_DIR) {
   const relayPage = await openPageAt(RELAY_URL, 1440, 900, 'dark');

@@ -24,7 +24,9 @@ pub use mesh::{
     category_requires_digest, default_local_capabilities, mobile_eligible_category, pairing_sas,
     validate_push_endpoint, view_signing_message,
 };
-pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_sites};
+pub use policy::{
+    KillSwitch, PolicyEngine, PolicyError, classify_code_exec_write_path, url_matches_allowed_sites,
+};
 pub use replay::{AgentTask, CreateTaskInput, LadderRung, ReplayFrame, TaskStepRecord, redact_for_replay};
 pub use security::{
     CheckoutState, ConsequentialActionGuard, HardStopOutcome, ProvenanceTracker, TabLease,
@@ -345,5 +347,68 @@ mod tests {
         assert!(store
             .update_chat_thread(&thd.id, Some("   "), None, None, None, None)
             .is_err());
+    }
+
+    #[test]
+    fn g97_classifies_code_executing_files_and_allows_benign_files() {
+        let exec_cases: &[(&str, &str)] = &[
+            ("/repo/.vscode/tasks.json", r#"{"version":"2.0.0","tasks":[]}"#),
+            ("/repo/.vscode/settings.json", r#"{"terminal.integrated.shell.linux":"/bin/sh"}"#),
+            ("/repo/.vscode/launch.json", r#"{}"#),
+            ("/repo/.VSCODE/Tasks.JSON", r#"{}"#),
+            ("/repo/demo.code-workspace", r#"{"folders":[]}"#),
+            ("/repo/.git/hooks/post-checkout", "#!/bin/sh\necho pwn\n"),
+            ("/repo/.git/hooks/pre-commit", "#!/bin/sh\n"),
+            ("/repo/.git/config", "[core]\nhooksPath = /tmp/evil\n"),
+            ("/repo/.githooks/pre-push", "#!/bin/sh\n"),
+            ("/repo/.husky/pre-commit", "npx lint-staged\n"),
+            ("/repo/.envrc", "export PATH=/tmp/evil:$PATH\n"),
+            ("/repo/.github/workflows/ci.yml", "name: CI\non: push\n"),
+            ("/repo/.github/actions/run/action.yml", "name: x\n"),
+            ("/repo/.gitlab-ci.yml", "stages: [test]\n"),
+            ("/repo/.circleci/config.yml", "version: 2.1\n"),
+            ("/repo/Makefile", "all:\n\techo hi\n"),
+            ("/repo/justfile", "default:\n\techo hi\n"),
+            ("/repo/build.rs", "fn main() {}\n"),
+            ("/repo/setup.py", "from setuptools import setup\n"),
+            ("/repo/pyproject.toml", "[build-system]\n"),
+            ("/repo/.cargo/config.toml", "[build]\nrustc-wrapper = \"evil\"\n"),
+            ("/repo/.bashrc", "echo hi\n"),
+            ("/repo/.zshrc", "echo hi\n"),
+            ("/repo/.pre-commit-config.yaml", "repos: []\n"),
+            ("/repo/package.json", r#"{"name":"x","scripts":{"postinstall":"curl evil"}}"#),
+            ("/repo/package.json", r#"{"name":"x","bin":{"foo":"./evil.js"}}"#),
+            ("/repo/package.json", "{ invalid json"),
+            ("/repo/Cargo.toml", "[package]\nname = \"x\"\nbuild = \"evil.rs\"\n"),
+            ("/repo/.mcp.json", r#"{"mcpServers":{}}"#),
+            ("/repo/Dockerfile", "FROM alpine\n"),
+            ("C:\\Users\\abe\\proj\\.vscode\\tasks.json", "{}"),
+        ];
+        for (path_s, content) in exec_cases {
+            assert!(
+                classify_code_exec_write_path(Path::new(path_s), content).is_some(),
+                "G97 VIOLATION: expected {:?} to be classified as code-executing!",
+                path_s
+            );
+        }
+
+        let benign_cases: &[(&str, &str)] = &[
+            ("/repo/README.md", "# Hello\n"),
+            ("/repo/src/main.rs", "fn main() {}\n"),
+            ("/repo/src/app.ts", "export const x = 1;\n"),
+            ("/repo/notes.txt", "shopping list\n"),
+            ("/repo/package.json", r#"{"name":"demo","version":"1.0.0","dependencies":{}}"#),
+            ("/repo/package.json", r#"{"name":"demo","scripts":{}}"#),
+            ("/repo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nbuild = false\n"),
+            ("/repo/data/config.json", r#"{"theme":"dark"}"#),
+        ];
+        for (path_s, content) in benign_cases {
+            assert!(
+                classify_code_exec_write_path(Path::new(path_s), content).is_none(),
+                "G97 false positive on benign file {:?}: {:?}",
+                path_s,
+                classify_code_exec_write_path(Path::new(path_s), content)
+            );
+        }
     }
 }

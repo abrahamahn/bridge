@@ -7,8 +7,10 @@
 //!     cross-origin WebSockets, cross-site top-level navigations (unless carrying a Core-minted
 //!     one-time launch ticket), and non-pinned `?folder=` / `?workspace=` overrides (`403`)
 //!   - Injects `X-Frame-Options: SAMEORIGIN`, `CSP: frame-ancestors 'self'`,
-//!     `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy: no-referrer`,
-//!     strips ACAO, and hardens `Set-Cookie` with `HttpOnly; SameSite=Strict` (host-only)
+//!     `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy: same-origin` (G95: prevents
+//!     Chrome sending `Origin: null` on same-origin `/login` POST while still rejecting `Origin: null`),
+//!     strips ACAO, hardens `Set-Cookie` with `HttpOnly; SameSite=Strict` (host-only), and sets the
+//!     authenticated `code-server-session` cookie on one-time `?bridge_launch=<ticket>` redemption.
 //!   - Launches `code-server` with `--socket --socket-mode 0600 --disable-proxy
 //!     --disable-file-cache --disable-telemetry --disable-update-check`
 //! - R-IDE-4 + G89: 256-bit CSPRNG password lives in RAM only; `0600` `code-server.yaml` stores
@@ -681,6 +683,7 @@ impl IdeManager {
                     public_port,
                     socket_path.clone(),
                     workspace_str.clone(),
+                    hashed_password,
                     self.launch_tickets.clone(),
                 );
                 *inner_lock = Some(RunningIde {
@@ -895,12 +898,14 @@ fn find_supervisor_binary() -> Option<PathBuf> {
 /// - Pins `?folder=` strictly to the started workspace and blocks `?workspace=` (`403`)
 /// - Injects `X-Frame-Options: SAMEORIGIN`, `CSP: frame-ancestors 'self'`,
 ///   `Cross-Origin-Opener-Policy: same-origin`, `X-Content-Type-Options: nosniff`,
-///   `Referrer-Policy: no-referrer`, strips ACAO, and forces `HttpOnly; SameSite=Strict` cookies.
+///   `Referrer-Policy: same-origin` (G95), strips ACAO, forces `HttpOnly; SameSite=Strict` cookies,
+///   and signs the user directly into `code-server` on one-time launch ticket redemption.
 fn spawn_ide_security_gateway(
     listener: TokioTcpListener,
     public_port: u16,
     socket_path: PathBuf,
     pinned_workspace: String,
+    session_cookie_hash: String,
     launch_tickets: TicketMap,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -910,9 +915,18 @@ fn spawn_ide_security_gateway(
             };
             let sock = socket_path.clone();
             let ws = pinned_workspace.clone();
+            let cookie_hash = session_cookie_hash.clone();
             let tickets = launch_tickets.clone();
             tokio::spawn(async move {
-                let _ = handle_gateway_connection(client, public_port, &sock, &ws, &tickets).await;
+                let _ = handle_gateway_connection(
+                    client,
+                    public_port,
+                    &sock,
+                    &ws,
+                    &cookie_hash,
+                    &tickets,
+                )
+                .await;
             });
         }
     })
@@ -927,7 +941,7 @@ async fn write_gateway_error(stream: &mut TcpStream, status: &str, body: &str) {
          Content-Security-Policy: frame-ancestors 'self'\r\n\
          Cross-Origin-Opener-Policy: same-origin\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Referrer-Policy: no-referrer\r\n\
+         Referrer-Policy: same-origin\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n\
          {body}",
@@ -937,7 +951,11 @@ async fn write_gateway_error(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.shutdown().await;
 }
 
-async fn write_launch_trampoline(stream: &mut TcpStream, pinned_workspace: &str) {
+async fn write_launch_trampoline(
+    stream: &mut TcpStream,
+    pinned_workspace: &str,
+    session_cookie_hash: &str,
+) {
     let encoded: String = url::form_urlencoded::byte_serialize(pinned_workspace.as_bytes()).collect();
     let target = format!("/?folder={}", encoded);
     let nonce = generate_random_hex_256()
@@ -951,15 +969,18 @@ async fn write_launch_trampoline(stream: &mut TcpStream, pinned_workspace: &str)
         target_js = serde_json::to_string(&target).unwrap_or_else(|_| "\"/\"".to_string()),
         target_html = target.replace('&', "&amp;").replace('"', "&quot;"),
     );
+    // G95: Set `code-server-session` directly on valid one-time launch ticket redemption so
+    // clicking Open IDE in Bridge Core signs Abe straight in with a host-only HttpOnly SameSite=Strict cookie.
     let resp = format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/html; charset=utf-8\r\n\
          Content-Length: {}\r\n\
+         Set-Cookie: code-server-session={session_cookie_hash}; Path=/; HttpOnly; SameSite=Strict\r\n\
          X-Frame-Options: SAMEORIGIN\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'nonce-{nonce}'; frame-ancestors 'self'\r\n\
          Cross-Origin-Opener-Policy: same-origin\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Referrer-Policy: no-referrer\r\n\
+         Referrer-Policy: same-origin\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n\
          {body}",
@@ -998,6 +1019,7 @@ async fn handle_gateway_connection(
     public_port: u16,
     socket_path: &Path,
     pinned_workspace: &str,
+    session_cookie_hash: &str,
     launch_tickets: &TicketMap,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(4096);
@@ -1141,7 +1163,7 @@ async fn handle_gateway_connection(
             .await;
             return Ok(());
         }
-        write_launch_trampoline(&mut client, pinned_workspace).await;
+        write_launch_trampoline(&mut client, pinned_workspace, session_cookie_hash).await;
         return Ok(());
     }
 
@@ -1288,6 +1310,7 @@ async fn handle_gateway_connection(
             let val = v.trim();
             if key.eq_ignore_ascii_case("x-frame-options")
                 || key.eq_ignore_ascii_case("cross-origin-opener-policy")
+                || key.eq_ignore_ascii_case("referrer-policy")
                 || key.eq_ignore_ascii_case("access-control-allow-origin")
                 || key.eq_ignore_ascii_case("access-control-allow-credentials")
                 || key.eq_ignore_ascii_case("connection")
@@ -1328,7 +1351,7 @@ async fn handle_gateway_connection(
     out_head.push_str("X-Frame-Options: SAMEORIGIN\r\n");
     out_head.push_str("Cross-Origin-Opener-Policy: same-origin\r\n");
     out_head.push_str("X-Content-Type-Options: nosniff\r\n");
-    out_head.push_str("Referrer-Policy: no-referrer\r\n");
+    out_head.push_str("Referrer-Policy: same-origin\r\n");
     out_head.push_str("Connection: close\r\n\r\n");
 
     client.write_all(out_head.as_bytes()).await?;
@@ -1660,15 +1683,49 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         let bad_ws_param = raw_http(port, &format!("GET /?workspace=/tmp/a.code-workspace HTTP/1.1\r\nHost: ide.localhost:{port}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n")).await;
         assert!(bad_ws_param.starts_with("HTTP/1.1 403"));
 
-        // 6. G90: One-time launch ticket works ONCE on cross-site nav (returns trampoline to pinned workspace), replay gets 403!
+        // 6. G90 + G95: One-time launch ticket works ONCE on cross-site nav (returns trampoline with
+        //    authenticated `code-server-session` cookie + Referrer-Policy: same-origin), replay gets 403!
         let launch_url = mgr.mint_launch_ticket().unwrap();
         let launch_path = launch_url.strip_prefix(&format!("http://ide.localhost:{}", port)).unwrap();
         let ok_ticket = raw_http(port, &format!("GET {launch_path} HTTP/1.1\r\nHost: ide.localhost:{port}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: cross-site\r\nReferer: http://127.0.0.1:4890/\r\nConnection: close\r\n\r\n")).await;
         assert!(ok_ticket.starts_with("HTTP/1.1 200"), "G90 launch ticket got: {}", ok_ticket);
         assert!(ok_ticket.contains("Cross-Origin-Opener-Policy: same-origin"));
+        assert!(ok_ticket.contains("Referrer-Policy: same-origin"));
+        assert!(!ok_ticket.contains("Referrer-Policy: no-referrer"));
+        assert!(
+            ok_ticket.contains(&format!(
+                "Set-Cookie: code-server-session={}; Path=/; HttpOnly; SameSite=Strict",
+                pw_hash
+            )),
+            "G95 VIOLATION: launch ticket trampoline did not set authenticated session cookie: {}",
+            ok_ticket
+        );
         assert!(ok_ticket.contains("window.location.replace("));
         let replay_ticket = raw_http(port, &format!("GET {launch_path} HTTP/1.1\r\nHost: ide.localhost:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")).await;
         assert!(replay_ticket.starts_with("HTTP/1.1 403"), "G90 ticket replay must fail!");
+
+        // 6b. G95: POST /login with same-origin Origin succeeds while Origin: null stays rejected (403)!
+        let null_origin_post = raw_http(
+            port,
+            &format!(
+                "POST /login HTTP/1.1\r\nHost: ide.localhost:{port}\r\nOrigin: null\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 10\r\nConnection: close\r\n\r\npassword=x"
+            ),
+        )
+        .await;
+        assert!(
+            null_origin_post.starts_with("HTTP/1.1 403") && null_origin_post.contains("IDE_ORIGIN_MISMATCH"),
+            "G95 VIOLATION: Origin: null must stay rejected, got: {}",
+            null_origin_post
+        );
+        let ok_login_post = raw_http(
+            port,
+            &format!(
+                "POST /login HTTP/1.1\r\nHost: ide.localhost:{port}\r\nOrigin: http://ide.localhost:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 10\r\nConnection: close\r\n\r\npassword=x"
+            ),
+        )
+        .await;
+        assert!(ok_login_post.starts_with("HTTP/1.1 200"), "G95 same-origin POST /login got: {}", ok_login_post);
+        assert!(ok_login_post.contains("Referrer-Policy: same-origin"));
 
         // 7. Cross-origin WebSocket rejected (403); same-origin WebSocket accepted (101)
         let bad_ws = raw_http(port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: https://evil.example\r\n\r\n")).await;
@@ -1676,13 +1733,15 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         let ok_ws = raw_http(port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://ide.localhost:{port}\r\n\r\n")).await;
         assert!(ok_ws.starts_with("HTTP/1.1 101"));
 
-        // 8. Same-origin HTTP to pinned folder carries XFO, CSP frame-ancestors 'self', COOP: same-origin, HttpOnly SameSite=Strict cookie!
+        // 8. Same-origin HTTP to pinned folder carries XFO, CSP frame-ancestors 'self', COOP: same-origin, Referrer-Policy: same-origin, HttpOnly SameSite=Strict cookie!
         let encoded_ws: String = url::form_urlencoded::byte_serialize(canon_ws_str.as_bytes()).collect();
         let ok_http = raw_http(port, &format!("GET /?folder={encoded_ws} HTTP/1.1\r\nHost: ide.localhost:{port}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n")).await;
         assert!(ok_http.starts_with("HTTP/1.1 200"), "ok http got: {}", ok_http);
         assert!(ok_http.contains("X-Frame-Options: SAMEORIGIN"));
         assert!(ok_http.contains("Content-Security-Policy: frame-ancestors 'self'"));
         assert!(ok_http.contains("Cross-Origin-Opener-Policy: same-origin"));
+        assert!(ok_http.contains("Referrer-Policy: same-origin"));
+        assert!(!ok_http.contains("Referrer-Policy: no-referrer"));
         assert!(ok_http.contains("Set-Cookie: code-server-session=s1; Path=/; HttpOnly; SameSite=Strict"));
         assert!(!ok_http.to_ascii_lowercase().contains("access-control-allow-origin"));
 

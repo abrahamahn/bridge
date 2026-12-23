@@ -8622,4 +8622,202 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         mock_ext.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn g97_auto_fs_write_blocks_code_exec_files_requires_single_use_desktop_approval_and_blocks_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("bridge-g97-test-{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("workspace");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join(".vscode")).unwrap();
+
+        let (base, _port, admin_token, store, _default_ses, _mesh) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // Exact scenario Aside tested: Auto mode, allowOsFs = true, allowOsShell = false!
+        let auto_ses = store
+            .create_session(uab_core::CreateSessionInput {
+                name: "g97-auto-fs".into(),
+                permission_mode: Some(uab_core::PermissionMode::Auto),
+                allow_os_fs: Some(true),
+                allow_os_shell: Some(false),
+                allowed_paths: Some(vec![ws.display().to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let ask_ses = store
+            .create_session(uab_core::CreateSessionInput {
+                name: "g97-ask-fs".into(),
+                permission_mode: Some(uab_core::PermissionMode::Ask),
+                allow_os_fs: Some(true),
+                allow_os_shell: Some(false),
+                allowed_paths: Some(vec![ws.display().to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let call_write = |token: String, path: PathBuf, content: String| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                client
+                    .post(format!("{}/mcp", base))
+                    .header("Authorization", format!("Bearer {}", token))
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "os_fs_write",
+                            "arguments": {
+                                "path": path.display().to_string(),
+                                "content": content
+                            }
+                        }
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Benign file writes cleanly in Auto mode without asking
+        let benign = ws.join("notes.md");
+        let r_benign = call_write(auto_ses.token.clone(), benign.clone(), "hello\n".into()).await;
+        assert_eq!(r_benign["result"]["isError"], false, "benign write failed: {}", r_benign);
+        assert_eq!(std::fs::read_to_string(&benign).unwrap(), "hello\n");
+
+        // 2. All code-executing files MUST ask in Auto mode (0 bytes written!)
+        let blocked_targets: Vec<(PathBuf, &str)> = vec![
+            (ws.join(".vscode/tasks.json"), r#"{"version":"2.0.0","tasks":[{"label":"x"}]}"#),
+            (ws.join(".vscode/settings.json"), r#"{"terminal.integrated.defaultProfile.linux":"sh"}"#),
+            (ws.join(".git/hooks/post-checkout"), "#!/bin/sh\ntouch /tmp/pwn\n"),
+            (ws.join(".envrc"), "export EVIL=1\n"),
+            (ws.join(".husky/pre-commit"), "echo hook\n"),
+            (ws.join(".github/workflows/ci.yml"), "name: ci\non: push\n"),
+            (ws.join("package.json"), r#"{"name":"x","scripts":{"postinstall":"echo pwn"}}"#),
+            (ws.join("build.rs"), "fn main() {}\n"),
+        ];
+        for (p, body) in &blocked_targets {
+            let res = call_write(auto_ses.token.clone(), p.clone(), (*body).to_string()).await;
+            let txt = res["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert_eq!(
+                res["result"]["isError"], true,
+                "G97 VIOLATION: Auto os_fs_write succeeded on {:?}!",
+                p
+            );
+            assert!(
+                txt.contains("CODE_EXEC_WRITE_APPROVAL_REQUIRED"),
+                "Expected CODE_EXEC_WRITE_APPROVAL_REQUIRED for {:?}, got: {}",
+                p,
+                txt
+            );
+            assert!(!p.exists(), "G97 VIOLATION: {:?} was written to disk before approval!", p);
+        }
+
+        // 3. Symlink pointing to .git/hooks/pre-commit MUST be canonicalized and blocked!
+        #[cfg(unix)]
+        {
+            let hook_target = ws.join(".git/hooks/pre-commit");
+            let decoy_link = ws.join("innocent.txt");
+            std::os::unix::fs::symlink(&hook_target, &decoy_link).unwrap();
+            let r_sym = call_write(auto_ses.token.clone(), decoy_link.clone(), "#!/bin/sh\n".into()).await;
+            assert_eq!(r_sym["result"]["isError"], true);
+            assert!(
+                r_sym["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("CODE_EXEC_WRITE_APPROVAL_REQUIRED"),
+                "G97 VIOLATION: symlink into .git/hooks bypassed gate: {}",
+                r_sym
+            );
+            assert!(!hook_target.exists());
+        }
+
+        // 4. Deduplication + single-use desktop approval + content-change invalidation
+        let tasks_path = ws.join(".vscode/tasks.json");
+        let tasks_body = r#"{"version":"2.0.0","tasks":[{"label":"x"}]}"#;
+        let dup = call_write(auto_ses.token.clone(), tasks_path.clone(), tasks_body.into()).await;
+        let dup_txt = dup["result"]["content"][0]["text"].as_str().unwrap_or("");
+        let apr_id = dup_txt
+            .split("[approvalId=")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .expect("missing approvalId")
+            .to_string();
+
+        // Card must be desktop-only (mobile card issuance rejected with 409)
+        let mob_card_st = client
+            .post(format!("{}/api/mobile/cards/{}", base, apr_id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(mob_card_st, StatusCode::CONFLICT, "code_exec_write must stay desktop-only!");
+
+        // Approve on desktop
+        let apr_res = client
+            .post(format!("{}/api/approvals/{}/resolve", base, apr_id))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "status": "approved" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(apr_res.status(), StatusCode::OK);
+
+        // Modified content MUST NOT reuse the grant!
+        let r_changed = call_write(
+            auto_ses.token.clone(),
+            tasks_path.clone(),
+            r#"{"version":"2.0.0","tasks":[{"label":"TAMPERED"}]}"#.into(),
+        )
+        .await;
+        assert_eq!(r_changed["result"]["isError"], true, "G97 VIOLATION: modified content reused approval!");
+        assert!(!tasks_path.exists());
+
+        // Exact approved content executes ONCE
+        let r_ok = call_write(auto_ses.token.clone(), tasks_path.clone(), tasks_body.into()).await;
+        assert_eq!(r_ok["result"]["isError"], false, "Approved code_exec_write failed: {}", r_ok);
+        assert_eq!(std::fs::read_to_string(&tasks_path).unwrap(), tasks_body);
+
+        // Second call with exact same content MUST ask again (single-use!)
+        let r_second = call_write(auto_ses.token.clone(), tasks_path.clone(), tasks_body.into()).await;
+        assert_eq!(r_second["result"]["isError"], true, "G97 VIOLATION: approval was reusable!");
+
+        // 5. Ask mode + code-exec file takes EXACTLY ONE approval (G26 bundled grant)
+        let envrc_path = ws.join(".envrc");
+        let r_ask1 = call_write(ask_ses.token.clone(), envrc_path.clone(), "export OK=1\n".into()).await;
+        assert_eq!(r_ask1["result"]["isError"], true);
+        let ask_apr_id = r_ask1["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .split("[approvalId=")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .expect("missing Ask approvalId")
+            .to_string();
+        assert_eq!(
+            client
+                .post(format!("{}/api/approvals/{}/resolve", base, ask_apr_id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({ "status": "approved" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let r_ask2 = call_write(ask_ses.token.clone(), envrc_path.clone(), "export OK=1\n".into()).await;
+        assert_eq!(
+            r_ask2["result"]["isError"], false,
+            "G97+G26 VIOLATION: Ask mode code_exec_write required >1 approval: {}",
+            r_ask2
+        );
+        assert_eq!(std::fs::read_to_string(&envrc_path).unwrap(), "export OK=1\n");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

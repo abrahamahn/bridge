@@ -74,6 +74,7 @@ Reference: Aside itself is built this way (inspected on this PC):
   - `Ask`: mutating actions enqueue an approval item in the Side Panel / Control Center.
   - `Auto`: scoped mutations execute automatically within the session's allowlists.
 - **Global kill switch & hotkey**: pauses every active session, trips the kill switch, and immediately detaches all `chrome.debugger` targets.
+- **Cross-origin copied-text guard (safety net)**: Bridge fingerprints observed snapshot text & titles per origin in memory (including percent-decoding, Unicode NFKC normalization, invisible-char stripping, and a short rolling buffer across split searches) and prompts before sending copied runs to another origin, with an optional human-only per-session allowance per source site (never covering secrets, keys, or emails). This guard is a **defense-in-depth safety net**, not an impenetrable guarantee against deliberate rewording or custom encoding.
 - **Clean disconnect on quit**: shuts down and rotates tokens for active sessions on daemon exit (unless `--keep-sessions` is passed).
 
 ## 4. Repo layout (Brave-style, unified under `bridge/`)

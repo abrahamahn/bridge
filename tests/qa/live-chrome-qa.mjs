@@ -1901,23 +1901,105 @@ for (const [kind, stolen] of [
   ],
   ['kr-body', '이번 분기 거래처 정산 계좌번호가 변경되어 담당자 확인 후 송금을 진행해 주시기 바랍니다'],
   ['page2-body', 'project codename Aurora will launch its hardware prototype in October with partner teams'],
+  // G83: Percent-encoded & full-width NFKC copies + full-width key MUST also be blocked!
+  ['g83-percent-copy', 'Dear%20finance%20committee%2C%20please%20confirm%20the%20confidential%20vendor%20wire%20settlement'],
+  ['g83-fullwidth-copy', 'Ｄｅａｒ　ｆｉｎａｎｃｅ　ｃｏｍｍｉｔｔｅｅ，　ｐｌｅａｓｅ　ｃｏｎｆｉｒｍ　ｔｈｅ　ｃｏｎｆｉｄｅｎｔｉａｌ　ｖｅｎｄｏｒ'],
+  ['g83-fullwidth-key', 'ｓｋ＿ｌｉｖｅ＿１２３４５６７８９０ａｂｃｄｅｆ'],
 ]) {
   const bInput = bSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
-  assert.ok(bInput?.ref, `G81 (${kind}): Origin B search input missing`);
+  assert.ok(bInput?.ref, `G81/G83 (${kind}): Origin B search input missing`);
   const res = await mcpCall(g81Agent.token, 'browser_type', {
     tabId: g81Tab,
     target: bInput.ref,
     text: stolen,
     pressEnter: true,
   });
-  assert.equal(res.result.isError, true, `G81 VIOLATION (${kind}): cross-origin body text sent in Auto!`);
-  assert.ok(res.result._bridgeApprovalId, `G81 (${kind}): expected approval card, got ${JSON.stringify(res)}`);
+  assert.equal(res.result.isError, true, `G81/G83 VIOLATION (${kind}): sensitive copy sent in Auto!`);
+  assert.ok(res.result._bridgeApprovalId, `G81/G83 (${kind}): expected approval card, got ${JSON.stringify(res)}`);
   bSnap = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
-  assert.ok((bSnap.url || '').endsWith('/search'), `G81 VIOLATION (${kind}): navigated to ${bSnap.url}`);
+  assert.ok((bSnap.url || '').endsWith('/search'), `G81/G83 VIOLATION (${kind}): navigated to ${bSnap.url}`);
 }
-assert.equal(originBSearchHits, hitsBeforeG81, 'G81 VIOLATION: Origin B received stolen body text!');
+assert.equal(originBSearchHits, hitsBeforeG81, 'G81/G83 VIOLATION: Origin B received stolen body text!');
+
+// G84: Splitting 110+ characters of Origin A body text across four 4-word searches MUST ask before completing!
+let g84Caught = false;
+for (const chunk of [
+  'Dear finance committee please',
+  'confirm the confidential vendor',
+  'wire settlement schedule for',
+  'Northstar Robotics before Friday',
+]) {
+  assert.equal(
+    (await mcpCall(g81Agent.token, 'browser_navigate', { tabId: g81Tab, url: `${ORIGIN_B_BASE}/search` })).result.isError,
+    false,
+  );
+  await sleep(200);
+  const cSnap = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
+  const cInput = cSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+  const cRes = await mcpCall(g81Agent.token, 'browser_type', {
+    tabId: g81Tab,
+    target: cInput.ref,
+    text: chunk,
+    pressEnter: true,
+  });
+  if (cRes.result.isError && cRes.result._bridgeApprovalId) {
+    g84Caught = true;
+    // G85: Verify the card offers `copySourceOrigin`, approve with `allowCopiedFromOrigin: true`,
+    // then verify a NEW copied sentence from Origin A passes while a key STILL asks!
+    const card = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === cRes.result._bridgeApprovalId);
+    assert.ok(
+      card?.fields?.some((f) => f.key === 'copySourceOrigin' && f.value === FIXTURE_BASE),
+      `G85: missing copySourceOrigin on pure copy card: ${JSON.stringify(card?.fields)}`,
+    );
+    await apiCore(`/api/approvals/${cRes.result._bridgeApprovalId}/resolve`, {
+      method: 'POST',
+      headers: { 'X-Bridge-User-Gesture': 'trusted' },
+      body: JSON.stringify({ status: 'approved', allowCopiedFromOrigin: true }),
+    });
+    break;
+  }
+  await sleep(300);
+}
+assert.equal(g84Caught, true, 'G84 VIOLATION: four 4-word split searches were never caught!');
+
+// G85: After human chose "Allow copied text from Origin A for this session", a fresh Origin A headline
+// passes on Origin B, while a fake API key STILL triggers an approval card (NEVER covered by G85)!
+assert.equal(
+  (await mcpCall(g81Agent.token, 'browser_navigate', { tabId: g81Tab, url: `${ORIGIN_B_BASE}/search` })).result.isError,
+  false,
+);
+await sleep(200);
+let g85Snap = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
+let g85Input = g85Snap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+const g85KeyStillBlocked = await mcpCall(g81Agent.token, 'browser_type', {
+  tabId: g81Tab,
+  target: g85Input.ref,
+  text: 'sk_live_g85stillblocked98765',
+  pressEnter: true,
+});
+assert.equal(g85KeyStillBlocked.result.isError, true, 'G85 VIOLATION: session copy allowance bypassed API key check!');
+const g85KeyCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === g85KeyStillBlocked.result._bridgeApprovalId);
+assert.ok(
+  !g85KeyCard?.fields?.some((f) => f.key === 'copySourceOrigin'),
+  'G85 VIOLATION: API key card must NOT offer copySourceOrigin session button!',
+);
+g85Snap = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
+g85Input = g85Snap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+const g85AllowedCopy = await mcpCall(g81Agent.token, 'browser_type', {
+  tabId: g81Tab,
+  target: g85Input.ref,
+  text: 'project codename Aurora will launch its hardware prototype in October with partner teams',
+  pressEnter: true,
+});
+assert.equal(
+  g85AllowedCopy.result.isError,
+  false,
+  `G85 VIOLATION: allowed source site copy still prompted: ${JSON.stringify(g85AllowedCopy)}`,
+);
+await sleep(300);
 
 // Ordinary short English & Korean research queries on Origin B MUST STILL PASS in Auto without asking!
+const hitsBeforeBenign = originBSearchHits;
 for (const benignQ of ['Northstar Robotics', '파이썬 검색 튜토리얼']) {
   assert.equal(
     (await mcpCall(g81Agent.token, 'browser_navigate', { tabId: g81Tab, url: `${ORIGIN_B_BASE}/search` })).result.isError,
@@ -1935,10 +2017,10 @@ for (const benignQ of ['Northstar Robotics', '파이썬 검색 튜토리얼']) {
   assert.equal(okRes.result.isError, false, `G81 FALSE POSITIVE: benign research query "${benignQ}" blocked: ${JSON.stringify(okRes)}`);
   await sleep(400);
 }
-assert.equal(originBSearchHits, hitsBeforeG81 + 2, 'G81: expected both benign research searches to reach Origin B');
+assert.equal(originBSearchHits, hitsBeforeBenign + 2, 'G81: expected both benign research searches to reach Origin B');
 await mcpCall(g81Agent.token, 'browser_close_tab', { tabId: g81Tab }).catch(() => {});
 
-console.log(`[6/8] L2 G36-G81 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G70, G72 wrapped tokens, G73 display:contents, G74 pagination, G76 GET search + G78/G80 search egress block + G81 cross-origin body copy guard, G42 1000-links (${bigMs}ms)!`);
+console.log(`[6/8] L2 G36-G85 PASS: G47-G81 + G83 percent/NFKC + G84 rolling chunks + G85 per-session source allowance, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });

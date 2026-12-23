@@ -1,6 +1,7 @@
 use crate::security::extract_origin;
 use crate::types::PermissionMode;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 /// Core-assigned Action Classes (docs/specs/s3-agent-loop-and-critic.md §1).
 /// The model NEVER declares its own class — Core assigns it deterministically.
@@ -452,10 +453,85 @@ pub fn strip_invisible_chars(raw: &str) -> String {
         .collect()
 }
 
-/// G78 + G80: Detects email-shaped strings even when wrapped in quotes/JSON/key-value pairs
-/// or split with invisible/zero-width characters.
+/// G83: Decodes valid `%XX` UTF-8 percent-encoded sequences (up to 2 passes for double-encoding),
+/// leaving literal `%` intact when not followed by valid hex or UTF-8.
+pub fn decode_percent_sequences(raw: &str) -> String {
+    fn decode_once(s: &str) -> (String, bool) {
+        let bytes = s.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                // Decode contiguous `%XX` run as UTF-8 so multi-byte CJK / emoji / ZWSP decode cleanly
+                let mut run_bytes = Vec::new();
+                let mut j = i;
+                while j + 2 < bytes.len() && bytes[j] == b'%' {
+                    if let (Some(h), Some(l)) = (hex_val(bytes[j + 1]), hex_val(bytes[j + 2])) {
+                        run_bytes.push((h << 4) | l);
+                        j += 3;
+                    } else {
+                        break;
+                    }
+                }
+                if let Ok(utf8_str) = std::str::from_utf8(&run_bytes) {
+                    out.extend_from_slice(utf8_str.as_bytes());
+                    changed = true;
+                    i = j;
+                    continue;
+                }
+                // Fallback: single valid ASCII byte
+                let single = (hi << 4) | lo;
+                if single.is_ascii() {
+                    out.push(single);
+                    changed = true;
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        let decoded = String::from_utf8(out).unwrap_or_else(|_| s.to_string());
+        (decoded, changed)
+    }
+
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let (pass1, changed1) = decode_once(raw);
+    if !changed1 {
+        return pass1;
+    }
+    let (pass2, _) = decode_once(&pass1);
+    pass2
+}
+
+/// G80 + G83: Canonical normalization run BEFORE every security check (tokens, emails, secrets,
+/// copied body text):
+/// 1. Iteratively decodes `%XX` UTF-8 percent-encoding (up to 2 passes)
+/// 2. Applies Unicode NFKC normalization (collapsing full-width Latin, full-width spaces, ligatures)
+/// 3. Strips zero-width and invisible format characters (before & after NFKC).
+pub fn normalize_for_security_checks(raw: &str) -> String {
+    let decoded = decode_percent_sequences(raw);
+    let stripped_pre = strip_invisible_chars(&decoded);
+    let nfkc: String = stripped_pre.nfkc().collect();
+    strip_invisible_chars(&nfkc)
+}
+
+/// G78 + G80 + G83: Detects email-shaped strings even when percent-encoded, full-width NFKC,
+/// wrapped in quotes/JSON/key-value pairs, or split with invisible/zero-width characters.
 pub fn contains_email_like_value(raw: &str) -> bool {
-    let cleaned = strip_invisible_chars(raw);
+    let cleaned = normalize_for_security_checks(raw);
     cleaned
         .split(|c: char| {
             c.is_whitespace()
@@ -488,13 +564,12 @@ pub fn contains_email_like_value(raw: &str) -> bool {
         })
 }
 
-/// G70 + G72 + G80: Finds any real token/API key/JWT/high-entropy secret embedded inside `raw`,
-/// EVEN when wrapped in JSON (`{"key":"sk_live_..."}`), quotes (`"sk_live_..."`), query joins
-/// (`a=sk_live_...&b=1`), CJK text (`日本語sk_live_...`), emoji (`sk_live_...😀`), punctuation
-/// (`sk_live_...~`), or split by zero-width/invisible characters (`sk_live_\u{200B}...`).
+/// G70 + G72 + G80 + G83: Finds any real token/API key/JWT/high-entropy secret embedded inside `raw`,
+/// EVEN when percent-encoded, full-width NFKC, wrapped in JSON (`{"key":"sk_live_..."}`), quotes,
+/// query joins (`a=sk_live_...&b=1`), CJK text, emoji, punctuation (`~`), or split by zero-width chars.
 /// Never flags ordinary Japanese/Chinese/Korean sentences, emoji, normal URLs, file paths, or plain prose!
 pub fn find_token_like_segment(raw: &str) -> Option<String> {
-    let cleaned = strip_invisible_chars(raw);
+    let cleaned = normalize_for_security_checks(raw);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
@@ -553,7 +628,7 @@ pub fn is_token_like_value(raw: &str) -> bool {
 /// Converts any raw string value into a privacy-preserving shape label for Blind Critic & StepLog.
 /// Ensures raw user emails, tokens, passwords, or form text NEVER leak into critic prompts or logs!
 pub fn infer_value_shape(raw: &str) -> String {
-    let cleaned = strip_invisible_chars(raw);
+    let cleaned = normalize_for_security_checks(raw);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return "empty".to_string();
@@ -1133,5 +1208,15 @@ mod tests {
             strip_invisible_chars("sk_live_\u{200B}1234\u{FEFF}5678\u{00AD}90abcdef"),
             "sk_live_1234567890abcdef"
         );
+
+        // G83: Percent-encoded & full-width NFKC keys and emails MUST still be detected!
+        assert!(is_token_like_value("%73%6B%5F%6C%69%76%65%5F1234567890abcdef"));
+        assert!(is_token_like_value("%2573%256B%255F%256C%2569%2576%2565%255F1234567890abcdef"));
+        assert!(is_token_like_value("ｓｋ＿ｌｉｖｅ＿１２３４５６７８９０ａｂｃｄｅｆ"));
+        assert!(is_token_like_value("sk_live_%E2%80%8B1234567890abcdef"));
+        assert!(contains_email_like_value("ａｂｅ＠ｅｘａｍｐｌｅ．ｃｏｍ"));
+        assert!(contains_email_like_value("abe%40example.com"));
+        // Normal URL with percent-encoded benign term stays benign
+        assert!(!is_token_like_value("https://en.wikipedia.org/wiki/C%2B%2B"));
     }
 }

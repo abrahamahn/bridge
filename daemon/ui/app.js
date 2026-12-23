@@ -969,10 +969,15 @@ function renderApprovalCardHtml(a, isPending) {
   const rawFields = Array.isArray(a.fields) ? a.fields : [];
   const fieldMap = new Map();
   const extraFields = [];
-  const hiddenDetailKeys = new Set(['target', 'tabId', 'argsHash', 'pin']);
+  const hiddenDetailKeys = new Set(['target', 'tabId', 'argsHash', 'pin', 'copySourceOrigin']);
+  let copySourceOrigin = '';
 
   for (const f of rawFields) {
     if (!f || !f.key) continue;
+    if (f.key === 'copySourceOrigin' && f.value) {
+      copySourceOrigin = String(f.value).trim();
+      continue;
+    }
     if (f.key === 'critic' && /^Action class\s+/i.test(String(f.value || '').trim())) {
       continue;
     }
@@ -1029,6 +1034,15 @@ function renderApprovalCardHtml(a, isPending) {
   if (fieldMap.has('form')) {
     rows.push({ label: 'Form', value: fieldMap.get('form').value });
   }
+  let copySourceHost = '';
+  if (copySourceOrigin) {
+    try {
+      copySourceHost = new URL(copySourceOrigin).host || copySourceOrigin;
+    } catch {
+      copySourceHost = copySourceOrigin;
+    }
+    rows.push({ label: 'Copied from', value: copySourceHost });
+  }
   for (const ef of extraFields) {
     rows.push({ label: ef.key, value: ef.value });
   }
@@ -1075,7 +1089,12 @@ function renderApprovalCardHtml(a, isPending) {
         isPending
           ? `<div class="row-actions apr-actions">
               <button type="button" class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Deny</button>
-              <button type="button" class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" disabled>Approve (1s)</button>
+              ${
+                copySourceHost
+                  ? `<button type="button" class="btn btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-allow-origin="1" data-arm-delay="1" data-arm-label="Allow from ${esc(copySourceHost)}" aria-label="Allow copied text from ${esc(copySourceHost)} for this session" disabled>Allow from ${esc(copySourceHost)} (1s)</button>`
+                  : ''
+              }
+              <button type="button" class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" data-arm-label="Approve" disabled>Approve (1s)</button>
             </div>`
           : ''
       }
@@ -1101,17 +1120,21 @@ function renderApprovalsAndAudit() {
       setTimeout(() => {
         if (!btn.isConnected) return;
         btn.disabled = false;
-        btn.textContent = 'Approve';
+        btn.textContent = btn.dataset.armLabel || 'Approve';
       }, 1000);
     });
 
     aprEl.querySelectorAll('[data-apr]').forEach((b) => {
       b.addEventListener('click', async (ev) => {
         if (!ev.isTrusted || b.disabled) return;
+        const payload = { status: b.dataset.st };
+        if (b.dataset.allowOrigin === '1') {
+          payload.allowCopiedFromOrigin = true;
+        }
         await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
           method: 'POST',
           headers: { 'X-Bridge-User-Gesture': 'trusted' },
-          body: JSON.stringify({ status: b.dataset.st }),
+          body: JSON.stringify(payload),
         });
         refreshAll();
       });

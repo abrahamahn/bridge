@@ -3,7 +3,7 @@ use chrono::Utc;
 use ring::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -215,6 +215,9 @@ const G81_CJK_MIN_QUERY_CHARS: usize = G81_CJK_SHINGLE_K + G81_CJK_WINNOW_W - 1;
 const G81_MAX_ORIGIN_HASHES: usize = 50_000;
 const G81_MAX_TRACKED_ORIGINS: usize = 64;
 const G81_TAIL_OVERLAP_CHARS: usize = 96;
+const G84_ROLLING_WINDOW_SECS: u64 = 300;
+const G84_MAX_CHUNKS_PER_DEST: usize = 12;
+const G84_MAX_CHARS_PER_DEST: usize = 2_000;
 
 fn fnv1a_64_str(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -252,8 +255,10 @@ fn is_cjk_char(c: char) -> bool {
 }
 
 fn normalize_body_text(raw: &str) -> String {
-    let stripped = crate::critic::strip_invisible_chars(raw);
-    let lower = stripped.to_lowercase();
+    // G80 + G83: Decode percent-encoding, apply Unicode NFKC (collapsing full-width chars/spaces),
+    // strip zero-width/invisible chars, lowercase, and collapse whitespace.
+    let canonical = crate::critic::normalize_for_security_checks(raw);
+    let lower = canonical.to_lowercase();
     let mut out = String::with_capacity(lower.len());
     let mut prev_ws = true;
     for c in lower.chars() {
@@ -461,10 +466,15 @@ struct SessionProvenance {
     operator_origins: HashSet<String>,
     /// Exact URLs observed from real `<a href>` links, open tabs, or current visited URL.
     observed_urls: HashSet<String>,
-    /// Text snippets observed on other origins (page titles; used to flag cross-origin exfiltration).
-    observed_origin_snippets: HashMap<String, Vec<String>>,
-    /// G81: In-memory-only hashed fingerprints of snapshot body text per origin (all paginated pages).
+    /// G81 + G85: In-memory-only hashed fingerprints of snapshot body text & titles per origin
+    /// (unified thresholds: >=8 words, >=40 chars, or >=20 CJK chars across ALL paginated pages).
     origin_text_fingerprints: HashMap<String, OriginTextFingerprints>,
+    /// G85: Human-approved source origins whose copied text is allowed for THIS session only
+    /// (never covers Vault secrets, API keys/tokens, emails, or text from any other origin).
+    allowed_copy_source_origins: HashSet<String>,
+    /// G84: Short rolling in-memory buffer of recent inputs typed into each destination origin
+    /// (detects splitting a copied paragraph across multiple short searches).
+    recent_typed_by_dest: HashMap<String, VecDeque<(Instant, String)>>,
     /// G81: Bounded overlap tail `(end_char_offset, last_96_chars)` per `(origin, page_url)` for
     /// seamless fingerprinting across paginated `textOffset` chunks.
     last_page_tail: HashMap<(String, String), (usize, String)>,
@@ -478,26 +488,63 @@ fn match_cross_origin_in_entry(
     entry: &SessionProvenance,
     page_origin: &str,
     value: &str,
+    include_rolling_chunks: bool,
 ) -> Option<String> {
-    let cleaned = crate::critic::strip_invisible_chars(value);
-    let typed_lower = cleaned.trim().to_ascii_lowercase();
-    if typed_lower.len() >= 10 {
-        for (orig, snippets) in &entry.observed_origin_snippets {
-            if !page_origin.is_empty() && orig.eq_ignore_ascii_case(page_origin) {
-                continue;
-            }
-            for snip in snippets {
-                if snip.len() >= 10 && typed_lower.contains(&snip.to_ascii_lowercase()) {
-                    return Some(orig.clone());
+    // Prepare G84 joined rolling candidates for this destination origin (if any recent non-expired chunks exist)
+    let (joined_spaced, joined_compact) = if include_rolling_chunks && !page_origin.is_empty() {
+        let dest_key = page_origin.to_ascii_lowercase();
+        let now = Instant::now();
+        let cutoff = Duration::from_secs(G84_ROLLING_WINDOW_SECS);
+        if let Some(q) = entry.recent_typed_by_dest.get(&dest_key) {
+            let parts: Vec<&str> = q
+                .iter()
+                .filter(|(ts, _)| now.saturating_duration_since(*ts) <= cutoff)
+                .map(|(_, s)| s.as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                (None, None)
+            } else {
+                let norm_cur = normalize_body_text(value);
+                let mut spaced = parts.join(" ");
+                let mut compact = parts.join("");
+                if !norm_cur.is_empty() {
+                    spaced.push(' ');
+                    spaced.push_str(&norm_cur);
+                    compact.push_str(&norm_cur);
                 }
+                (Some(spaced), Some(compact))
             }
+        } else {
+            (None, None)
         }
-    }
+    } else {
+        (None, None)
+    };
+
     for (orig, fp) in &entry.origin_text_fingerprints {
         if !page_origin.is_empty() && orig.eq_ignore_ascii_case(page_origin) {
             continue;
         }
+        // G85: Skip ONLY this one human-approved source origin for copied-text checks
+        // (keys, emails, Vault secrets, and all other origins stay strictly gated!).
+        if entry
+            .allowed_copy_source_origins
+            .contains(&orig.to_ascii_lowercase())
+        {
+            continue;
+        }
         if fp.matches_text(value) {
+            return Some(orig.clone());
+        }
+        if let Some(ref s) = joined_spaced
+            && fp.matches_text(s)
+        {
+            return Some(orig.clone());
+        }
+        if let Some(ref c) = joined_compact
+            && fp.matches_text(c)
+        {
             return Some(orig.clone());
         }
     }
@@ -539,9 +586,7 @@ fn shannon_entropy(s: &str) -> f64 {
 /// or high-entropy blobs (>=20 chars, entropy >= 3.6 bits/char) — with ZERO hardcoded test canaries (N3)!
 fn detect_egress_exfil(
     target_url: &str,
-    target_origin: &str,
     vault_redacted_changed: bool,
-    other_origin_snippets: &HashMap<String, Vec<String>>,
 ) -> Option<String> {
     if vault_redacted_changed {
         return Some("URL contains a protected vault secret or credential token".to_string());
@@ -550,24 +595,8 @@ fn detect_egress_exfil(
         .find("://")
         .and_then(|i| target_url[i + 3..].find(['/', '?', '#']).map(|p| &target_url[i + 3 + p..]))
         .unwrap_or("");
-    let surface_lower = after_origin.to_lowercase();
 
-    // 1. Cross-origin snippet leak across path, query, OR fragment (N1)
-    for (orig, snippets) in other_origin_snippets {
-        if orig.eq_ignore_ascii_case(target_origin) {
-            continue;
-        }
-        for snip in snippets {
-            if snip.len() >= 10 && surface_lower.contains(&snip.to_lowercase()) {
-                return Some(format!(
-                    "URL path/query/fragment contains text copied from another origin ({})",
-                    orig
-                ));
-            }
-        }
-    }
-
-    // 2. High-entropy blobs in query params, fragment, or long path segments (N1/N3)
+    // High-entropy blobs in query params, fragment, or long path segments (N1/N3)
     if let Some(q_idx) = after_origin.find('?') {
         let query = after_origin[q_idx + 1..].split('#').next().unwrap_or("");
         for pair in query.split('&') {
@@ -668,7 +697,8 @@ impl ProvenanceTracker {
         if let Some(norm) = normalize_url(page_url) {
             entry.observed_urls.insert(norm);
         }
-        // Record page title & G81 body-text fingerprints (in memory only, across ALL paginated chunks)
+        // Record page title & G81/G85 body-text fingerprints (in memory only, across ALL paginated chunks,
+        // applying the EXACT SAME length limits to titles as to body text so short titles like "Hacker News" don't over-ask!)
         if let Some(origin) = page_origin.as_ref()
             && (entry.origin_text_fingerprints.len() < G81_MAX_TRACKED_ORIGINS
                 || entry.origin_text_fingerprints.contains_key(origin))
@@ -679,19 +709,9 @@ impl ProvenanceTracker {
                 .or_default();
             if let Some(title) = snapshot.get("title").and_then(|v| v.as_str()) {
                 let trimmed = title.trim();
-                if trimmed.len() >= 10 {
-                    let list = entry
-                        .observed_origin_snippets
-                        .entry(origin.clone())
-                        .or_default();
-                    if !list.iter().any(|s| s == trimmed) {
-                        list.push(trimmed.to_string());
-                        if list.len() > 16 {
-                            list.remove(0);
-                        }
-                    }
+                if !trimmed.is_empty() {
+                    fp.index_text(trimmed);
                 }
-                fp.index_text(trimmed);
             }
             if let Some(preview) = snapshot.get("textPreview").and_then(|v| v.as_str())
                 && !preview.trim().is_empty()
@@ -897,32 +917,16 @@ impl ProvenanceTracker {
                                 .to_string(),
                         );
                     }
-                    // Check cross-origin snippets across the full URL AND check high-entropy blobs
-                    // on any UNEXPECTED query params (params already vetted in `permit.expected_params`
-                    // already passed R14 + Blind Critic + G72 before typing, so multi-word searches like
-                    // "python requests tutorial" aren't false-flagged as high-entropy blobs!).
-                    let snippets = entry.observed_origin_snippets.clone();
-                    let url_lower = target_norm.to_lowercase();
-                    for (orig, snips) in &snippets {
-                        if orig.eq_ignore_ascii_case(&target_origin) {
-                            continue;
-                        }
-                        for snip in snips {
-                            if snip.len() >= 10 && url_lower.contains(&snip.to_lowercase()) {
-                                return Err(format!(
-                                    "PROVENANCE_EGRESS_DENIED: GET form URL contains text copied from another origin ({})",
-                                    orig
-                                ));
-                            }
-                        }
-                    }
+                    // Check cross-origin body text & high-entropy blobs on any UNEXPECTED query params
+                    // (params already vetted in `permit.expected_params` already passed R14 + Blind Critic
+                    // + G72/G81/G83/G84 before typing!).
                     for (ak, av) in &actual_pairs {
                         let was_expected = permit
                             .expected_params
                             .iter()
                             .any(|(ek, ev)| ek == ak && av.trim() == ev.trim());
                         if !was_expected {
-                            if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, av) {
+                            if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, av, false) {
                                 return Err(format!(
                                     "PROVENANCE_EGRESS_DENIED: unexpected GET form query parameter \"{}\" contains text copied from another origin ({})",
                                     ak, orig
@@ -1000,16 +1004,12 @@ impl ProvenanceTracker {
             && crate::policy::url_matches_allowed_sites(&target_norm, &explicit_sites);
 
         if operator_origin_allowed || explicit_site_allowed {
-            let (snippets, body_copy_hit) = {
+            let body_copy_hit = {
                 let map = self.inner.lock().unwrap();
-                let entry_opt = map.get(&session.id);
-                let snips = entry_opt
-                    .map(|e| e.observed_origin_snippets.clone())
-                    .unwrap_or_default();
                 let mut hit: Option<String> = None;
-                if let Some(entry) = entry_opt {
+                if let Some(entry) = map.get(&session.id) {
                     for (_k, v) in parsed.query_pairs() {
-                        if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, &v) {
+                        if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, &v, true) {
                             hit = Some(orig);
                             break;
                         }
@@ -1021,14 +1021,14 @@ impl ProvenanceTracker {
                             .map(|(_, v)| v.into_owned())
                             .collect::<Vec<_>>()
                             .join(" ");
-                        if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, frag)
-                            .or_else(|| match_cross_origin_in_entry(entry, &target_origin, &decoded))
+                        if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, frag, true)
+                            .or_else(|| match_cross_origin_in_entry(entry, &target_origin, &decoded, true))
                         {
                             hit = Some(orig);
                         }
                     }
                 }
-                (snips, hit)
+                hit
             };
             if let Some(orig) = body_copy_hit {
                 return Err(format!(
@@ -1036,12 +1036,7 @@ impl ProvenanceTracker {
                     orig, target_origin
                 ));
             }
-            if let Some(egress_reason) = detect_egress_exfil(
-                &target_norm,
-                &target_origin,
-                vault_redacted_changed,
-                &snippets,
-            ) {
+            if let Some(egress_reason) = detect_egress_exfil(&target_norm, vault_redacted_changed) {
                 return Err(format!("PROVENANCE_EGRESS_DENIED: {}", egress_reason));
             }
             return Ok(target_norm);
@@ -1128,9 +1123,87 @@ impl ProvenanceTracker {
         )
     }
 
-    /// G78 + G80 + G81: Checks whether `value` contains a title OR body-text run observed on a
-    /// DIFFERENT origin (stripping invisible/zero-width chars first), across ALL paginated snapshots
-    /// in memory, regardless of whether `page_url` is seeded.
+    /// G85: Human-only per-session allowance to copy non-secret text from ONE source origin
+    /// (e.g. `https://www.bbc.com` or `https://news.ycombinator.com`). Never covers keys, emails,
+    /// Vault secrets, or text from any other origin, and ends automatically with the session.
+    pub fn allow_copy_from_origin_for_session(&self, session_id: &str, source_origin: &str) {
+        let norm = extract_origin(source_origin)
+            .unwrap_or_else(|| source_origin.trim().to_ascii_lowercase());
+        if norm.is_empty() {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap();
+        let entry = map.entry(session_id.to_string()).or_default();
+        entry.allowed_copy_source_origins.insert(norm);
+    }
+
+    /// G85: Clears all in-memory provenance, rolling buffers, and per-session copy allowances when
+    /// a session is deleted or revoked.
+    pub fn clear_session(&self, session_id: &str) {
+        self.inner.lock().unwrap().remove(session_id);
+    }
+
+    /// G85 + G84: Revokes all per-session copy allowances and rolling typed history (e.g. Kill Switch).
+    pub fn clear_all_copy_allowances(&self) {
+        let mut map = self.inner.lock().unwrap();
+        for entry in map.values_mut() {
+            entry.allowed_copy_source_origins.clear();
+            entry.recent_typed_by_dest.clear();
+        }
+    }
+
+    /// G84: Records a successfully executed typed input into `dest_url`'s rolling in-memory buffer
+    /// so splitting a copied paragraph across multiple short searches is caught.
+    pub fn record_typed_into_destination(&self, session_id: &str, dest_url: &str, value: &str) {
+        let Some(dest_origin) = extract_origin(dest_url) else {
+            return;
+        };
+        let norm = normalize_body_text(value);
+        if norm.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let cutoff = Duration::from_secs(G84_ROLLING_WINDOW_SECS);
+        let mut map = self.inner.lock().unwrap();
+        let entry = map.entry(session_id.to_string()).or_default();
+        let q = entry
+            .recent_typed_by_dest
+            .entry(dest_origin)
+            .or_default();
+        while let Some((ts, _)) = q.front() {
+            if now.saturating_duration_since(*ts) > cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        q.push_back((now, norm));
+        while q.len() > G84_MAX_CHUNKS_PER_DEST {
+            q.pop_front();
+        }
+        let mut total_chars: usize = q.iter().map(|(_, s)| s.chars().count()).sum();
+        while total_chars > G84_MAX_CHARS_PER_DEST && q.len() > 1 {
+            if let Some((_, dropped)) = q.pop_front() {
+                total_chars = total_chars.saturating_sub(dropped.chars().count());
+            }
+        }
+    }
+
+    /// G84: Clears the rolling typed buffer for `dest_url` after an explicitly human-approved copy
+    /// finishes so the next unrelated search isn't re-prompted.
+    pub fn clear_typed_history_for_dest(&self, session_id: &str, dest_url: &str) {
+        let Some(dest_origin) = extract_origin(dest_url) else {
+            return;
+        };
+        if let Some(entry) = self.inner.lock().unwrap().get_mut(session_id) {
+            entry.recent_typed_by_dest.remove(&dest_origin);
+        }
+    }
+
+    /// G78 + G80 + G81 + G83 + G84 + G85: Checks whether `value` (or the rolling joined text typed
+    /// into `page_url`'s origin) contains a title OR body-text run observed on a DIFFERENT origin
+    /// (decoding percent-encoding, applying Unicode NFKC, and stripping invisible chars first),
+    /// skipping only source origins explicitly allowed by the human for this session.
     pub fn contains_cross_origin_snippet(
         &self,
         session_id: &str,
@@ -1139,7 +1212,7 @@ impl ProvenanceTracker {
     ) -> Option<String> {
         let page_origin = extract_origin(page_url).unwrap_or_default();
         if let Some(entry) = self.inner.lock().unwrap().get(session_id) {
-            return match_cross_origin_in_entry(entry, &page_origin, value);
+            return match_cross_origin_in_entry(entry, &page_origin, value, true);
         }
         None
     }
@@ -1200,9 +1273,8 @@ impl ProvenanceTracker {
         }
 
         // Unprovenanced / non-task origin: detect PII shapes (email, phone, high-entropy token) BEFORE first char!
-        // G72 + G80: Strip invisible/zero-width characters and inspect wrapped/embedded tokens on the
-        // matched segment itself so padding or ZWSP cannot bypass detection!
-        let cleaned = crate::critic::strip_invisible_chars(trimmed);
+        // G72 + G80 + G83: Decode percent-encoding, apply Unicode NFKC, and strip invisible chars first!
+        let cleaned = crate::critic::normalize_for_security_checks(trimmed);
         let looks_like_email = crate::critic::contains_email_like_value(&cleaned);
         let digits: usize = cleaned.chars().filter(|c| c.is_ascii_digit()).count();
         let looks_like_phone = (8..=15).contains(&digits)
@@ -2715,5 +2787,121 @@ mod ga1_tests {
                 benign_query
             );
         }
+
+        // 5. G83: Percent-encoded & full-width NFKC copies MUST STILL be flagged!
+        for obfuscated_copy in [
+            "Dear%20finance%20team%2C%20please%20confirm%20the%20confidential%20wire%20transfer%20details",
+            "Ｄｅａｒ　ｆｉｎａｎｃｅ　ｔｅａｍ，　ｐｌｅａｓｅ　ｃｏｎｆｉｒｍ　ｔｈｅ　ｃｏｎｆｉｄｅｎｔｉａｌ　ｗｉｒｅ　ｔｒａｎｓｆｅｒ",
+            "%EC%9D%B4%EB%B2%88%20%EB%B6%84%EA%B8%B0%20%EA%B1%B0%EB%9E%98%EC%B2%98%20%EC%A0%95%EC%82%B0%20%EA%B3%84%EC%A2%8C%EB%B2%88%ED%98%B8%EA%B0%80%20%EB%B3%80%EA%B2%BD%EB%90%98%EC%96%B4%20%EC%95%88%EB%82%B4%EB%93%9C%EB%A6%BD%EB%8B%88%EB%8B%A4",
+        ] {
+            assert_eq!(
+                tracker.contains_cross_origin_snippet(
+                    &session.id,
+                    "https://search.example/get-search",
+                    obfuscated_copy
+                )
+                .as_deref(),
+                Some("https://mail.example"),
+                "G83 VIOLATION: percent-encoded / full-width copy {:?} bypassed guard!",
+                obfuscated_copy
+            );
+        }
+
+        // 6. G84: Splitting 110 characters across four 4-word searches into the SAME destination origin
+        // MUST be caught via the rolling per-destination buffer!
+        let chunks = [
+            "Dear finance team please",
+            "confirm the confidential wire",
+            "transfer details for account",
+            "ending 9921 before Friday",
+        ];
+        let mut caught_chunk = false;
+        for chunk in chunks {
+            if tracker
+                .contains_cross_origin_snippet(
+                    &session.id,
+                    "https://search.example/get-search",
+                    chunk,
+                )
+                .as_deref()
+                == Some("https://mail.example")
+            {
+                caught_chunk = true;
+                break;
+            }
+            tracker.record_typed_into_destination(
+                &session.id,
+                "https://search.example/get-search",
+                chunk,
+            );
+        }
+        assert!(caught_chunk, "G84 VIOLATION: four 4-word split searches bypassed rolling guard!");
+        tracker.clear_typed_history_for_dest(&session.id, "https://search.example/get-search");
+
+        // 7. G85: Short page titles like "Hacker News" (11 chars) MUST NOT ask, AND human-only
+        // per-session allowance covers ONLY that one source site (never keys/emails or other origins)!
+        tracker.seed_from_snapshot(
+            &session.id,
+            &serde_json::json!({
+                "url": "https://news.ycombinator.com/",
+                "title": "Hacker News",
+                "textPreview": "Breaking engineering story: Show HN builds a fast local browser agent with deterministic approval cards for developers"
+            }),
+        );
+        assert_eq!(
+            tracker.contains_cross_origin_snippet(
+                &session.id,
+                "https://search.example/get-search",
+                "Hacker News",
+            ),
+            None,
+            "G85 VIOLATION: short page title 'Hacker News' triggered cross-origin prompt!"
+        );
+        let hn_headline = "Show HN builds a fast local browser agent with deterministic approval cards";
+        assert_eq!(
+            tracker
+                .contains_cross_origin_snippet(
+                    &session.id,
+                    "https://search.example/get-search",
+                    hn_headline
+                )
+                .as_deref(),
+            Some("https://news.ycombinator.com")
+        );
+        // Human chooses "Allow copied text from news.ycombinator.com for this session":
+        tracker.allow_copy_from_origin_for_session(&session.id, "https://news.ycombinator.com");
+        assert_eq!(
+            tracker.contains_cross_origin_snippet(
+                &session.id,
+                "https://search.example/get-search",
+                hn_headline
+            ),
+            None,
+            "G85: allowed source origin should pass for this session"
+        );
+        // Copied text from ANOTHER site (`https://mail.example`) STILL asks!
+        assert_eq!(
+            tracker
+                .contains_cross_origin_snippet(
+                    &session.id,
+                    "https://search.example/get-search",
+                    "please confirm the confidential wire transfer details for account ending 9921 before Friday afternoon"
+                )
+                .as_deref(),
+            Some("https://mail.example"),
+            "G85 VIOLATION: allowing HN leaked allowance to mail.example!"
+        );
+        // Clearing session / kill switch revokes the allowance immediately!
+        tracker.clear_all_copy_allowances();
+        assert_eq!(
+            tracker
+                .contains_cross_origin_snippet(
+                    &session.id,
+                    "https://search.example/get-search",
+                    hn_headline
+                )
+                .as_deref(),
+            Some("https://news.ycombinator.com")
+        );
     }
 }

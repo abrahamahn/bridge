@@ -1710,6 +1710,7 @@ async fn trip_kill_switch(
     // cancels pending approval cards, AND detaches CDP.
     state.hub.hard_stops.revoke_all();
     state.hub.policy.revoke_all_grants();
+    state.hub.provenance.clear_all_copy_allowances();
     let _ = state.hub.store.cancel_all_pending_approvals(&reason);
     let paused = state
         .hub
@@ -1839,6 +1840,7 @@ async fn update_session(
             if session.status == uab_core::SessionStatus::Revoked {
                 state.hub.hard_stops.revoke_for_session(&session.id);
                 state.hub.policy.revoke_grants_for_session(&session.id);
+                state.hub.provenance.clear_session(&session.id);
                 if let Ok(stopped) = state.hub.store.stop_tasks_for_session(
                     &session.id,
                     "SESSION_INACTIVE: bound session revoked; task stopped.",
@@ -1898,6 +1900,7 @@ async fn delete_session(
     if let Some(sid) = existing_sid.as_deref() {
         state.hub.hard_stops.revoke_for_session(sid);
         state.hub.policy.revoke_grants_for_session(sid);
+        state.hub.provenance.clear_session(sid);
     }
     let ok = state.hub.store.delete_session(&id).unwrap_or(false);
     if ok {
@@ -2489,6 +2492,10 @@ async fn list_approvals(State(state): State<AppState>) -> Json<Value> {
 struct ResolveApprovalInput {
     status: String,
     response_note: Option<String>,
+    /// G85: Human-only option on cross-origin copied-text cards to allow non-secret copied text
+    /// from that single source site for the remainder of this session.
+    #[serde(default)]
+    allow_copied_from_origin: bool,
 }
 
 async fn resolve_approval(
@@ -2554,6 +2561,7 @@ async fn resolve_approval(
                 let _ = state.hub.take_pending_consequential_grant(&id);
                 let _ = state.hub.take_pending_takeover_handoff(&id);
                 let _ = state.hub.take_pending_rugpull_pin(&id);
+                let _ = state.hub.take_pending_copy_source_origin(&id);
                 state.task_runner.on_approval_resolved(&id, "expired");
                 if let Ok(Some(exp_apr)) = state.hub.store.get_approval(&id) {
                     state.emit("approval:resolved", serde_json::to_value(&exp_apr).unwrap());
@@ -2580,6 +2588,25 @@ async fn resolve_approval(
                         .hub
                         .policy
                         .grant_shell_once_with_approval(&ses_id, &exact_cmd, &apr.id);
+                }
+                // G85: Human-only per-session allowance for non-secret copied text from ONE source origin
+                if let Some((ses_id, src_origin)) = state.hub.take_pending_copy_source_origin(&id)
+                    && body.allow_copied_from_origin
+                {
+                    state
+                        .hub
+                        .provenance
+                        .allow_copy_from_origin_for_session(&ses_id, &src_origin);
+                    let _ = state.hub.store.record_audit(
+                        "copy_source_origin_allowed_session",
+                        Some(&ses_id),
+                        Some("resolve_approval"),
+                        true,
+                        &format!(
+                            "Operator allowed non-secret copied text from {} for this session (approval {})",
+                            src_origin, apr.id
+                        ),
+                    );
                 }
                 if let Some(pending_mcp) = state.hub.take_pending_mcp_call(&id) {
                     state.hub.policy.grant_mcp_once_with_approval(

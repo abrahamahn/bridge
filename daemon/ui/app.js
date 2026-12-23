@@ -584,31 +584,102 @@ function renderConnectors() {
     return;
   }
   list.innerHTML = state.connectors
-    .map(({ connector: c, toolCount }) => {
+    .map(({ connector: c, toolCount, pins }) => {
       const target = c.transport === 'http' ? c.url : `${c.command} ${(c.args || []).join(' ')}`;
+      const unapprovedCount = (pins || []).filter((p) => !p.approved).length;
+      const statusSuffix = unapprovedCount
+        ? ` · ${unapprovedCount} ${unapprovedCount === 1 ? 'pin needs approval' : 'pins need approval'}`
+        : '';
+      const pinRows = (pins || [])
+        .map(
+          (p) => `
+          <div class="row-item" style="padding-left:20px;border-top:1px dashed var(--border)">
+            <div>
+              <div class="row-title-line">
+                <strong>${esc(p.toolName)}</strong>
+                <span class="subtle">${esc((p.schemaHash || '').slice(0, 8))} · ${p.approved ? (p.readOnly ? 'Read-only' : 'Consequential') : 'Needs approval'}</span>
+              </div>
+              ${!p.approved && p.description ? `<div class="row-sub">${esc(p.description.slice(0, 160))}</div>` : ''}
+            </div>
+            <div class="row-actions">
+              ${
+                !p.approved
+                  ? `<button type="button" class="btn btn-primary btn-xs" data-c-pin-approve="${esc(c.id)}" data-c-pin-tool="${esc(p.toolName)}" data-c-pin-hash="${esc(p.schemaHash)}">Approve</button>`
+                  : `<button type="button" class="btn btn-xs" data-c-pin-ro="${esc(c.id)}" data-c-pin-tool="${esc(p.toolName)}" data-c-pin-hash="${esc(p.schemaHash)}" data-c-pin-next-ro="${p.readOnly ? '0' : '1'}">${p.readOnly ? 'Mark write' : 'Mark read-only'}</button>`
+              }
+            </div>
+          </div>`,
+        )
+        .join('');
       return `
         <div class="row-item">
           <div>
-            <div class="row-title-line"><strong>${esc(c.name)}</strong><span class="subtle">${esc(c.transport)} · ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}</span></div>
+            <div class="row-title-line"><strong>${esc(c.name)}</strong><span class="subtle">${esc(c.transport)} · ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}${esc(statusSuffix)}</span></div>
             <div class="row-sub">${esc(target)}</div>
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-xs" data-disc="${esc(c.id)}">Refresh</button>
             <button type="button" class="btn btn-danger btn-xs" data-del-conn="${esc(c.id)}" aria-label="Delete ${esc(c.name)}">×</button>
           </div>
-        </div>`;
+        </div>${pinRows}`;
     })
     .join('');
+
+  list.querySelectorAll('[data-c-pin-approve]').forEach((b) => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      try {
+        await api(
+          `/api/connectors/${encodeURIComponent(b.dataset.cPinApprove)}/pins/${encodeURIComponent(b.dataset.cPinTool)}/approve`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ expectedHash: b.dataset.cPinHash }),
+          },
+        );
+        toast('Pin approved');
+        refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
+  });
+
+  list.querySelectorAll('[data-c-pin-ro]').forEach((b) => {
+    b.addEventListener('click', async (ev) => {
+      if (!ev.isTrusted) return;
+      try {
+        await api(
+          `/api/connectors/${encodeURIComponent(b.dataset.cPinRo)}/pins/${encodeURIComponent(b.dataset.cPinTool)}/approve`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              expectedHash: b.dataset.cPinHash,
+              readOnly: b.dataset.cPinNextRo === '1',
+            }),
+          },
+        );
+        toast(b.dataset.cPinNextRo === '1' ? 'Marked read-only' : 'Marked consequential');
+        refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
+  });
 
   list.querySelectorAll('[data-disc]').forEach((b) => {
     b.addEventListener('click', async () => {
       try {
-        await api(`/api/connectors/${encodeURIComponent(b.dataset.disc)}/discover`, {
+        const res = await api(`/api/connectors/${encodeURIComponent(b.dataset.disc)}/discover`, {
           method: 'POST',
         });
+        if (res?.rugPullAlerts?.length) {
+          toast(`Blocked ${res.rugPullAlerts.length} changed or new tool(s) — review pins`, true);
+        } else {
+          toast('Tools refreshed');
+        }
         refreshAll();
       } catch (e) {
-        toast(e.message);
+        toast(e.message, true);
       }
     });
   });
@@ -978,7 +1049,7 @@ function renderMobileDevices() {
         <div class="row-actions">
           ${
             !d.desktopConfirmed
-              ? `<button type="button" class="btn btn-primary btn-xs" data-confirm-mob="${esc(d.deviceId)}">Confirm</button>`
+              ? `<button type="button" class="btn btn-primary btn-xs" data-confirm-mob="${esc(d.deviceId)}" data-confirm-sas="${esc(d.sas || '')}">Confirm</button>`
               : ''
           }
           <button type="button" class="btn btn-danger btn-xs" data-revoke-mob="${esc(d.deviceId)}">Revoke</button>
@@ -990,11 +1061,23 @@ function renderMobileDevices() {
   el.querySelectorAll('[data-confirm-mob]').forEach((b) => {
     b.addEventListener('click', async (ev) => {
       if (!ev.isTrusted) return;
-      await api('/api/mobile/pair/b1/confirm', {
-        method: 'POST',
-        body: JSON.stringify({ deviceId: b.dataset.confirmMob }),
-      });
-      refreshAll();
+      try {
+        await api('/api/mobile/pair/b1/confirm', {
+          method: 'POST',
+          body: JSON.stringify({
+            deviceId: b.dataset.confirmMob,
+            sas: b.dataset.confirmSas || '',
+          }),
+        });
+        const box = $('b1-pair-box');
+        if (box) {
+          box.classList.add('hidden');
+          box.innerHTML = '';
+        }
+        refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
     });
   });
 
@@ -1007,8 +1090,12 @@ function renderMobileDevices() {
         'Revoke phone',
       );
       if (!ok) return;
-      await api(`/api/mobile/devices/${encodeURIComponent(b.dataset.revokeMob)}`, { method: 'DELETE' });
-      refreshAll();
+      try {
+        await api(`/api/mobile/devices/${encodeURIComponent(b.dataset.revokeMob)}`, { method: 'DELETE' });
+        refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
     });
   });
 }
@@ -1393,16 +1480,29 @@ function wireEvents() {
   $('vault-add-form')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (!ev.isTrusted) return;
-    try {
-      await api('/api/vault', {
+    const name = $('vault-name').value.trim();
+    const origin = $('vault-origin').value.trim();
+    const username = $('vault-user').value.trim();
+    const secret = $('vault-secret').value;
+    const existing = (state.vaultCreds || []).find(
+      (c) => (c.name || '').toLowerCase() === name.toLowerCase(),
+    );
+    let overwrite = false;
+    if (existing) {
+      const ok = await confirmAction(
+        `Replace saved login "${existing.name}" (currently for ${existing.origin}) with this login for ${origin || 'the new site'}?`,
+        'Replace login',
+      );
+      if (!ok) return;
+      overwrite = true;
+    }
+    const submitVault = async (allowOverwrite) =>
+      api('/api/vault', {
         method: 'POST',
-        body: JSON.stringify({
-          name: $('vault-name').value.trim(),
-          origin: $('vault-origin').value.trim(),
-          username: $('vault-user').value.trim(),
-          secret: $('vault-secret').value,
-        }),
+        body: JSON.stringify({ name, origin, username, secret, overwrite: allowOverwrite }),
       });
+    try {
+      await submitVault(overwrite);
       $('vault-name').value = '';
       $('vault-origin').value = '';
       $('vault-user').value = '';
@@ -1410,7 +1510,27 @@ function wireEvents() {
       setDrawerOpen($('vault-add-form'), $('toggle-add-vault-btn'), false);
       refreshAll();
     } catch (e) {
-      toast(e.message);
+      if (!overwrite && /VAULT_DUPLICATE_NAME/i.test(e.message || '')) {
+        const ok = await confirmAction(
+          `A login named "${name}" already exists. Replace it with this login for ${origin || 'the new site'}?`,
+          'Replace login',
+        );
+        if (!ok) return;
+        try {
+          await submitVault(true);
+          $('vault-name').value = '';
+          $('vault-origin').value = '';
+          $('vault-user').value = '';
+          $('vault-secret').value = '';
+          setDrawerOpen($('vault-add-form'), $('toggle-add-vault-btn'), false);
+          refreshAll();
+          return;
+        } catch (e2) {
+          toast(e2.message, true);
+          return;
+        }
+      }
+      toast(e.message, true);
     }
   });
 
@@ -1697,13 +1817,22 @@ function wireEvents() {
       ? 'Sends MCP requests to this remote endpoint using optional headers below.'
       : 'The command runs on this computer with your permissions.';
   };
+  const setConnErr = (msg) => {
+    const errEl = $('conn-form-error');
+    if (errEl) {
+      errEl.textContent = msg || '';
+      errEl.classList.toggle('hidden', !msg);
+    }
+  };
   const closeConnDialog = () => {
     $('conn-modal-backdrop').classList.add('hidden');
     $('add-connector-form').reset();
+    setConnErr('');
   };
   $('open-conn-dialog-btn').addEventListener('click', () => {
     $('conn-modal-backdrop').classList.remove('hidden');
     setConnType('stdio');
+    setConnErr('');
     $('conn-name').focus();
   });
   $('close-conn-dialog-btn').addEventListener('click', closeConnDialog);
@@ -1713,10 +1842,22 @@ function wireEvents() {
   });
   $('conn-type-seg')
     .querySelectorAll('.seg')
-    .forEach((b) => b.addEventListener('click', () => setConnType(b.dataset.type)));
+    .forEach((b) =>
+      b.addEventListener('click', () => {
+        setConnType(b.dataset.type);
+        setConnErr('');
+      }),
+    );
 
   $('add-connector-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    setConnErr('');
+    const name = $('conn-name').value.trim();
+    if (!name) {
+      setConnErr('Enter a connector name.');
+      $('conn-name')?.focus();
+      return;
+    }
     const kv = {};
     for (const line of ($('conn-env').value || '').split('\n')) {
       const s = line.trim();
@@ -1727,17 +1868,41 @@ function wireEvents() {
     const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
     let m;
     while ((m = re.exec($('conn-cmd').value.trim())) !== null) tokens.push(m[1] ?? m[2] ?? m[3]);
+    if (connType === 'http') {
+      const rawUrl = $('conn-url').value.trim();
+      if (!/^https?:\/\//i.test(rawUrl)) {
+        setConnErr('Connector URL must start with http:// or https://.');
+        $('conn-url')?.focus();
+        return;
+      }
+    } else if (!tokens[0]) {
+      setConnErr('Enter a command to launch this MCP server.');
+      $('conn-cmd')?.focus();
+      return;
+    }
+    const submitBtn = $('conn-submit-btn');
+    if (submitBtn?.disabled) return;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Connecting…';
+    }
     try {
       const payload =
         connType === 'http'
-          ? { name: $('conn-name').value.trim(), transport: 'http', url: $('conn-url').value.trim(), headers: kv }
-          : { name: $('conn-name').value.trim(), transport: 'stdio', command: tokens[0] || '', args: tokens.slice(1), env: kv };
+          ? { name, transport: 'http', url: $('conn-url').value.trim(), headers: kv }
+          : { name, transport: 'stdio', command: tokens[0] || '', args: tokens.slice(1), env: kv };
       const res = await api('/api/connectors', { method: 'POST', body: JSON.stringify(payload) });
       toast(`Connected (${res.discoveredTools || 0} tools)`);
       closeConnDialog();
       refreshAll();
     } catch (e) {
-      toast(e.message);
+      setConnErr(e.message || 'Could not connect to MCP server.');
+      toast(e.message, true);
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Add connector';
+      }
     }
   });
 
@@ -1921,6 +2086,6 @@ let chatSettingsCtrl = null;
 
 setupTabs();
 wireEvents();
-chatSettingsCtrl = initChatAndSettings({ $, api, esc, toast, state, refreshAll });
+chatSettingsCtrl = initChatAndSettings({ $, api, esc, toast, state, refreshAll, confirmAction });
 connectWs();
 refreshAll().then(() => chatSettingsCtrl?.refreshChatAndSettings());

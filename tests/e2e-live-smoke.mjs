@@ -297,11 +297,20 @@ try {
   });
   assert.equal(unconfPending.status, 403);
 
-  // Desktop confirms phone
+  // G124: Confirming with a wrong 6-digit SAS MUST be rejected (403) and keep device unconfirmed!
+  const wrongSas = redeemJson.sas === '000000' ? '111111' : '000000';
+  const badConfRes = await fetch(`${CORE_BASE}/api/mobile/pair/b1/confirm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+    body: JSON.stringify({ deviceId: device.deviceId, sas: wrongSas }),
+  });
+  assert.equal(badConfRes.status, 403, 'G124: wrong verification code MUST be rejected');
+
+  // Desktop confirms phone with matching 6-digit SAS
   const confRes = await fetch(`${CORE_BASE}/api/mobile/pair/b1/confirm`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
-    body: JSON.stringify({ deviceId: device.deviceId }),
+    body: JSON.stringify({ deviceId: device.deviceId, sas: redeemJson.sas }),
   });
   assert.equal(confRes.status, 200);
 

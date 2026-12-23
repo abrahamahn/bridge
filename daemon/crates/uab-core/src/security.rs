@@ -81,6 +81,77 @@ pub fn parse_safe_http_url(raw_url: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+/// Returns true if `url` targets a cloud metadata endpoint, link-local address, or unspecified
+/// address (`0.0.0.0`, `::`, `169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`, etc.)
+/// that should never be probed by local model discovery, model providers, or HTTP MCP connectors.
+pub fn is_forbidden_metadata_host(url: &Url) -> bool {
+    let Some(host) = url.host() else {
+        return true;
+    };
+    match host {
+        url::Host::Ipv4(ip) => {
+            ip.is_unspecified()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.octets() == [100, 100, 100, 200] // Alibaba Cloud metadata
+        }
+        url::Host::Ipv6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return mapped.is_unspecified()
+                    || mapped.is_link_local()
+                    || mapped.is_multicast()
+                    || mapped.is_broadcast()
+                    || mapped.octets() == [100, 100, 100, 200];
+            }
+            let seg0 = ip.segments()[0];
+            ip.is_unspecified()
+                || ip.is_multicast()
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+        url::Host::Domain(dom) => {
+            let d = dom.trim_end_matches('.').to_ascii_lowercase();
+            matches!(
+                d.as_str(),
+                "metadata.google.internal"
+                    | "metadata.goog"
+                    | "metadata"
+                    | "instance-data"
+                    | "instance-data.ec2.internal"
+            ) || d.ends_with(".metadata.google.internal")
+        }
+    }
+}
+
+/// Returns true ONLY for loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `::ffff:127.x.x.x`)
+/// or RFC1918 private LAN IP literals (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), excluding
+/// link-local metadata and public internet hosts. Used to bound `/api/models/local/discover`.
+pub fn is_local_or_lan_host(url: &Url) -> bool {
+    if is_forbidden_metadata_host(url) {
+        return false;
+    }
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_private(),
+        url::Host::Ipv6(ip) => {
+            if ip.is_loopback() {
+                return true;
+            }
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private();
+            }
+            // Unique local IPv6 fc00::/7
+            (ip.segments()[0] & 0xfe00) == 0xfc00
+        }
+        url::Host::Domain(dom) => {
+            let d = dom.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+    }
+}
+
 /// Extracts normalized WHATWG origin (`scheme://host[:port]`) using `parse_safe_http_url` (fixes H2).
 pub fn extract_origin(raw_url: &str) -> Option<String> {
     let parsed = parse_safe_http_url(raw_url).ok()?;

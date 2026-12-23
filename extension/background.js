@@ -71,10 +71,27 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
   }
 });
 
+// G118: In-memory per-tab set of Blind Vault secrets filled on that tab (cleared on tab close,
+// origin change, or detachAll; NEVER returned to any tool, snapshot, or log). Used strictly to
+// redact filled passwords/values during `browser_screenshot`, including after "Show password"!
+const vaultFilledSecretsByTab = new Map();
+
+function recordVaultFilledSecret(tabId, value) {
+  const s = String(value ?? '');
+  if (s.length < 2) return;
+  let set = vaultFilledSecretsByTab.get(tabId);
+  if (!set) {
+    set = new Set();
+    vaultFilledSecretsByTab.set(tabId, set);
+  }
+  set.add(s);
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearChildSessionsForTab(tabId);
   pendingTakeovers.delete(tabId);
   tabProvenance.delete(tabId);
+  vaultFilledSecretsByTab.delete(tabId);
   // G110: Immediately notify Core so closed tabs never linger as "Agent driving" in leases
   sendToDaemon({ type: 'tab_removed', tabId: String(tabId) });
   if (state.attachedTabs.delete(tabId)) {
@@ -517,7 +534,8 @@ async function dispatchRpc(method, params) {
           params.expectedContext ?? null,
           Boolean(params.allowSelectorForVault),
           params.expectedSubmitLabel ?? null,
-          params.expectedSubmitContext ?? null
+          params.expectedSubmitContext ?? null,
+          Boolean(params.requirePasswordField)
         )
       );
     case 'browser_scroll':
@@ -1427,6 +1445,7 @@ async function detachTab(tabId) {
 
 async function detachAll(reason = '') {
   const ids = Array.from(state.attachedTabs);
+  vaultFilledSecretsByTab.clear();
   await Promise.all(ids.map((tabId) => detachTab(tabId)));
   publishExtensionStatus();
   return { count: ids.length, reason };
@@ -1685,7 +1704,8 @@ async function typeInTab(
   expectedContext = null,
   allowSelectorForVault = false,
   expectedSubmitLabel = null,
-  expectedSubmitContext = null
+  expectedSubmitContext = null,
+  requirePasswordField = false
 ) {
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
@@ -1702,7 +1722,11 @@ async function typeInTab(
     allowSelectorForVault: Boolean(allowSelectorForVault),
     expectedSubmitLabel: expectedSubmitLabel || null,
     expectedSubmitContext: expectedSubmitContext || null,
+    requirePasswordField: Boolean(requirePasswordField),
   });
+  if (expectedOrigin && res && res.typed) {
+    recordVaultFilledSecret(tabId, text);
+  }
   if (pressEnter && res && res.typed) {
     const blocked = await waitForBlockedNavigation(tabId, startedAt, 180);
     if (blocked) {
@@ -1760,12 +1784,157 @@ async function selectOptionInTab(tabId, target, value, expectedLabel = null, exp
   });
 }
 
+// G118: Temporarily cover every `<input type="password">` AND every element currently holding
+// a Blind Vault-filled secret (including after "Show password" flips `type="text"`, React remounts,
+// Shadow DOM, or same-origin iframes) with an opaque solid mask during `Page.captureScreenshot`.
+async function maskVaultSecretsForScreenshot(tabId, secrets, fullPage) {
+  const expr = `(async (secrets, fullPage) => {
+    const clean = Array.isArray(secrets) ? secrets.filter((s) => typeof s === 'string' && s.length >= 2) : [];
+    const masked = [];
+    const seenEls = new Set();
+    const containsSecret = (val) => {
+      if (!clean.length || !val) return false;
+      const s = String(val);
+      for (const sec of clean) {
+        if (s.includes(sec)) return true;
+      }
+      return false;
+    };
+    const visitRoot = (root, frameOffsetX, frameOffsetY) => {
+      if (!root) return;
+      const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+      for (const el of all) {
+        if (el.shadowRoot) visitRoot(el.shadowRoot, frameOffsetX, frameOffsetY);
+        if (el.tagName === 'IFRAME') {
+          try {
+            const doc = el.contentDocument;
+            if (doc && doc.body) {
+              const ir = el.getBoundingClientRect();
+              visitRoot(doc, frameOffsetX + ir.left, frameOffsetY + ir.top);
+            }
+          } catch {}
+        }
+        const tag = el.tagName;
+        const isPw = tag === 'INPUT' && String(el.getAttribute('type') || el.type || '').toLowerCase() === 'password';
+        const isVaultEl = globalThis.__uabVaultEls instanceof Set && globalThis.__uabVaultEls.has(el);
+        let hasSec = false;
+        if (!isPw && !isVaultEl && clean.length) {
+          if (tag === 'INPUT' || tag === 'TEXTAREA') {
+            hasSec = containsSecret(el.value);
+          } else if (el.isContentEditable) {
+            hasSec = containsSecret(el.textContent);
+          } else if (el.children.length === 0) {
+            hasSec = containsSecret(el.textContent);
+          }
+        }
+        if ((isPw || isVaultEl || hasSec) && !seenEls.has(el)) {
+          seenEls.add(el);
+          const rect = el.getBoundingClientRect();
+          if (rect.width >= 1 && rect.height >= 1) {
+            masked.push({
+              el,
+              left: rect.left + frameOffsetX,
+              top: rect.top + frameOffsetY,
+              width: rect.width,
+              height: rect.height,
+            });
+          }
+        }
+      }
+    };
+    visitRoot(document, 0, 0);
+    if (!masked.length) return 0;
+    const prevStyles = [];
+    const overlayHost = document.createElement('div');
+    overlayHost.setAttribute('data-uab-shot-mask', '1');
+    overlayHost.style.cssText =
+      'position:' + (fullPage ? 'absolute' : 'fixed') +
+      ';left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;z-index:2147483647;';
+    const sx = fullPage ? window.scrollX : 0;
+    const sy = fullPage ? window.scrollY : 0;
+    for (const item of masked) {
+      prevStyles.push({
+        el: item.el,
+        color: item.el.style.getPropertyValue('color'),
+        colorPrio: item.el.style.getPropertyPriority('color'),
+        fill: item.el.style.getPropertyValue('-webkit-text-fill-color'),
+        fillPrio: item.el.style.getPropertyPriority('-webkit-text-fill-color'),
+        caret: item.el.style.getPropertyValue('caret-color'),
+        caretPrio: item.el.style.getPropertyPriority('caret-color'),
+      });
+      item.el.style.setProperty('color', 'transparent', 'important');
+      item.el.style.setProperty('-webkit-text-fill-color', 'transparent', 'important');
+      item.el.style.setProperty('caret-color', 'transparent', 'important');
+      const box = document.createElement('div');
+      box.setAttribute('data-uab-shot-mask-box', '1');
+      box.textContent = '[REDACTED]';
+      box.style.cssText =
+        'position:absolute;' +
+        'left:' + Math.floor(item.left + sx - 2) + 'px;' +
+        'top:' + Math.floor(item.top + sy - 2) + 'px;' +
+        'width:' + Math.ceil(item.width + 4) + 'px;' +
+        'height:' + Math.ceil(item.height + 4) + 'px;' +
+        'background:#18181b;color:#a1a1aa;font:600 11px/1 system-ui,sans-serif;' +
+        'display:flex;align-items:center;justify-content:center;border-radius:4px;' +
+        'box-sizing:border-box;pointer-events:none;z-index:2147483647;';
+      overlayHost.appendChild(box);
+    }
+    (document.documentElement || document.body).appendChild(overlayHost);
+    globalThis.__uabShotMaskCleanup = () => {
+      try { overlayHost.remove(); } catch {}
+      for (const p of prevStyles) {
+        try {
+          if (p.color) p.el.style.setProperty('color', p.color, p.colorPrio);
+          else p.el.style.removeProperty('color');
+          if (p.fill) p.el.style.setProperty('-webkit-text-fill-color', p.fill, p.fillPrio);
+          else p.el.style.removeProperty('-webkit-text-fill-color');
+          if (p.caret) p.el.style.setProperty('caret-color', p.caret, p.caretPrio);
+          else p.el.style.removeProperty('caret-color');
+        } catch {}
+      }
+      globalThis.__uabShotMaskCleanup = null;
+    };
+    return await new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(masked.length)));
+    });
+  })(${JSON.stringify(secrets)}, ${JSON.stringify(Boolean(fullPage))})`;
+  try {
+    return await evalInIsolatedWorld(tabId, expr);
+  } catch {
+    return 0;
+  }
+}
+
+async function unmaskVaultSecretsAfterScreenshot(tabId) {
+  try {
+    await evalInIsolatedWorld(
+      tabId,
+      `(() => {
+        if (typeof globalThis.__uabShotMaskCleanup === 'function') {
+          globalThis.__uabShotMaskCleanup();
+        }
+        document.querySelectorAll('[data-uab-shot-mask]').forEach((n) => n.remove());
+        return true;
+      })()`
+    );
+  } catch {}
+}
+
 async function screenshotTab(tabId, fullPage) {
-  const res = await sendCdp(tabId, 'Page.captureScreenshot', {
-    format: 'png',
-    captureBeyondViewport: fullPage,
-  });
-  return { data: res?.data || '' };
+  const secrets = Array.from(vaultFilledSecretsByTab.get(tabId) || []);
+  let maskedCount = 0;
+  try {
+    maskedCount = await maskVaultSecretsForScreenshot(tabId, secrets, fullPage);
+    const res = await sendCdp(tabId, 'Page.captureScreenshot', {
+      format: 'png',
+      captureBeyondViewport: fullPage,
+    });
+    return { data: res?.data || '', maskedVaultFields: maskedCount };
+  } finally {
+    if (maskedCount > 0) {
+      await unmaskVaultSecretsAfterScreenshot(tabId);
+    }
+  }
 }
 
 // ---------- Side Panel Internal Messaging (R4 hardened: strictly own extension ID only) ----------

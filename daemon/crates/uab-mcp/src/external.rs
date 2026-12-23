@@ -166,6 +166,9 @@ impl ExternalMcpPool {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(25))
+            // Refuse HTTP 3xx redirects so an untrusted HTTP MCP server cannot redirect
+            // Bridge Core's POST requests into Core, Relay, IDE, or cloud metadata endpoints.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         Self {
@@ -257,44 +260,29 @@ impl ExternalMcpPool {
         }
     }
 
+    /// G121: Probes a candidate connector (`tools/list`) WITHOUT saving or mutating the cache.
+    /// Rejects non-MCP sites, unreachable endpoints, HTTP redirects, invalid JSON-RPC, or broken
+    /// stdio commands cleanly and kills any temporary probe subprocess on exit.
+    pub async fn probe_connector(&self, connector: &McpConnector) -> Result<Vec<ExternalToolDef>> {
+        match connector.transport {
+            McpTransportKind::Http => self.fetch_tool_defs(connector).await,
+            McpTransportKind::Stdio => {
+                let mut sess = StdioSession::spawn(connector).await?;
+                let res = sess
+                    .request("tools/list", json!({}), Duration::from_secs(15))
+                    .await;
+                sess.shutdown().await;
+                let res = res?;
+                parse_tool_defs_from_result(&connector.name, &res)
+            }
+        }
+    }
+
     async fn fetch_tool_defs(&self, connector: &McpConnector) -> Result<Vec<ExternalToolDef>> {
         let res = self
             .send_request(connector, "tools/list", json!({}))
             .await?;
-
-        let raw_tools = res
-            .get("tools")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let defs: Vec<ExternalToolDef> = raw_tools
-            .into_iter()
-            .filter_map(|t| {
-                let orig = t.get("name")?.as_str()?.to_string();
-                let raw_desc = t
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let schema = t
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                let schema_hash = compute_tool_schema_hash(&orig, &raw_desc, &schema);
-                Some(ExternalToolDef {
-                    connector_name: connector.name.clone(),
-                    namespaced_name: format!("mcp__{}__{}", connector.name, orig),
-                    original_name: orig,
-                    description: format!("[MCP:{}] {}", connector.name, raw_desc),
-                    raw_description: raw_desc,
-                    schema_hash,
-                    input_schema: schema,
-                })
-            })
-            .collect();
-
-        Ok(defs)
+        parse_tool_defs_from_result(&connector.name, &res)
     }
 
     pub async fn discover(&self, connector: &McpConnector) -> Result<Vec<ExternalToolDef>> {
@@ -325,6 +313,17 @@ impl ExternalMcpPool {
         approve_new_tools: bool,
     ) -> Result<(Vec<ExternalToolDef>, Vec<RugPullAlert>)> {
         let defs = self.fetch_tool_defs(connector).await?;
+        self.apply_probed_defs_and_verify(connector, defs, store, approve_new_tools)
+            .await
+    }
+
+    pub async fn apply_probed_defs_and_verify(
+        &self,
+        connector: &McpConnector,
+        defs: Vec<ExternalToolDef>,
+        store: &Store,
+        approve_new_tools: bool,
+    ) -> Result<(Vec<ExternalToolDef>, Vec<RugPullAlert>)> {
         let mut alerts = Vec::new();
         let mut verified_defs = Vec::new();
         for def in defs {
@@ -463,18 +462,36 @@ impl ExternalMcpPool {
             req = req.header(k, v);
         }
 
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .with_context(|| format!("HTTP MCP request to {} failed", url))?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(anyhow!(
+                "MCP_REDIRECT_FORBIDDEN: HTTP MCP endpoint {} returned redirect {} (redirects are disabled)",
+                url,
+                status
+            ));
+        }
         let content_type = resp
             .headers()
             .get("content-type")
             .and_then(|h| h.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let text = resp.text().await?;
+        const MAX_MCP_HTTP_BYTES: usize = 4 * 1024 * 1024;
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > MAX_MCP_HTTP_BYTES {
+                return Err(anyhow!(
+                    "MCP_RESPONSE_TOO_LARGE: HTTP MCP endpoint {} exceeded 4 MiB response cap",
+                    url
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
         if !status.is_success() {
             return Err(anyhow!("MCP HTTP {}: {}", status, text));
         }
@@ -489,6 +506,14 @@ impl ExternalMcpPool {
 
         if let Some(err) = msg.get("error") {
             return Err(anyhow!("External MCP error: {}", err));
+        }
+        if msg.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0")
+            || msg.get("result").is_none()
+        {
+            return Err(anyhow!(
+                "INVALID_MCP_RESPONSE: {} did not return a JSON-RPC 2.0 MCP result",
+                url
+            ));
         }
         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -588,6 +613,47 @@ async fn read_jsonrpc_id(
         "Timed out waiting for stdio MCP response id={}",
         expected_id
     ))
+}
+
+fn parse_tool_defs_from_result(
+    connector_name: &str,
+    res: &Value,
+) -> Result<Vec<ExternalToolDef>> {
+    let raw_tools = res
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            anyhow!(
+                "INVALID_MCP_RESPONSE: endpoint \"{}\" did not return an MCP tools[] array",
+                connector_name
+            )
+        })?;
+
+    Ok(raw_tools
+        .iter()
+        .filter_map(|t| {
+            let orig = t.get("name")?.as_str()?.to_string();
+            let raw_desc = t
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let schema = t
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let schema_hash = compute_tool_schema_hash(&orig, &raw_desc, &schema);
+            Some(ExternalToolDef {
+                connector_name: connector_name.to_string(),
+                namespaced_name: format!("mcp__{}__{}", connector_name, orig),
+                original_name: orig,
+                description: format!("[MCP:{}] {}", connector_name, raw_desc),
+                raw_description: raw_desc,
+                schema_hash,
+                input_schema: schema,
+            })
+        })
+        .collect())
 }
 
 fn extract_sse_json(raw: &str) -> Option<Value> {

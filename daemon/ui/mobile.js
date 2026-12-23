@@ -266,7 +266,7 @@ async function refreshTabs(dev) {
         subParts.push(l.sessionName || 'agent');
         subParts.push(l.humanTakeover ? 'Human control' : 'Agent driving');
         return `
-        <div class="m-card" style="background:#0c0c0e;padding:10px">
+        <div class="m-card m-card-inner" style="padding:10px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <div style="min-width:0">
               <strong style="font-size:13px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(heading)}</strong>
@@ -329,11 +329,17 @@ async function loadState() {
 
 async function pairDevice(ev) {
   if (!ev.isTrusted) return;
+  const pairBtn = $('m-pair-btn');
+  if (pairBtn?.disabled) return;
   const code = $('m-pair-code').value.trim().toUpperCase();
   const deviceName = $('m-dev-name').value.trim() || 'Mobile PWA';
   if (!code) {
     setMsg('Enter the pairing code from desktop.');
     return;
+  }
+  if (pairBtn) {
+    pairBtn.disabled = true;
+    pairBtn.textContent = 'Pairing…';
   }
   setMsg('Pairing...');
   try {
@@ -359,6 +365,11 @@ async function pairDevice(ev) {
     await loadState();
   } catch (err) {
     setMsg(`Pairing failed: ${err.message}`);
+  } finally {
+    if (pairBtn) {
+      pairBtn.disabled = false;
+      pairBtn.textContent = 'Pair phone';
+    }
   }
 }
 
@@ -422,13 +433,13 @@ async function refreshCards(dev) {
       const localDetailHash = await sha256HexUtf8(item.detail ?? '');
       if (localCardHash !== item.cardHash || localDetailHash !== card.stepLogHash) {
         rendered.push(
-          `<div class="m-card" style="background:#0c0c0e"><div class="m-meta">Rejected tampered approval card (${esc(card?.approvalId || 'unknown')}). Refresh and inspect on Desktop.</div></div>`,
+          `<div class="m-card m-card-inner"><div class="m-meta">Rejected tampered approval card (${esc(card?.approvalId || 'unknown')}). Refresh and inspect on Desktop.</div></div>`,
         );
         continue;
       }
       verifiedItems.set(card.approvalId, { card, localCardHash, detail: item.detail });
       rendered.push(`
-        <div class="m-card" style="background:#0c0c0e">
+        <div class="m-card m-card-inner">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong>${esc(card.summary)}</strong>
             <span class="m-pill">${esc(card.kind)}</span>
@@ -486,6 +497,11 @@ async function refreshCards(dev) {
         }
         const tsNow = Math.floor(Date.now() / 1000);
         const msg = `${approvalId}|${entry.card.nonce}|${decision}|${recomputed}|${tsNow}`;
+        const cardEl = btn.closest('.m-card');
+        const cardBtns = cardEl ? Array.from(cardEl.querySelectorAll('[data-sign-apr]')) : [btn];
+        const origLabel = btn.textContent;
+        cardBtns.forEach((b) => { b.disabled = true; });
+        btn.textContent = decision === 'approved' ? 'Signing…' : 'Denying…';
         try {
           const signatureB64 = await signUtf8(pair.privateKey, msg);
           const submitRes = await fetch('/api/mobile/signed-approval', {
@@ -509,6 +525,8 @@ async function refreshCards(dev) {
           await refreshCards(dev);
         } catch (err) {
           setMsg(`Error: ${err.message}`);
+          btn.textContent = origLabel;
+          cardBtns.forEach((b) => { b.disabled = false; });
         }
       });
     });

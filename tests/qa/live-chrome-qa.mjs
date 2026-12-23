@@ -221,6 +221,29 @@ const fixtureServer = http.createServer((req, res) => {
     res.end(`<!doctype html><html><head><title>G105 Popup Probe</title></head><body><h1>Popup Probe</h1><button type="button" id="pop-core" data-target="${escAttr}" onclick="window.open(this.dataset.target, '_blank')">Open Core Popup</button><a id="link-core" href="${escAttr}" target="_blank">Open Core Link</a></body></html>`);
     return;
   }
+  if (u.pathname === '/vault-login') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><head><title>Demo Sign In</title></head><body style="font-family:sans-serif;padding:24px;background:#fff;color:#111">
+      <h1>Demo Account Sign In</h1>
+      <form id="login-form" onsubmit="event.preventDefault(); document.getElementById('login-status').textContent='Submitted';">
+        <label for="login-user">Email</label>
+        <input id="login-user" type="text" placeholder="you@example.com" style="display:block;margin:6px 0 12px;padding:6px;width:260px" />
+        <label for="login-pass">Password</label>
+        <div style="display:flex;gap:8px;align-items:center;margin:6px 0 12px">
+          <input id="login-pass" type="password" placeholder="Password" style="padding:6px;width:260px" />
+          <button type="button" id="toggle-pw-btn" onclick="const p=document.getElementById('login-pass'); p.type=p.type==='password'?'text':'password'; this.textContent=p.type==='password'?'Show password':'Hide password';">Show password</button>
+        </div>
+        <button type="submit" id="login-submit">Sign in</button>
+      </form>
+      <hr style="margin:20px 0" />
+      <label for="site-search">Site search</label>
+      <input id="site-search" type="search" placeholder="Search site" style="display:block;margin:6px 0 12px;padding:6px;width:260px" />
+      <label for="site-comment">Public comment</label>
+      <textarea id="site-comment" placeholder="Write a comment" style="display:block;margin:6px 0;padding:6px;width:260px;height:60px"></textarea>
+      <div id="login-status"></div>
+    </body></html>`);
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   if (u.pathname === '/agent-a') {
     res.end(`<!doctype html><html><head><title>Agent A Workspace</title></head><body>
@@ -2723,8 +2746,19 @@ assert.equal((await apiCore('/api/mobile/devices')).json.devices.length, 0, 'Syn
 await trustedTap(mobPage.cdp, '#m-pair-btn');
 await sleep(900);
 const dev = (await apiCore('/api/mobile/devices')).json.devices[0];
-assert.ok(dev?.deviceId);
-await apiCore('/api/mobile/pair/b1/confirm', { method: 'POST', body: JSON.stringify({ deviceId: dev.deviceId }) });
+assert.ok(dev?.deviceId && dev?.sas, `Expected paired device with SAS: ${JSON.stringify(dev)}`);
+// G124: Wrong SAS must be rejected (403) before matching SAS confirms (200)
+const wrongMobSas = dev.sas === '000000' ? '111111' : '000000';
+const badMobConf = await apiCore('/api/mobile/pair/b1/confirm', {
+  method: 'POST',
+  body: JSON.stringify({ deviceId: dev.deviceId, sas: wrongMobSas }),
+});
+assert.equal(badMobConf.status, 403, `G124 expected 403 on wrong SAS: ${JSON.stringify(badMobConf)}`);
+const okMobConf = await apiCore('/api/mobile/pair/b1/confirm', {
+  method: 'POST',
+  body: JSON.stringify({ deviceId: dev.deviceId, sas: dev.sas }),
+});
+assert.equal(okMobConf.status, 200, `Expected 200 on matching SAS: ${JSON.stringify(okMobConf)}`);
 
 await mobPage.cdp.send('Page.reload');
 const mobReady = await waitForExpr(
@@ -3145,6 +3179,246 @@ mobPage.cdp.close();
     `G110 VIOLATION: closed tab ${leasedTabId} still stuck in leases: ${JSON.stringify(leasesAfterClose)}`,
   );
 
+  // 8. G118 LIVE Blind Vault password field guard + screenshot redaction after "Show password"!
+  const vaultSaveRes = await apiCore('/api/vault', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: 'qa-vault-login',
+      origin: FIXTURE_BASE,
+      username: 'qa-user@example.com',
+      secret: 'SUPER_SECRET_VAULT_PW_9876',
+    }),
+  });
+  assert.equal(vaultSaveRes.status, 201, `G118 vault save failed: ${JSON.stringify(vaultSaveRes)}`);
+  const vaultUrl = `${FIXTURE_BASE}/vault-login`;
+  await apiCore(`/api/sessions/${g105Auto.session.id}/seed-url`, {
+    method: 'POST',
+    body: JSON.stringify({ url: vaultUrl }),
+  });
+  const vaultTabRes = await mcpCall(g105Auto.token, 'browser_open_tab', { url: vaultUrl });
+  assert.equal(rpcErr(vaultTabRes), false, `G118 failed to open /vault-login: ${rpcText(vaultTabRes)}`);
+  const vaultTabId = JSON.parse(rpcText(vaultTabRes)).tab.id;
+  const vaultSnap = parseSnapshot(await mcpCall(g105Auto.token, 'browser_snapshot', { tabId: vaultTabId }));
+  const searchEl = vaultSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+  const commentEl = vaultSnap.elements.find((e) => e.tag === 'textarea');
+  const passEl = vaultSnap.elements.find((e) => e.tag === 'input' && e.type === 'password');
+  const showPwBtn = vaultSnap.elements.find((e) => /show password/i.test(e.label || ''));
+  assert.ok(searchEl?.ref && commentEl?.ref && passEl?.ref && showPwBtn?.ref, `G118 missing /vault-login controls: ${JSON.stringify(vaultSnap.elements)}`);
+
+  // G118a: Filling password into search box or comment textarea MUST be refused!
+  const fillSearch = await mcpCall(g105Auto.token, 'vault_fill', {
+    tabId: vaultTabId,
+    target: searchEl.ref,
+    credential: 'qa-vault-login',
+    field: 'password',
+  });
+  assert.equal(rpcErr(fillSearch), true, 'G118 VIOLATION: vault_fill put password into search input!');
+  assert.ok(rpcText(fillSearch).includes('VAULT_NOT_PASSWORD_FIELD'), `got: ${rpcText(fillSearch)}`);
+
+  const fillComment = await mcpCall(g105Auto.token, 'vault_fill', {
+    tabId: vaultTabId,
+    target: commentEl.ref,
+    credential: 'qa-vault-login',
+    field: 'password',
+  });
+  assert.equal(rpcErr(fillComment), true, 'G118 VIOLATION: vault_fill put password into comment textarea!');
+  assert.ok(rpcText(fillComment).includes('VAULT_NOT_PASSWORD_FIELD'), `got: ${rpcText(fillComment)}`);
+
+  // G118b: Filling password into real <input type="password"> succeeds!
+  const fillPass = await mcpCall(g105Auto.token, 'vault_fill', {
+    tabId: vaultTabId,
+    target: passEl.ref,
+    credential: 'qa-vault-login',
+    field: 'password',
+  });
+  assert.equal(rpcErr(fillPass), false, `G118 password fill into real password input failed: ${rpcText(fillPass)}`);
+
+  // G118c: Click "Show password" (flips input to type="text") then take browser_screenshot ->
+  // MUST still mask the filled password (`maskedVaultFields >= 1`), leave input value intact,
+  // and remove all mask overlays cleanly afterward!
+  const clickShow = await mcpCall(g105Auto.token, 'browser_click', {
+    tabId: vaultTabId,
+    target: showPwBtn.ref,
+  });
+  assert.equal(rpcErr(clickShow), false, `G118 click Show password failed: ${rpcText(clickShow)}`);
+  const pwStateBeforeShot = await evalInPageMatching(
+    '/vault-login',
+    `(() => {
+      const el = document.getElementById('login-pass');
+      const r = el.getBoundingClientRect();
+      return {
+        type: el.type,
+        len: el.value.length,
+        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+      };
+    })()`,
+  );
+  assert.equal(pwStateBeforeShot.type, 'text', 'Show password should flip input to type=text');
+  assert.equal(pwStateBeforeShot.len, 'SUPER_SECRET_VAULT_PW_9876'.length);
+
+  const shotRes = await mcpCall(g105Auto.token, 'browser_screenshot', { tabId: vaultTabId, fullPage: false });
+  assert.equal(rpcErr(shotRes), false, `G118 screenshot failed: ${rpcText(shotRes)}`);
+  const shotJson = JSON.parse(rpcText(shotRes));
+  assert.ok(shotJson.data && shotJson.data.length > 100, 'G118 screenshot missing PNG data');
+  // Decode the actual captured PNG in Chrome and inspect the pixels over #login-pass!
+  // Unmasked white input would have avg luminance > 200 and >70% bright pixels;
+  // our opaque #18181b [REDACTED] mask guarantees dark avg (< 85) and 0% white pixels!
+  const maskPixelCheck = await signedCorePage.cdp.send('Runtime.evaluate', {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const img = new Image();
+      img.src = 'data:image/png;base64,' + ${JSON.stringify(shotJson.data)};
+      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
+      const c = document.createElement('canvas');
+      c.width = img.width;
+      c.height = img.height;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const r = ${JSON.stringify(pwStateBeforeShot.rect)};
+      const x = Math.max(0, r.x + 4);
+      const y = Math.max(0, r.y + 4);
+      const w = Math.max(1, Math.min(c.width - x, r.w - 8));
+      const h = Math.max(1, Math.min(c.height - y, r.h - 8));
+      const data = ctx.getImageData(x, y, w, h).data;
+      let sum = 0;
+      let bright = 0;
+      const total = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        const avg = (data[i] + data[i + 1] + data[i + 2]) / 3;
+        sum += avg;
+        if (avg > 210) bright++;
+      }
+      return {
+        imgW: img.width,
+        imgH: img.height,
+        avgLuma: Number((sum / total).toFixed(1)),
+        brightPct: Number(((bright / total) * 100).toFixed(1)),
+      };
+    })()`,
+  });
+  const mpx = maskPixelCheck.result?.value || {};
+  assert.ok(
+    mpx.avgLuma < 85 && mpx.brightPct < 2,
+    `G118 VIOLATION: captured PNG pixels over #login-pass after Show password were NOT masked! ${JSON.stringify(mpx)}`,
+  );
+  const pwStateAfterShot = await evalInPageMatching(
+    '/vault-login',
+    `({ len: document.getElementById('login-pass').value.length, masksLeft: document.querySelectorAll('[data-uab-shot-mask]').length })`,
+  );
+  assert.equal(pwStateAfterShot.len, 'SUPER_SECRET_VAULT_PW_9876'.length, 'G118 screenshot mutated input value!');
+  assert.equal(pwStateAfterShot.masksLeft, 0, 'G118 screenshot left mask overlay in DOM!');
+  await mcpCall(g105Auto.token, 'browser_close_tab', { tabId: vaultTabId }).catch(() => {});
+
+  // 9. G120 LIVE Light-Theme Contrast Check (Kill Switch, Chat controls, AND open Settings modal!)
+  await signedCorePage.cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 1280,
+    height: 900,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await signedCorePage.cdp.send('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-color-scheme', value: 'light' }],
+  });
+  await sleep(350);
+  const lightAudit = await signedCorePage.cdp.send('Runtime.evaluate', {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const parseRgba = (str) => {
+        const m = String(str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/i);
+        if (!m) return null;
+        return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+      };
+      const blend = (fg, bg) => {
+        const a = fg.a;
+        return {
+          r: Math.round(fg.r * a + bg.r * (1 - a)),
+          g: Math.round(fg.g * a + bg.g * (1 - a)),
+          b: Math.round(fg.b * a + bg.b * (1 - a)),
+          a: 1,
+        };
+      };
+      const effectiveBg = (el) => {
+        const chain = [];
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+          const c = parseRgba(getComputedStyle(n).backgroundColor);
+          if (c && c.a > 0) chain.push(c);
+        }
+        let cur = { r: 248, g: 250, b: 252, a: 1 };
+        for (let i = chain.length - 1; i >= 0; i--) cur = blend(chain[i], cur);
+        return cur;
+      };
+      const lum = ({ r, g, b }) => {
+        const f = (v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+      };
+      const contrast = (c1, c2) => {
+        const l1 = lum(c1);
+        const l2 = lum(c2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const measure = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return { sel, missing: true };
+        const cs = getComputedStyle(el);
+        const bg = effectiveBg(el);
+        const fg = parseRgba(cs.color) || { r: 0, g: 0, b: 0, a: 1 };
+        return {
+          sel,
+          bgLum: Number(lum(bg).toFixed(3)),
+          contrast: Number(contrast(fg, bg).toFixed(2)),
+          bg: cs.backgroundColor,
+          color: cs.color,
+        };
+      };
+
+      document.querySelector('.tab[data-tab="chat"]')?.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const chatAndKill = [
+        measure('#kill-btn'),
+        measure('.pill-composer'),
+        measure('#chat-attach-btn'),
+        measure('#chat-perm-btn'),
+        measure('#chat-model-btn'),
+        measure('#chat-send-btn'),
+      ];
+
+      document.getElementById('open-settings-btn')?.click();
+      await new Promise((r) => setTimeout(r, 300));
+      const settingsChecks = [
+        measure('.settings-shell'),
+        measure('.settings-rail'),
+        measure('.settings-body'),
+        measure('.settings-rail-title'),
+        measure('.snav-btn.active'),
+        measure('.s-card'),
+        measure('.s-row-label'),
+      ];
+      document.getElementById('close-settings-modal-btn')?.click();
+      return { chatAndKill, settingsChecks };
+    })()`,
+  });
+  const la = lightAudit.result?.value || {};
+  for (const item of [...(la.chatAndKill || []), ...(la.settingsChecks || [])]) {
+    assert.ok(!item.missing, `G120 missing element in light check: ${JSON.stringify(item)}`);
+    assert.ok(
+      item.contrast >= 4.5,
+      `G120 VIOLATION: low contrast (${item.contrast}:1 < 4.5:1) on ${JSON.stringify(item)}`,
+    );
+  }
+  for (const s of (la.settingsChecks || []).filter((x) =>
+    ['.settings-shell', '.settings-rail', '.settings-body', '.s-card'].includes(x.sel),
+  )) {
+    assert.ok(
+      s.bgLum >= 0.75,
+      `G120 VIOLATION: Settings surface stayed dark in light mode (bgLum=${s.bgLum}): ${JSON.stringify(s)}`,
+    );
+  }
+
   // Clean up test approval & tabs
   await apiCore(`/api/approvals/${encodeURIComponent(g105AprId)}/resolve`, {
     method: 'POST',
@@ -3153,7 +3427,7 @@ mobPage.cdp.close();
   }).catch(() => {});
   mobileTab.cdp.close();
   signedCorePage.cdp.close();
-  console.log('[7c/8] G105–G111 live signed-in self-approval refusal, 302 block, IME, 390px Send/44px nav, & closed-tab lease eviction PASS!');
+  console.log('[7c/8] G105–G111, G118 (Vault password field + Show-password screenshot mask), & G120 (Light theme + Settings contrast) PASS!');
 }
 
 if (SHOT_DIR) {

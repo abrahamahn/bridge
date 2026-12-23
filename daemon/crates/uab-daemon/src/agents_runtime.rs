@@ -215,16 +215,47 @@ fn write_ephemeral_mcp_config(
     Ok(TempFileGuard(file_path))
 }
 
-fn validate_http_base_url(raw: &str) -> Result<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err(anyhow!("Base URL must start with http:// or https://"));
+fn validate_http_base_url(
+    raw: &str,
+    ide_guard: Option<&uab_core::IdeOriginGuard>,
+) -> Result<(String, url::Url)> {
+    let trimmed = raw.trim();
+    let parsed = uab_core::parse_safe_http_url(trimmed)
+        .map_err(|e| anyhow!("INVALID_BASE_URL: {}", e))?;
+    if uab_core::is_forbidden_metadata_host(&parsed) {
+        return Err(anyhow!(
+            "INVALID_BASE_URL: link-local, metadata, or unspecified hosts are forbidden"
+        ));
     }
-    Ok(trimmed.to_string())
+    if let Some(guard) = ide_guard
+        && let Err(reason) = guard.check_url(parsed.as_str())
+    {
+        return Err(anyhow!(reason));
+    }
+    let clean = parsed.as_str().trim_end_matches('/').to_string();
+    Ok((clean, parsed))
+}
+
+async fn read_bounded_discovery_json(mut resp: reqwest::Response) -> Result<Value> {
+    const MAX_DISCOVERY_BYTES: usize = 2 * 1024 * 1024;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > MAX_DISCOVERY_BYTES {
+            return Err(anyhow!("Discovery response exceeded 2 MiB limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&buf).unwrap_or_else(|_| json!({})))
 }
 
 /// Probes Ollama (`GET /api/tags`) or LM Studio / OpenAI-compatible (`GET /models`) live.
-pub async fn discover_local_models(kind: &str, base_url_opt: Option<&str>) -> LocalDiscoveryResult {
+/// Strictly restricted to loopback / RFC1918 LAN hosts (excluding Bridge Core/Relay/IDE and
+/// cloud metadata hosts) with redirects disabled to prevent SSRF.
+pub async fn discover_local_models(
+    kind: &str,
+    base_url_opt: Option<&str>,
+    ide_guard: Option<&uab_core::IdeOriginGuard>,
+) -> LocalDiscoveryResult {
     let norm_kind = kind.trim().to_ascii_lowercase();
     let default_url = match norm_kind.as_str() {
         "ollama" => "http://127.0.0.1:11434",
@@ -235,8 +266,8 @@ pub async fn discover_local_models(kind: &str, base_url_opt: Option<&str>) -> Lo
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_url);
-    let base_url = match validate_http_base_url(raw_url) {
-        Ok(u) => u,
+    let (base_url, parsed_url) = match validate_http_base_url(raw_url, ide_guard) {
+        Ok(pair) => pair,
         Err(e) => {
             return LocalDiscoveryResult {
                 ok: false,
@@ -248,9 +279,23 @@ pub async fn discover_local_models(kind: &str, base_url_opt: Option<&str>) -> Lo
             };
         }
     };
+    if !uab_core::is_local_or_lan_host(&parsed_url) {
+        return LocalDiscoveryResult {
+            ok: false,
+            kind: norm_kind,
+            base_url,
+            reachable: false,
+            models: vec![],
+            error: Some(
+                "LOCAL_DISCOVER_HOST_FORBIDDEN: local model discovery only probes localhost or private LAN addresses"
+                    .to_string(),
+            ),
+        };
+    }
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(1800))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(c) => c,
@@ -270,7 +315,9 @@ pub async fn discover_local_models(kind: &str, base_url_opt: Option<&str>) -> Lo
         let endpoint = format!("{}/api/tags", base_url);
         match client.get(&endpoint).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let parsed: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                let parsed = read_bounded_discovery_json(resp)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
                 let models: Vec<LocalModelInfo> = parsed["models"]
                     .as_array()
                     .map(|arr| {
@@ -323,7 +370,9 @@ pub async fn discover_local_models(kind: &str, base_url_opt: Option<&str>) -> Lo
         };
         match client.get(&endpoint).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let parsed: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                let parsed = read_bounded_discovery_json(resp)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
                 let models: Vec<LocalModelInfo> = parsed["data"]
                     .as_array()
                     .map(|arr| {
@@ -372,7 +421,14 @@ pub async fn connect_model_provider(
     hub: &UniversalMcpHub,
     req: ConnectModelProviderRequest,
 ) -> Result<Value> {
+    let trimmed_name = req.name.trim();
+    if trimmed_name.is_empty() {
+        return Err(anyhow!("PROVIDER_NAME_REQUIRED: provider name is required"));
+    }
     let kind = req.kind.trim().to_ascii_lowercase();
+    if kind.is_empty() {
+        return Err(anyhow!("PROVIDER_KIND_REQUIRED: provider kind is required"));
+    }
     let default_url = match kind.as_str() {
         "ollama" => Some("http://127.0.0.1:11434".to_string()),
         "lmstudio" => Some("http://127.0.0.1:1234/v1".to_string()),
@@ -385,14 +441,33 @@ pub async fn connect_model_provider(
         _ => None,
     };
 
-    let base_url = match req.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(u) => Some(validate_http_base_url(u)?),
-        None => default_url,
+    let (base_url, parsed_base) = match req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => {
+            let (clean, parsed) = validate_http_base_url(u, Some(&hub.ide_guard))?;
+            (Some(clean), Some(parsed))
+        }
+        None => match default_url {
+            Some(d) => {
+                let (clean, parsed) = validate_http_base_url(&d, Some(&hub.ide_guard))?;
+                (Some(clean), Some(parsed))
+            }
+            None => (None, None),
+        },
     };
 
-    // Probe live local models if Ollama / LM Studio / local OpenAI-compatible
-    let discovery = if matches!(kind.as_str(), "ollama" | "lmstudio" | "openai_compatible") {
-        Some(discover_local_models(&kind, base_url.as_deref()).await)
+    // Probe live local models ONLY for Ollama / LM Studio or local/LAN OpenAI-compatible servers
+    let should_probe = matches!(kind.as_str(), "ollama" | "lmstudio")
+        || (kind == "openai_compatible"
+            && parsed_base
+                .as_ref()
+                .is_some_and(uab_core::is_local_or_lan_host));
+    let discovery = if should_probe {
+        Some(discover_local_models(&kind, base_url.as_deref(), Some(&hub.ide_guard)).await)
     } else {
         None
     };
@@ -414,7 +489,7 @@ pub async fn connect_model_provider(
 
     let saved = hub.store.upsert_model_provider(UpsertModelProviderInput {
         id: req.id,
-        name: req.name,
+        name: trimmed_name.to_string(),
         kind: kind.clone(),
         base_url: base_url.clone(),
         default_model,
@@ -818,7 +893,8 @@ pub async fn list_models_overview(hub: &UniversalMcpHub) -> Result<ModelsOvervie
     let ollama_url = saved_ollama
         .and_then(|p| p.base_url.as_deref())
         .unwrap_or("http://127.0.0.1:11434");
-    let ollama_disc = discover_local_models("ollama", Some(ollama_url)).await;
+    let ollama_disc =
+        discover_local_models("ollama", Some(ollama_url), Some(&hub.ide_guard)).await;
     let ollama_models: Vec<String> = if ollama_disc.models.is_empty() {
         vec![
             saved_ollama
@@ -879,7 +955,8 @@ pub async fn list_models_overview(hub: &UniversalMcpHub) -> Result<ModelsOvervie
         let mut discovered_names: Vec<String> = Vec::new();
         let mut reachable = true;
         if matches!(sp.kind.as_str(), "lmstudio" | "openai_compatible") && is_local {
-            let d = discover_local_models(&sp.kind, sp.base_url.as_deref()).await;
+            let d = discover_local_models(&sp.kind, sp.base_url.as_deref(), Some(&hub.ide_guard))
+                .await;
             reachable = d.reachable;
             discovered_names = d.models.into_iter().map(|m| m.name).collect();
         }

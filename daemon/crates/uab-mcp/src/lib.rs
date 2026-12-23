@@ -3748,4 +3748,195 @@ for line in sys.stdin:
         assert!(c2.contains("14:00") && c2.chars().count() <= 72, "G101 long Book #2={}", c2);
         assert_ne!(c1, c2);
     }
+
+    #[tokio::test]
+    async fn vault_fill_blocks_internal_llm_keys_invalid_field_and_non_password_targets() {
+        let store = Store::open_in_memory().unwrap();
+        let vault = BlindVault::in_memory();
+        vault
+            .put_credential("llm:openai", "https://api.openai.com", "OpenAI", "sk-secret-key-9999")
+            .unwrap();
+        vault
+            .put_credential("github-prod", "https://github.com", "abe@example.com", "gh-pw-secret-9999")
+            .unwrap();
+
+        let browser = uab_browser::BrowserDriver::new("http://127.0.0.1:19222");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        browser.extension.register(tx, "ws").await;
+        let bridge_clone = browser.extension.clone();
+        let observed_require_pw = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let obs_clone = observed_require_pw.clone();
+        tokio::spawn(async move {
+            while let Some(raw) = rx.recv().await {
+                if let Ok(req) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let id = req["id"].as_str().unwrap_or("").to_string();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "browser_tabs" => json!({
+                            "tabs": [
+                                { "id": "71", "url": "https://github.com/org/repo/issues/1", "title": "Issue", "type": "page" },
+                                { "id": "72", "url": "https://api.openai.com/v1", "title": "API", "type": "page" }
+                            ]
+                        }),
+                        "browser_type" => {
+                            let req_pw = req["params"]["requirePasswordField"]
+                                .as_bool()
+                                .unwrap_or(false);
+                            obs_clone.lock().unwrap().push(req_pw);
+                            if req_pw && req["params"]["target"].as_str() == Some("#comment-box") {
+                                json!({
+                                    "typed": false,
+                                    "blocked": true,
+                                    "code": "VAULT_NOT_PASSWORD_FIELD",
+                                    "error": "VAULT_NOT_PASSWORD_FIELD: Blind Vault passwords can only be filled into visible <input type=\"password\"> fields (got <textarea>)"
+                                })
+                            } else {
+                                json!({ "typed": true, "tag": "input", "length": 10 })
+                            }
+                        }
+                        _ => json!({ "ok": true }),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    bridge_clone.handle_incoming(&resp).await;
+                }
+            }
+        });
+
+        let (ev_tx, _) = tokio::sync::broadcast::channel(16);
+        let policy = PolicyEngine::new(store.clone(), KillSwitch::default());
+        let hub = UniversalMcpHub::new_with_vault(
+            store.clone(),
+            policy.clone(),
+            browser,
+            uab_os::OsAgent::new(policy),
+            ExternalMcpPool::new(),
+            ev_tx,
+            vault,
+        );
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "vault-sec-test".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Internal llm:* API key MUST NEVER be fillable into a browser tab, even on matching origin!
+        let llm_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "vault_fill",
+                        "arguments": { "tabId": "72", "target": "#input", "credential": "llm:openai" }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(llm_res["result"]["isError"], true);
+        assert!(llm_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("VAULT_INTERNAL_CREDENTIAL_FORBIDDEN"));
+
+        // 2. Invalid field value MUST be rejected
+        let bad_field = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "vault_fill",
+                        "arguments": { "tabId": "71", "target": "#pw", "credential": "github-prod", "field": "token" }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_field["result"]["isError"], true);
+        assert!(bad_field["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("VAULT_INVALID_FIELD"));
+
+        // 3. Password fill targeting a non-password field (#comment-box) MUST pass requirePasswordField=true and fail closed!
+        let non_pw = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "vault_fill",
+                        "arguments": { "tabId": "71", "target": "#comment-box", "credential": "github-prod", "field": "password" }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_pw["result"]["isError"], true);
+        assert!(non_pw["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("VAULT_NOT_PASSWORD_FIELD"));
+
+        // 4. Username fill sets requirePasswordField=false and succeeds on matching origin
+        let user_ok = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {
+                        "name": "vault_fill",
+                        "arguments": { "tabId": "71", "target": "#user-input", "credential": "github-prod", "field": "username" }
+                    }
+                }),
+                Some(&ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(user_ok["result"]["isError"], false);
+        assert_eq!(*observed_require_pw.lock().unwrap(), vec![true, false]);
+
+        // 5. G118: Ask-mode vault_fill creates a clear card naming login, site, and field,
+        //    AND refuses a non-password snapshot ref even BEFORE Ask approval!
+        let ask_ses = store
+            .create_session(CreateSessionInput {
+                name: "vault-ask-test".into(),
+                permission_mode: Some(PermissionMode::Ask),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let ask_pw = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {
+                        "name": "vault_fill",
+                        "arguments": { "tabId": "71", "target": "#login-pw", "credential": "github-prod", "field": "password" }
+                    }
+                }),
+                Some(&ask_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_pw["result"]["isError"], true);
+        let apr_id = ask_pw["result"]["_bridgeApprovalId"].as_str().expect("Ask approvalId");
+        let apr = store.get_approval(apr_id).unwrap().unwrap();
+        assert!(apr.title.contains("github-prod"), "title={}", apr.title);
+        assert!(apr.title.contains("github.com"), "title={}", apr.title);
+        assert!(apr.title.to_lowercase().contains("password"), "title={}", apr.title);
+        let fields = apr.fields.unwrap_or_default();
+        assert!(fields.iter().any(|f| f.key == "label" && f.value == "github-prod"));
+        assert!(fields.iter().any(|f| f.key == "origin" && f.value == "https://github.com"));
+        assert!(fields.iter().any(|f| f.key == "context" && f.value.contains("Password field")));
+        assert!(!apr.detail.contains("gh-pw-secret-9999"), "Secret must NEVER appear in Ask card!");
+    }
 }

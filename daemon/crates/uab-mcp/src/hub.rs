@@ -698,8 +698,36 @@ impl UniversalMcpHub {
             .external
             .discover_and_verify_with_policy(connector, &self.store, approve_new_tools)
             .await?;
+        self.emit_rugpull_alerts(&alerts, session_id_hint);
+        Ok((defs, alerts))
+    }
+
+    /// G121: Pins tool definitions that were already probed before saving a connector.
+    pub async fn pin_probed_connector_defs(
+        &self,
+        connector: &McpConnector,
+        probed_defs: Vec<crate::external::ExternalToolDef>,
+        approve_new_tools: bool,
+        session_id_hint: Option<&str>,
+    ) -> Result<(
+        Vec<crate::external::ExternalToolDef>,
+        Vec<crate::external::RugPullAlert>,
+    )> {
+        let (defs, alerts) = self
+            .external
+            .apply_probed_defs_and_verify(connector, probed_defs, &self.store, approve_new_tools)
+            .await?;
+        self.emit_rugpull_alerts(&alerts, session_id_hint);
+        Ok((defs, alerts))
+    }
+
+    fn emit_rugpull_alerts(
+        &self,
+        alerts: &[crate::external::RugPullAlert],
+        session_id_hint: Option<&str>,
+    ) {
         let sid = session_id_hint.unwrap_or("system");
-        for alert in &alerts {
+        for alert in alerts {
             let namespaced = format!("mcp__{}__{}", alert.connector_name, alert.tool_name);
             let is_new_tool = alert.old_hash.is_empty();
             let category = if is_new_tool {
@@ -782,7 +810,6 @@ impl UniversalMcpHub {
                 self.emit("approval:created", serde_json::to_value(&apr).unwrap());
             }
         }
-        Ok((defs, alerts))
     }
 
     /// G7: Returns the last `CriticInput` sent to the Blind Critic (useful for audit/tests).
@@ -5698,7 +5725,27 @@ impl UniversalMcpHub {
                         .await?;
                     let target = req_str(&args, "target")?;
                     let cred_ref = req_str(&args, "credential")?;
-                    let field = str_arg(&args, "field").unwrap_or("password");
+                    let field = str_arg(&args, "field").unwrap_or("password").trim();
+                    if !field.eq_ignore_ascii_case("password")
+                        && !field.eq_ignore_ascii_case("username")
+                    {
+                        anyhow::bail!(
+                            "VAULT_INVALID_FIELD: field must be \"password\" or \"username\" (got \"{}\")",
+                            field
+                        );
+                    }
+                    if cred_ref.trim().to_ascii_lowercase().starts_with("llm:") {
+                        let _ = self.store.record_audit(
+                            "vault_denied",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            "Blocked vault_fill attempt targeting internal llm: model provider API key",
+                        );
+                        anyhow::bail!(
+                            "VAULT_INTERNAL_CREDENTIAL_FORBIDDEN: Model provider API keys cannot be filled into browser tabs."
+                        );
+                    }
 
                     // Always fetch live tab URL for strict phishing/origin verification (R7)
                     let live_tab = self
@@ -5729,6 +5776,187 @@ impl UniversalMcpHub {
                             anyhow::bail!(e.to_string());
                         }
                     };
+                    if meta.name.to_ascii_lowercase().starts_with("llm:") {
+                        drop(secret_val);
+                        let _ = self.store.record_audit(
+                            "vault_denied",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            "Blocked vault_fill attempt resolving to internal llm: model provider API key",
+                        );
+                        anyhow::bail!(
+                            "VAULT_INTERNAL_CREDENTIAL_FORBIDDEN: Model provider API keys cannot be filled into browser tabs."
+                        );
+                    }
+
+                    let require_password_field = !field.eq_ignore_ascii_case("username");
+
+                    // G118: Check observed snapshot metadata BEFORE Ask mode so a password fill
+                    // targeting a non-password input (search/chat/textarea) is refused immediately
+                    // AND so the Ask card can display the human-readable field name.
+                    let observed_target_meta = is_snapshot_ref(target)
+                        .then(|| {
+                            self.agent_seen_snapshots
+                                .lock()
+                                .unwrap()
+                                .get(&(session.id.clone(), tid.to_string()))
+                                .and_then(|s| s.refs.get(target).cloned())
+                        })
+                        .flatten();
+                    if require_password_field
+                        && let Some(ref obs) = observed_target_meta
+                    {
+                        let is_pw = obs.tag.as_deref() == Some("input")
+                            && obs.input_type.as_deref() == Some("password");
+                        if !is_pw {
+                            drop(secret_val);
+                            let got_tag = obs.tag.as_deref().unwrap_or("element");
+                            let got_type = obs
+                                .input_type
+                                .as_deref()
+                                .map(|t| format!(" type=\"{}\"", t))
+                                .unwrap_or_default();
+                            let reason = format!(
+                                "VAULT_NOT_PASSWORD_FIELD: Blind Vault passwords can only be filled into visible <input type=\"password\"> fields (target {} is <{}{}>)",
+                                target, got_tag, got_type
+                            );
+                            let _ = self.store.record_audit(
+                                "vault_field_mismatch",
+                                Some(&session.id),
+                                Some(tool_name),
+                                false,
+                                &reason,
+                            );
+                            anyhow::bail!(reason);
+                        }
+                    }
+
+                    // G118: In Ask mode, create a clear approval card naming the saved login,
+                    // target site, and field (never the secret!) before returning APPROVAL_REQUIRED.
+                    if ask_mode_ungranted {
+                        drop(secret_val);
+                        if let Some(existing_id) = self
+                            .store
+                            .find_open_pending_mcp_call(
+                                &session.id,
+                                "__builtin__",
+                                tool_name,
+                                "ask_mode",
+                                &args_hash,
+                                MCP_APPROVAL_TTL_SECS,
+                            )
+                            .ok()
+                            .flatten()
+                        {
+                            created_approval_id = Some(existing_id.clone());
+                            anyhow::bail!(
+                                "APPROVAL_REQUIRED: filling saved {} \"{}\" on {} requires operator approval [approvalId={}]",
+                                if require_password_field { "password" } else { "username" },
+                                meta.name,
+                                meta.origin,
+                                existing_id
+                            );
+                        }
+                        let site_host = parse_safe_http_url(&meta.origin)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string))
+                            .unwrap_or_else(|| meta.origin.clone());
+                        let field_kind = if require_password_field {
+                            "Password"
+                        } else {
+                            "Username"
+                        };
+                        let field_desc = match observed_target_meta
+                            .as_ref()
+                            .and_then(|o| o.label.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(lbl) => format!("{} field ({})", field_kind, lbl),
+                            None => format!("{} field ({})", field_kind, target),
+                        };
+                        let title = format!(
+                            "Fill {} for \"{}\" on {}",
+                            field_kind.to_ascii_lowercase(),
+                            meta.name,
+                            site_host
+                        );
+                        let action_val = format!("Fill saved {}", field_kind.to_ascii_lowercase());
+                        let fields = vec![
+                            ApprovalField {
+                                key: "action".into(),
+                                value: action_val.clone(),
+                                truncated: false,
+                                total_chars: action_val.chars().count(),
+                                priority: true,
+                            },
+                            ApprovalField {
+                                key: "label".into(),
+                                value: meta.name.clone(),
+                                truncated: false,
+                                total_chars: meta.name.chars().count(),
+                                priority: true,
+                            },
+                            ApprovalField {
+                                key: "context".into(),
+                                value: field_desc.clone(),
+                                truncated: false,
+                                total_chars: field_desc.chars().count(),
+                                priority: true,
+                            },
+                            ApprovalField {
+                                key: "origin".into(),
+                                value: meta.origin.clone(),
+                                truncated: false,
+                                total_chars: meta.origin.chars().count(),
+                                priority: true,
+                            },
+                            ApprovalField {
+                                key: "session".into(),
+                                value: session.name.clone(),
+                                truncated: false,
+                                total_chars: session.name.chars().count(),
+                                priority: false,
+                            },
+                        ];
+                        let (_, full_args) =
+                            build_structured_args_fields(&self.vault, &self.ide_guard, &args);
+                        let detail = format!(
+                            "Fill {} for saved login \"{}\" into {} on {}",
+                            field_kind.to_ascii_lowercase(),
+                            meta.name,
+                            field_desc,
+                            meta.origin
+                        );
+                        if let Ok(apr) = self.store.create_approval_structured(
+                            &session.id,
+                            "ask_mode",
+                            &title,
+                            &detail,
+                            Some(fields),
+                            Some(full_args),
+                        ) {
+                            let _ = self.store.save_pending_mcp_call(
+                                &apr.id,
+                                &PendingMcpCallRecord {
+                                    session_id: session.id.clone(),
+                                    connector_name: "__builtin__".to_string(),
+                                    tool_name: tool_name.to_string(),
+                                    schema_hash: "ask_mode".to_string(),
+                                    args_hash: args_hash.clone(),
+                                },
+                            );
+                            self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                            created_approval_id = Some(apr.id.clone());
+                            anyhow::bail!(
+                                "APPROVAL_REQUIRED: {} [approvalId={}]",
+                                detail,
+                                apr.id
+                            );
+                        }
+                        anyhow::bail!("APPROVAL_REQUIRED: {}", detail);
+                    }
 
                     self.policy
                         .authorize_browser(session, tool_name, Some(tid), Some(&live_tab.url), true)
@@ -5747,21 +5975,58 @@ impl UniversalMcpHub {
                         anyhow::bail!(reason);
                     }
 
-                    // Inject atomically inside target frame verifying `location.origin === meta.origin`
-                    // and `el.ownerDocument === document` (blocks TOCTOU navigation race & cross-origin iframes)
+                    // Inject atomically inside target frame verifying `location.origin === meta.origin`,
+                    // `el.ownerDocument === document`, visibility, AND `<input type="password">` for passwords
+                    // (blocks TOCTOU navigation race, cross-origin iframes, AND exfiltration into visible text/comment boxes!)
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let fill_res = self
                         .browser
-                        .type_text_for_origin(tid, target, &secret_val, false, Some(&meta.origin))
+                        .type_text_for_vault(
+                            tid,
+                            target,
+                            &secret_val,
+                            false,
+                            Some(&meta.origin),
+                            require_password_field,
+                        )
                         .await?;
                     drop(secret_val);
                     if fill_res.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
-                        let reason = format!(
-                            "VAULT_ORIGIN_MISMATCH: atomic in-frame check rejected fill for \"{}\" (expected {})",
-                            meta.name, meta.origin
-                        );
+                        let code = fill_res
+                            .get("code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("VAULT_ORIGIN_MISMATCH");
+                        let (audit_event, reason) = match code {
+                            "VAULT_NOT_PASSWORD_FIELD" => (
+                                "vault_field_mismatch",
+                                fill_res
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        "VAULT_NOT_PASSWORD_FIELD: Blind Vault passwords can only be filled into visible <input type=\"password\"> fields".to_string()
+                                    }),
+                            ),
+                            "ELEMENT_HIDDEN" => (
+                                "vault_field_mismatch",
+                                fill_res
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        "ELEMENT_HIDDEN: Blind Vault target input is hidden".to_string()
+                                    }),
+                            ),
+                            _ => (
+                                "vault_phishing_blocked",
+                                format!(
+                                    "VAULT_ORIGIN_MISMATCH: atomic in-frame check rejected fill for \"{}\" (expected {})",
+                                    meta.name, meta.origin
+                                ),
+                            ),
+                        };
                         let _ = self.store.record_audit(
-                            "vault_phishing_blocked",
+                            audit_event,
                             Some(&session.id),
                             Some(tool_name),
                             false,

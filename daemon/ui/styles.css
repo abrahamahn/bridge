@@ -14,49 +14,6 @@
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* L7: WCAG 4.5:1+ light theme honoring OS prefers-color-scheme */
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f8fafc;
-    --surface: #ffffff;
-    --surface-2: #f1f5f9;
-    --border: rgba(15, 23, 42, 0.12);
-    --border-strong: rgba(15, 23, 42, 0.24);
-    --text: #0f172a;
-    --text-2: #334155;
-    --muted: #475569;
-    --green: #15803d;
-    --amber: #b45309;
-    --red: #b91c1c;
-  }
-  .btn-primary { background: #0f172a; color: #ffffff; }
-  .btn-danger { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
-  .apr-field-warn .apr-field-val { color: #92400e; }
-  .form-error { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
-  .chat-turn.user .chat-msg-box { background: #e2e8f0; border-color: rgba(15, 23, 42, 0.12); color: #0f172a; }
-  .chat-turn.assistant .chat-msg-box { color: #0f172a; }
-  .pill-composer { background: #ffffff; border-color: rgba(15, 23, 42, 0.16); box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); }
-  .pill-composer:focus-within { border-color: rgba(15, 23, 42, 0.34); }
-  .pill-textarea::placeholder { color: #64748b; }
-  .ctx-chip { background: #f1f5f9; border-color: rgba(15, 23, 42, 0.14); }
-  .circle-icon-btn { border-color: rgba(15, 23, 42, 0.16); background: #f1f5f9; }
-  .send-circle-btn { background: #0f172a; color: #ffffff; }
-  .send-circle-btn:hover { background: #1e293b; }
-  .floating-pop, .model-pop, .connect-pop { background: #ffffff; box-shadow: 0 16px 40px rgba(15, 23, 42, 0.14); }
-  .model-pop-search input, .connect-pop-search input, .settings-search-wrap input { background: #f8fafc; }
-  .model-pop-foot { background: #f8fafc; }
-  .pop-item:hover, .pop-item.selected { background: rgba(15, 23, 42, 0.06); }
-  .settings-shell { background: #ffffff; box-shadow: 0 24px 64px rgba(15, 23, 42, 0.18); }
-  .settings-rail { background: #f8fafc; }
-  .settings-body { background: #ffffff; }
-  .s-card { background: #f8fafc; }
-  .snav-btn.active { background: #e2e8f0; color: #0f172a; }
-  .prov-icon-box { background: #ffffff; }
-  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
-    outline-color: #1d4ed8;
-  }
-}
-
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
@@ -925,8 +882,35 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   }
   .chat-workspace { grid-template-columns: 1fr; }
   .chat-sidebar { display: none; }
-  .settings-shell { grid-template-columns: 1fr; }
-  .settings-rail { display: none; }
+  .settings-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+    width: 96vw;
+    height: 92vh;
+  }
+  .settings-rail {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .settings-rail-title, .settings-search-wrap, .snav-group-label { display: none; }
+  .settings-nav-scroll {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 4px;
+    scrollbar-width: none;
+  }
+  .settings-nav-scroll::-webkit-scrollbar { display: none; }
+  .snav-btn {
+    width: auto;
+    flex-shrink: 0;
+    min-height: 38px;
+    padding: 6px 10px;
+    white-space: nowrap;
+  }
+  .settings-body-scroll { padding: 14px 14px 24px; }
 }
 
 /* G109: Keep chat composer Send button and toolbar fully inside 390px phone viewports */
@@ -938,6 +922,94 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .pill-select-btn { padding: 5px 7px; font-size: 12px; gap: 4px; }
   .effort-tag, .ctx-ring { display: none; }
   .send-circle-btn { width: 36px; height: 36px; }
+  .s-row, .prov-row { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
+  .s-row-ctrl, .prov-right { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
+  .s-inline-select { min-width: 0; max-width: 100%; }
+}
+
+/* L7 + G120: WCAG 4.5:1+ light theme placed AFTER all dark rules so cascade overrides cleanly */
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: rgba(15, 23, 42, 0.14);
+    --border-strong: rgba(15, 23, 42, 0.28);
+    --text: #0f172a;
+    --text-2: #1e293b;
+    --muted: #475569;
+    --green: #15803d;
+    --amber: #b45309;
+    --red: #b91c1c;
+  }
+  * { scrollbar-color: rgba(15, 23, 42, 0.25) transparent; }
+  *::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, 0.22); }
+  *::-webkit-scrollbar-thumb:hover { background: rgba(15, 23, 42, 0.36); }
+  .btn { background: #f1f5f9; color: #0f172a; border-color: rgba(15, 23, 42, 0.24); }
+  .btn:hover { background: #e2e8f0; border-color: rgba(15, 23, 42, 0.36); }
+  .btn-primary { background: #0f172a; color: #ffffff; border-color: #0f172a; }
+  .btn-primary:hover { background: #1e293b; }
+  /* G120: Crisp high-contrast red for Kill Switch and destructive buttons (5.8:1+) */
+  .btn-danger { background: #b91c1c; color: #ffffff; border-color: #991b1b; }
+  .btn-danger:hover { background: #991b1b; border-color: #7f1d1d; }
+  .badge { background: #b91c1c; color: #ffffff; }
+  input, select, textarea { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.26); }
+  input::placeholder, textarea::placeholder { color: #475569; }
+  .seg-control { background: #f1f5f9; border-color: rgba(15, 23, 42, 0.18); }
+  .seg { color: #334155; }
+  .seg.active { background: #ffffff; color: #0f172a; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12); }
+  .chip { background: #f1f5f9; color: #0f172a; border-color: rgba(15, 23, 42, 0.2); }
+  .chip:hover { background: #e2e8f0; }
+  .apr-field-warn .apr-field-val { color: #92400e; }
+  .apr-message-box, .apr-details-pre, .output { background: #f8fafc; color: #0f172a; border-color: rgba(15, 23, 42, 0.18); }
+  .form-error { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
+  .modal-backdrop { background: rgba(15, 23, 42, 0.45); }
+  .modal { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.2); box-shadow: 0 24px 64px rgba(15, 23, 42, 0.2); }
+  .toast { background: #0f172a; color: #ffffff; border-color: #0f172a; }
+  .toast.error { background: #b91c1c; color: #ffffff; border-color: #991b1b; }
+  /* Chat & composer controls (G120) */
+  .chat-sidebar { background: #f1f5f9; border-right-color: rgba(15, 23, 42, 0.14); }
+  .chat-turn.user .chat-msg-box { background: #e2e8f0; border-color: rgba(15, 23, 42, 0.14); color: #0f172a; }
+  .chat-turn.assistant .chat-msg-box { color: #0f172a; }
+  .trace-chip { background: #f1f5f9; color: #334155; border-color: rgba(15, 23, 42, 0.18); }
+  .pill-composer { background: #ffffff; border-color: rgba(15, 23, 42, 0.24); box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); }
+  .pill-composer:focus-within { border-color: rgba(15, 23, 42, 0.45); }
+  .pill-textarea { color: #0f172a; }
+  .pill-textarea::placeholder { color: #475569; }
+  .ctx-chip { background: #f1f5f9; color: #0f172a; border-color: rgba(15, 23, 42, 0.2); }
+  .circle-icon-btn { border-color: rgba(15, 23, 42, 0.26); background: #f1f5f9; color: #0f172a; }
+  .circle-icon-btn:hover, .circle-icon-btn.active { background: #e2e8f0; color: #0f172a; border-color: rgba(15, 23, 42, 0.42); }
+  .pill-select-btn { color: #0f172a; border-color: rgba(15, 23, 42, 0.14); background: #f8fafc; }
+  .pill-select-btn:hover { background: #e2e8f0; color: #0f172a; border-color: rgba(15, 23, 42, 0.24); }
+  .effort-tag, .chev { color: #475569; }
+  .send-circle-btn { background: #0f172a; color: #ffffff; }
+  .send-circle-btn:hover { background: #1e293b; }
+  .send-circle-btn.running { background: #0f172a; color: #ffffff; }
+  .floating-pop, .model-pop, .connect-pop { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.22); box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16); }
+  .model-pop-search input, .connect-pop-search input, .settings-search-wrap input { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.24); }
+  .model-pop-foot { background: #f8fafc; }
+  .pop-item { color: #1e293b; }
+  .pop-item:hover, .pop-item.selected { background: rgba(15, 23, 42, 0.08); color: #0f172a; }
+  /* Settings modal (G120) */
+  .settings-shell { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.2); box-shadow: 0 24px 64px rgba(15, 23, 42, 0.2); }
+  .settings-rail { background: #f1f5f9; border-right-color: rgba(15, 23, 42, 0.14); }
+  .settings-rail-title { color: #0f172a; }
+  .settings-body { background: #ffffff; color: #0f172a; }
+  .settings-body-head { background: #ffffff; border-bottom-color: rgba(15, 23, 42, 0.14); }
+  .s-card { background: #f8fafc; border-color: rgba(15, 23, 42, 0.16); }
+  .s-row-label, .prov-name, .s-heading { color: #0f172a; }
+  .prov-sub { color: #475569; }
+  .snav-btn { color: #1e293b; }
+  .snav-btn:hover { background: #e2e8f0; color: #0f172a; }
+  .snav-btn.active { background: #dbeafe; color: #0f172a; }
+  .s-inline-select { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.2); }
+  .s-inline-select:hover { background: #f1f5f9; border-color: rgba(15, 23, 42, 0.34); }
+  .s-effort-sel { color: #1e293b; }
+  .icon-pill-sm { background: #f1f5f9; color: #0f172a; border-color: rgba(15, 23, 42, 0.22); }
+  .prov-icon-box { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.2); }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
+    outline-color: #1d4ed8;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

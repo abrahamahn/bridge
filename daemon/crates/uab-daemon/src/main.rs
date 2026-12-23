@@ -1367,9 +1367,26 @@ async fn delete_model_provider_api(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let existing_kind = state
+        .hub
+        .store
+        .list_model_providers()
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.id == id).map(|p| p.kind));
     let _ = state.hub.vault.delete_credential(&format!("llm:{}", id));
     match state.hub.store.delete_model_provider(&id) {
         Ok(deleted) => {
+            if let Some(kind) = existing_kind {
+                let still_has_kind = state
+                    .hub
+                    .store
+                    .list_model_providers()
+                    .map(|list| list.iter().any(|p| p.kind == kind))
+                    .unwrap_or(false);
+                if !still_has_kind {
+                    let _ = state.hub.vault.delete_credential(&format!("llm:{}", kind));
+                }
+            }
             state.emit("models:updated", json!({ "deletedId": id }));
             Json(json!({ "ok": true, "deleted": deleted })).into_response()
         }
@@ -1394,9 +1411,33 @@ fn default_ollama_kind() -> String {
     "ollama".to_string()
 }
 
-async fn discover_local_models_api(Query(q): Query<LocalDiscoverQuery>) -> Response {
-    let res = agents_runtime::discover_local_models(&q.kind, q.base_url.as_deref()).await;
-    Json(serde_json::to_value(res).unwrap_or_else(|_| json!({ "ok": false }))).into_response()
+async fn discover_local_models_api(
+    State(state): State<AppState>,
+    Query(q): Query<LocalDiscoverQuery>,
+) -> Response {
+    let res = agents_runtime::discover_local_models(
+        &q.kind,
+        q.base_url.as_deref(),
+        Some(&state.hub.ide_guard),
+    )
+    .await;
+    let is_validation_err = !res.ok
+        && res.error.as_deref().is_some_and(|e| {
+            e.starts_with("INVALID_BASE_URL")
+                || e.starts_with("LOCAL_DISCOVER_HOST_FORBIDDEN")
+                || e.starts_with("CONTROL_ORIGIN_FORBIDDEN")
+                || e.starts_with("IDE_ORIGIN_FORBIDDEN")
+        });
+    let status = if is_validation_err {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(serde_json::to_value(res).unwrap_or_else(|_| json!({ "ok": false }))),
+    )
+        .into_response()
 }
 
 async fn get_model_defaults_api(State(state): State<AppState>) -> Response {
@@ -1935,10 +1976,11 @@ async fn trip_kill_switch(
         .store
         .pause_all_active_sessions()
         .unwrap_or(0);
-    // L4 + R-IDE-6: Run extension detach and IDE teardown concurrently (zero blocking version probes)!
-    let (detached, ide_stopped_res) = tokio::join!(
+    // L4 + R-IDE-6: Run extension detach, IDE teardown, and stdio MCP connector shutdown concurrently!
+    let (detached, ide_stopped_res, _) = tokio::join!(
         state.hub.browser.detach_all(&reason),
-        state.ide.stop()
+        state.ide.stop(),
+        state.hub.external.shutdown_all()
     );
     let ide_stopped = ide_stopped_res.ok();
     if let Some(ref st) = ide_stopped {
@@ -2186,6 +2228,27 @@ async fn list_session_messages(
     }
 }
 
+/// G122: Redacts connector secret header values and env values before returning connectors over
+/// HTTP or SSE events, keeping only key names so tokens never echo back to the browser.
+fn redacted_connector_json(c: &uab_core::McpConnector) -> Value {
+    let mut v = serde_json::to_value(c).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        let redacted_headers: serde_json::Map<String, Value> = c
+            .headers
+            .keys()
+            .map(|k| (k.clone(), Value::String("[REDACTED]".to_string())))
+            .collect();
+        let redacted_env: serde_json::Map<String, Value> = c
+            .env
+            .keys()
+            .map(|k| (k.clone(), Value::String("[REDACTED]".to_string())))
+            .collect();
+        obj.insert("headers".to_string(), Value::Object(redacted_headers));
+        obj.insert("env".to_string(), Value::Object(redacted_env));
+    }
+    v
+}
+
 async fn list_connectors(State(state): State<AppState>) -> Json<Value> {
     let connectors = state.hub.store.list_connectors().unwrap_or_default();
     let mut enriched = Vec::new();
@@ -2197,7 +2260,7 @@ async fn list_connectors(State(state): State<AppState>) -> Json<Value> {
             .list_tool_pins(Some(&c.name))
             .unwrap_or_default();
         enriched.push(json!({
-            "connector": c,
+            "connector": redacted_connector_json(&c),
             "toolCount": tools.len(),
             "tools": tools,
             "pins": pins,
@@ -2208,8 +2271,51 @@ async fn list_connectors(State(state): State<AppState>) -> Json<Value> {
 
 async fn upsert_connector(
     State(state): State<AppState>,
-    Json(input): Json<CreateConnectorInput>,
+    Json(mut input): Json<CreateConnectorInput>,
 ) -> impl IntoResponse {
+    if input.name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "CONNECTOR_NAME_REQUIRED: connector name is required." })),
+        );
+    }
+    match input.transport {
+        uab_core::McpTransportKind::Http => {
+            let raw_url = input.url.as_deref().map(str::trim).unwrap_or("");
+            let parsed = match uab_core::parse_safe_http_url(raw_url) {
+                Ok(u) => u,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": format!("INVALID_CONNECTOR_URL: {}", e) })),
+                    );
+                }
+            };
+            if uab_core::is_forbidden_metadata_host(&parsed) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "INVALID_CONNECTOR_URL: link-local, metadata, or unspecified hosts are forbidden." })),
+                );
+            }
+            if let Err(reason) = state.hub.ide_guard.check_url(parsed.as_str()) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": reason })),
+                );
+            }
+            input.url = Some(parsed.to_string());
+        }
+        uab_core::McpTransportKind::Stdio => {
+            let cmd = input.command.as_deref().map(str::trim).unwrap_or("");
+            if cmd.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "CONNECTOR_COMMAND_REQUIRED: stdio connector requires a command." })),
+                );
+            }
+            input.command = Some(cmd.to_string());
+        }
+    }
     // G19.4: Lookup by BOTH raw input AND slugified name (e.g. "My Mail" -> "my-mail") so editing
     // an existing connector ALWAYS stops its old process and clears stale pins!
     let slug = uab_core::slugify_name(&input.name);
@@ -2220,6 +2326,44 @@ async fn upsert_connector(
         .ok()
         .flatten()
         .or_else(|| state.hub.store.get_connector(&slug).ok().flatten());
+
+    // G121: Verify enabled connectors speak MCP (`tools/list`) BEFORE committing to SQLite!
+    // Non-MCP websites, unreachable URLs, HTTP redirects, and broken stdio commands are refused
+    // cleanly with an explicit error and NEVER saved as "ok · 0 tools".
+    let enabled = input.enabled.unwrap_or(true);
+    let probed_defs = if enabled {
+        let candidate = uab_core::McpConnector {
+            id: prev
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| "probe".to_string()),
+            name: slug.clone(),
+            transport: input.transport,
+            command: input.command.clone(),
+            args: input.args.clone(),
+            env: input.env.clone(),
+            url: input.url.clone(),
+            headers: input.headers.clone(),
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        match state.hub.external.probe_connector(&candidate).await {
+            Ok(defs) => Some(defs),
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!("CONNECTOR_PROBE_FAILED: could not connect to MCP server ({})", e)
+                    })),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     match state.hub.store.upsert_connector(input) {
         Ok(conn) => {
             let mut endpoint_changed = false;
@@ -2236,22 +2380,23 @@ async fn upsert_connector(
             // G19.5: Auto-approve initial pins ONLY when creating a new connector or after operator
             // explicitly re-pointed the endpoint (and cleared stale pins); never on non-endpoint edits!
             let approve_new_tools = prev.is_none() || endpoint_changed;
-            let discovered = if conn.enabled {
+            let discovered = if let Some(defs) = probed_defs {
                 state
                     .hub
-                    .discover_and_verify_connector(&conn, approve_new_tools, None)
+                    .pin_probed_connector_defs(&conn, defs, approve_new_tools, None)
                     .await
                     .ok()
             } else {
                 state.hub.external.remove_connector(&conn.name).await;
                 None
             };
-            state.emit("connector:updated", serde_json::to_value(&conn).unwrap());
+            let redacted = redacted_connector_json(&conn);
+            state.emit("connector:updated", redacted.clone());
             (
                 StatusCode::CREATED,
                 Json(json!({
                     "ok": true,
-                    "connector": conn,
+                    "connector": redacted,
                     "discoveredTools": discovered.as_ref().map(|(v, _)| v.len()).unwrap_or(0),
                     "rugPullAlerts": discovered.as_ref().map(|(_, a)| a.clone()).unwrap_or_default()
                 })),
@@ -2424,12 +2569,15 @@ async fn approve_connector_pin(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PutVaultCredInput {
     name: String,
     origin: String,
     username: String,
     secret: String,
+    /// G119: Explicit confirmation required before overwriting an existing credential with the same name.
+    #[serde(default)]
+    overwrite: bool,
 }
 
 async fn list_vault_creds(State(state): State<AppState>) -> Json<Value> {
@@ -2440,19 +2588,54 @@ async fn put_vault_cred(
     State(state): State<AppState>,
     Json(body): Json<PutVaultCredInput>,
 ) -> impl IntoResponse {
-    match state
-        .hub
-        .vault
-        .put_credential(&body.name, &body.origin, &body.username, &body.secret)
-    {
+    if body.name.trim().to_ascii_lowercase().starts_with("llm:") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "VAULT_RESERVED_PREFIX: names starting with \"llm:\" are reserved for model provider API keys."
+            })),
+        );
+    }
+    if let Err(reason) = state.hub.ide_guard.check_url(body.origin.trim()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": reason })),
+        );
+    }
+    match state.hub.vault.put_credential_checked(
+        &body.name,
+        &body.origin,
+        &body.username,
+        &body.secret,
+        body.overwrite,
+    ) {
         Ok(meta) => (
             StatusCode::CREATED,
             Json(json!({ "ok": true, "credential": meta })),
         ),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        ),
+        Err(e) => {
+            if let Some(uab_core::VaultError::DuplicateName {
+                name,
+                existing_origin,
+            }) = e.downcast_ref::<uab_core::VaultError>()
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "code": "VAULT_DUPLICATE_NAME",
+                        "name": name,
+                        "existingOrigin": existing_origin,
+                        "error": e.to_string()
+                    })),
+                );
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+        }
     }
 }
 
@@ -3168,11 +3351,31 @@ struct StartB1PairInput {
 async fn mobile_pair_b1_start(
     State(state): State<AppState>,
     body: Option<Json<StartB1PairInput>>,
-) -> Json<Value> {
-    let gw = body
+) -> Response {
+    let gw = match body
         .and_then(|b| b.0.gateway_url)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.port));
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match uab_core::parse_safe_http_url(&raw) {
+            Ok(parsed) if !uab_core::is_forbidden_metadata_host(&parsed) => {
+                parsed.as_str().trim_end_matches('/').to_string()
+            }
+            Ok(_) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_GATEWAY_URL: gatewayUrl cannot target metadata or unspecified hosts",
+                );
+            }
+            Err(e) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("INVALID_GATEWAY_URL: {}", e),
+                );
+            }
+        },
+        None => format!("http://127.0.0.1:{}", state.port),
+    };
     let (pair, uri) = state.hub.mesh.start_mobile_pairing(&gw);
     let _ = state.hub.store.record_audit(
         "mobile_b1_pair_started",
@@ -3181,7 +3384,11 @@ async fn mobile_pair_b1_start(
         true,
         &format!("Started 128-bit B1 mobile pairing for node {}", pair.node_id),
     );
-    Json(json!({ "ok": true, "pairing": pair, "pairUri": uri }))
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "pairing": pair, "pairUri": uri })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -3232,13 +3439,31 @@ async fn mobile_pair_b1_redeem(
 #[serde(rename_all = "camelCase")]
 struct ConfirmB1DeviceInput {
     device_id: String,
+    /// G124: 6-digit Short Authentication String shown on both desktop and phone.
+    #[serde(default, alias = "verificationCode", alias = "code")]
+    sas: Option<String>,
 }
 
 async fn mobile_pair_b1_confirm(
     State(state): State<AppState>,
     Json(body): Json<ConfirmB1DeviceInput>,
 ) -> Response {
-    match state.hub.mesh.confirm_mobile_device(&body.device_id) {
+    let Some(sas) = body
+        .sas
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "SAS_REQUIRED: 6-digit verification code (sas) is required to confirm mobile pairing",
+        );
+    };
+    match state
+        .hub
+        .mesh
+        .confirm_mobile_device_with_sas(&body.device_id, sas)
+    {
         Ok(dev) => {
             let _ = state.hub.store.record_audit(
                 "mobile_b1_confirmed",
@@ -3249,7 +3474,21 @@ async fn mobile_pair_b1_confirm(
             );
             (StatusCode::OK, Json(json!({ "ok": true, "device": dev }))).into_response()
         }
-        Err(reason) => json_err(StatusCode::NOT_FOUND, &reason),
+        Err(reason) => {
+            let _ = state.hub.store.record_audit(
+                "mobile_b1_confirm_denied",
+                None,
+                None,
+                false,
+                &format!("Device {}: {}", body.device_id, reason),
+            );
+            let status = if reason.starts_with("DEVICE_NOT_FOUND") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            json_err(status, &reason)
+        }
     }
 }
 
@@ -4457,13 +4696,25 @@ mod tests {
             .await
             .unwrap();
         let dev_id = redeem_res["device"]["deviceId"].as_str().unwrap().to_string();
+        let dev_sas = redeem_res["sas"].as_str().unwrap().to_string();
         assert_eq!(redeem_res["device"]["desktopConfirmed"], false);
 
-        // Desktop confirms paired device
+        // G124: Wrong SAS MUST be rejected with 403 and leave device unconfirmed!
+        let bad_sas = if dev_sas == "000000" { "111111" } else { "000000" };
+        let bad_confirm = client
+            .post(format!("{}/api/mobile/pair/b1/confirm", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "deviceId": dev_id, "sas": bad_sas }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_confirm.status(), 403);
+
+        // Desktop confirms paired device with matching 6-digit SAS
         let confirm_resp = client
             .post(format!("{}/api/mobile/pair/b1/confirm", base))
             .header("Authorization", format!("Bearer {}", admin_token))
-            .json(&json!({ "deviceId": dev_id }))
+            .json(&json!({ "deviceId": dev_id, "sas": dev_sas }))
             .send()
             .await
             .unwrap();
@@ -4935,10 +5186,11 @@ mod tests {
             .await
             .unwrap();
         let dev_id = redeemed["device"]["deviceId"].as_str().unwrap().to_string();
+        let dev_sas = redeemed["sas"].as_str().unwrap().to_string();
         client
             .post(format!("{}/api/mobile/pair/b1/confirm", base))
             .header("Authorization", format!("Bearer {}", admin_token))
-            .json(&json!({ "deviceId": dev_id }))
+            .json(&json!({ "deviceId": dev_id, "sas": dev_sas }))
             .send()
             .await
             .unwrap();
@@ -5429,10 +5681,11 @@ mod tests {
             }))
             .send().await.unwrap().json().await.unwrap();
         let dev_id = red_res["device"]["deviceId"].as_str().unwrap().to_string();
+        let dev_sas = red_res["sas"].as_str().unwrap().to_string();
         client
             .post(format!("{}/api/mobile/pair/b1/confirm", base))
             .header("Authorization", format!("Bearer {}", admin_token))
-            .json(&json!({ "deviceId": dev_id }))
+            .json(&json!({ "deviceId": dev_id, "sas": dev_sas }))
             .send().await.unwrap();
         let card_res: Value = client
             .post(format!("{}/api/mobile/cards/{}", base, pay_apr_mobile))
@@ -6060,10 +6313,11 @@ mod tests {
             }))
             .send().await.unwrap().json().await.unwrap();
         let dev_id = red_res["device"]["deviceId"].as_str().unwrap().to_string();
+        let dev_sas = red_res["sas"].as_str().unwrap().to_string();
         let confirm_res = client
             .post(format!("{}/api/mobile/pair/b1/confirm", base))
             .header("Authorization", format!("Bearer {}", admin_token))
-            .json(&json!({ "deviceId": dev_id }))
+            .json(&json!({ "deviceId": dev_id, "sas": dev_sas }))
             .send().await.unwrap();
         assert_eq!(confirm_res.status(), StatusCode::OK);
         hub.leases.check_and_acquire("99", &ses.id, &ses.name, true).unwrap(); // Stale lease for a closed tab not in browser_tabs!
@@ -9602,5 +9856,420 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             "G113 VIOLATION: tracked task_run record stayed running after kill switch!"
         );
         assert_eq!(store.get_approval(&apr.id).unwrap().unwrap().status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn hardening_connectors_settings_vault_and_mobile_pairing_surfaces() {
+        let store = Store::open_in_memory().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "uab-hardening-4surf-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let vault = uab_core::BlindVault::open(&tmp).unwrap();
+        let policy = PolicyEngine::new(store.clone(), KillSwitch::default());
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let (events, _) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new_with_vault(
+            store.clone(),
+            policy.clone(),
+            browser,
+            OsAgent::new(policy),
+            ExternalMcpPool::new(),
+            events.clone(),
+            vault.clone(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        hub.ide_guard
+            .register_control_ports(&[addr.port(), 4890, 4789]);
+
+        let admin_token = "adm_hardening_4surf_test".to_string();
+        let ide = ide_manager::IdeManager::new(tmp.clone(), hub.ide_guard.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let state = AppState {
+            hub: hub.clone(),
+            ide,
+            task_runner,
+            events,
+            cdp_endpoint: "http://127.0.0.1:19222".to_string(),
+            port: addr.port(),
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: tmp.clone(),
+            auth: AuthRuntime::default(),
+            relay_upstream: Some("http://127.0.0.1:4789".to_string()),
+            http_client: reqwest::Client::new(),
+        };
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let auth = format!("Bearer {}", admin_token);
+
+        // 1. Connectors: reject empty name, empty stdio command, javascript:/metadata/Core-loopback HTTP URLs
+        let r_empty_name = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "   ", "transport": "stdio", "command": "echo" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_empty_name.status(), StatusCode::BAD_REQUEST);
+
+        let r_empty_cmd = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "bad-stdio", "transport": "stdio", "command": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_empty_cmd.status(), StatusCode::BAD_REQUEST);
+
+        let r_js_conn = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "bad-js", "transport": "http", "url": "javascript:alert(1)" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_js_conn.status(), StatusCode::BAD_REQUEST);
+
+        let r_meta_conn = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "bad-meta", "transport": "http", "url": "http://169.254.169.254/latest/meta-data/" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_meta_conn.status(), StatusCode::BAD_REQUEST);
+
+        let r_self_conn = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "self-loop", "transport": "http", "url": format!("{}/mcp", base) }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_self_conn.status(), StatusCode::FORBIDDEN);
+
+        // G121 + G122: Non-MCP HTTP server MUST be rejected (422) and NEVER saved;
+        // valid MCP server saves cleanly and redacts its secret Authorization header in responses!
+        let mock_mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_mcp_port = mock_mcp_listener.local_addr().unwrap().port();
+        let mock_mcp_app = axum::Router::new()
+            .route(
+                "/not-mcp",
+                axum::routing::post(|| async { (StatusCode::OK, "<html>hello</html>") }),
+            )
+            .route(
+                "/not-mcp-json",
+                axum::routing::post(|| async { Json(json!({ "ok": true })) }),
+            )
+            .route(
+                "/mcp",
+                axum::routing::post(|| async {
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [{
+                                "name": "echo_read",
+                                "description": "Read echo",
+                                "inputSchema": { "type": "object", "properties": {} }
+                            }]
+                        }
+                    }))
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_mcp_listener, mock_mcp_app).await;
+        });
+
+        let r_html_conn = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "not-mcp-html",
+                "transport": "http",
+                "url": format!("http://127.0.0.1:{}/not-mcp", mock_mcp_port)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_html_conn.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(store.get_connector("not-mcp-html").unwrap().is_none());
+
+        let r_json_conn = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "not-mcp-json",
+                "transport": "http",
+                "url": format!("http://127.0.0.1:{}/not-mcp-json", mock_mcp_port)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_json_conn.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(store.get_connector("not-mcp-json").unwrap().is_none());
+
+        let r_good_conn = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "qa-real-mcp",
+                "transport": "http",
+                "url": format!("http://127.0.0.1:{}/mcp", mock_mcp_port),
+                "headers": { "Authorization": "Bearer super_secret_mcp_tok_999" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_good_conn.status(), StatusCode::CREATED);
+        let good_conn_txt = r_good_conn.text().await.unwrap();
+        assert!(
+            !good_conn_txt.contains("super_secret_mcp_tok_999"),
+            "G122 VIOLATION: POST /api/connectors echoed secret token!"
+        );
+        let list_conn_txt = client
+            .get(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !list_conn_txt.contains("super_secret_mcp_tok_999"),
+            "G122 VIOLATION: GET /api/connectors leaked secret token!"
+        );
+        assert!(list_conn_txt.contains("[REDACTED]"));
+
+        // 2. Settings: local discovery SSRF guards + provider URL/name validation + alias Vault cleanup on delete
+        let r_disc_pub = client
+            .get(format!("{}/api/models/local/discover?kind=ollama&baseUrl=https://example.com", base))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_disc_pub.status(), StatusCode::BAD_REQUEST);
+
+        let r_disc_meta = client
+            .get(format!("{}/api/models/local/discover?kind=ollama&baseUrl=http://169.254.169.254", base))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_disc_meta.status(), StatusCode::BAD_REQUEST);
+
+        let r_disc_core = client
+            .get(format!("{}/api/models/local/discover?kind=ollama&baseUrl={}", base, base))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_disc_core.status(), StatusCode::BAD_REQUEST);
+
+        let r_prov_empty = client
+            .post(format!("{}/api/models/providers/connect", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "  ", "kind": "openai" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_prov_empty.status(), StatusCode::BAD_REQUEST);
+
+        let r_prov_core = client
+            .post(format!("{}/api/models/providers/connect", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "Loopback Bad", "kind": "openai_compatible", "baseUrl": base }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_prov_core.status(), StatusCode::BAD_REQUEST);
+
+        // Connect canonical openai provider with key -> delete -> BOTH llm:<id> AND llm:openai removed!
+        let r_prov_ok = client
+            .post(format!("{}/api/models/providers/connect", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "Test OpenAI",
+                "kind": "openai",
+                "apiKey": "sk-test-cleanup-12345"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_prov_ok.status(), StatusCode::OK);
+        let prov_body: Value = r_prov_ok.json().await.unwrap();
+        let prov_id = prov_body["provider"]["id"].as_str().unwrap().to_string();
+        assert!(vault.list_metadata().iter().any(|c| c.name == "llm:openai"));
+
+        let r_prov_del = client
+            .delete(format!("{}/api/models/providers/{}", base, prov_id))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_prov_del.status(), StatusCode::OK);
+        assert!(
+            !vault
+                .list_metadata()
+                .iter()
+                .any(|c| c.name == "llm:openai" || c.name == format!("llm:{}", prov_id)),
+            "Expected both llm:<id> and llm:openai alias deleted from Vault!"
+        );
+
+        // 3. Vault: reject empty name, empty secret, llm: reserved prefix, and Bridge Core origin
+        let r_v_empty = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "  ", "origin": "https://example.com", "username": "u", "secret": "s" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v_empty.status(), StatusCode::BAD_REQUEST);
+
+        let r_v_empty_sec = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "ex", "origin": "https://example.com", "username": "u", "secret": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v_empty_sec.status(), StatusCode::BAD_REQUEST);
+
+        let r_v_llm = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "llm:openai", "origin": "https://api.openai.com", "username": "u", "secret": "sk-123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v_llm.status(), StatusCode::BAD_REQUEST);
+
+        let r_v_core = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "core-login", "origin": base, "username": "u", "secret": "pw-123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v_core.status(), StatusCode::FORBIDDEN);
+
+        // G119 + G123: Save a valid credential, then reject duplicate name with 409 CONFLICT
+        // unless overwrite=true, AND reject unknown fields!
+        let r_v_ok = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "bank-login",
+                "origin": "https://bank.example.com",
+                "username": "alice",
+                "secret": "pw-one-1234"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v_ok.status(), StatusCode::CREATED);
+
+        let r_v_dup = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "bank-login",
+                "origin": "https://other.example.com",
+                "username": "mallory",
+                "secret": "pw-two-5678"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v_dup.status(), StatusCode::CONFLICT);
+        // Existing credential origin MUST remain untouched!
+        let creds_after_dup = vault.list_metadata();
+        assert_eq!(
+            creds_after_dup.iter().find(|c| c.name == "bank-login").unwrap().origin,
+            "https://bank.example.com"
+        );
+
+        let r_v_over = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "bank-login",
+                "origin": "https://other.example.com",
+                "username": "alice2",
+                "secret": "pw-two-5678",
+                "overwrite": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v_over.status(), StatusCode::CREATED);
+        assert_eq!(
+            vault.list_metadata().iter().find(|c| c.name == "bank-login").unwrap().origin,
+            "https://other.example.com"
+        );
+
+        let r_v_badfield = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "extra-field-cred",
+                "origin": "https://example.com",
+                "username": "u",
+                "secret": "pw-123",
+                "bogusField": 42
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r_v_badfield.status() == StatusCode::UNPROCESSABLE_ENTITY
+                || r_v_badfield.status() == StatusCode::BAD_REQUEST
+        );
+
+        // 4. Phone Pairing: reject javascript:/metadata gatewayUrl, accept valid http(s) URL
+        let r_pair_js = client
+            .post(format!("{}/api/mobile/pair/b1/start", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "gatewayUrl": "javascript:alert(1)" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pair_js.status(), StatusCode::BAD_REQUEST);
+
+        let r_pair_meta = client
+            .post(format!("{}/api/mobile/pair/b1/start", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "gatewayUrl": "http://169.254.169.254" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pair_meta.status(), StatusCode::BAD_REQUEST);
+
+        let r_pair_ok = client
+            .post(format!("{}/api/mobile/pair/b1/start", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "gatewayUrl": "https://bridge.tail.ts.net/" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pair_ok.status(), StatusCode::OK);
+        let pair_json: Value = r_pair_ok.json().await.unwrap();
+        assert!(pair_json["pairUri"]
+            .as_str()
+            .unwrap()
+            .contains("gw=https%3A%2F%2Fbridge.tail.ts.net"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

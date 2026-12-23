@@ -1792,6 +1792,16 @@
         detachAllRanges();
         return { typed: false, error: 'Input not found: ' + q };
       }
+      const r = visibleBoxOf(el);
+      if (isElementHidden(el) || r.width < 2 || r.height < 2 || clippedByAncestor(r, sameDocComposedParent(el))) {
+        detachAllRanges();
+        return {
+          typed: false,
+          blocked: true,
+          code: 'ELEMENT_HIDDEN',
+          error: 'ELEMENT_HIDDEN: vault target ' + q + ' is not visible',
+        };
+      }
     } else {
       if (!isRef) {
         detachAllRanges();
@@ -1913,6 +1923,22 @@
         detachAllRanges();
         return { typed: false, blocked: true, code: 'VAULT_ORIGIN_MISMATCH', error: 'Target element belongs to a different frame document' };
       }
+      if (__uabAction.requirePasswordField === true) {
+        const inputType = String(el.getAttribute('type') || el.type || '').trim().toLowerCase();
+        if (el.tagName !== 'INPUT' || inputType !== 'password') {
+          detachAllRanges();
+          return {
+            typed: false,
+            blocked: true,
+            code: 'VAULT_NOT_PASSWORD_FIELD',
+            error:
+              'VAULT_NOT_PASSWORD_FIELD: Blind Vault passwords can only be filled into visible <input type="password"> fields (got <' +
+              String(el.tagName || '').toLowerCase() +
+              (inputType ? ' type="' + inputType + '"' : '') +
+              '>)',
+          };
+        }
+      }
       // G38 (H-11) + G44 (H-18): When pressEnter submits a form, check BOTH `form.action` AND
       // `submitBtn.formaction` against `location.origin`, verify submit button label/context, and
       // call `ownerForm.requestSubmit(submitBtn)` so the browser uses the verified submit control!
@@ -1982,6 +2008,16 @@
         if (setter) setter.call(el, val); else el.value = val;
       } else if (el.isContentEditable) {
         el.textContent = val;
+      }
+      // G118: Record vault-filled element in isolated-world Set (unforgeable by page JS) so
+      // browser_screenshot always masks it, even if a page's "Show password" toggles type="text"!
+      if (expectedOrigin) {
+        try {
+          if (!(globalThis.__uabVaultEls instanceof Set)) {
+            globalThis.__uabVaultEls = new Set();
+          }
+          globalThis.__uabVaultEls.add(el);
+        } catch {}
       }
       el.dispatchEvent(new elWin.Event('input', { bubbles: true, composed: true }));
       el.dispatchEvent(new elWin.Event('change', { bubbles: true, composed: true }));

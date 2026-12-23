@@ -1,6 +1,6 @@
 // Antigravity / Aside-style Chat Workspace & Settings (Models, Ollama/Local, MCP, 15 Agents)
 
-export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
+export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, confirmAction }) {
   const cs = {
     overview: null,
     providers: [],
@@ -684,25 +684,44 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
         card.querySelectorAll('[data-edit-mprov]').forEach((b) => {
           b.addEventListener('click', () => {
             const p = cs.providers.find((x) => x.id === b.dataset.editMprov);
+            const saved = (cs.savedProviders || []).find((s) => s.id === p?.savedId);
+            const provKind =
+              saved?.kind ||
+              (['ollama', 'lmstudio', 'openai_compatible'].includes(p?.vendor) ? p.vendor : 'ollama');
             openConnectForm({
-              id: p?.savedId || 'ollama',
-              name: p?.name || 'Ollama',
-              kind: 'ollama',
-              defaultBaseUrl: p?.baseUrl || 'http://127.0.0.1:11434',
-              defaultModel: p?.defaultModel || 'llama3.2',
+              id: p?.savedId || (provKind === 'ollama' ? 'ollama' : p?.id || ''),
+              name: p?.name || (provKind === 'lmstudio' ? 'LM Studio' : 'Ollama'),
+              kind: provKind,
+              defaultBaseUrl:
+                p?.baseUrl ||
+                (provKind === 'lmstudio' ? 'http://127.0.0.1:1234/v1' : 'http://127.0.0.1:11434'),
+              defaultModel: p?.defaultModel || (provKind === 'lmstudio' ? 'local-model' : 'llama3.2'),
               needsBaseUrl: true,
-              needsApiKey: false,
+              needsApiKey: provKind === 'openai_compatible',
             });
           });
         });
 
         card.querySelectorAll('[data-del-mprov]').forEach((b) => {
-          b.addEventListener('click', async () => {
-            await api(`/api/models/providers/${encodeURIComponent(b.dataset.delMprov)}`, {
-              method: 'DELETE',
-            });
-            toast('Provider disconnected');
-            await refreshChatAndSettings();
+          b.addEventListener('click', async (ev) => {
+            if (!ev.isTrusted) return;
+            const p = cs.providers.find((x) => x.savedId === b.dataset.delMprov);
+            if (typeof confirmAction === 'function') {
+              const ok = await confirmAction(
+                `Remove "${p?.name || 'this provider'}"? Its stored API key will also be removed from the Vault.`,
+                'Remove provider',
+              );
+              if (!ok) return;
+            }
+            try {
+              await api(`/api/models/providers/${encodeURIComponent(b.dataset.delMprov)}`, {
+                method: 'DELETE',
+              });
+              toast('Provider disconnected');
+              await refreshChatAndSettings();
+            } catch (e) {
+              toast(e.message, true);
+            }
           });
         });
       }
@@ -970,15 +989,38 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
         });
         connEl.querySelectorAll('[data-s-disc]').forEach((b) => {
           b.addEventListener('click', async () => {
-            await api(`/api/connectors/${encodeURIComponent(b.dataset.sDisc)}/discover`, { method: 'POST' });
-            toast('Tools refreshed');
-            await Promise.all([refreshChatAndSettings(), refreshAll()]);
+            try {
+              const res = await api(`/api/connectors/${encodeURIComponent(b.dataset.sDisc)}/discover`, {
+                method: 'POST',
+              });
+              if (res?.rugPullAlerts?.length) {
+                toast(`Blocked ${res.rugPullAlerts.length} changed or new tool(s) — review pins`, true);
+              } else {
+                toast('Tools refreshed');
+              }
+              await Promise.all([refreshChatAndSettings(), refreshAll()]);
+            } catch (e) {
+              toast(e.message, true);
+            }
           });
         });
         connEl.querySelectorAll('[data-s-del]').forEach((b) => {
-          b.addEventListener('click', async () => {
-            await api(`/api/connectors/${encodeURIComponent(b.dataset.sDel)}`, { method: 'DELETE' });
-            await Promise.all([refreshChatAndSettings(), refreshAll()]);
+          b.addEventListener('click', async (ev) => {
+            if (!ev.isTrusted) return;
+            const item = (state.connectors || []).find((x) => x.connector.id === b.dataset.sDel);
+            if (typeof confirmAction === 'function') {
+              const ok = await confirmAction(
+                `Delete "${item?.connector?.name || 'this connector'}"? Its tools will be disconnected.`,
+                'Delete connector',
+              );
+              if (!ok) return;
+            }
+            try {
+              await api(`/api/connectors/${encodeURIComponent(b.dataset.sDel)}`, { method: 'DELETE' });
+              await Promise.all([refreshChatAndSettings(), refreshAll()]);
+            } catch (e) {
+              toast(e.message, true);
+            }
           });
         });
       }
@@ -1206,7 +1248,7 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
         toast(cnt ? `Connected ${res.provider.name} (${cnt} local models)` : `Connected ${res.provider.name}`);
         await Promise.all([refreshChatAndSettings(), refreshAll()]);
       } catch (e) {
-        toast(e.message);
+        toast(e.message, true);
       }
     });
 

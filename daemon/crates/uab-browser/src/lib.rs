@@ -365,17 +365,52 @@ impl BrowserDriver {
         press_enter: bool,
         expected_origin: Option<&str>,
     ) -> Result<Value> {
-        self.type_text_checked(
-            tab_id,
-            target,
-            text,
-            press_enter,
-            expected_origin,
-            None,
-            None,
-            expected_origin.is_some(),
-        )
-        .await
+        self.type_text_for_vault(tab_id, target, text, press_enter, expected_origin, false)
+            .await
+    }
+
+    /// Atomic origin-verified + field-type-verified Blind Vault fill. When `require_password_field`
+    /// is true, the target element MUST be a visible `<input type="password">` (blocking exfiltration
+    /// of a saved password into a visible text/search/comment box on the same origin).
+    pub async fn type_text_for_vault(
+        &self,
+        tab_id: &str,
+        target: &str,
+        text: &str,
+        press_enter: bool,
+        expected_origin: Option<&str>,
+        require_password_field: bool,
+    ) -> Result<Value> {
+        if self.extension.is_connected().await {
+            let mut params = json!({
+                "tabId": tab_id,
+                "target": target,
+                "text": text,
+                "pressEnter": press_enter
+            });
+            if let Some(orig) = expected_origin {
+                params["expectedOrigin"] = json!(orig);
+                params["allowSelectorForVault"] = json!(true);
+            }
+            if require_password_field {
+                params["requirePasswordField"] = json!(true);
+            }
+            return self
+                .extension
+                .request("browser_type", params, Duration::from_secs(15))
+                .await;
+        }
+        self.require_cdp_allowed()?;
+        self.cdp
+            .type_text_for_vault(
+                tab_id,
+                target,
+                text,
+                press_enter,
+                expected_origin,
+                require_password_field,
+            )
+            .await
     }
 
     /// G33 / G34 / G35 / G36 / G38: Verified `browser_type` passing `expected_label`, `expected_context`,
@@ -1057,15 +1092,37 @@ impl CdpBrowser {
         press_enter: bool,
         expected_origin: Option<&str>,
     ) -> Result<Value> {
-        self.type_text_checked(
+        self.type_text_for_vault(
             tab_id,
             selector_or_ref,
             text,
             press_enter,
             expected_origin,
-            None,
-            None,
-            expected_origin.is_some(),
+            false,
+        )
+        .await
+    }
+
+    pub async fn type_text_for_vault(
+        &self,
+        tab_id: &str,
+        selector_or_ref: &str,
+        text: &str,
+        press_enter: bool,
+        expected_origin: Option<&str>,
+        require_password_field: bool,
+    ) -> Result<Value> {
+        self.run_dom_action(
+            tab_id,
+            json!({
+                "op": "type",
+                "target": selector_or_ref,
+                "text": text,
+                "pressEnter": press_enter,
+                "expectedOrigin": expected_origin,
+                "allowSelectorForVault": expected_origin.is_some(),
+                "requirePasswordField": require_password_field,
+            }),
         )
         .await
     }

@@ -769,7 +769,7 @@
 
     <!-- Add connector modal -->
     <div id="conn-modal-backdrop" class="modal-backdrop hidden">
-      <form id="add-connector-form" class="dialog-card">
+      <form id="add-connector-form" class="dialog-card" novalidate>
         <div class="dialog-head">
           <h3>Add connector</h3>
           <button type="button" id="close-conn-dialog-btn" class="close-circle" aria-label="Close">×</button>
@@ -798,9 +798,10 @@
           <textarea id="conn-env" rows="3" placeholder="KEY=value" spellcheck="false"></textarea>
         </div>
         <div class="subtle" id="conn-note">The command runs on this computer with your permissions.</div>
+        <div id="conn-form-error" class="form-error hidden" role="alert"></div>
         <div class="row-end">
           <button type="button" id="cancel-conn-dialog-btn" class="btn btn-sm">Cancel</button>
-          <button type="submit" class="btn btn-primary btn-sm">Add connector</button>
+          <button type="submit" id="conn-submit-btn" class="btn btn-primary btn-sm">Add connector</button>
         </div>
       </form>
     </div>

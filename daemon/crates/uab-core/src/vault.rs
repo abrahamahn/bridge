@@ -24,6 +24,11 @@ pub enum VaultError {
     },
     #[error("VAULT_INVALID_ORIGIN: invalid origin URL \"{0}\"")]
     InvalidOrigin(String),
+    #[error("VAULT_DUPLICATE_NAME: credential \"{name}\" already exists for {existing_origin}; confirm overwrite to replace it")]
+    DuplicateName {
+        name: String,
+        existing_origin: String,
+    },
 }
 
 /// Public credential metadata (NEVER contains the secret password/token).
@@ -524,19 +529,50 @@ impl BlindVault {
         username: &str,
         secret: &str,
     ) -> Result<VaultCredentialMeta> {
+        self.put_credential_checked(name, origin_url, username, secret, true)
+    }
+
+    /// Stores a credential bound to `origin_url`. When `overwrite` is `false` (G119), refuses to
+    /// silently overwrite an existing credential with the same name (`VaultError::DuplicateName`).
+    pub fn put_credential_checked(
+        &self,
+        name: &str,
+        origin_url: &str,
+        username: &str,
+        secret: &str,
+        overwrite: bool,
+    ) -> Result<VaultCredentialMeta> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(anyhow!("VAULT_NAME_REQUIRED: credential name is required"));
+        }
+        if secret.is_empty() {
+            return Err(anyhow!("VAULT_SECRET_REQUIRED: credential secret is required"));
+        }
         let norm_origin = extract_origin(origin_url)
             .ok_or_else(|| VaultError::InvalidOrigin(origin_url.to_string()))?;
         let id = format!("vlt_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let meta = VaultCredentialMeta {
             id: id.clone(),
-            name: name.trim().to_string(),
+            name: trimmed_name.to_string(),
             origin: norm_origin,
             username: username.trim().to_string(),
             created_at: Utc::now().to_rfc3339(),
         };
         {
             let mut guard = self.entries.lock().unwrap();
-            // Upsert by (name) if an entry with same name exists
+            if !overwrite
+                && let Some(existing) = guard
+                    .values()
+                    .find(|v| v.meta.name.eq_ignore_ascii_case(&meta.name))
+            {
+                return Err(VaultError::DuplicateName {
+                    name: existing.meta.name.clone(),
+                    existing_origin: existing.meta.origin.clone(),
+                }
+                .into());
+            }
+            // Upsert by (name) when overwrite is confirmed
             guard.retain(|_, v| !v.meta.name.eq_ignore_ascii_case(&meta.name));
             guard.insert(
                 id,

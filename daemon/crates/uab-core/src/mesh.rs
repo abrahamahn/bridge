@@ -444,8 +444,9 @@ impl DeviceMesh {
 
     pub fn start_mobile_pairing(&self, gateway_url: &str) -> (PendingMobilePair, String) {
         // 128-bit single-use code (32 hex chars) valid for 5 minutes (B1 spec)
+        let now = Utc::now().timestamp();
         let code = random_hex(16).to_uppercase();
-        let exp = Utc::now().timestamp() + 300;
+        let exp = now + 300;
         let pair = PendingMobilePair {
             code: code.clone(),
             gateway_url: gateway_url.to_string(),
@@ -454,14 +455,16 @@ impl DeviceMesh {
             failed_attempts: 0,
             burned: false,
         };
+        let encoded_gw: String = url::form_urlencoded::byte_serialize(gateway_url.as_bytes()).collect();
+        let encoded_node: String =
+            url::form_urlencoded::byte_serialize(self.local_node_id.as_bytes()).collect();
         let uri = format!(
             "bridge://pair?node={}&gw={}&code={}&exp={}",
-            self.local_node_id, gateway_url, code, exp
+            encoded_node, encoded_gw, code, exp
         );
-        self.pair_codes
-            .lock()
-            .unwrap()
-            .insert(code.clone(), pair.clone());
+        let mut codes = self.pair_codes.lock().unwrap();
+        codes.retain(|_, p| !p.burned && p.expires_at_unix > now);
+        codes.insert(code.clone(), pair.clone());
         (pair, uri)
     }
 
@@ -514,17 +517,45 @@ impl DeviceMesh {
         entry.burned = true;
         drop(codes);
 
-        // Validate public key decodes cleanly
+        // Strictly validate public key format per declared algorithm
         let pk_bytes = base64::engine::general_purpose::STANDARD
             .decode(public_key_b64.trim())
             .map_err(|_| "PAIR_KEY_INVALID: publicKeyB64 is not valid base64".to_string())?;
-        if pk_bytes.len() < 32 {
-            return Err("PAIR_KEY_INVALID: public key too short".to_string());
+        match algo {
+            DeviceKeyAlgo::EcdsaP256 => {
+                if pk_bytes.len() != 65 || pk_bytes[0] != 0x04 {
+                    return Err(
+                        "PAIR_KEY_INVALID: ECDSA P-256 public key must be a 65-byte uncompressed SEC1 point (0x04 || X || Y)"
+                            .to_string(),
+                    );
+                }
+            }
+            DeviceKeyAlgo::Ed25519 => {
+                if pk_bytes.len() != 32 {
+                    return Err(
+                        "PAIR_KEY_INVALID: Ed25519 public key must be exactly 32 bytes".to_string(),
+                    );
+                }
+            }
         }
+
+        let clean_name: String = device_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        let clean_name = if clean_name.is_empty() {
+            "Mobile device".to_string()
+        } else {
+            clean_name
+        };
 
         let dev = PairedMobileKey {
             device_id: format!("mdev_{}", random_hex(8)),
-            device_name: device_name.trim().chars().take(64).collect(),
+            device_name: clean_name,
             algo,
             public_key_b64: public_key_b64.trim().to_string(),
             scopes: vec![MobileScope::Approve, MobileScope::Takeover, MobileScope::View],
@@ -546,6 +577,47 @@ impl DeviceMesh {
         let Some(dev) = keys.get_mut(device_id) else {
             return Err("DEVICE_NOT_FOUND".to_string());
         };
+        dev.desktop_confirmed = true;
+        let cloned = dev.clone();
+        drop(keys);
+        if let Some(ref s) = self.store {
+            let _ = s.upsert_mobile_device(&cloned);
+        }
+        Ok(cloned)
+    }
+
+    /// G124: Confirms a paired mobile device ONLY if `submitted_sas` matches the device's
+    /// 6-digit Short Authentication String (`pairing_sas(public_key_b64)`) in constant time.
+    pub fn confirm_mobile_device_with_sas(
+        &self,
+        device_id: &str,
+        submitted_sas: &str,
+    ) -> Result<PairedMobileKey, String> {
+        let normalized: String = submitted_sas
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .collect();
+        if normalized.len() != 6 || !normalized.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(
+                "SAS_INVALID: verification code must be 6 digits matching the phone screen"
+                    .to_string(),
+            );
+        }
+        let mut keys = self.mobile_keys.lock().unwrap();
+        let Some(dev) = keys.get_mut(device_id) else {
+            return Err("DEVICE_NOT_FOUND".to_string());
+        };
+        let expected = pairing_sas(&dev.public_key_b64)?;
+        let diff = expected
+            .as_bytes()
+            .iter()
+            .zip(normalized.as_bytes().iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if diff != 0 {
+            return Err(
+                "SAS_MISMATCH: verification code does not match this phone's key".to_string(),
+            );
+        }
         dev.desktop_confirmed = true;
         let cloned = dev.clone();
         drop(keys);
@@ -1169,5 +1241,48 @@ mod tests {
             .filter(|ok| *ok)
             .count();
         assert_eq!(ok_count, 1);
+    }
+
+    #[test]
+    fn mobile_pairing_validates_key_format_encodes_gateway_and_sanitizes_name() {
+        let mesh = DeviceMesh::new_local("win-desktop", default_local_capabilities());
+        let (_pair0, uri) = mesh.start_mobile_pairing("https://gw.example.com/a?x=1&code=FAKE");
+        // Gateway URL query parameter MUST be percent-encoded so it can't inject `&code=FAKE`
+        assert!(!uri.contains("&code=FAKE&code="), "uri={}", uri);
+        assert!(uri.contains("%26code%3DFAKE"), "uri={}", uri);
+
+        // Wrong P-256 key length (32 bytes instead of 65-byte uncompressed SEC1) MUST fail
+        let (p1, _) = mesh.start_mobile_pairing("https://gw.example.com");
+        let bad_32 = base64::engine::general_purpose::STANDARD.encode([0x04u8; 32]);
+        let err1 = mesh
+            .redeem_mobile_pairing(&p1.code, &p1.code, "Phone", DeviceKeyAlgo::EcdsaP256, &bad_32)
+            .unwrap_err();
+        assert!(err1.contains("PAIR_KEY_INVALID"), "err1={}", err1);
+
+        // 65 bytes without 0x04 SEC1 uncompressed prefix MUST fail for P-256
+        let (p2, _) = mesh.start_mobile_pairing("https://gw.example.com");
+        let bad_prefix = base64::engine::general_purpose::STANDARD.encode([0x02u8; 65]);
+        let err2 = mesh
+            .redeem_mobile_pairing(&p2.code, &p2.code, "Phone", DeviceKeyAlgo::EcdsaP256, &bad_prefix)
+            .unwrap_err();
+        assert!(err2.contains("PAIR_KEY_INVALID"), "err2={}", err2);
+
+        // Wrong Ed25519 key length (65 bytes instead of 32) MUST fail
+        let (p3, _) = mesh.start_mobile_pairing("https://gw.example.com");
+        let mut p256_shape = [0u8; 65];
+        p256_shape[0] = 0x04;
+        let bad_ed = base64::engine::general_purpose::STANDARD.encode(p256_shape);
+        let err3 = mesh
+            .redeem_mobile_pairing(&p3.code, &p3.code, "Phone", DeviceKeyAlgo::Ed25519, &bad_ed)
+            .unwrap_err();
+        assert!(err3.contains("PAIR_KEY_INVALID"), "err3={}", err3);
+
+        // Valid 32-byte Ed25519 key with blank/control-only device name defaults cleanly
+        let (p4, _) = mesh.start_mobile_pairing("https://gw.example.com");
+        let good_ed = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let dev = mesh
+            .redeem_mobile_pairing(&p4.code, &p4.code, "  \n\r\t  ", DeviceKeyAlgo::Ed25519, &good_ed)
+            .unwrap();
+        assert_eq!(dev.device_name, "Mobile device");
     }
 }

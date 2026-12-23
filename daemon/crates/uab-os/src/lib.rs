@@ -787,16 +787,13 @@ fn resolve_shell_supervisor_command() -> Option<(PathBuf, Vec<String>)> {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let direct = dir.join("uab-shell-supervisor");
-            if direct.is_file() {
-                return Some((direct, vec![]));
-            }
-            if let Some(parent_dir) = dir.parent() {
-                let up = parent_dir.join("uab-shell-supervisor");
-                if up.is_file() {
-                    return Some((up, vec![]));
-                }
+        // Walk up to 6 ancestor directories so we locate `uab-shell-supervisor` whether `exe` is
+        // in `target/<profile>/`, `target/<profile>/deps/`, or Cargo's newer
+        // `target/<profile>/build/<crate>/<hash>/out/` test layout.
+        for dir in exe.ancestors().skip(1).take(6) {
+            let cand = dir.join("uab-shell-supervisor");
+            if cand.is_file() {
+                return Some((cand, vec![]));
             }
         }
         // Built-in fallback when running as `uab-daemon` without a separate sibling binary

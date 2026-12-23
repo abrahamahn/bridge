@@ -1415,7 +1415,8 @@ impl UniversalMcpHub {
         }
         details_obj.insert("arguments".into(), args.clone());
         let details_val = Value::Object(details_obj);
-        let (_, full_args) = build_structured_args_fields(&self.vault, &details_val);
+        let (_, full_args) =
+            build_structured_args_fields(&self.vault, &self.ide_guard, &details_val);
 
         let already_approved_live_dom = (amount_lied || recipient_lied)
             && matches!(
@@ -1715,7 +1716,7 @@ impl UniversalMcpHub {
         {
             existing_id
         } else {
-            let (_, full_args) = build_structured_args_fields(&self.vault, args);
+            let (_, full_args) = build_structured_args_fields(&self.vault, &self.ide_guard, args);
             let session_display = if session.name.trim().is_empty() {
                 session.id.clone()
             } else {
@@ -2114,7 +2115,8 @@ impl UniversalMcpHub {
                             },
                         ];
                         let full_args = args_for_card.map(|a| {
-                            let (extra_fields, full) = build_structured_args_fields(&self.vault, a);
+                            let (extra_fields, full) =
+                                build_structured_args_fields(&self.vault, &self.ide_guard, a);
                             for f in extra_fields {
                                 if !fields.iter().any(|existing| existing.key == f.key) {
                                     fields.push(f);
@@ -3102,6 +3104,7 @@ impl UniversalMcpHub {
                     } else {
                         let (detail, fields, full_args) = build_mcp_approval_detail_structured(
                             &self.vault,
+                            &self.ide_guard,
                             &conn.name,
                             orig_tool,
                             &pin.schema_hash,
@@ -3383,7 +3386,7 @@ impl UniversalMcpHub {
                                         existing_id
                                     } else {
                                         let (mut fields, full_args) =
-                                            build_structured_args_fields(&self.vault, &args);
+                                            build_structured_args_fields(&self.vault, &self.ide_guard, &args);
                                         fields.insert(
                                             0,
                                             ApprovalField {
@@ -3631,7 +3634,7 @@ impl UniversalMcpHub {
                                         existing_id
                                     } else {
                                         let (mut fields, full_args) =
-                                            build_structured_args_fields(&self.vault, &args);
+                                            build_structured_args_fields(&self.vault, &self.ide_guard, &args);
                                         fields.insert(
                                             0,
                                             ApprovalField {
@@ -4394,8 +4397,11 @@ impl UniversalMcpHub {
                                 &egress_err,
                             );
                             if !contains_secret {
-                                let (mut fields, full_args) =
-                                    build_structured_args_fields(&self.vault, &args);
+                                let (mut fields, full_args) = build_structured_args_fields(
+                                    &self.vault,
+                                    &self.ide_guard,
+                                    &args,
+                                );
                                 fields.insert(
                                     0,
                                     ApprovalField {
@@ -5262,6 +5268,8 @@ impl UniversalMcpHub {
                 }
                 "browser_release_tab" => {
                     let tid = req_str(&args, "tabId")?;
+                    self.ensure_tab_not_ide(session, tool_name, tid, None)
+                        .await?;
                     let released = self.leases.release(tid, Some(&session.id));
                     Ok(json!({ "tabId": tid, "released": released }))
                 }
@@ -5277,6 +5285,8 @@ impl UniversalMcpHub {
                 }
                 "vault_fill" => {
                     let tid = req_str(&args, "tabId")?;
+                    self.ensure_tab_not_ide(session, tool_name, tid, None)
+                        .await?;
                     let target = req_str(&args, "target")?;
                     let cred_ref = req_str(&args, "credential")?;
                     let field = str_arg(&args, "field").unwrap_or("password");
@@ -5411,8 +5421,11 @@ impl UniversalMcpHub {
                             let err_str = err.to_string();
                             // S1 + G18: Create a structured per-command approval card bound to the exact command
                             if err_str.contains("OS_SHELL_APPROVAL_REQUIRED") {
-                                let (shell_fields, shell_full) =
-                                    build_structured_args_fields(&self.vault, &args);
+                                let (shell_fields, shell_full) = build_structured_args_fields(
+                                    &self.vault,
+                                    &self.ide_guard,
+                                    &args,
+                                );
                                 if let Ok(apr) = self.store.create_approval_structured(
                                     &session.id,
                                     "shell_command",
@@ -6257,14 +6270,15 @@ impl UniversalMcpHub {
                         0.0,
                     );
                 }
-                // H3/R15 defense-in-depth: redact any vault secret or Bridge token from EVERY tool result!
+                // H3/R15 + R-IDE-4 defense-in-depth: redact any vault secret, Bridge token, or IDE launch secret from EVERY tool result!
                 if let Some(arr) = val.get("content").and_then(|c| c.as_array()) {
                     let redacted_items: Vec<Value> = arr
                         .iter()
                         .map(|item| {
                             let mut cloned = item.clone();
                             if let Some(t) = cloned.get("text").and_then(|v| v.as_str()) {
-                                cloned["text"] = Value::String(self.vault.redact_text(t));
+                                let safe = self.ide_guard.redact_secret(&self.vault.redact_text(t));
+                                cloned["text"] = Value::String(safe);
                             }
                             cloned
                         })
@@ -6274,14 +6288,16 @@ impl UniversalMcpHub {
                     return out;
                 }
                 let raw_text = serde_json::to_string_pretty(&val).unwrap_or_default();
-                let safe_text = self.vault.redact_text(&raw_text);
+                let safe_text = self.ide_guard.redact_secret(&self.vault.redact_text(&raw_text));
                 json!({
                     "content": [{ "type": "text", "text": safe_text }],
                     "isError": false
                 })
             }
             Err(e) => {
-                let mut msg = self.vault.redact_text(&e.to_string());
+                let mut msg = self
+                    .ide_guard
+                    .redact_secret(&self.vault.redact_text(&e.to_string()));
                 let mut linked_approval_id: Option<String> = created_approval_id;
                 // In Ask mode, automatically create (or reuse) a structured ApprovalRequest card
                 // persisted in SQLite so approving grants exact single-use execution (G1 + G18)
@@ -6303,7 +6319,7 @@ impl UniversalMcpHub {
                         msg = format!("{} [approvalId={}]", msg, existing_id);
                     } else {
                         let (mut fields, full_args) =
-                            build_structured_args_fields(&self.vault, &args);
+                            build_structured_args_fields(&self.vault, &self.ide_guard, &args);
                         fields.insert(
                             0,
                             ApprovalField {
@@ -6587,6 +6603,7 @@ fn is_priority_field_path(path: &str) -> bool {
 /// or ` | FullArgs:\n` can NEVER spoof sibling fields or the full-arguments block.
 fn build_structured_args_fields(
     vault: &BlindVault,
+    ide_guard: &IdeOriginGuard,
     args: &Value,
 ) -> (Vec<ApprovalField>, String) {
     let mut flat: Vec<(String, String)> = Vec::new();
@@ -6600,7 +6617,7 @@ fn build_structured_args_fields(
         } else {
             path
         };
-        let redacted = vault.redact_text(&raw_val);
+        let redacted = ide_guard.redact_secret(&vault.redact_text(&raw_val));
         let total_chars = redacted.chars().count();
         let truncated = total_chars > 240;
         let value = truncate_with_notice(&redacted, 240);
@@ -6620,19 +6637,23 @@ fn build_structured_args_fields(
     }
     priority_fields.extend(other_fields);
     let full_json_raw = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
-    let full_json_safe = truncate_with_notice(&vault.redact_text(&full_json_raw), 8000);
+    let full_json_safe = truncate_with_notice(
+        &ide_guard.redact_secret(&vault.redact_text(&full_json_raw)),
+        8000,
+    );
     (priority_fields, full_json_safe)
 }
 
 fn build_mcp_approval_detail_structured(
     vault: &BlindVault,
+    ide_guard: &IdeOriginGuard,
     connector_name: &str,
     tool_name: &str,
     schema_hash: &str,
     args_hash: &str,
     args: &Value,
 ) -> (String, Vec<ApprovalField>, String) {
-    let (arg_fields, full_args) = build_structured_args_fields(vault, args);
+    let (arg_fields, full_args) = build_structured_args_fields(vault, ide_guard, args);
     let mut fields = vec![
         ApprovalField {
             key: "connector".into(),

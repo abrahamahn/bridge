@@ -44,9 +44,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: daemon -> target
-      - name: Run clippy (-D warnings) and full 6-crate Cargo test suite
+      - name: Run clippy (-D warnings), build IDE supervisor, and run full 6-crate Cargo test suite
         run: |
           cargo clippy --manifest-path daemon/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo build --manifest-path daemon/Cargo.toml -p uab-daemon --bin uab-ide-supervisor
           cargo test --manifest-path daemon/Cargo.toml --workspace -- --nocapture
 
   redteam-dom-chromium:

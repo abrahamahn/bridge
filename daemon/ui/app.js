@@ -619,11 +619,11 @@ function renderIde() {
   const chip = $('ide-status-chip');
   const startBtn = $('ide-start-btn');
   const stopBtn = $('ide-stop-btn');
-  const openLink = $('ide-open-link');
+  const openBtn = $('ide-open-btn');
   const copyPwBtn = $('ide-copy-pw-btn');
   const metaEl = $('ide-meta');
   const wsInput = $('ide-workspace');
-  if (!chip || !startBtn || !stopBtn || !openLink || !copyPwBtn || !metaEl) return;
+  if (!chip || !startBtn || !stopBtn || !openBtn || !copyPwBtn || !metaEl) return;
 
   const running = Boolean(ide?.running);
   chip.classList.toggle('online', running);
@@ -636,11 +636,8 @@ function renderIde() {
   startBtn.classList.toggle('hidden', running);
   startBtn.disabled = Boolean(ide && !ide.versionOk);
   stopBtn.classList.toggle('hidden', !running);
-  openLink.classList.toggle('hidden', !running || !ide?.url);
+  openBtn.classList.toggle('hidden', !running || !ide?.url);
   copyPwBtn.classList.toggle('hidden', !running || !ide?.hasPassword);
-  if (running && ide?.url) {
-    openLink.href = ide.url;
-  }
   if (wsInput && !wsInput.value && ide?.workspace) {
     wsInput.value = ide.workspace;
   }
@@ -1735,6 +1732,35 @@ function wireEvents() {
       state.ide = res.ide || null;
       renderIde();
     } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('ide-open-btn')?.addEventListener('click', async (ev) => {
+    if (!ev.isTrusted) return;
+    const win = window.open('', '_blank');
+    if (win) {
+      try {
+        win.opener = null;
+      } catch {}
+    }
+    try {
+      const res = await api('/api/ide/launch-ticket', {
+        method: 'POST',
+        headers: { 'X-Bridge-User-Gesture': 'trusted' },
+        body: '{}',
+      });
+      if (res?.launchUrl) {
+        if (win) {
+          win.location.replace(res.launchUrl);
+        } else {
+          window.open(res.launchUrl, '_blank', 'noopener,noreferrer');
+        }
+      } else if (win) {
+        win.close();
+      }
+    } catch (e) {
+      if (win) win.close();
       toast(e.message);
     }
   });

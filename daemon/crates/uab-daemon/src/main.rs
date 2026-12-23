@@ -903,7 +903,9 @@ async fn main() -> Result<()> {
     });
 
     let task_runner = task_runner::TaskRunner::start(hub.clone());
-    let ide = ide_manager::IdeManager::new(data_dir.clone(), hub.ide_guard.clone());
+    let ide_policy = hub.policy.clone();
+    let ide = ide_manager::IdeManager::new(data_dir.clone(), hub.ide_guard.clone())
+        .with_kill_switch_check(move || ide_policy.kill_switch().snapshot().tripped);
     spawn_mobile_wake_push_dispatcher(hub.clone(), tx.clone());
     let ui_dir = resolve_ui_dir();
     let auth_runtime = AuthRuntime::default();
@@ -1638,6 +1640,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/ide/start", post(ide_start_api))
         .route("/api/ide/stop", post(ide_stop_api))
         .route("/api/ide/reveal-password", post(ide_reveal_password_api))
+        .route("/api/ide/launch-ticket", post(ide_launch_ticket_api))
         // Interactive Tool Runner, Approvals & Audit
         .route("/api/tools/list", get(api_list_tools))
         .route("/api/tools/call", post(api_call_tool))
@@ -1681,7 +1684,7 @@ struct StartIdeBody {
 }
 
 async fn ide_status_api(State(state): State<AppState>) -> Json<Value> {
-    let st = state.ide.status();
+    let st = state.ide.status_async().await;
     Json(json!({ "ok": true, "ide": st }))
 }
 
@@ -1689,6 +1692,16 @@ async fn ide_start_api(
     State(state): State<AppState>,
     Json(body): Json<StartIdeBody>,
 ) -> impl IntoResponse {
+    // G86: Refuse IDE start immediately while global Kill Switch is tripped!
+    if state.hub.policy.kill_switch().snapshot().tripped {
+        return (
+            StatusCode::LOCKED,
+            Json(json!({
+                "ok": false,
+                "error": "KILL_SWITCH_ACTIVE: Reset the Kill Switch before starting the embedded IDE."
+            })),
+        );
+    }
     match state.ide.start(&body.workspace).await {
         Ok(st) => {
             let _ = state.hub.store.record_audit(
@@ -1705,6 +1718,44 @@ async fn ide_start_api(
             state.emit("ide:status", json!({ "ide": st }));
             (StatusCode::OK, Json(json!({ "ok": true, "ide": st })))
         }
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("KILL_SWITCH_ACTIVE") {
+                StatusCode::LOCKED
+            } else if msg.contains("IDE_ALREADY_STARTING") || msg.contains("IDE_ALREADY_RUNNING") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (code, Json(json!({ "ok": false, "error": msg })))
+        }
+    }
+}
+
+async fn ide_launch_ticket_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // G90: Explicit user-gesture header required to mint a one-time IDE launch URL
+    let gesture = headers
+        .get("x-bridge-user-gesture")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().eq_ignore_ascii_case("trusted"))
+        .unwrap_or(false);
+    if !gesture {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "USER_GESTURE_REQUIRED: opening the IDE requires an explicit operator action."
+            })),
+        );
+    }
+    match state.ide.mint_launch_ticket() {
+        Ok(launch_url) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "launchUrl": launch_url })),
+        ),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -8002,16 +8053,16 @@ for a in "$@"; do
     exit 0
   fi
 done
-PORT=""
+SOCK=""
 prev=""
 for a in "$@"; do
-  if [ "$prev" = "--bind-addr" ]; then PORT="${{a##*:}}"; fi
+  if [ "$prev" = "--socket" ]; then SOCK="$a"; fi
   prev="$a"
 done
-# Simulate an integrated terminal child process inside the IDE process group (R-IDE-6)
-sleep 60 &
+# G87: Simulate a detached terminal job (`setsid nohup sleep 9999`) inside the IDE!
+setsid nohup sleep 9999 </dev/null >/dev/null 2>&1 &
 echo $! > "{pid_file}"
-exec node -e "const http=require('http'); const srv=http.createServer((req,res)=>{{res.writeHead(200,{{'Set-Cookie':'code-server-session=ide_cookie_val; Path=/; Domain=.localhost','Content-Type':'text/plain'}});res.end('IDE_READY');}}); srv.on('upgrade',(req,sock)=>{{sock.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n\\r\\n'); sock.end();}}); srv.listen(Number(process.argv[1]), '127.0.0.1');" "$PORT"
+exec node -e "const fs=require('fs'), http=require('http'); const sock=process.argv[1]; try{{fs.unlinkSync(sock)}}catch{{}} const srv=http.createServer((req,res)=>{{res.writeHead(200,{{'Set-Cookie':'code-server-session=ide_cookie_val; Path=/; Domain=.localhost; SameSite=Lax','Content-Type':'text/plain'}});res.end('IDE_READY');}}); srv.on('upgrade',(req,sock)=>{{sock.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n\\r\\n'); sock.end();}}); srv.listen(sock, ()=>{{try{{fs.chmodSync(sock,0o600)}}catch{{}}}});" "$SOCK"
 "#,
             pid_file = child_pid_file.display()
         );
@@ -8026,11 +8077,13 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
         let external = ExternalMcpPool::new();
         let (ev_tx, _ev_rx) = broadcast::channel::<LiveEvent>(32);
         let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, ev_tx.clone());
+        let pol_for_ide = hub.policy.clone();
         let ide_mgr = ide_manager::IdeManager::new_with_binary_override(
             data_dir.clone(),
             hub.ide_guard.clone(),
             Some(fake_bin),
-        );
+        )
+        .with_kill_switch_check(move || pol_for_ide.kill_switch().snapshot().tripped);
 
         let guard_ses = store
             .create_session(CreateSessionInput {
@@ -8154,11 +8207,11 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
             .unwrap();
         assert_eq!(start_res["ok"], true, "start failed: {}", start_res);
         let ide_port = start_res["ide"]["port"].as_u64().unwrap() as u16;
-        let backend_port = ide_mgr.active_backend_port().unwrap();
         let ide_url = start_res["ide"]["url"].as_str().unwrap().to_string();
         assert!(ide_url.starts_with(&format!("http://ide.localhost:{}/", ide_port)));
 
-        // Checklist 1: Normal web page can't frame the IDE, open its WebSocket, or read its cookie!
+        // Checklist 1 + G90: Normal web page can't frame the IDE, open its WebSocket, read its cookie,
+        // navigate cross-site without a Core launch ticket, or swap `?folder=`!
         async fn raw_ide_req(port: u16, req: &str) -> String {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -8170,13 +8223,45 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
         assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{ide_port}\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
         assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: localhost:{ide_port}\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
         assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nSec-Fetch-Dest: iframe\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
+        assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
+        assert!(raw_ide_req(ide_port, &format!("GET /?folder=/etc HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
         assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: https://evil.example\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
         assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://127.0.0.1:4890\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
-        let ok_page = raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nConnection: close\r\n\r\n")).await;
+        // G90: Launch ticket endpoint requires trusted gesture and works once on cross-site nav
+        assert_eq!(
+            client
+                .post(format!("{}/api/ide/launch-ticket", base))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let lt_res: Value = client
+            .post(format!("{}/api/ide/launch-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .header("X-Bridge-User-Gesture", "trusted")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let launch_path = lt_res["launchUrl"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&format!("http://ide.localhost:{}", ide_port))
+            .unwrap();
+        assert!(raw_ide_req(ide_port, &format!("GET {launch_path} HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 200"));
+        assert!(raw_ide_req(ide_port, &format!("GET {launch_path} HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 403"));
+
+        let ok_page = raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n")).await;
         assert!(ok_page.starts_with("HTTP/1.1 200"));
         assert!(ok_page.contains("X-Frame-Options: SAMEORIGIN"));
         assert!(ok_page.contains("Content-Security-Policy: frame-ancestors 'self'"));
-        assert!(ok_page.contains("Set-Cookie: code-server-session=ide_cookie_val; Path=/; HttpOnly; SameSite=Lax"));
+        assert!(ok_page.contains("Cross-Origin-Opener-Policy: same-origin"));
+        assert!(ok_page.contains("Set-Cookie: code-server-session=ide_cookie_val; Path=/; HttpOnly; SameSite=Strict"));
         assert!(!ok_page.to_ascii_lowercase().contains("domain="));
         assert!(!ok_page.to_ascii_lowercase().contains("access-control-allow-origin"));
         assert!(raw_ide_req(ide_port, &format!("GET / HTTP/1.1\r\nHost: ide.localhost:{ide_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://ide.localhost:{ide_port}\r\n\r\n")).await.starts_with("HTTP/1.1 101"));
@@ -8241,7 +8326,7 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
         let ide_url_clone = ide_url.clone();
         let direct_ip_url = format!("http://127.0.0.1:{}/", ide_port);
         let localhost_url = format!("http://localhost:{}/", ide_port);
-        let backend_ip_url = format!("http://127.0.0.1:{}/", backend_port);
+        let ipv6_loopback_url = format!("http://[::1]:{}/", ide_port);
         let direct_ip_clone = direct_ip_url.clone();
         let pw_for_snap = pw.clone();
         let mock_ext = tokio::spawn(async move {
@@ -8301,7 +8386,7 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
             let visible_ids: Vec<&str> = tabs_json["tabs"].as_array().unwrap().iter().filter_map(|t| t["id"].as_str()).collect();
             assert_eq!(visible_ids, vec!["10"], "R-IDE-1 ({}) VIOLATION: IDE tab leaked!", mode_name);
 
-            for target_url in [&ide_url, &direct_ip_url, &localhost_url, &backend_ip_url] {
+            for target_url in [&ide_url, &direct_ip_url, &localhost_url, &ipv6_loopback_url] {
                 for (tool, args) in [
                     ("browser_open_tab", json!({ "url": target_url })),
                     ("browser_navigate", json!({ "tabId": "10", "url": target_url })),
@@ -8315,6 +8400,7 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
                     );
                 }
             }
+            let dev_hub_val = hub.clone().with_dev_eval_js(true);
             for ide_tab in ["20", "21"] {
                 for (tool, args) in [
                     ("browser_snapshot", json!({ "tabId": ide_tab })),
@@ -8324,10 +8410,10 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
                     ("browser_screenshot", json!({ "tabId": ide_tab })),
                     ("browser_get_attribute", json!({ "tabId": ide_tab, "target": "e0", "attribute": "class" })),
                     ("browser_select_option", json!({ "tabId": ide_tab, "target": "e0", "value": "x" })),
-                    ("browser_eval_js", json!({ "tabId": ide_tab, "expression": "1+1" })),
+                    ("browser_release_tab", json!({ "tabId": ide_tab })),
                     ("browser_group_tab", json!({ "tabId": ide_tab, "color": "blue" })),
                     ("browser_close_tab", json!({ "tabId": ide_tab })),
-                    ("vault_fill", json!({ "tabId": ide_tab, "target": "e0", "credentialId": "cred-1" })),
+                    ("vault_fill", json!({ "tabId": ide_tab, "target": "e0", "credential": "cred-1" })),
                 ] {
                     let r = mcp_call_as(&ses.token, tool, args).await;
                     assert_eq!(r["result"]["isError"], true, "R-IDE-1 ({}): {} allowed on IDE tab {}", mode_name, tool, ide_tab);
@@ -8337,6 +8423,43 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
                         tool, mode_name, ide_tab, r
                     );
                 }
+                // browser_eval_js is disabled by default (TOOL_DISABLED), AND even with --dev-eval-js enabled
+                // it MUST still hard-refuse IDE tabs with IDE_ORIGIN_FORBIDDEN!
+                let r_eval_default = mcp_call_as(
+                    &ses.token,
+                    "browser_eval_js",
+                    json!({ "tabId": ide_tab, "expression": "1+1" }),
+                )
+                .await;
+                assert_eq!(r_eval_default["result"]["isError"], true);
+                assert!(
+                    r_eval_default["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("TOOL_DISABLED"),
+                    "Expected TOOL_DISABLED for default browser_eval_js ({}) on tab {}, got: {}",
+                    mode_name, ide_tab, r_eval_default
+                );
+                let r_eval_dev = dev_hub_val
+                    .handle_jsonrpc(
+                        json!({
+                            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                            "params": { "name": "browser_eval_js", "arguments": { "tabId": ide_tab, "expression": "1+1" } }
+                        }),
+                        Some(&ses.token),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r_eval_dev["result"]["isError"], true);
+                assert!(
+                    r_eval_dev["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("IDE_ORIGIN_FORBIDDEN"),
+                    "Expected IDE_ORIGIN_FORBIDDEN for --dev-eval-js browser_eval_js ({}) on tab {}, got: {}",
+                    mode_name, ide_tab, r_eval_dev
+                );
             }
 
             // Link click on normal tab 10 pointing to ide.localhost or 127.0.0.1:<ide_port> -> IDE_ORIGIN_FORBIDDEN!
@@ -8358,7 +8481,7 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
 
             // Redirect / link nav / form / popup targeting IDE -> IDE_ORIGIN_FORBIDDEN!
             for (is_form, is_popup) in [(false, false), (true, false), (false, true)] {
-                for target_url in [&ide_url, &direct_ip_url, &localhost_url, &backend_ip_url] {
+                for target_url in [&ide_url, &direct_ip_url, &localhost_url, &ipv6_loopback_url] {
                     let err = hub
                         .gate_triggered_navigation(
                             ses,
@@ -8451,21 +8574,41 @@ exec node -e "const http=require('http'); const srv=http.createServer((req,res)=
             .await
             .unwrap();
         assert_eq!(ks_res["ok"], true);
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!ide_mgr.status().running, "Checklist 4a VIOLATION: IDE still running after kill switch!");
-        assert!(!pid_alive(&term_pid_1), "Checklist 4a VIOLATION: IDE terminal child survived kill switch!");
+        assert!(!pid_alive(&term_pid_1), "Checklist 4a / G87 VIOLATION: detached IDE terminal child survived kill switch!");
         assert!(!cfg_path.exists(), "Checklist 4a VIOLATION: code-server.yaml survived kill switch!");
 
-        // Checklist 4b: Core exit (graceful stop / drop) ALSO stops IDE + child terminal process!
+        // G86: Starting IDE via HTTP while Kill Switch is tripped MUST return 423 LOCKED!
+        assert_eq!(
+            client
+                .post(format!("{}/api/ide/start", base))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({ "workspace": ws_dir.display().to_string() }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::LOCKED
+        );
+        // Reset Kill Switch before Checklist 4b restart
+        let _ = client
+            .post(format!("{}/api/kill-switch/reset", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap();
+
+        // Checklist 4b: Core exit (graceful stop / drop) ALSO stops IDE + detached terminal process!
         let _ = std::fs::remove_file(&child_pid_file);
         let st2 = ide_mgr.start(ws_dir.to_str().unwrap()).await.unwrap();
         assert!(st2.running);
         let term_pid_2 = std::fs::read_to_string(&child_pid_file).unwrap().trim().to_string();
-        assert!(pid_alive(&term_pid_2), "second terminal child should be alive before Core exit");
+        assert!(pid_alive(&term_pid_2), "second detached terminal child should be alive before Core exit");
         let stopped = ide_mgr.stop().await.unwrap();
         assert!(!stopped.running);
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert!(!pid_alive(&term_pid_2), "Checklist 4b VIOLATION: IDE terminal child survived Core exit!");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!pid_alive(&term_pid_2), "Checklist 4b / G87 VIOLATION: detached IDE terminal child survived Core exit!");
         assert!(!cfg_path.exists(), "Checklist 4b VIOLATION: code-server.yaml survived Core exit!");
 
         hub.browser.extension.unregister(conn_id).await;

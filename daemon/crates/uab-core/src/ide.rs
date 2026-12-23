@@ -74,10 +74,10 @@ pub fn is_static_ide_url(raw_url: &str) -> bool {
 
 #[derive(Default)]
 struct GuardState {
-    /// All loopback ports owned by the active embedded IDE (both public security proxy & backend code-server).
+    /// Active loopback port(s) owned by the embedded IDE public security gateway (G89: backend is a Unix socket!).
     active_ports: Vec<u16>,
-    /// Active per-launch IDE password (used strictly for leak prevention & redaction, never exposed).
-    active_secret: Option<String>,
+    /// Active per-launch IDE secrets (both plaintext launch secret & config hash; used strictly for leak prevention & redaction).
+    active_secrets: Vec<String>,
 }
 
 /// Shared runtime guard enforcing ADR-0003 `R-IDE-1`, `R-IDE-2`, and `R-IDE-4`:
@@ -105,14 +105,14 @@ impl IdeOriginGuard {
         self.state.lock().unwrap().active_ports = ports.to_vec();
     }
 
-    /// Clears all active IDE ports and wipes the tracked active secret after teardown.
+    /// Clears all active IDE ports and wipes all tracked active secrets after teardown.
     pub fn clear_port(&self) {
         let mut st = self.state.lock().unwrap();
         st.active_ports.clear();
-        if let Some(ref mut sec) = st.active_secret {
+        for sec in &mut st.active_secrets {
             sec.clear();
         }
-        st.active_secret = None;
+        st.active_secrets.clear();
     }
 
     pub fn active_port(&self) -> Option<u16> {
@@ -123,39 +123,51 @@ impl IdeOriginGuard {
         self.state.lock().unwrap().active_ports.clone()
     }
 
-    /// Tracks the active per-launch secret in memory so Core can block/redact it from all surfaces.
+    /// Tracks a single active per-launch secret in memory so Core can block/redact it from all surfaces.
     pub fn set_active_secret(&self, secret: Option<String>) {
-        let mut st = self.state.lock().unwrap();
-        if let Some(ref mut prev) = st.active_secret {
-            prev.clear();
-        }
-        st.active_secret = secret.filter(|s| s.len() >= 16);
+        self.set_active_secrets(secret.into_iter().collect());
     }
 
-    /// Returns `true` if `text` contains the active per-launch IDE password (ignoring invisible chars).
+    /// Tracks all active per-launch IDE secrets (plaintext password + SHA-256 hash) for leak prevention/redaction.
+    pub fn set_active_secrets(&self, secrets: Vec<String>) {
+        let mut st = self.state.lock().unwrap();
+        for prev in &mut st.active_secrets {
+            prev.clear();
+        }
+        st.active_secrets = secrets
+            .into_iter()
+            .filter(|s| s.len() >= 16)
+            .collect();
+    }
+
+    /// Returns `true` if `text` contains any active per-launch IDE secret (ignoring invisible chars).
     pub fn contains_secret(&self, text: &str) -> bool {
         let st = self.state.lock().unwrap();
-        let Some(ref sec) = st.active_secret else {
+        if st.active_secrets.is_empty() {
             return false;
-        };
-        if text.contains(sec.as_str()) {
+        }
+        if st.active_secrets.iter().any(|sec| text.contains(sec.as_str())) {
             return true;
         }
         let cleaned = crate::critic::strip_invisible_chars(text);
-        cleaned.contains(sec.as_str())
+        st.active_secrets
+            .iter()
+            .any(|sec| cleaned.contains(sec.as_str()))
     }
 
-    /// Redacts any occurrence of the active per-launch IDE password from `text`.
+    /// Redacts any occurrence of any active per-launch IDE secret from `text`.
     pub fn redact_secret(&self, text: &str) -> String {
         let st = self.state.lock().unwrap();
-        let Some(ref sec) = st.active_secret else {
+        if st.active_secrets.is_empty() {
             return text.to_string();
-        };
-        if text.contains(sec.as_str()) {
-            text.replace(sec.as_str(), "[REDACTED_IDE_SECRET]")
-        } else {
-            text.to_string()
         }
+        let mut out = text.to_string();
+        for sec in &st.active_secrets {
+            if out.contains(sec.as_str()) {
+                out = out.replace(sec.as_str(), "[REDACTED_IDE_SECRET]");
+            }
+        }
+        out
     }
 
     /// Returns `true` if `raw_url` targets `ide.localhost` OR any active loopback IDE port.
@@ -235,12 +247,16 @@ mod tests {
         assert!(!guard.is_ide_url("http://127.0.0.1:51235/"));
         assert!(!guard.is_ide_url("https://github.com/"));
 
-        guard.set_active_secret(Some("deadbeef1234567890abcdef12345678".into()));
+        guard.set_active_secrets(vec![
+            "deadbeef1234567890abcdef12345678".into(),
+            "99887766554433221100ffeeddccbbaa".into(),
+        ]);
         assert!(guard.contains_secret("leak deadbeef1234567890abcdef12345678 here"));
+        assert!(guard.contains_secret("hash=99887766554433221100ffeeddccbbaa"));
         assert!(guard.contains_secret("deadbeef\u{200B}1234567890abcdef12345678"));
         assert_eq!(
-            guard.redact_secret("pw=deadbeef1234567890abcdef12345678"),
-            "pw=[REDACTED_IDE_SECRET]"
+            guard.redact_secret("pw=deadbeef1234567890abcdef12345678 h=99887766554433221100ffeeddccbbaa"),
+            "pw=[REDACTED_IDE_SECRET] h=[REDACTED_IDE_SECRET]"
         );
 
         guard.clear_port();

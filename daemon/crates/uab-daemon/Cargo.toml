@@ -11,6 +11,10 @@ path = "src/main.rs"
 name = "bridge"
 path = "src/bin/bridge.rs"
 
+[[bin]]
+name = "uab-ide-supervisor"
+path = "src/bin/uab_ide_supervisor.rs"
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -31,6 +35,9 @@ uab-core = { path = "../uab-core" }
 uab-browser = { path = "../uab-browser" }
 uab-os = { path = "../uab-os" }
 uab-mcp = { path = "../uab-mcp" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 base64 = { workspace = true }

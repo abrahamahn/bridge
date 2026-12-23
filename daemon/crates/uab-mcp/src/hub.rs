@@ -173,9 +173,11 @@ pub struct UniversalMcpHub {
     tab_next_ref: Arc<Mutex<HashMap<String, u64>>>,
     /// S1: Exact pending shell commands awaiting per-command human approval (`approval_id -> (session_id, command)`).
     pending_shell_commands: Arc<Mutex<HashMap<String, (String, String)>>>,
-    /// G85: Pure cross-origin copied-text approval cards eligible for human-only per-session source allowance
-    /// (`approval_id -> (session_id, source_origin)`). NEVER populated for secrets, keys, or emails.
-    pending_copy_source_origins: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// G85 + G91: Pure cross-origin copied-text approval cards eligible for human-only per-session
+    /// `(source_origin -> dest_origin)` allowance (`approval_id -> (session_id, source_origin, dest_origin)`).
+    /// NEVER populated for secrets, keys, or emails.
+    #[allow(clippy::type_complexity)]
+    pending_copy_origin_pairs: Arc<Mutex<HashMap<String, (String, String, String)>>>,
     /// G7: Captures the most recent CriticInput for audit/testing inspection.
     last_critic_input: Arc<Mutex<Option<CriticInput>>>,
     /// G1: Optional channel to wake the real background `TaskRunner` when `task_run` creates a task.
@@ -239,7 +241,7 @@ impl UniversalMcpHub {
             agent_seen_snapshots: Arc::new(Mutex::new(HashMap::new())),
             tab_next_ref: Arc::new(Mutex::new(HashMap::new())),
             pending_shell_commands: Arc::new(Mutex::new(HashMap::new())),
-            pending_copy_source_origins: Arc::new(Mutex::new(HashMap::new())),
+            pending_copy_origin_pairs: Arc::new(Mutex::new(HashMap::new())),
             last_critic_input: Arc::new(Mutex::new(None)),
             task_wake_tx: Arc::new(Mutex::new(None)),
             allow_dev_eval_js: false,
@@ -254,23 +256,31 @@ impl UniversalMcpHub {
             .remove(approval_id)
     }
 
-    /// G85: Records a pure cross-origin copied-text source origin eligible for the human-only
-    /// "Allow copied text from <site> for this session" approval button.
-    pub fn record_pending_copy_source_origin(
+    /// G85 + G91: Records a pure cross-origin copied-text `(source_origin, dest_origin)` pair
+    /// eligible for the human-only "Allow <source> -> <dest> for this session" approval button.
+    pub fn record_pending_copy_origin_pair(
         &self,
         approval_id: &str,
         session_id: &str,
         source_origin: &str,
+        dest_origin: &str,
     ) {
-        self.pending_copy_source_origins.lock().unwrap().insert(
+        self.pending_copy_origin_pairs.lock().unwrap().insert(
             approval_id.to_string(),
-            (session_id.to_string(), source_origin.to_string()),
+            (
+                session_id.to_string(),
+                source_origin.to_string(),
+                dest_origin.to_string(),
+            ),
         );
     }
 
-    /// G85: Consumes a pending per-session copy-source allowance candidate on approval resolve/expire/reject.
-    pub fn take_pending_copy_source_origin(&self, approval_id: &str) -> Option<(String, String)> {
-        self.pending_copy_source_origins
+    /// G85 + G91: Consumes a pending per-session copy-origin pair on approval resolve/expire/reject.
+    pub fn take_pending_copy_origin_pair(
+        &self,
+        approval_id: &str,
+    ) -> Option<(String, String, String)> {
+        self.pending_copy_origin_pairs
             .lock()
             .unwrap()
             .remove(approval_id)
@@ -4396,21 +4406,36 @@ impl UniversalMcpHub {
                                         priority: true,
                                     },
                                 );
-                                // G85: Offer the human-only per-session "Allow copied text from <site>"
+                                // G85 + G91: Offer the human-only per-session "Allow <src> -> <dst>"
                                 // option ONLY when this card is pure copied text (NEVER when text carries
-                                // a Vault secret, API key/token, or email!).
-                                let pure_copy_source = if !uab_core::critic::is_token_like_value(text)
+                                // a Vault secret, API key/token, or email!) AND both source & destination
+                                // origins are known and distinct.
+                                let pure_copy_pair = if !uab_core::critic::is_token_like_value(text)
                                     && !uab_core::critic::contains_email_like_value(text)
                                 {
-                                    self.provenance.contains_cross_origin_snippet(
-                                        &session.id,
-                                        cur_url.as_deref().unwrap_or(""),
-                                        text,
-                                    )
+                                    let dest_orig = cur_url
+                                        .as_deref()
+                                        .and_then(|u| parse_safe_http_url(u).ok())
+                                        .map(|u| u.origin().ascii_serialization());
+                                    self.provenance
+                                        .contains_cross_origin_snippet(
+                                            &session.id,
+                                            cur_url.as_deref().unwrap_or(""),
+                                            text,
+                                        )
+                                        .and_then(|src_orig| {
+                                            dest_orig.and_then(|dst| {
+                                                if !src_orig.eq_ignore_ascii_case(&dst) {
+                                                    Some((src_orig, dst))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        })
                                 } else {
                                     None
                                 };
-                                let card_title = if let Some(ref src_orig) = pure_copy_source {
+                                let card_title = if let Some((ref src_orig, ref dst_orig)) = pure_copy_pair {
                                     fields.push(ApprovalField {
                                         key: "copySourceOrigin".into(),
                                         value: src_orig.clone(),
@@ -4418,18 +4443,24 @@ impl UniversalMcpHub {
                                         total_chars: src_orig.chars().count(),
                                         priority: true,
                                     });
+                                    fields.push(ApprovalField {
+                                        key: "copyDestOrigin".into(),
+                                        value: dst_orig.clone(),
+                                        truncated: false,
+                                        total_chars: dst_orig.chars().count(),
+                                        priority: true,
+                                    });
                                     let src_host = parse_safe_http_url(src_orig)
                                         .ok()
                                         .and_then(|u| u.host_str().map(str::to_string))
                                         .unwrap_or_else(|| src_orig.clone());
+                                    let dst_host = parse_safe_http_url(dst_orig)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string))
+                                        .unwrap_or_else(|| dst_orig.clone());
                                     format!(
                                         "Allow copied text from {} into {}",
-                                        src_host,
-                                        cur_url
-                                            .as_deref()
-                                            .and_then(|u| parse_safe_http_url(u).ok())
-                                            .and_then(|u| u.host_str().map(str::to_string))
-                                            .unwrap_or_else(|| "page".to_string())
+                                        src_host, dst_host
                                     )
                                 } else {
                                     format!(
@@ -4446,11 +4477,12 @@ impl UniversalMcpHub {
                                     Some(fields),
                                     Some(full_args),
                                 ) {
-                                    if let Some(ref src_orig) = pure_copy_source {
-                                        self.record_pending_copy_source_origin(
+                                    if let Some((ref src_orig, ref dst_orig)) = pure_copy_pair {
+                                        self.record_pending_copy_origin_pair(
                                             &apr.id,
                                             &session.id,
                                             src_orig,
+                                            dst_orig,
                                         );
                                     }
                                     let _ = self.store.save_pending_mcp_call(

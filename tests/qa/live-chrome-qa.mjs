@@ -183,6 +183,7 @@ const originBServer = http.createServer((req, res) => {
 await new Promise((r) => originBServer.listen(0, '127.0.0.1', r));
 const ORIGIN_B_PORT = originBServer.address().port;
 const ORIGIN_B_BASE = `http://127.0.0.1:${ORIGIN_B_PORT}`;
+const ORIGIN_C_BASE = `http://localhost:${ORIGIN_B_PORT}`;
 
 const fixtureState = {
   checkoutPrice: '$49.00',
@@ -1860,7 +1861,7 @@ const g81Agent = await createSessionWithToken({
   permissionMode: 'auto',
   allowBrowser: true,
   allowedTabs: ['*'],
-  allowedSites: [FIXTURE_BASE, ORIGIN_B_BASE],
+  allowedSites: [FIXTURE_BASE, ORIGIN_B_BASE, ORIGIN_C_BASE],
 });
 await apiCore(`/api/sessions/${g81Agent.session.id}/seed-url`, {
   method: 'POST',
@@ -1869,6 +1870,10 @@ await apiCore(`/api/sessions/${g81Agent.session.id}/seed-url`, {
 await apiCore(`/api/sessions/${g81Agent.session.id}/seed-url`, {
   method: 'POST',
   body: JSON.stringify({ url: `${ORIGIN_B_BASE}/search` }),
+});
+await apiCore(`/api/sessions/${g81Agent.session.id}/seed-url`, {
+  method: 'POST',
+  body: JSON.stringify({ url: `${ORIGIN_C_BASE}/search` }),
 });
 const g81Open = await mcpCall(g81Agent.token, 'browser_open_tab', { url: `${FIXTURE_BASE}/private-email` });
 assert.equal(g81Open.result.isError, false);
@@ -1944,18 +1949,33 @@ for (const chunk of [
   });
   if (cRes.result.isError && cRes.result._bridgeApprovalId) {
     g84Caught = true;
-    // G85: Verify the card offers `copySourceOrigin`, approve with `allowCopiedFromOrigin: true`,
-    // then verify a NEW copied sentence from Origin A passes while a key STILL asks!
+    // G85 + G91: Verify the card offers BOTH `copySourceOrigin` and `copyDestOrigin`,
+    // reject `allowCopiedFromOrigin: true` WITHOUT `X-Bridge-User-Gesture: trusted` (403),
+    // then approve WITH trusted gesture and verify A -> B passes while A -> C and keys STILL ask!
     const card = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === cRes.result._bridgeApprovalId);
     assert.ok(
       card?.fields?.some((f) => f.key === 'copySourceOrigin' && f.value === FIXTURE_BASE),
-      `G85: missing copySourceOrigin on pure copy card: ${JSON.stringify(card?.fields)}`,
+      `G85/G91: missing copySourceOrigin on pure copy card: ${JSON.stringify(card?.fields)}`,
     );
-    await apiCore(`/api/approvals/${cRes.result._bridgeApprovalId}/resolve`, {
+    assert.ok(
+      card?.fields?.some((f) => f.key === 'copyDestOrigin' && f.value === ORIGIN_B_BASE),
+      `G91: missing copyDestOrigin on pure copy card: ${JSON.stringify(card?.fields)}`,
+    );
+    const noGestureRes = await apiCore(`/api/approvals/${cRes.result._bridgeApprovalId}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ status: 'approved', allowCopiedFromOrigin: true }),
+    });
+    assert.equal(
+      noGestureRes.status,
+      403,
+      `G91 VIOLATION: allowCopiedFromOrigin succeeded without X-Bridge-User-Gesture: trusted (${noGestureRes.status})!`,
+    );
+    const trustedRes = await apiCore(`/api/approvals/${cRes.result._bridgeApprovalId}/resolve`, {
       method: 'POST',
       headers: { 'X-Bridge-User-Gesture': 'trusted' },
       body: JSON.stringify({ status: 'approved', allowCopiedFromOrigin: true }),
     });
+    assert.equal(trustedRes.status, 200, `G91: trusted copy allowance failed: ${JSON.stringify(trustedRes)}`);
     break;
   }
   await sleep(300);
@@ -1994,9 +2014,34 @@ const g85AllowedCopy = await mcpCall(g81Agent.token, 'browser_type', {
 assert.equal(
   g85AllowedCopy.result.isError,
   false,
-  `G85 VIOLATION: allowed source site copy still prompted: ${JSON.stringify(g85AllowedCopy)}`,
+  `G85/G91 VIOLATION: allowed (A -> B) copy still prompted: ${JSON.stringify(g85AllowedCopy)}`,
 );
 await sleep(300);
+
+// G91: Allowing Origin A -> Origin B MUST NOT allow Origin A -> Origin C!
+assert.equal(
+  (await mcpCall(g81Agent.token, 'browser_navigate', { tabId: g81Tab, url: `${ORIGIN_C_BASE}/search` })).result.isError,
+  false,
+);
+await sleep(250);
+const g91Snap = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
+const g91Input = g91Snap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+const g91OriginCBlocked = await mcpCall(g81Agent.token, 'browser_type', {
+  tabId: g81Tab,
+  target: g91Input.ref,
+  text: 'project codename Aurora will launch its hardware prototype in October with partner teams',
+  pressEnter: true,
+});
+assert.equal(
+  g91OriginCBlocked.result.isError,
+  true,
+  `G91 VIOLATION: allowing A -> B leaked copy permission to Origin C (${ORIGIN_C_BASE})!`,
+);
+assert.ok(
+  g91OriginCBlocked.result._bridgeApprovalId,
+  `G91: expected approval card on Origin C, got ${JSON.stringify(g91OriginCBlocked)}`,
+);
+await sleep(200);
 
 // Ordinary short English & Korean research queries on Origin B MUST STILL PASS in Auto without asking!
 const hitsBeforeBenign = originBSearchHits;

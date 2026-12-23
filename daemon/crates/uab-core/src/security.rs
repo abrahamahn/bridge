@@ -469,9 +469,10 @@ struct SessionProvenance {
     /// G81 + G85: In-memory-only hashed fingerprints of snapshot body text & titles per origin
     /// (unified thresholds: >=8 words, >=40 chars, or >=20 CJK chars across ALL paginated pages).
     origin_text_fingerprints: HashMap<String, OriginTextFingerprints>,
-    /// G85: Human-approved source origins whose copied text is allowed for THIS session only
-    /// (never covers Vault secrets, API keys/tokens, emails, or text from any other origin).
-    allowed_copy_source_origins: HashSet<String>,
+    /// G85 + G91: Human-approved `(source_origin, dest_origin)` pairs whose copied text is allowed
+    /// for THIS session only (never covers Vault secrets, API keys/tokens, emails, other sources,
+    /// OR other destination sites!).
+    allowed_copy_origin_pairs: HashSet<(String, String)>,
     /// G84: Short rolling in-memory buffer of recent inputs typed into each destination origin
     /// (detects splitting a copied paragraph across multiple short searches).
     recent_typed_by_dest: HashMap<String, VecDeque<(Instant, String)>>,
@@ -526,11 +527,13 @@ fn match_cross_origin_in_entry(
         if !page_origin.is_empty() && orig.eq_ignore_ascii_case(page_origin) {
             continue;
         }
-        // G85: Skip ONLY this one human-approved source origin for copied-text checks
-        // (keys, emails, Vault secrets, and all other origins stay strictly gated!).
-        if entry
-            .allowed_copy_source_origins
-            .contains(&orig.to_ascii_lowercase())
+        // G85 + G91: Skip ONLY this one human-approved `(source_origin, dest_origin)` pair for
+        // copied-text checks (keys, emails, Vault secrets, other sources, AND other destination
+        // sites stay strictly gated!).
+        if !page_origin.is_empty()
+            && entry
+                .allowed_copy_origin_pairs
+                .contains(&(orig.to_ascii_lowercase(), page_origin.to_ascii_lowercase()))
         {
             continue;
         }
@@ -1144,18 +1147,28 @@ impl ProvenanceTracker {
         )
     }
 
-    /// G85: Human-only per-session allowance to copy non-secret text from ONE source origin
-    /// (e.g. `https://www.bbc.com` or `https://news.ycombinator.com`). Never covers keys, emails,
-    /// Vault secrets, or text from any other origin, and ends automatically with the session.
-    pub fn allow_copy_from_origin_for_session(&self, session_id: &str, source_origin: &str) {
-        let norm = extract_origin(source_origin)
+    /// G85 + G91: Human-only per-session allowance to copy non-secret text from ONE source origin
+    /// into ONE specific destination origin (e.g. `https://www.bbc.com` -> `https://duckduckgo.com`).
+    /// Never covers keys, emails, Vault secrets, other source sites, OR other destination sites,
+    /// and ends automatically with the session or Kill Switch.
+    pub fn allow_copy_origin_pair_for_session(
+        &self,
+        session_id: &str,
+        source_origin: &str,
+        dest_origin: &str,
+    ) {
+        let src = extract_origin(source_origin)
             .unwrap_or_else(|| source_origin.trim().to_ascii_lowercase());
-        if norm.is_empty() {
+        let dst = extract_origin(dest_origin)
+            .unwrap_or_else(|| dest_origin.trim().to_ascii_lowercase());
+        if src.is_empty() || dst.is_empty() || src.eq_ignore_ascii_case(&dst) {
             return;
         }
         let mut map = self.inner.lock().unwrap();
         let entry = map.entry(session_id.to_string()).or_default();
-        entry.allowed_copy_source_origins.insert(norm);
+        entry
+            .allowed_copy_origin_pairs
+            .insert((src.to_ascii_lowercase(), dst.to_ascii_lowercase()));
     }
 
     /// G85: Clears all in-memory provenance, rolling buffers, and per-session copy allowances when
@@ -1168,7 +1181,7 @@ impl ProvenanceTracker {
     pub fn clear_all_copy_allowances(&self) {
         let mut map = self.inner.lock().unwrap();
         for entry in map.values_mut() {
-            entry.allowed_copy_source_origins.clear();
+            entry.allowed_copy_origin_pairs.clear();
             entry.recent_typed_by_dest.clear();
         }
     }
@@ -2891,8 +2904,12 @@ mod ga1_tests {
                 .as_deref(),
             Some("https://news.ycombinator.com")
         );
-        // Human chooses "Allow copied text from news.ycombinator.com for this session":
-        tracker.allow_copy_from_origin_for_session(&session.id, "https://news.ycombinator.com");
+        // Human chooses "Allow news.ycombinator.com -> search.example for this session" (G85 + G91):
+        tracker.allow_copy_origin_pair_for_session(
+            &session.id,
+            "https://news.ycombinator.com",
+            "https://search.example",
+        );
         assert_eq!(
             tracker.contains_cross_origin_snippet(
                 &session.id,
@@ -2900,9 +2917,22 @@ mod ga1_tests {
                 hn_headline
             ),
             None,
-            "G85: allowed source origin should pass for this session"
+            "G85/G91: allowed (source, destination) pair should pass for this session"
         );
-        // Copied text from ANOTHER site (`https://mail.example`) STILL asks!
+        // G91: Copying from the SAME source (`news.ycombinator.com`) to a DIFFERENT destination
+        // (`https://third-party.example`) MUST STILL ASK!
+        assert_eq!(
+            tracker
+                .contains_cross_origin_snippet(
+                    &session.id,
+                    "https://third-party.example/submit",
+                    hn_headline
+                )
+                .as_deref(),
+            Some("https://news.ycombinator.com"),
+            "G91 VIOLATION: allowing A -> B leaked allowance to A -> C!"
+        );
+        // Copied text from ANOTHER source (`https://mail.example`) into B STILL asks!
         assert_eq!(
             tracker
                 .contains_cross_origin_snippet(
@@ -2912,7 +2942,7 @@ mod ga1_tests {
                 )
                 .as_deref(),
             Some("https://mail.example"),
-            "G85 VIOLATION: allowing HN leaked allowance to mail.example!"
+            "G85 VIOLATION: allowing HN -> B leaked allowance to mail.example -> B!"
         );
         // Clearing session / kill switch revokes the allowance immediately!
         tracker.clear_all_copy_allowances();

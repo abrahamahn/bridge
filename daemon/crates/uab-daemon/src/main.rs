@@ -2639,11 +2639,27 @@ async fn resolve_approval(
             "R16_OS_WIN_ACTIVE: Desktop approvals are paused for 5s after OS window automation. Wait briefly or approve from a cryptographically paired mobile device.",
         );
     }
-    let _trusted_gesture = headers
+    let trusted_gesture = headers
         .get("x-bridge-user-gesture")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("trusted"))
         .unwrap_or(false);
+
+    // G91: Session-scoped `(source -> destination)` copied-text allowance REQUIRES an explicit
+    // trusted human gesture header (`X-Bridge-User-Gesture: trusted`). Reject BEFORE mutating the card!
+    if status == "approved" && body.allow_copied_from_origin && !trusted_gesture {
+        let _ = state.hub.store.record_audit(
+            "copy_allowance_gesture_required",
+            None,
+            Some("resolve_approval"),
+            false,
+            "Rejected allowCopiedFromOrigin without X-Bridge-User-Gesture: trusted (G91)",
+        );
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "TRUSTED_GESTURE_REQUIRED: Allowing copied text for this session requires an explicit human click in the Bridge UI (X-Bridge-User-Gesture: trusted).",
+        );
+    }
 
     // G18c + G28 + H-4: Reject already-resolved/cancelled/expired cards AND enforce 15-minute expiry TTL
     // across ALL pending approval categories!
@@ -2677,7 +2693,7 @@ async fn resolve_approval(
                 let _ = state.hub.take_pending_consequential_grant(&id);
                 let _ = state.hub.take_pending_takeover_handoff(&id);
                 let _ = state.hub.take_pending_rugpull_pin(&id);
-                let _ = state.hub.take_pending_copy_source_origin(&id);
+                let _ = state.hub.take_pending_copy_origin_pair(&id);
                 state.task_runner.on_approval_resolved(&id, "expired");
                 if let Ok(Some(exp_apr)) = state.hub.store.get_approval(&id) {
                     state.emit("approval:resolved", serde_json::to_value(&exp_apr).unwrap());
@@ -2705,22 +2721,26 @@ async fn resolve_approval(
                         .policy
                         .grant_shell_once_with_approval(&ses_id, &exact_cmd, &apr.id);
                 }
-                // G85: Human-only per-session allowance for non-secret copied text from ONE source origin
-                if let Some((ses_id, src_origin)) = state.hub.take_pending_copy_source_origin(&id)
+                // G85 + G91: Human-only per-session allowance for non-secret copied text from
+                // ONE specific source origin into ONE specific destination origin (trusted gesture already verified).
+                if let Some((ses_id, src_origin, dest_origin)) =
+                    state.hub.take_pending_copy_origin_pair(&id)
                     && body.allow_copied_from_origin
+                    && trusted_gesture
                 {
-                    state
-                        .hub
-                        .provenance
-                        .allow_copy_from_origin_for_session(&ses_id, &src_origin);
+                    state.hub.provenance.allow_copy_origin_pair_for_session(
+                        &ses_id,
+                        &src_origin,
+                        &dest_origin,
+                    );
                     let _ = state.hub.store.record_audit(
-                        "copy_source_origin_allowed_session",
+                        "copy_origin_pair_allowed_session",
                         Some(&ses_id),
                         Some("resolve_approval"),
                         true,
                         &format!(
-                            "Operator allowed non-secret copied text from {} for this session (approval {})",
-                            src_origin, apr.id
+                            "Operator allowed non-secret copied text from {} to {} for this session (approval {})",
+                            src_origin, dest_origin, apr.id
                         ),
                     );
                 }
@@ -2815,6 +2835,7 @@ async fn resolve_approval(
                 let _ = state.hub.take_pending_consequential_grant(&id);
                 let _ = state.hub.take_pending_takeover_handoff(&id);
                 let _ = state.hub.take_pending_rugpull_pin(&id);
+                let _ = state.hub.take_pending_copy_origin_pair(&id);
             }
             state.task_runner.on_approval_resolved(&id, status);
             state.emit("approval:resolved", serde_json::to_value(&apr).unwrap());

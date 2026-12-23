@@ -1015,13 +1015,18 @@ function renderApprovalCardHtml(a, isPending) {
   const rawFields = Array.isArray(a.fields) ? a.fields : [];
   const fieldMap = new Map();
   const extraFields = [];
-  const hiddenDetailKeys = new Set(['target', 'tabId', 'argsHash', 'pin', 'copySourceOrigin']);
+  const hiddenDetailKeys = new Set(['target', 'tabId', 'argsHash', 'pin', 'copySourceOrigin', 'copyDestOrigin']);
   let copySourceOrigin = '';
+  let copyDestOrigin = '';
 
   for (const f of rawFields) {
     if (!f || !f.key) continue;
     if (f.key === 'copySourceOrigin' && f.value) {
       copySourceOrigin = String(f.value).trim();
+      continue;
+    }
+    if (f.key === 'copyDestOrigin' && f.value) {
+      copyDestOrigin = String(f.value).trim();
       continue;
     }
     if (f.key === 'critic' && /^Action class\s+/i.test(String(f.value || '').trim())) {
@@ -1081,6 +1086,7 @@ function renderApprovalCardHtml(a, isPending) {
     rows.push({ label: 'Form', value: fieldMap.get('form').value });
   }
   let copySourceHost = '';
+  let copyDestHost = '';
   if (copySourceOrigin) {
     try {
       copySourceHost = new URL(copySourceOrigin).host || copySourceOrigin;
@@ -1088,6 +1094,13 @@ function renderApprovalCardHtml(a, isPending) {
       copySourceHost = copySourceOrigin;
     }
     rows.push({ label: 'Copied from', value: copySourceHost });
+  }
+  if (copyDestOrigin) {
+    try {
+      copyDestHost = new URL(copyDestOrigin).host || copyDestOrigin;
+    } catch {
+      copyDestHost = copyDestOrigin;
+    }
   }
   for (const ef of extraFields) {
     rows.push({ label: ef.key, value: ef.value });
@@ -1136,8 +1149,8 @@ function renderApprovalCardHtml(a, isPending) {
           ? `<div class="row-actions apr-actions">
               <button type="button" class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Deny</button>
               ${
-                copySourceHost
-                  ? `<button type="button" class="btn btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-allow-origin="1" data-arm-delay="1" data-arm-label="Allow from ${esc(copySourceHost)}" aria-label="Allow copied text from ${esc(copySourceHost)} for this session" disabled>Allow from ${esc(copySourceHost)} (1s)</button>`
+                copySourceHost && copyDestHost
+                  ? `<button type="button" class="btn btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-allow-origin="1" data-arm-delay="1" data-arm-label="Allow ${esc(copySourceHost)} → ${esc(copyDestHost)}" aria-label="Allow copied text from ${esc(copySourceHost)} to ${esc(copyDestHost)} for this session" disabled>Allow ${esc(copySourceHost)} → ${esc(copyDestHost)} (1s)</button>`
                   : ''
               }
               <button type="button" class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" data-arm-label="Approve" disabled>Approve (1s)</button>

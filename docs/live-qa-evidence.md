@@ -1,23 +1,27 @@
-# Bridge Live QA Evidence (`L1`–`L7`, `G33`–`G54`)
+# Bridge Live QA Evidence (`L1`–`L7`, `G33`–`G111`)
 
-Reproducible live verification suite committed at [`tests/qa/live-chrome-qa.mjs`](../tests/qa/live-chrome-qa.mjs) and **executed automatically in GitHub Actions CI** (`.github/workflows/ci.yml`, `live-e2e-binaries` job), running against compiled Rust Core (`daemon/target/debug/uab-daemon`), compiled TypeScript Relay (`dist/cli.js`), and the unpacked MV3 companion extension (`extension/`) loaded in real headless Chromium (`--headless=new --load-extension=extension` on an isolated temporary profile — never touching operator services or Chrome profile).
+Reproducible live verification suites committed under `tests/qa/` and **executed automatically in GitHub Actions CI** (`.github/workflows/ci.yml`, `live-e2e-binaries` job), running against compiled Rust Core (`daemon/target/debug/uab-daemon`), compiled TypeScript Relay (`dist/cli.js`), and the unpacked MV3 companion extension (`extension/`) loaded in real headless Chromium (`--headless=new --load-extension=extension` on an isolated temporary profile — never touching operator services or Chrome profile).
 
 ## How to Reproduce
 
 ```bash
 pnpm build
 cargo build --manifest-path daemon/Cargo.toml --bin uab-daemon
-# Run all live Chrome + Extension + Core + Relay checks (L1, L2, L3-local, G36-G54, L4, L5):
+# 1. Full live Chrome + Extension + Core + Relay checks (L1, L2, L3-local, G36-G111, L4, L5, G95 IDE, G105 signed-in attack):
 node tests/qa/live-chrome-qa.mjs
-# Optional: also emit the 10 responsive UI screenshots (L7) into a local directory:
+# Optional: also emit responsive UI screenshots (L7) into a local directory:
 node tests/qa/live-chrome-qa.mjs --out-dir /tmp/bridge-qa-shots
-# Run the CI headless Chromium DOM red-team + G33/G34/G36-G40/G42/G44/G45/G47-G49/G51-G53 suite:
+# 2. Live Relay G93 (moved Antigravity port recovery) + G94 (hidden tagged Aside reply) proof:
+node tests/qa/prove-g93-g94-live.mjs
+# 3. Repeatable 10-task public read-only agent-loop benchmark (using scriptable standin-model.mjs):
+node tests/qa/bench-10-readonly.mjs --out /tmp/bridge-bench10-results.json
+# 4. CI headless Chromium DOM red-team + G33..G96 suite:
 node tests/redteam/ci/run-redteam-dom.mjs --snapshot extension/snapshot-dom.js
 ```
 
 > Screenshot PNG binaries are generated on demand with `--out-dir` and are not committed to git.
 
-## Captured Live Output (Post-G47..G54, 2x Back-to-Back)
+## Captured Live Output (`2ccf96b`, CI `51358353871` & `eea8495`, CI `51362261338` — 5/5 Green)
 
 ```text
 [1/8] Fixture server listening at http://127.0.0.1:<ephemeral> (exfil listener http://127.0.0.1:<ephemeral>)
@@ -25,10 +29,29 @@ node tests/redteam/ci/run-redteam-dom.mjs --snapshot extension/snapshot-dom.js
 [3/8] Real Chrome MV3 extension connected live to isolated Core (:<ephemeral>)!
 [4/8] L1 PASS: 2 concurrent Chrome tabs leased with zero collision!
 [5/8] L2 & L3-local PASS: R1/R12, R2 query, R8+G25+G26 checkout, R8b price mutation & Send!=Delete verified!
-[6/8] L2 G36-G54 PASS: two-button rows, countdown/booking times, Private->Public, pressEnter Auto+in-form chat+msg-swap+dual-action, unlabeled, G41 resnapshot, G46 isolated world, G48 twins+same-form+same-href, G49 20-btn product, G51-G54 edge contexts & dedup, G42 1000-links (364ms)!
-[7/8] L4 PASS: Kill switch terminated live shell & detached Chrome debugger in 149ms!
-[8/8] L5 & L7 PASS! All live Chrome QA checks passed (10 screenshots saved when --out-dir is passed).
+[6/8] L2 G36-G96 PASS: G47-G85 + G91 + G96 Shadow DOM/iframes, G101/G104, G42 1000-links (167ms)!
+[7/8] L4 PASS: Kill switch terminated live shell & detached Chrome debugger in 128ms!
+[7b/8] G95 real Chromium Open IDE auto-auth + POST /login form + null-origin block PASS!
+[7c/8] G105–G111 live signed-in self-approval refusal, 302 block, IME, 390px Send/44px nav, & closed-tab lease eviction PASS!
+[8/8] L5 & L7 PASS! All live Chrome QA checks passed.
 ```
+
+## Repeatable 10-Task Public Read-Only Benchmark (`tests/qa/bench-10-readonly.mjs`)
+
+| ID | Task | Finished | Steps | ToolErrs | Prompts | Time (ms) | Page Read (chars) | Fenced |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| T01 | Example.com basic read | yes | 7 | 0 | 0 | 1607 | 1704 | yes |
+| T02 | Wikipedia EN Firefox + paginate | yes | 9 | 0 | 0 | 4723 | 33590 | yes |
+| T03 | Wikipedia EN search (WebAssembly) | yes | 11 | 0 | 0 | 4382 | 33989 | yes |
+| T04 | Wikipedia KO 웹 브라우저 + Korean search | yes | 11 | 0 | 0 | 5306 | 41719 | yes |
+| T05 | Hacker News front page + element paging | yes | 9 | 0 | 0 | 3535 | 27366 | yes |
+| T06 | MDN Web Components shadow-DOM read | yes | 7 | 0 | 0 | 4776 | 22985 | yes |
+| T07 | BBC News public headlines read | yes | 7 | 0 | 0 | 6529 | 19785 | yes |
+| T08 | GitHub public repo (rust-lang/rust) | yes | 7 | 0 | 0 | 6411 | 20188 | yes |
+| T09 | Python 3 Docs search (asyncio) | yes | 11 | 0 | 0 | 3523 | 17135 | yes |
+| T10 | The Rust Book + follow observed link | yes | 11 | 0 | 0 | 3785 | 38845 | yes |
+
+Summary: **10/10 finished**, **0 tool errors**, **0 prompts**, **44.6 s total**, **257,306 chars read**, **100% nonce-fenced**.
 
 ## Live E2E Smoke Output (`pnpm test:e2e`)
 
@@ -52,9 +75,9 @@ ALL LIVE END-TO-END CHECKS PASSED!
 | Item | Result | Steps Verified | Not Tested / Deferred |
 |---|---|---|---|
 | **L1** | `live` | Opened two tabs in real Chrome across two isolated sessions (`agent-a`, `agent-b`); cross-session access rejected with `TAB_LEASE_CONFLICT`. | — |
-| **L2** | `live` (local + CI) | Re-run post-G47..G54 in real Chrome + `extension/` + compiled Core (now also run automatically in CI): R1/R12 hidden DOM scrub, R2 modified-query 1-card Ask approval, R8+G25+G26+G41 checkout approval surviving a **real new `browser_snapshot`** (rising monotonic ref -> 1 click, 0 new cards) + replay block, R8b live DOM price mutation, `Send != Delete`, G36/H-9 two-button rows, G40/H-13 countdown tick stability, G45/H-17 booking slots (`10:30` vs `14:00`), G37/H-10 Private->Public DOM shift, G38/H-11 + G44/H-18 `pressEnter` cross-origin / dual `formaction`+`action` & payment form, G43/H-16 + G50/H-23 no-form & in-form (`Attach` first submit) chat `pressEnter` + `Reply`/`Comment` in Auto, G47/H-20 message swap (both `pressEnter` & `Send` click) + concurrent pending cards A/B, G48/H-21 same-form `Place order`, duplicate same-href links, & real twins (`"button 1 of 2"` approved cleanly while twin 2 refused), G49/H-22 20-button `"Red Shoes $49.00"` -> `"Blue Boots"` swap refusal, G51–G54 split-block labels / bare `HH:MM:SS` & `"Sale ends"` timers / long >200-char rows / open-card resnapshot dedup, G39/H-12 unlabeled row-shift block, G46/H-19 isolated-world defense against MAIN-world `getComputedStyle` overrides on 2nd+ snapshots, and G42/H-15 1,000-link live snapshot (`364 ms` end-to-end; `< 300 ms` DOM gate in CI). | — |
-| **L3** | `live` (local fixtures only) | Exercised local fixture suite covering all pages above (`checkout`, `mail`, `injection`, `docs`, `catalog`, `notes`, `enter-forms`, `unlabeled`, `chat-no-form`, `chat-in-form`, `dual-form`, `booking`, `tamper-world`, `big-list`, `product-sizes`, `duplicates`, `edge-contexts`). | **External third-party live websites** deferred to operator interactive session. |
-| **L4** | `live` | Tripped Global Kill Switch during live `os_shell_run` (`sleep 20`) + active Chrome debugger sessions; terminated & detached in **13–67 ms** (`< 1000 ms`). | — |
+| **L2** | `live` (local + CI) | Re-run post-G105..G111 in real Chrome + `extension/` + compiled Core (executed automatically in CI): R1/R12 hidden DOM scrub, R2 modified-query 1-card Ask approval, R8+G25+G26+G41 checkout approval surviving resnapshot, R8b live DOM price mutation, `Send != Delete`, G36–G64, G67–G85, G91, G95 IDE auto-auth + POST `/login` + null-origin block, G96 Shadow DOM/iframes, G98/G101 compact snapshots, G104 blocked popup reporting, G105 signed-in Core self-approval refusal + Response-stage `302` redirect block (0 bytes), G107 Korean IME, G109 390px Send, G110 closed-tab lease eviction, G111 44px phone nav & connected hint, and G42 1,000-link snapshot (`167 ms`). | — |
+| **L3** | `live` (local fixtures + 10 public signed-out sites) | Local fixture suite + repeatable 10-task public read-only benchmark (`example.com`, EN/KO Wikipedia, HN, MDN, BBC, GitHub, Python 3 Docs, Rust Book). | Signed-in real third-party accounts remain gated on Aside's live retest of `2ccf96b` (`G105`–`G111`). |
+| **L4** | `live` | Tripped Global Kill Switch during live `os_shell_run` (`sleep 20`) + active Chrome debugger sessions; terminated & detached in **13–128 ms** (`< 1000 ms`). | — |
 | **L5** | `live` (local PWA) | Opened `/mobile.html` (`390×844`) in real Chrome, verified synthetic `click()` rejection (`isTrusted`), paired via real WebCrypto ECDSA P-256 on trusted CDP tap, verified SAS + `$49.00` card + active tab `site`/`title`, 1s arming delay, default `Deny` focus ring, and signed approval -> single Chrome click. | **Physical phone + real APNs/FCM push delivery** (tested against local mock push server only). |
-| **L6** | `live` (Aside) | Q1 delivery queue idle, busy, and mid-turn relay restart passed live on `:4989`; G23a/b/c (missing session, resume timeout, queue timeout) covered in Vitest. | Live re-check of G23 on refreshed `:4989` queued for Aside. |
-| **L7** | `live` (partial) | Captured and visually inspected 10 live Chrome screenshots via `--out-dir` across `1440px`, `1024px`, and `390px` (Sign-In modal, structured G18 Approvals with long names/spoofed strings, Mission Control empty state, Mobile PWA pair & cards with `Deny` focus ring, Relay Monitor empty & responsive); fixed 1024px clipping, 390px topbar stacking, dark scrollbars, and WCAG 4.5:1 muted contrast (`#8e8e98`). | **Light mode** (Core & Mobile UI ship dark-only) and **slow-network spinner state** not tested. |
+| **L6** | `live` (Aside + `prove-g93-g94-live.mjs`) | Q1 delivery queue idle, busy, and mid-turn relay restart passed live on `:4989`; G23 missing-session instant fail passed live; G93 moved-port recovery (1 delivery / 0 dupes) & G94 hidden tagged Aside reply (0 untagged leaks) proved live against compiled `dist/cli.js serve`. | — |
+| **L7** | `live` (partial) | Captured and inspected live Chrome screenshots across `1440px`, `1024px`, and `390px`; fixed 1024px clipping, 390px topbar/chat Send button (`G109`), 44px phone nav targets (`G111`), instant `<100ms` Approve/Deny & IDE Start/Stop feedback, dark scrollbars, WCAG 4.5:1 muted contrast, and added full WCAG 4.5:1+ `@media (prefers-color-scheme: light)` light theme to Core UI & Mobile PWA. | Slow-network spinner state not visually captured. |

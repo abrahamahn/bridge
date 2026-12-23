@@ -1444,6 +1444,15 @@ impl Store {
                     "UPDATE approvals SET status = 'expired', response_note = ?1, resolved_at = ?2 WHERE id = ?3 AND status = 'pending'",
                     params!["Approval card expired after 15 minutes", &now, id],
                 )?;
+                // G116: Never leave a waiting_human task stranded when its approval card expires!
+                conn.execute(
+                    "UPDATE tasks
+                     SET status = 'failed', steer_note = ?1, updated_at = ?2
+                     WHERE status = 'waiting_human'
+                       AND id IN (SELECT task_id FROM task_pending_actions WHERE approval_id = ?3)",
+                    params!["Approval card expired after 15 minutes", &now, id],
+                )?;
+                conn.execute("DELETE FROM task_pending_actions WHERE approval_id = ?1", params![id])?;
                 conn.execute("DELETE FROM pending_mcp_calls WHERE approval_id = ?1", params![id])?;
                 conn.execute("DELETE FROM pending_rugpull_pins WHERE approval_id = ?1", params![id])?;
                 conn.execute("DELETE FROM pending_consequential_grants WHERE approval_id = ?1", params![id])?;
@@ -1574,9 +1583,48 @@ impl Store {
                 cancelled += 1;
             }
         }
+        // G116: Transition any waiting_human tasks immediately so they never wait forever on cancelled approvals!
+        let pause_note = format!("Paused: pending approval cancelled ({})", reason);
+        tx.execute(
+            "UPDATE tasks
+             SET status = 'paused', steer_note = ?1, updated_at = ?2
+             WHERE status = 'waiting_human'",
+            params![&pause_note, &now],
+        )?;
         tx.execute("DELETE FROM task_pending_actions", [])?;
         tx.commit()?;
         Ok(cancelled)
+    }
+
+    /// G113 + G116: Pauses ALL active tasks (`queued`, `running`, `waiting_human`) across BOTH
+    /// autonomous Mission Control tasks and external MCP tracked records when the kill switch trips,
+    /// clearing `task_pending_actions` so nothing can stay `running` or `waiting_human` after halt.
+    pub fn pause_all_active_tasks(&self, reason: &str) -> Result<Vec<crate::replay::AgentTask>> {
+        let now = now_iso();
+        let affected_ids: Vec<String> = {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT id FROM tasks WHERE status IN ('queued', 'running', 'waiting_human')",
+            )?;
+            let ids = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            for tid in &ids {
+                conn.execute(
+                    "UPDATE tasks SET status = 'paused', steer_note = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![reason, &now, tid],
+                )?;
+            }
+            conn.execute("DELETE FROM task_pending_actions", [])?;
+            ids
+        };
+        let mut out = Vec::new();
+        for tid in affected_ids {
+            if let Some(t) = self.get_task(&tid)? {
+                out.push(t);
+            }
+        }
+        Ok(out)
     }
 
     // ---------- Audit Events ----------
@@ -1837,7 +1885,8 @@ impl Store {
         let id = new_id("tsk");
         let now = now_iso();
         let max_steps = input.max_steps.unwrap_or(20).clamp(1, 200);
-        let cap = input.cost_cap_usd.unwrap_or(1.0).max(0.01);
+        // G113: Enforce the $50 hard maximum spend cap across all task creation paths
+        let cap = input.cost_cap_usd.unwrap_or(1.0).clamp(0.01, 50.0);
         let budget = crate::critic::CostBudget::estimate_for_steps(max_steps, cap);
         let mode = input.autonomy_mode.unwrap_or_else(|| "ask".to_string());
         let node = input.node_name.unwrap_or_else(|| "local".to_string());

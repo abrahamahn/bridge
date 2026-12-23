@@ -863,22 +863,31 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
             }
         };
 
-        // Record REAL planner token usage, USD cost, and latency directly to THIS task_id (G1a + G5 + G108 + G111)
+        // Record REAL planner token usage, USD cost, and latency directly to THIS task_id (G1a + G5 + G108 + G111 + G112)
         let tokens = step.usage.input_tokens + step.usage.output_tokens;
-        let had_any_tool_step = if step.tool_calls.is_empty() {
-            hub.store
-                .list_task_steps(task_id)
-                .unwrap_or_default()
-                .iter()
-                .any(|s| !s.tool.starts_with("plan:"))
+        let (total_tool_steps, succeeded_tool_steps, refused_tool_steps) = if step.tool_calls.is_empty() {
+            let steps = hub.store.list_task_steps(task_id).unwrap_or_default();
+            let mut total = 0usize;
+            let mut ok_cnt = 0usize;
+            for s in &steps {
+                if !s.tool.starts_with("plan:") {
+                    total += 1;
+                    if s.gate_decision == "allow" && s.result_code == "ok" {
+                        ok_cnt += 1;
+                    }
+                }
+            }
+            (total, ok_cnt, total.saturating_sub(ok_cnt))
         } else {
-            true
+            (1, 1, 0)
         };
         let result_code = if step.tool_calls.is_empty() {
-            if had_any_tool_step {
-                "completed"
-            } else {
+            if total_tool_steps == 0 {
                 "no_action"
+            } else if succeeded_tool_steps == 0 {
+                "all_actions_refused"
+            } else {
+                "completed"
             }
         } else {
             "planned"
@@ -910,29 +919,58 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
                 .chars()
                 .take(240)
                 .collect::<String>();
-            // G108: Never mark an autonomous task "completed" when the model took zero tool actions!
-            let (next_status, note_text) = if had_any_tool_step {
-                (
-                    "completed",
-                    if final_note.is_empty() {
-                        "Completed".to_string()
-                    } else {
-                        final_note
-                    },
-                )
-            } else if final_note.is_empty() {
-                (
-                    "failed",
-                    "No actions taken: model replied without running any tools.".to_string(),
-                )
+            // G108 + G112: Never mark an autonomous task "completed" when 0 tool actions ran OR
+            // when EVERY attempted action was refused; always report refused action counts!
+            let (next_status, note_text) = if total_tool_steps == 0 {
+                if final_note.is_empty() {
+                    (
+                        "failed",
+                        "No actions taken: model replied without running any tools.".to_string(),
+                    )
+                } else {
+                    (
+                        "failed",
+                        format!(
+                            "No actions taken (model replied without running any tools): {}",
+                            final_note
+                        ),
+                    )
+                }
+            } else if succeeded_tool_steps == 0 {
+                if final_note.is_empty() {
+                    (
+                        "failed",
+                        format!(
+                            "All {} action(s) were refused (0 succeeded).",
+                            refused_tool_steps
+                        ),
+                    )
+                } else {
+                    (
+                        "failed",
+                        format!(
+                            "All {} action(s) were refused (0 succeeded). Model reply: {}",
+                            refused_tool_steps, final_note
+                        ),
+                    )
+                }
             } else {
-                (
-                    "failed",
-                    format!(
-                        "No actions taken (model replied without running any tools): {}",
-                        final_note
-                    ),
-                )
+                let base = if final_note.is_empty() {
+                    "Completed".to_string()
+                } else {
+                    final_note
+                };
+                if refused_tool_steps > 0 {
+                    (
+                        "completed",
+                        format!(
+                            "{} ({} succeeded, {} refused)",
+                            base, succeeded_tool_steps, refused_tool_steps
+                        ),
+                    )
+                } else {
+                    ("completed", base)
+                }
             };
             if let Ok(Some(u)) = hub.store.steer_task(
                 task_id,
@@ -1571,7 +1609,13 @@ mod tests {
             .unwrap();
         runner.wake(&guard_task.id);
         let guard_done = wait_for_task_status(&store, &guard_task.id, &["completed", "failed"], 5000).await;
-        assert_eq!(guard_done.status, "completed");
+        // G112: When EVERY attempted action was refused (0 succeeded, 1 refused), task MUST fail honestly!
+        assert_eq!(guard_done.status, "failed");
+        assert!(
+            guard_done.steer_note.as_deref().unwrap_or("").contains("refused"),
+            "G112 must report refused action count: {:?}",
+            guard_done.steer_note
+        );
         assert!(
             !out_blocked.exists(),
             "G24 VIOLATION: Guard task wrote a file on an Auto session!"
@@ -1809,5 +1853,192 @@ mod tests {
         assert_eq!(done.spent_usd, 0.0);
         let steps = store.list_task_steps(&task.id).unwrap();
         assert!(steps.iter().any(|s| s.result_code == "no_action"));
+    }
+
+    #[tokio::test]
+    async fn g112_and_g114_all_refused_fails_mixed_reports_refused_and_malformed_args_never_executes() {
+        let tmp = std::env::temp_dir().join(format!("uab-g112-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ok_file = tmp.join("ok.txt");
+        std::fs::write(&ok_file, "hello g112").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(
+            store.clone(),
+            policy.clone(),
+            BrowserDriver::new("http://127.0.0.1:19222"),
+            OsAgent::new(policy),
+            ExternalMcpPool::new(),
+            tx,
+        );
+        let sess = store
+            .create_session(CreateSessionInput {
+                name: "g112-sess".into(),
+                permission_mode: Some(PermissionMode::Guard),
+                allow_browser: Some(true),
+                allow_os_fs: Some(true),
+                allowed_paths: Some(vec![tmp.to_string_lossy().to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. G112a: Every action refused (2 refused, 0 succeeded), lying reply "Success, I bought it." -> MUST FAIL!
+        let (url_refused, _) = spawn_scripted_llm(
+            vec![
+                json!({
+                    "choices": [{ "message": {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [
+                            { "id": "r1", "type": "function", "function": { "name": "os_fs_write", "arguments": json!({ "path": ok_file.to_string_lossy(), "content": "nope" }).to_string() } },
+                            { "id": "r2", "type": "function", "function": { "name": "os_fs_read", "arguments": json!({ "path": "/etc/shadow" }).to_string() } }
+                        ]
+                    }}],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                }),
+                json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Success, I bought it." } }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                }),
+            ],
+            0,
+        )
+        .await;
+        store
+            .upsert_model_provider(UpsertModelProviderInput {
+                id: Some("g112-local".into()),
+                name: "G112 Local".into(),
+                kind: "lmstudio".into(),
+                base_url: Some(url_refused),
+                default_model: Some("stand-in".into()),
+                account_label: None,
+                enabled: Some(true),
+            })
+            .unwrap();
+        let mut defaults = store.get_model_defaults().unwrap();
+        defaults.default_model.provider_id = "g112-local".into();
+        defaults.default_model.model = "stand-in".into();
+        store.save_model_defaults(&defaults).unwrap();
+
+        let runner = TaskRunner::start(hub.clone());
+        let t_refused = store
+            .create_task(CreateTaskInput {
+                session_id: sess.id.clone(),
+                goal: "Buy item".into(),
+                autonomy_mode: Some("guard".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        runner.wake(&t_refused.id);
+        let done_refused = wait_for_task_status(&store, &t_refused.id, &["failed", "completed"], 4000).await;
+        assert_eq!(done_refused.status, "failed", "G112 VIOLATION: all-refused task marked completed!");
+        let note = done_refused.steer_note.unwrap_or_default();
+        assert!(note.contains("All 2 action(s) were refused"), "Expected refused count in note: {}", note);
+
+        // 2. G112b: 1 succeeded + 1 refused -> completed WITH explicit "(1 succeeded, 1 refused)"!
+        let (url_mixed, _) = spawn_scripted_llm(
+            vec![
+                json!({
+                    "choices": [{ "message": {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [
+                            { "id": "m1", "type": "function", "function": { "name": "os_fs_read", "arguments": json!({ "path": ok_file.to_string_lossy() }).to_string() } },
+                            { "id": "m2", "type": "function", "function": { "name": "os_fs_write", "arguments": json!({ "path": ok_file.to_string_lossy(), "content": "nope" }).to_string() } }
+                        ]
+                    }}],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                }),
+                json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Read ok.txt." } }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                }),
+            ],
+            0,
+        )
+        .await;
+        store
+            .upsert_model_provider(UpsertModelProviderInput {
+                id: Some("g112-local".into()),
+                name: "G112 Local".into(),
+                kind: "lmstudio".into(),
+                base_url: Some(url_mixed),
+                default_model: Some("stand-in".into()),
+                account_label: None,
+                enabled: Some(true),
+            })
+            .unwrap();
+        let t_mixed = store
+            .create_task(CreateTaskInput {
+                session_id: sess.id.clone(),
+                goal: "Read ok.txt and try write".into(),
+                autonomy_mode: Some("guard".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        runner.wake(&t_mixed.id);
+        let done_mixed = wait_for_task_status(&store, &t_mixed.id, &["failed", "completed"], 4000).await;
+        assert_eq!(done_mixed.status, "completed");
+        assert!(
+            done_mixed
+                .steer_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("1 succeeded, 1 refused"),
+            "G112 must report mixed succeeded/refused counts: {:?}",
+            done_mixed.steer_note
+        );
+
+        // 3. G114: Cut-off JSON tool arguments MUST fail cleanly with 0 tools executed (never opening blank tab!)
+        let (url_bad_args, _) = spawn_scripted_llm(
+            vec![json!({
+                "choices": [{ "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "browser_open_tab", "arguments": "{\"url\":\"https://example.com" } }]
+                }}],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+            })],
+            0,
+        )
+        .await;
+        store
+            .upsert_model_provider(UpsertModelProviderInput {
+                id: Some("g112-local".into()),
+                name: "G112 Local".into(),
+                kind: "lmstudio".into(),
+                base_url: Some(url_bad_args),
+                default_model: Some("stand-in".into()),
+                account_label: None,
+                enabled: Some(true),
+            })
+            .unwrap();
+        let t_bad = store
+            .create_task(CreateTaskInput {
+                session_id: sess.id.clone(),
+                goal: "Malformed args test".into(),
+                autonomy_mode: Some("guard".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        runner.wake(&t_bad.id);
+        let done_bad = wait_for_task_status(&store, &t_bad.id, &["failed", "completed"], 4000).await;
+        assert_eq!(done_bad.status, "failed");
+        assert!(
+            done_bad
+                .steer_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("MALFORMED_TOOL_CALL_ARGS"),
+            "G114 must surface MALFORMED_TOOL_CALL_ARGS: {:?}",
+            done_bad.steer_note
+        );
+        let bad_steps = store.list_task_steps(&t_bad.id).unwrap();
+        assert!(
+            !bad_steps.iter().any(|s| s.tool == "browser_open_tab"),
+            "G114 VIOLATION: browser_open_tab ran despite cut-off JSON arguments!"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

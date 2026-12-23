@@ -3628,7 +3628,9 @@ impl UniversalMcpHub {
                     Ok(json!({ "tabs": filtered }))
                 }
                 "browser_open_tab" => {
-                    let url = str_arg(&args, "url").unwrap_or("about:blank");
+                    // G114: Require an explicit `url` argument so empty/cut-off args fail closed
+                    // instead of silently opening `about:blank` and logging ok.
+                    let url = req_str(&args, "url")?;
                     if let Err(reason) = self.ide_guard.check_url(url) {
                         let ev_kind = if reason.starts_with("CONTROL_ORIGIN_FORBIDDEN") {
                             "control_origin_blocked"
@@ -6683,10 +6685,19 @@ impl UniversalMcpHub {
                 }
 
                 "task_run" => {
+                    // G113: Stop task creation immediately when kill switch is tripped
+                    self.policy
+                        .kill_switch()
+                        .check()
+                        .map_err(|e| anyhow::anyhow!(e))?;
                     let goal = req_str(&args, "goal")?;
-                    let autonomy = str_arg(&args, "autonomyMode")
-                        .unwrap_or(session.permission_mode.as_str())
-                        .to_string();
+                    // G113: Clamp requested autonomyMode strictly to the calling session's own mode
+                    // (a Guard session can NEVER create an Ask or Auto task!).
+                    let requested_mode = str_arg(&args, "autonomyMode")
+                        .map(uab_core::PermissionMode::parse)
+                        .unwrap_or(session.permission_mode);
+                    let clamped_mode = session.permission_mode.strictest(requested_mode);
+                    let autonomy = clamped_mode.as_str().to_string();
                     let node_name = str_arg(&args, "node").unwrap_or("local").trim().to_string();
                     // G11: Reject remote nodes honestly until iroh remote execution transport is enabled
                     let local_id = self.mesh.local_node_id();
@@ -6698,19 +6709,28 @@ impl UniversalMcpHub {
                             node_name
                         );
                     }
-                    let cost_cap = args.get("costCapUsd").and_then(|v| v.as_f64());
+                    // G113: Clamp costCapUsd to the $50 maximum and maxSteps to 50 for MCP `task_run`
+                    let cost_cap = args
+                        .get("costCapUsd")
+                        .and_then(|v| v.as_f64())
+                        .map(|c| c.clamp(0.01, 50.0));
                     let max_steps = args
                         .get("maxSteps")
                         .and_then(|v| v.as_u64())
-                        .map(|n| n as u32);
+                        .map(|n| (n as u32).clamp(1, 50));
                     let record_replay = args
                         .get("recordReplay")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let autonomous = args
-                        .get("autonomous")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                    // G113: Never allow an autonomous task to recursively spawn another autonomous task;
+                    // MCP `task_run` creates a tracked record clamped to the session's mode and budget.
+                    let autonomous = if task_id_ref.is_some() {
+                        false
+                    } else {
+                        args.get("autonomous")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    };
                     let raw_seed_url = str_arg(&args, "seedUrl")
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"));
@@ -6727,6 +6747,15 @@ impl UniversalMcpHub {
                     } else {
                         None
                     };
+                    // G113: Capture any active parent task BEFORE creating the new child record so
+                    // `task_run` is recorded in the parent's steps rather than hidden!
+                    let parent_task_id = task_id_ref.map(str::to_string).or_else(|| {
+                        self.store
+                            .find_running_task_for_session(&session.id)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.id)
+                    });
                     let task = self.store.create_task(CreateTaskInput {
                         session_id: session.id.clone(),
                         goal: goal.to_string(),
@@ -6773,11 +6802,44 @@ impl UniversalMcpHub {
                         })?;
                     }
                     let updated = self.store.get_task(&task.id)?.unwrap_or(task);
+                    // G113: Record the `task_run` invocation in the parent task's StepLog when called
+                    // while a parent task is active!
+                    if let Some(ref parent_id) = parent_task_id
+                        && parent_id != &updated.id
+                        && let Ok(Some(parent_task)) = self.store.get_task(parent_id)
+                    {
+                        let _ = self.store.append_task_step(TaskStepRecord {
+                            id: String::new(),
+                            task_id: parent_id.clone(),
+                            step_index: parent_task.step_count + 1,
+                            ts: String::new(),
+                            session_id: session.id.clone(),
+                            agent: session.name.clone(),
+                            action_class: uab_core::ActionClass::M1.as_str().to_string(),
+                            ladder_rung: LadderRung::DomAx.as_str().to_string(),
+                            tool: "task_run".to_string(),
+                            origin: "local".to_string(),
+                            path_shape: format!("/tasks/{}", updated.id),
+                            provenance: "runtime".to_string(),
+                            critic_decision: None,
+                            gate_decision: "allow".to_string(),
+                            approval_id: None,
+                            digest_hash: None,
+                            result_code: "ok".to_string(),
+                            cost_tokens: 0,
+                            cost_usd: 0.0,
+                            latency_ms: 0,
+                            screenshot_ref: None,
+                        });
+                    }
                     self.emit("task:created", serde_json::to_value(&updated).unwrap());
                     if autonomous {
                         self.wake_task_runner(&updated.id);
                     }
-                    Ok(json!({ "task": updated }))
+                    Ok(json!({
+                        "task": updated,
+                        "kind": if updated.autonomous { "autonomous" } else { "record" }
+                    }))
                 }
                 "task_status" => {
                     let task_id = req_str(&args, "taskId")?;
@@ -6785,6 +6847,24 @@ impl UniversalMcpHub {
                         .store
                         .get_task(task_id)?
                         .ok_or_else(|| anyhow::anyhow!("Task \"{}\" not found", task_id))?;
+                    // G115: Limit `task_status` strictly to the calling session's own tasks!
+                    if task.session_id != session.id {
+                        let _ = self.store.record_audit(
+                            "task_status_denied",
+                            Some(&session.id),
+                            Some("task_status"),
+                            false,
+                            &format!(
+                                "Blocked cross-session task_status on task {} owned by {}",
+                                task.id, task.session_id
+                            ),
+                        );
+                        anyhow::bail!(
+                            "SCOPE_DENIED: task \"{}\" belongs to another session and cannot be inspected by session \"{}\".",
+                            task_id,
+                            session.name
+                        );
+                    }
                     let steps = self.store.list_task_steps(task_id)?;
                     let replays = self.store.list_replay_frames(task_id)?;
                     Ok(json!({

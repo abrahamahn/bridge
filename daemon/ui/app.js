@@ -722,23 +722,34 @@ function renderMissionControl() {
     });
     return;
   }
-  const statusLabel = (s) =>
-    s === 'waiting_human'
+  const statusLabel = (t) => {
+    const s = t.status;
+    if (t.autonomous === false) {
+      if (s === 'running' || s === 'queued') return 'Tracked record';
+      if (s === 'paused') return 'Tracked · paused';
+      return s ? `Tracked · ${s}` : 'Tracked record';
+    }
+    return s === 'waiting_human'
       ? 'Waiting approval'
       : s
         ? s.charAt(0).toUpperCase() + s.slice(1)
         : '';
+  };
   const capWord = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
   el.innerHTML = state.tasks
     .map((t) => {
       const dot =
-        t.status === 'running'
-          ? 'green'
-          : t.status === 'failed'
+        t.autonomous === false
+          ? t.status === 'failed'
             ? 'red'
-            : t.status === 'paused' || t.status === 'waiting_human' || t.status === 'queued'
-              ? 'amber'
-              : '';
+            : ''
+          : t.status === 'running'
+            ? 'green'
+            : t.status === 'failed'
+              ? 'red'
+              : t.status === 'paused' || t.status === 'waiting_human' || t.status === 'queued'
+                ? 'amber'
+                : '';
       const isTerminal = t.status === 'completed' || t.status === 'failed';
       const spentVal = Number(t.spentUsd || 0);
       const capLabel = `$${Number(t.costCapUsd || 1).toFixed(2)}`;
@@ -756,7 +767,7 @@ function renderMissionControl() {
           <div class="row-title-line">
             <i class="dot ${dot}"></i>
             <strong>${esc(t.goal)}</strong>
-            <span class="subtle">${esc(statusLabel(t.status))} · ${esc(capWord(t.autonomyMode || 'ask'))}</span>
+            <span class="subtle">${esc(statusLabel(t))} · ${esc(capWord(t.autonomyMode || 'ask'))}</span>
           </div>
           <div class="row-sub">${esc(meta.join(' · '))}</div>
         </div>
@@ -1196,21 +1207,43 @@ function renderApprovalsAndAudit() {
     aprEl.querySelectorAll('[data-apr]').forEach((b) => {
       b.addEventListener('click', async (ev) => {
         if (!ev.isTrusted || b.disabled) return;
+        const card = b.closest('.apr-card');
+        const cardBtns = card ? Array.from(card.querySelectorAll('[data-apr]')) : [b];
+        const origLabel = b.textContent;
+        cardBtns.forEach((btn) => { btn.disabled = true; });
+        b.textContent = b.dataset.st === 'rejected' ? 'Denying…' : 'Approving…';
         const payload = { status: b.dataset.st };
         if (b.dataset.allowOrigin === '1') {
           payload.allowCopiedFromOrigin = true;
         }
-        await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
-          method: 'POST',
-          headers: { 'X-Bridge-User-Gesture': 'trusted' },
-          body: JSON.stringify(payload),
-        });
+        try {
+          await api(`/api/approvals/${encodeURIComponent(b.dataset.apr)}/resolve`, {
+            method: 'POST',
+            headers: { 'X-Bridge-User-Gesture': 'trusted' },
+            body: JSON.stringify(payload),
+          });
+        } catch (e) {
+          toast(e?.message || 'Approval update failed', true);
+          b.textContent = origLabel;
+          cardBtns.forEach((btn) => { btn.disabled = false; });
+        }
         refreshAll();
       });
     });
 
     // 7 Card Rules: focus Deny by default when a new consequential approval appears on the active Approvals tab.
-    const CONSEQUENTIAL_CATS = new Set(['payment', 'send', 'delete', 'calendar_save', 'price_change', 'shell_command', 'authority']);
+    const CONSEQUENTIAL_CATS = new Set([
+      'payment',
+      'send',
+      'delete',
+      'calendar_save',
+      'price_change',
+      'shell_command',
+      'authority',
+      'code_exec_write',
+      'mcp_rugpull',
+      'mcp_new_tool',
+    ]);
     const firstConseq = pendingApprovals.find((a) => CONSEQUENTIAL_CATS.has(a.category));
     const osTabActive = document.getElementById('tab-os')?.classList.contains('active');
     const activeTag = document.activeElement?.tagName;
@@ -1752,6 +1785,12 @@ function wireEvents() {
     ev.preventDefault();
     const workspace = $('ide-workspace')?.value?.trim() || '';
     if (!workspace) return;
+    const startBtn = $('ide-start-btn');
+    if (startBtn?.disabled) return;
+    if (startBtn) {
+      startBtn.disabled = true;
+      startBtn.textContent = 'Starting…';
+    }
     try {
       const res = await api('/api/ide/start', {
         method: 'POST',
@@ -1760,17 +1799,33 @@ function wireEvents() {
       state.ide = res.ide || null;
       renderIde();
     } catch (e) {
-      toast(e.message);
+      toast(e.message, true);
+    } finally {
+      if (startBtn) {
+        startBtn.textContent = 'Start IDE';
+        startBtn.disabled = Boolean(state.ide && !state.ide.versionOk);
+      }
     }
   });
 
   $('ide-stop-btn')?.addEventListener('click', async () => {
+    const stopBtn = $('ide-stop-btn');
+    if (stopBtn?.disabled) return;
+    if (stopBtn) {
+      stopBtn.disabled = true;
+      stopBtn.textContent = 'Stopping…';
+    }
     try {
       const res = await api('/api/ide/stop', { method: 'POST', body: '{}' });
       state.ide = res.ide || null;
       renderIde();
     } catch (e) {
-      toast(e.message);
+      toast(e.message, true);
+    } finally {
+      if (stopBtn) {
+        stopBtn.disabled = false;
+        stopBtn.textContent = 'Stop IDE';
+      }
     }
   });
 

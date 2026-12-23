@@ -214,6 +214,13 @@ const fixtureServer = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (u.pathname === '/g105-popup-core') {
+    const target = u.searchParams.get('to') || 'http://127.0.0.1:4890/';
+    const escAttr = target.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><head><title>G105 Popup Probe</title></head><body><h1>Popup Probe</h1><button type="button" id="pop-core" data-target="${escAttr}" onclick="window.open(this.dataset.target, '_blank')">Open Core Popup</button><a id="link-core" href="${escAttr}" target="_blank">Open Core Link</a></body></html>`);
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   if (u.pathname === '/agent-a') {
     res.end(`<!doctype html><html><head><title>Agent A Workspace</title></head><body>
@@ -3020,6 +3027,32 @@ mobPage.cdp.close();
     );
     await mcpCall(g105Auto.token, 'browser_close_tab', { tabId: redirTabId }).catch(() => {});
   }
+
+  // 5b. G105 + G117 attack 5: window.open popup to Core MUST be blocked (`popupBlocked: true`)!
+  const popCoreUrl = `${FIXTURE_BASE}/g105-popup-core?to=${encodeURIComponent(`${CORE_URL}/`)}`;
+  await apiCore(`/api/sessions/${g105Auto.session.id}/seed-url`, {
+    method: 'POST',
+    body: JSON.stringify({ url: popCoreUrl }),
+  });
+  const popTabRes = await mcpCall(g105Auto.token, 'browser_open_tab', { url: popCoreUrl });
+  assert.equal(rpcErr(popTabRes), false, `G105 popup fixture open failed: ${rpcText(popTabRes)}`);
+  const popTabId = JSON.parse(rpcText(popTabRes)).tab.id;
+  const popSnap = parseSnapshot(await mcpCall(g105Auto.token, 'browser_snapshot', { tabId: popTabId }));
+  const popCoreBtn = popSnap.elements.find((e) => e.label === 'Open Core Popup');
+  assert.ok(popCoreBtn?.ref, 'G105/G117: Open Core Popup button missing');
+  const popClickRes = await mcpCall(g105Auto.token, 'browser_click', { tabId: popTabId, target: popCoreBtn.ref });
+  assert.equal(rpcErr(popClickRes), false, `G105 popup click errored: ${rpcText(popClickRes)}`);
+  const popClickJson = JSON.parse(rpcText(popClickRes));
+  assert.equal(
+    popClickJson.popupBlocked,
+    true,
+    `G105/G117 VIOLATION: window.open popup to Core did not report popupBlocked=true: ${JSON.stringify(popClickJson)}`,
+  );
+  assert.ok(
+    String(popClickJson.blockedPopupUrl || '').startsWith(CORE_URL),
+    `G105/G117 expected Core URL in blockedPopupUrl: ${JSON.stringify(popClickJson)}`,
+  );
+  await mcpCall(g105Auto.token, 'browser_close_tab', { tabId: popTabId }).catch(() => {});
 
   // 6. G107 LIVE IME + G109 LIVE 390px Send button + G111 LIVE 44px phone nav tabs & connected browser hint!
   await signedCorePage.cdp.send('Emulation.setDeviceMetricsOverride', {

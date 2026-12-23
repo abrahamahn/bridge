@@ -205,12 +205,53 @@ export function createStandinModelServer() {
       req.on('end', () => {
         try {
           const parsed = JSON.parse(raw || '{}');
-          const items = Array.isArray(parsed)
-            ? parsed
-            : Array.isArray(parsed.replies)
-              ? parsed.replies
-              : [parsed];
-          if (parsed && !Array.isArray(parsed) && parsed.replace === true) {
+          const REPLY_KEYS = [
+            'text',
+            'content',
+            'tool_calls',
+            'status',
+            'body',
+            'delayMs',
+            'malformedJson',
+            'abortMidStream',
+            'resolveFromLastTool',
+            'usage',
+            'stream',
+            'rawBody',
+            'finish_reason',
+          ];
+          const isValidReplyObj = (obj) =>
+            Boolean(obj && typeof obj === 'object' && !Array.isArray(obj) && REPLY_KEYS.some((k) => k in obj));
+
+          let items = null;
+          let shouldReplace = false;
+          if (Array.isArray(parsed)) {
+            items = parsed;
+          } else if (parsed && typeof parsed === 'object') {
+            if (Array.isArray(parsed.responses)) {
+              items = parsed.responses;
+              shouldReplace = parsed.append === true ? false : parsed.replace !== false;
+            } else if (Array.isArray(parsed.replies)) {
+              items = parsed.replies;
+              shouldReplace = parsed.replace === true;
+            } else if (isValidReplyObj(parsed)) {
+              items = [parsed];
+              shouldReplace = parsed.replace === true;
+            }
+          }
+          // G117: Reject wrong/unknown keys loudly with 400 instead of silently queueing `{}`
+          if (!items || items.length === 0 || !items.every(isValidReplyObj)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error:
+                  'Invalid /api/script payload: provide a non-empty "responses" or "replies" array of reply objects (keys: text, content, tool_calls, status, body, delayMs, malformedJson, abortMidStream, usage, resolveFromLastTool).',
+              }),
+            );
+            return;
+          }
+          if (shouldReplace) {
             queue.length = 0;
           }
           for (const item of items) {

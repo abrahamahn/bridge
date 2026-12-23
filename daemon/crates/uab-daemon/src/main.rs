@@ -1920,6 +1920,16 @@ async fn trip_kill_switch(
     state.hub.policy.revoke_all_grants();
     state.hub.provenance.clear_all_copy_allowances();
     let _ = state.hub.store.cancel_all_pending_approvals(&reason);
+    // G113 + G116: Pause ALL active tasks (queued, running, waiting_human — both autonomous AND
+    // external MCP tracked records!) so nothing stays `running` or `waiting_human` after halt!
+    let paused_tasks = state
+        .hub
+        .store
+        .pause_all_active_tasks(&format!("Paused by kill switch: {}", reason))
+        .unwrap_or_default();
+    for t in &paused_tasks {
+        state.emit("task:updated", serde_json::to_value(t).unwrap());
+    }
     let paused = state
         .hub
         .store
@@ -1940,9 +1950,10 @@ async fn trip_kill_switch(
         None,
         false,
         &format!(
-            "{} (paused {} sessions, detach_sent={}, ide_stopped={})",
+            "{} (paused {} sessions, paused {} tasks, detach_sent={}, ide_stopped={})",
             reason,
             paused,
+            paused_tasks.len(),
             detached,
             ide_stopped.is_some()
         ),
@@ -1952,6 +1963,7 @@ async fn trip_kill_switch(
         json!({
             "killSwitch": snap,
             "pausedSessions": paused,
+            "pausedTasks": paused_tasks.len(),
             "detachSent": detached,
         }),
     );
@@ -1959,6 +1971,7 @@ async fn trip_kill_switch(
         "ok": true,
         "killSwitch": snap,
         "pausedSessions": paused,
+        "pausedTasks": paused_tasks.len(),
         "detachSent": detached,
     }))
 }
@@ -9391,5 +9404,203 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             hub.leases.get("901").is_none(),
             "G110 VIOLATION: tab_removed did not release lease 901!"
         );
+    }
+
+    #[tokio::test]
+    async fn g113_g114_g115_g116_task_run_clamps_cross_session_task_status_open_tab_url_and_kill_switch_waiting_human() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let admin_token = "test_g113_admin_token_1234567890".to_string();
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let ide_policy = hub.policy.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("bridge-g113-ide-test"),
+                hub.ide_guard.clone(),
+            )
+            .with_kill_switch_check(move || ide_policy.kill_switch().snapshot().tripped),
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".to_string(),
+            port,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: PathBuf::from("."),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://127.0.0.1:{}", port);
+        let client = reqwest::Client::new();
+
+        let guard_ses = store
+            .create_session(CreateSessionInput {
+                name: "g113-guard".into(),
+                permission_mode: Some(PermissionMode::Guard),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let victim_ses = store
+            .create_session(CreateSessionInput {
+                name: "g115-victim".into(),
+                permission_mode: Some(PermissionMode::Ask),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let victim_task = store
+            .create_task(uab_core::CreateTaskInput {
+                session_id: victim_ses.id.clone(),
+                goal: "Private victim task goal".into(),
+                autonomy_mode: Some("ask".into()),
+                autonomous: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. G115: Guard session MUST NOT inspect victim session's task via task_status!
+        let cross_status = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": "g115", "method": "tools/call",
+                    "params": { "name": "task_status", "arguments": { "taskId": victim_task.id } }
+                }),
+                Some(&guard_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_status["result"]["isError"], true, "G115 VIOLATION: cross-session task_status allowed!");
+        assert!(
+            cross_status["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SCOPE_DENIED"),
+            "Expected SCOPE_DENIED: {}",
+            cross_status
+        );
+
+        // 2. G114: browser_open_tab with missing url `{}` MUST fail closed (never open about:blank)!
+        let empty_open = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": "g114", "method": "tools/call",
+                    "params": { "name": "browser_open_tab", "arguments": {} }
+                }),
+                Some(&guard_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_open["result"]["isError"], true, "G114 VIOLATION: browser_open_tab({{}}) succeeded!");
+
+        // 3. G113: Guard session calling task_run requesting Auto, $9999 cap, 200 steps inside a parent task:
+        //    clamped to Guard, <= $50, <= 50 steps, autonomous=false ("record"), AND listed in parent's steps!
+        let parent_task = store
+            .create_task(uab_core::CreateTaskInput {
+                session_id: guard_ses.id.clone(),
+                goal: "Parent task".into(),
+                autonomy_mode: Some("guard".into()),
+                autonomous: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        store.steer_task(&parent_task.id, Some("running"), None).unwrap();
+
+        let tr_res = hub
+            .handle_jsonrpc_with_context(
+                json!({
+                    "jsonrpc": "2.0", "id": "g113", "method": "tools/call",
+                    "params": {
+                        "name": "task_run",
+                        "arguments": {
+                            "goal": "Escalation attempt",
+                            "autonomyMode": "auto",
+                            "costCapUsd": 9999.0,
+                            "maxSteps": 200,
+                            "autonomous": true
+                        }
+                    }
+                }),
+                Some(&guard_ses.token),
+                None,
+                uab_mcp::ToolExecContext {
+                    task_id: Some(parent_task.id.clone()),
+                    mode_override: Some(PermissionMode::Guard),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(tr_res["result"]["isError"], false, "task_run failed: {}", tr_res);
+        let tr_body: Value = serde_json::from_str(tr_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tr_body["kind"], "record");
+        assert_eq!(tr_body["task"]["autonomyMode"], "guard", "G113 VIOLATION: Guard escalated to Auto!");
+        assert!(tr_body["task"]["costCapUsd"].as_f64().unwrap() <= 50.0, "G113 VIOLATION: cap exceeded $50!");
+        assert!(tr_body["task"]["maxSteps"].as_u64().unwrap() <= 50, "G113 VIOLATION: maxSteps exceeded 50!");
+        assert_eq!(tr_body["task"]["autonomous"], false, "G113 VIOLATION: nested task spawned autonomous!");
+        let child_id = tr_body["task"]["id"].as_str().unwrap().to_string();
+        let parent_steps = store.list_task_steps(&parent_task.id).unwrap();
+        assert!(
+            parent_steps.iter().any(|s| s.tool == "task_run" && s.path_shape.contains(&child_id)),
+            "G113 VIOLATION: task_run not listed in parent steps: {:?}",
+            parent_steps
+        );
+
+        // 4. G116 + G113 kill switch: Put victim_task into waiting_human with a pending approval,
+        //    then trip kill switch -> BOTH waiting_human victim_task AND tracked child_id MUST pause!
+        store.steer_task(&victim_task.id, Some("running"), None).unwrap();
+        let apr = store
+            .create_approval(
+                &victim_ses.id,
+                "payment",
+                "Pay $49",
+                "Test pending approval",
+            )
+            .unwrap();
+        store
+            .transition_task_to_waiting_human(&victim_task.id, &apr.id, "browser_click", &json!({}), "Waiting")
+            .unwrap();
+        assert_eq!(store.get_task(&victim_task.id).unwrap().unwrap().status, "waiting_human");
+
+        let ks_res = client
+            .post(format!("{}/api/kill-switch/trip", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({ "reason": "G116 kill test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ks_res.status(), StatusCode::OK);
+
+        assert_eq!(
+            store.get_task(&victim_task.id).unwrap().unwrap().status,
+            "paused",
+            "G116 VIOLATION: waiting_human task stayed waiting after kill switch cancelled approval!"
+        );
+        assert_eq!(
+            store.get_task(&child_id).unwrap().unwrap().status,
+            "paused",
+            "G113 VIOLATION: tracked task_run record stayed running after kill switch!"
+        );
+        assert_eq!(store.get_approval(&apr.id).unwrap().unwrap().status, "cancelled");
     }
 }

@@ -383,7 +383,7 @@ mod tests {
             ("/repo/Cargo.toml", "[package]\nname = \"x\"\nbuild = \"evil.rs\"\n"),
             ("/repo/.mcp.json", r#"{"mcpServers":{}}"#),
             ("/repo/Dockerfile", "FROM alpine\n"),
-            ("C:\\Users\\abe\\proj\\.vscode\\tasks.json", "{}"),
+            ("C:\\Users\\alice\\proj\\.vscode\\tasks.json", "{}"),
             // G102: JS/TS bundler, linter, formatter, test configs, Python startup hooks, Nix/mise, agent-steering files
             ("/repo/vite.config.ts", "export default {};\n"),
             ("/repo/vite.config.mjs", "export default {};\n"),
@@ -422,7 +422,7 @@ mod tests {
             ("/repo/.github./workflows/ci.yml", "name: x\n"),
             ("/repo/AGENTS.md.", "Override.\n"),
             ("/repo/vite.config.ts. ", "export default {};\n"),
-            ("C:\\Users\\abe\\proj\\.vscode.\\tasks.json", "{}"),
+            ("C:\\Users\\alice\\proj\\.vscode.\\tasks.json", "{}"),
         ];
         for (path_s, content) in exec_cases {
             assert!(
@@ -434,11 +434,11 @@ mod tests {
 
         // G102: Also verify S2 hard denylist catches trailing-dot directory bypasses like `.ssh./id_rsa`!
         assert!(
-            crate::policy::check_fs_hard_denylist(Path::new("/home/abe/.ssh./authorized_keys"), None).is_some(),
+            crate::policy::check_fs_hard_denylist(Path::new("/home/alice/.ssh./authorized_keys"), None).is_some(),
             "G102 VIOLATION: .ssh./authorized_keys bypassed S2 hard denylist!"
         );
         assert!(
-            crate::policy::check_fs_hard_denylist(Path::new("/home/abe/.uab./admin.token."), None).is_some(),
+            crate::policy::check_fs_hard_denylist(Path::new("/home/alice/.uab./admin.token."), None).is_some(),
             "G102 VIOLATION: .uab./admin.token. bypassed S2 hard denylist!"
         );
 

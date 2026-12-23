@@ -399,6 +399,26 @@ async function maybeNotifyWake(cards) {
   }
 }
 
+function renderMobileDetail(detail) {
+  const lines = String(detail || '')
+    .split('\n')
+    .filter((l) => l.length > 0);
+  if (lines.length <= 1) {
+    return `<div class="m-meta">${esc(detail)}</div>`;
+  }
+  return `<div class="m-detail-lines">${lines
+    .map((line) => {
+      if (line.startsWith('- ')) {
+        return `<div class="m-diff-line m-diff-old">${esc(line)}</div>`;
+      }
+      if (line.startsWith('+ ')) {
+        return `<div class="m-diff-line m-diff-new">${esc(line)}</div>`;
+      }
+      return `<div class="m-meta">${esc(line)}</div>`;
+    })
+    .join('')}</div>`;
+}
+
 async function refreshCards(dev) {
   const listEl = $('m-cards-list');
   try {
@@ -447,7 +467,7 @@ async function refreshCards(dev) {
           <div class="m-meta">Origin: <strong>${esc(card.originHost)}</strong></div>
           ${card.amount ? `<div class="m-meta">Amount: <strong>${esc(card.amount)}</strong></div>` : ''}
           ${card.recipient ? `<div class="m-meta">Recipient: <strong>${esc(card.recipient)}</strong></div>` : ''}
-          <div class="m-meta">${esc(item.detail)}</div>
+          ${renderMobileDetail(item.detail)}
           <div class="m-actions">
             <button class="m-btn m-btn-danger" data-sign-apr="${esc(card.approvalId)}" data-dec="rejected">Deny</button>
             <button class="m-btn m-btn-primary" data-sign-apr="${esc(card.approvalId)}" data-dec="approved" data-arm="1" disabled>Approve (1s)</button>

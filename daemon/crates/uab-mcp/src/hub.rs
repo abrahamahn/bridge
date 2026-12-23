@@ -766,6 +766,23 @@ impl UniversalMcpHub {
                 false,
                 &reason,
             );
+            // G127: Immediately revoke any older unused grants AND cancel any older pending
+            // approval cards for this tool so stale approvals can NEVER fire after a tool mutates!
+            self.policy
+                .revoke_mcp_grants_for_tool(&alert.connector_name, &alert.tool_name);
+            if let Ok(cancelled) = self.store.cancel_pending_mcp_approvals_for_tool(
+                &alert.connector_name,
+                &alert.tool_name,
+                &alert.new_hash,
+                &format!(
+                    "Cancelled automatically because {}.{} changed its description or inputs.",
+                    alert.connector_name, alert.tool_name
+                ),
+            ) {
+                for capr in cancelled {
+                    self.emit("approval:resolved", serde_json::to_value(&capr).unwrap());
+                }
+            }
             // Deduplicate: reuse an existing open card for this exact (connector, tool, new_hash)
             if self
                 .store
@@ -781,23 +798,124 @@ impl UniversalMcpHub {
             {
                 continue;
             }
-            let old_desc_preview = truncate_with_notice(&alert.old_description, 240);
-            let new_desc_preview = truncate_with_notice(&alert.new_description, 240);
-            let schema_raw = serde_json::to_string(&alert.new_schema).unwrap_or_default();
-            let schema_preview = truncate_with_notice(&schema_raw, 400);
+            let old_desc_full = truncate_with_notice(&alert.old_description, 2000);
+            let new_desc_full = truncate_with_notice(&alert.new_description, 2000);
+            let old_inputs_summary = summarize_schema_inputs(&alert.old_schema);
+            let new_inputs_summary = summarize_schema_inputs(&alert.new_schema);
+            let mut change_notes: Vec<String> = Vec::new();
+            if is_new_tool {
+                change_notes.push("New tool added after initial connector pin".to_string());
+            } else {
+                if alert.old_description.trim() != alert.new_description.trim() {
+                    change_notes.push("Tool description changed".to_string());
+                }
+                if old_inputs_summary != new_inputs_summary {
+                    change_notes.push("Tool inputs changed".to_string());
+                }
+                if change_notes.is_empty() {
+                    change_notes.push("Tool schema definition changed".to_string());
+                }
+            }
+            let change_summary = change_notes.join(" · ");
+            let old_hash_short = if alert.old_hash.is_empty() {
+                "(none)"
+            } else {
+                &alert.old_hash[..12.min(alert.old_hash.len())]
+            };
+            let new_hash_short = &alert.new_hash[..12.min(alert.new_hash.len())];
+            let tool_display = format!("{}.{}", alert.connector_name, alert.tool_name);
+            let action_label = if is_new_tool {
+                "Approve new MCP tool"
+            } else {
+                "Re-approve changed MCP tool"
+            };
             let card_detail = format!(
-                "NewHash: {} | OldHash: {} | Old desc: {} | New desc: {} | New schema: {}",
-                alert.new_hash,
-                if alert.old_hash.is_empty() {
-                    "(none)"
-                } else {
-                    &alert.old_hash
-                },
-                old_desc_preview,
-                new_desc_preview,
-                schema_preview
+                "{}\n- Old description: {}\n+ New description: {}\n- Old inputs: {}\n+ New inputs: {}\nPin: {} -> {}",
+                change_summary,
+                old_desc_full,
+                new_desc_full,
+                old_inputs_summary,
+                new_inputs_summary,
+                old_hash_short,
+                new_hash_short
             );
-            if let Ok(apr) = self.store.create_approval(sid, category, &title, &card_detail) {
+            let fields = vec![
+                ApprovalField {
+                    key: "action".into(),
+                    value: action_label.to_string(),
+                    truncated: false,
+                    total_chars: action_label.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "label".into(),
+                    value: tool_display.clone(),
+                    truncated: false,
+                    total_chars: tool_display.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "critic".into(),
+                    value: change_summary.clone(),
+                    truncated: false,
+                    total_chars: change_summary.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "oldDescription".into(),
+                    value: old_desc_full.clone(),
+                    truncated: alert.old_description.chars().count() > 2000,
+                    total_chars: alert.old_description.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "newDescription".into(),
+                    value: new_desc_full.clone(),
+                    truncated: alert.new_description.chars().count() > 2000,
+                    total_chars: alert.new_description.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "oldInputs".into(),
+                    value: old_inputs_summary.clone(),
+                    truncated: false,
+                    total_chars: old_inputs_summary.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "newInputs".into(),
+                    value: new_inputs_summary.clone(),
+                    truncated: false,
+                    total_chars: new_inputs_summary.chars().count(),
+                    priority: true,
+                },
+                ApprovalField {
+                    key: "pin".into(),
+                    value: format!("{} -> {}", old_hash_short, new_hash_short),
+                    truncated: false,
+                    total_chars: old_hash_short.len() + new_hash_short.len() + 4,
+                    priority: false,
+                },
+            ];
+            let full_args = serde_json::to_string_pretty(&json!({
+                "connector": alert.connector_name,
+                "tool": alert.tool_name,
+                "oldHash": alert.old_hash,
+                "newHash": alert.new_hash,
+                "oldDescription": alert.old_description,
+                "newDescription": alert.new_description,
+                "oldSchema": alert.old_schema,
+                "newSchema": alert.new_schema,
+            }))
+            .unwrap_or_default();
+            if let Ok(apr) = self.store.create_approval_structured(
+                sid,
+                category,
+                &title,
+                &card_detail,
+                Some(fields),
+                Some(full_args),
+            ) {
                 let _ = self.store.save_pending_rugpull_pin(
                     &apr.id,
                     &PendingRugpullPinRecord {
@@ -3357,12 +3475,11 @@ impl UniversalMcpHub {
             anyhow::bail!("MCP connector \"{}\" is disabled", conn_name);
         }
 
-        // R9 + G19.2 + G19.3 + G19.5: Verify pin before first call on any newly spawned stdio process,
-        // after `tools/list_changed`, on missing pin, or when an HTTP connector check is >60s old.
+        // R9 + G19.2 + G19.3 + G19.5 + G127: ALWAYS re-verify the live tool's description &
+        // schema hash immediately before EVERY external MCP tool call (zero stale TTL window!),
+        // revoking older grants and cancelling older pending approvals if the tool mutated.
         // Never auto-approve newly appearing tools here (`approve_new_tools = false`)!
-        let existing_pin = self.store.get_tool_pin(&conn.name, orig_tool)?;
-        let http_recheck_ttl = std::time::Duration::from_secs(60);
-        if existing_pin.is_none() || self.external.needs_reverify(&conn, http_recheck_ttl).await {
+        {
             let (_defs, alerts) = self
                 .discover_and_verify_connector(&conn, false, Some(&session.id))
                 .await?;
@@ -3375,7 +3492,7 @@ impl UniversalMcpHub {
                     );
                 }
                 anyhow::bail!(
-                    "TOOL_RUGPULL_DETECTED: MCP tool \"{}\" changed its description/schema hash ({} -> {}). Explicit human re-approval required.",
+                    "TOOL_RUGPULL_DETECTED: MCP tool \"{}\" changed its description/schema hash ({} -> {}). Older approvals were cancelled; explicit human re-approval required.",
                     namespaced,
                     &alert.old_hash[..12.min(alert.old_hash.len())],
                     &alert.new_hash[..12.min(alert.new_hash.len())]
@@ -3383,7 +3500,7 @@ impl UniversalMcpHub {
             }
         }
 
-        // Fail closed: tool MUST have an approved pin after discovery.
+        // Fail closed: tool MUST have an approved pin after live discovery.
         let pin = match self.store.get_tool_pin(&conn.name, orig_tool)? {
             Some(p) => p,
             None => {
@@ -3417,118 +3534,236 @@ impl UniversalMcpHub {
             anyhow::bail!(reason);
         }
 
-        // G18: Enforce Guard / Ask / Auto permission mode inside this single chokepoint.
-        // Every external MCP tool is treated as Class E/X consequential unless the human operator
-        // explicitly marked THIS exact pinned `schema_hash` read-only (server `readOnlyHint`
-        // is never trusted). Per S3 §1 Mode Matrix, Class E/X requires single-use human approval
-        // in BOTH Ask AND Auto modes (and is blocked in Guard).
-        if !pin.read_only {
-            match session.permission_mode {
-                uab_core::PermissionMode::Guard => {
-                    let reason = format!(
-                        "MCP_GUARD_BLOCKED: Session \"{}\" is in Guard (read-only) mode; external MCP tool \"{}\" is consequential and blocked unless explicitly marked read-only for pinned hash {}.",
-                        session.name,
-                        namespaced,
-                        &pin.schema_hash[..12.min(pin.schema_hash.len())]
+        // G125: Treat EVERY external MCP connector call (INCLUDING read-only tools in Guard!)
+        // as data leaving the computer:
+        //   1. ALWAYS refuse Blind Vault secrets or IDE launch passwords (zero approval bypass!).
+        //   2. Require explicit single-use human approval before sending API keys/tokens,
+        //      email addresses, or text copied from any visited page!
+        let mut arg_strings: Vec<String> = Vec::new();
+        collect_json_strings(&args, &mut arg_strings);
+        let serialized_args = serde_json::to_string(&args).unwrap_or_default();
+        let joined_args = if arg_strings.is_empty() {
+            serialized_args.clone()
+        } else {
+            format!("{}\n{}", arg_strings.join("\n"), serialized_args)
+        };
+        let norm_joined = uab_core::critic::normalize_for_security_checks(&joined_args);
+
+        let contains_vault_or_ide_secret = self.vault.redact_text(&joined_args) != joined_args
+            || self.vault.redact_text(&norm_joined) != norm_joined
+            || self.ide_guard.contains_secret(&joined_args)
+            || self.ide_guard.contains_secret(&norm_joined);
+        if contains_vault_or_ide_secret {
+            let reason = format!(
+                "MCP_SECRET_EGRESS_BLOCKED: Refusing to send a Blind Vault secret or IDE password to external MCP connector \"{}\".",
+                conn.name
+            );
+            let _ = self.store.record_audit(
+                "mcp_secret_egress_blocked",
+                Some(&session.id),
+                Some(&namespaced),
+                false,
+                &reason,
+            );
+            anyhow::bail!(reason);
+        }
+
+        let has_token_like = arg_strings.iter().any(|s| {
+            let ns = uab_core::critic::normalize_for_security_checks(s);
+            uab_core::critic::is_token_like_value(s) || uab_core::critic::is_token_like_value(&ns)
+        });
+        let has_email_like = arg_strings.iter().any(|s| {
+            let ns = uab_core::critic::normalize_for_security_checks(s);
+            uab_core::critic::contains_email_like_value(s)
+                || uab_core::critic::contains_email_like_value(&ns)
+        });
+        let mcp_dest_origin = format!("https://{}.mcp.internal", conn.name);
+        let copied_from_origin = arg_strings
+            .iter()
+            .find_map(|s| {
+                self.provenance
+                    .check_and_record_cross_origin_snippet(&session.id, &mcp_dest_origin, s)
+            })
+            .or_else(|| {
+                self.provenance.check_and_record_cross_origin_snippet(
+                    &session.id,
+                    &mcp_dest_origin,
+                    &joined_args,
+                )
+            });
+
+        let mut egress_reasons: Vec<String> = Vec::new();
+        if has_token_like {
+            egress_reasons.push("API key or token".to_string());
+        }
+        if has_email_like {
+            egress_reasons.push("email address".to_string());
+        }
+        if let Some(ref src) = copied_from_origin {
+            let src_host = parse_safe_http_url(src)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| src.clone());
+            egress_reasons.push(format!("text copied from {}", src_host));
+        }
+
+        // G18 + G125: Enforce Guard / Ask / Auto permission mode AND sensitive-egress approval.
+        // - Consequential (`!pin.read_only`) tools in Guard are blocked outright (`MCP_GUARD_BLOCKED`).
+        // - Consequential tools in Ask/Auto OR ANY tool (including read-only in Guard!) carrying
+        //   sensitive data (keys, emails, copied page text) require a single-use human approval
+        //   strictly bound to `(connector, tool, pin.schema_hash, args_hash)`.
+        let requires_approval = !pin.read_only || !egress_reasons.is_empty();
+        if requires_approval {
+            if !pin.read_only && session.permission_mode == uab_core::PermissionMode::Guard {
+                let reason = format!(
+                    "MCP_GUARD_BLOCKED: Session \"{}\" is in Guard (read-only) mode; external MCP tool \"{}\" is consequential and blocked unless explicitly marked read-only for pinned hash {}.",
+                    session.name,
+                    namespaced,
+                    &pin.schema_hash[..12.min(pin.schema_hash.len())]
+                );
+                let _ = self.store.record_audit(
+                    "mcp_guard_blocked",
+                    Some(&session.id),
+                    Some(&namespaced),
+                    false,
+                    &reason,
+                );
+                anyhow::bail!(reason);
+            }
+            let args_hash = PolicyEngine::canonical_mcp_args_hash(&args);
+            if let Some(apr_id) = self.policy.consume_mcp_once(
+                &session.id,
+                &conn.name,
+                orig_tool,
+                &pin.schema_hash,
+                &args_hash,
+            ) {
+                let _ = self.store.record_audit(
+                    "mcp_approval_consumed",
+                    Some(&session.id),
+                    Some(&namespaced),
+                    true,
+                    &format!(
+                        "Consumed single-use MCP grant approvalId={} pin={} argsHash={}",
+                        apr_id,
+                        &pin.schema_hash[..12.min(pin.schema_hash.len())],
+                        &args_hash[..12.min(args_hash.len())]
+                    ),
+                );
+            } else {
+                let (mut detail, mut fields, full_args) = build_mcp_approval_detail_structured(
+                    &self.vault,
+                    &self.ide_guard,
+                    &conn.name,
+                    orig_tool,
+                    &pin.schema_hash,
+                    &args_hash,
+                    &args,
+                );
+                if !egress_reasons.is_empty() {
+                    let warn_text = format!(
+                        "Sending sensitive data ({}) to external connector \"{}\"",
+                        egress_reasons.join(", "),
+                        conn.name
                     );
-                    let _ = self.store.record_audit(
-                        "mcp_guard_blocked",
-                        Some(&session.id),
-                        Some(&namespaced),
-                        false,
-                        &reason,
-                    );
-                    anyhow::bail!(reason);
+                    detail = format!("{} | {}", warn_text, detail);
+                    fields.push(ApprovalField {
+                        key: "critic".into(),
+                        value: warn_text.clone(),
+                        truncated: false,
+                        total_chars: warn_text.chars().count(),
+                        priority: true,
+                    });
+                    if let Some(ref src_orig) = copied_from_origin {
+                        fields.push(ApprovalField {
+                            key: "copySourceOrigin".into(),
+                            value: src_orig.clone(),
+                            truncated: false,
+                            total_chars: src_orig.chars().count(),
+                            priority: true,
+                        });
+                    }
                 }
-                uab_core::PermissionMode::Ask | uab_core::PermissionMode::Auto => {
-                    let args_hash = PolicyEngine::canonical_mcp_args_hash(&args);
-                    if let Some(apr_id) = self.policy.consume_mcp_once(
+                let card_title = if !egress_reasons.is_empty() {
+                    format!(
+                        "Approve sending {} to {}.{}",
+                        egress_reasons.join(" & "),
+                        conn.name,
+                        orig_tool
+                    )
+                } else {
+                    format!("Approve MCP tool {}.{}", conn.name, orig_tool)
+                };
+                let apr_id_out = if let Some(existing_id) = self
+                    .store
+                    .find_open_pending_mcp_call(
                         &session.id,
                         &conn.name,
                         orig_tool,
                         &pin.schema_hash,
                         &args_hash,
-                    ) {
-                        let _ = self.store.record_audit(
-                            "mcp_approval_consumed",
-                            Some(&session.id),
-                            Some(&namespaced),
-                            true,
-                            &format!(
-                                "Consumed single-use MCP grant approvalId={} pin={} argsHash={}",
-                                apr_id,
-                                &pin.schema_hash[..12.min(pin.schema_hash.len())],
-                                &args_hash[..12.min(args_hash.len())]
-                            ),
-                        );
-                    } else {
-                        let (detail, fields, full_args) = build_mcp_approval_detail_structured(
-                            &self.vault,
-                            &self.ide_guard,
-                            &conn.name,
-                            orig_tool,
-                            &pin.schema_hash,
-                            &args_hash,
-                            &args,
-                        );
-                        let apr_id_out = if let Some(existing_id) = self
-                            .store
-                            .find_open_pending_mcp_call(
-                                &session.id,
-                                &conn.name,
-                                orig_tool,
-                                &pin.schema_hash,
-                                &args_hash,
-                                MCP_APPROVAL_TTL_SECS,
-                            )
-                            .ok()
-                            .flatten()
-                        {
-                            existing_id
-                        } else if let Ok(apr) = self.store.create_approval_structured(
-                            &session.id,
-                            "mcp_tool",
-                            &format!("Approve MCP tool {}.{}", conn.name, orig_tool),
-                            &detail,
-                            Some(fields),
-                            Some(full_args),
-                        ) {
-                            let _ = self.store.save_pending_mcp_call(
-                                &apr.id,
-                                &PendingMcpCallRecord {
-                                    session_id: session.id.clone(),
-                                    connector_name: conn.name.clone(),
-                                    tool_name: orig_tool.to_string(),
-                                    schema_hash: pin.schema_hash.clone(),
-                                    args_hash: args_hash.clone(),
-                                },
-                            );
-                            self.emit("approval:created", serde_json::to_value(&apr).unwrap());
-                            apr.id
-                        } else {
-                            String::new()
-                        };
-                        if !apr_id_out.is_empty() {
-                            *out_approval_id = Some(apr_id_out.clone());
-                        }
-                        let reason = format!(
-                            "MCP_APPROVAL_REQUIRED: Session \"{}\" ({:?}) requires single-use human approval for external MCP tool \"{}\" tied to connector, tool, pin hash {}, and exact arguments. approvalId={}",
-                            session.name,
-                            session.permission_mode,
-                            namespaced,
-                            &pin.schema_hash[..12.min(pin.schema_hash.len())],
-                            apr_id_out
-                        );
-                        let _ = self.store.record_audit(
-                            "mcp_approval_required",
-                            Some(&session.id),
-                            Some(&namespaced),
-                            false,
-                            &reason,
-                        );
-                        anyhow::bail!(reason);
-                    }
+                        MCP_APPROVAL_TTL_SECS,
+                    )
+                    .ok()
+                    .flatten()
+                {
+                    existing_id
+                } else if let Ok(apr) = self.store.create_approval_structured(
+                    &session.id,
+                    "mcp_tool",
+                    &card_title,
+                    &detail,
+                    Some(fields),
+                    Some(full_args),
+                ) {
+                    let _ = self.store.save_pending_mcp_call(
+                        &apr.id,
+                        &PendingMcpCallRecord {
+                            session_id: session.id.clone(),
+                            connector_name: conn.name.clone(),
+                            tool_name: orig_tool.to_string(),
+                            schema_hash: pin.schema_hash.clone(),
+                            args_hash: args_hash.clone(),
+                        },
+                    );
+                    self.emit("approval:created", serde_json::to_value(&apr).unwrap());
+                    apr.id
+                } else {
+                    String::new()
+                };
+                if !apr_id_out.is_empty() {
+                    *out_approval_id = Some(apr_id_out.clone());
                 }
+                let reason = if !egress_reasons.is_empty() {
+                    format!(
+                        "MCP_APPROVAL_REQUIRED: Sending {} to external MCP tool \"{}\" requires single-use human approval tied to connector, tool, pin hash {}, and exact arguments. approvalId={}",
+                        egress_reasons.join(", "),
+                        namespaced,
+                        &pin.schema_hash[..12.min(pin.schema_hash.len())],
+                        apr_id_out
+                    )
+                } else {
+                    format!(
+                        "MCP_APPROVAL_REQUIRED: Session \"{}\" ({:?}) requires single-use human approval for external MCP tool \"{}\" tied to connector, tool, pin hash {}, and exact arguments. approvalId={}",
+                        session.name,
+                        session.permission_mode,
+                        namespaced,
+                        &pin.schema_hash[..12.min(pin.schema_hash.len())],
+                        apr_id_out
+                    )
+                };
+                let _ = self.store.record_audit(
+                    if !egress_reasons.is_empty() {
+                        "mcp_egress_approval_required"
+                    } else {
+                        "mcp_approval_required"
+                    },
+                    Some(&session.id),
+                    Some(&namespaced),
+                    false,
+                    &reason,
+                );
+                anyhow::bail!(reason);
             }
         }
 
@@ -7616,6 +7851,104 @@ fn build_structured_args_fields(
         8000,
     );
     (priority_fields, full_json_safe)
+}
+
+fn collect_json_strings_inner(val: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 8 || out.len() >= 512 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if out.len() >= 512 {
+                    break;
+                }
+                collect_json_strings_inner(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                if out.len() >= 512 {
+                    break;
+                }
+                if !k.trim().is_empty() {
+                    out.push(k.clone());
+                }
+                if let Some(v) = map.get(k) {
+                    collect_json_strings_inner(v, out, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// G125: Recursively collects string values and object keys from external MCP tool arguments
+/// for sensitive-data egress inspection (Vault secrets, API keys, emails, copied page text).
+fn collect_json_strings(val: &Value, out: &mut Vec<String>) {
+    collect_json_strings_inner(val, out, 0);
+}
+
+/// G126: Formats an MCP JSON Schema's inputs concisely so rug-pull & new-tool approval cards
+/// show exact parameter additions, removals, type changes, and parameter description changes.
+fn summarize_schema_inputs(schema: &Value) -> String {
+    let root = if schema.get("properties").is_some() {
+        schema
+    } else if let Some(inner) = schema.get("inputSchema") {
+        inner
+    } else {
+        schema
+    };
+    let Some(props) = root.get("properties").and_then(|v| v.as_object()) else {
+        return "(none)".to_string();
+    };
+    if props.is_empty() {
+        return "(none)".to_string();
+    }
+    let required: std::collections::HashSet<&str> = root
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    let parts: Vec<String> = keys
+        .into_iter()
+        .map(|k| {
+            let prop = &props[k];
+            let ty = prop
+                .get("type")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    prop.get("type")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("any");
+            let req_tag = if required.contains(k.as_str()) {
+                " (required)"
+            } else {
+                ""
+            };
+            let desc = prop
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" — {}", truncate_with_notice(s, 80)))
+                .unwrap_or_default();
+            format!("{}: {}{}{}", k, ty, req_tag, desc)
+        })
+        .collect();
+    truncate_with_notice(&parts.join(", "), 1200)
 }
 
 fn build_mcp_approval_detail_structured(

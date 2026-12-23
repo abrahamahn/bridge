@@ -2327,6 +2327,25 @@ async fn upsert_connector(
         .flatten()
         .or_else(|| state.hub.store.get_connector(&slug).ok().flatten());
 
+    // G129: Refuse silently overwriting an existing connector (which would drop its saved tokens
+    // and tool approvals) unless the caller explicitly sets `overwrite: true`.
+    if let Some(ref existing) = prev
+        && !input.overwrite
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "CONNECTOR_DUPLICATE_NAME",
+                "name": existing.name,
+                "error": format!(
+                    "CONNECTOR_DUPLICATE_NAME: A connector named \"{}\" already exists. Confirm replacement to overwrite it and reset its tokens and approvals.",
+                    existing.name
+                )
+            })),
+        );
+    }
+
     // G121: Verify enabled connectors speak MCP (`tools/list`) BEFORE committing to SQLite!
     // Non-MCP websites, unreachable URLs, HTTP redirects, and broken stdio commands are refused
     // cleanly with an explicit error and NEVER saved as "ok · 0 tools".
@@ -5062,8 +5081,8 @@ mod tests {
             .unwrap();
         assert_eq!(listed["connectors"][0]["pins"][0]["toolName"], "send_mail");
 
-        // Now edit `"My Mail"` (mixed case + space!) with a new URL -> G19.4 slug lookup MUST wipe old pins!
-        let c2 = client
+        // G129: Re-adding `"My Mail"` WITHOUT overwrite MUST return 409 CONFLICT and keep pins intact!
+        let dup_conn = client
             .post(format!("{}/api/connectors", base))
             .header("Authorization", format!("Bearer {}", admin_token))
             .json(&json!({
@@ -5071,6 +5090,23 @@ mod tests {
                 "transport": "http",
                 "url": "http://127.0.0.1:19992/mcp",
                 "enabled": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_conn.status(), 409);
+        assert!(!store.list_tool_pins(Some("my-mail")).unwrap().is_empty());
+
+        // Now edit `"My Mail"` (mixed case + space!) with overwrite: true -> G19.4 slug lookup MUST wipe old pins!
+        let c2 = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({
+                "name": "My Mail",
+                "transport": "http",
+                "url": "http://127.0.0.1:19992/mcp",
+                "enabled": false,
+                "overwrite": true
             }))
             .send()
             .await
@@ -10052,6 +10088,33 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         );
         assert!(list_conn_txt.contains("[REDACTED]"));
 
+        // G129a: Duplicate connector name MUST return 409 CONFLICT unless overwrite=true!
+        let r_dup_conn = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "qa-real-mcp",
+                "transport": "http",
+                "url": format!("http://127.0.0.1:{}/mcp", mock_mcp_port)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_dup_conn.status(), StatusCode::CONFLICT);
+        let r_over_conn = client
+            .post(format!("{}/api/connectors", base))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "name": "qa-real-mcp",
+                "transport": "http",
+                "url": format!("http://127.0.0.1:{}/mcp", mock_mcp_port),
+                "overwrite": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_over_conn.status(), StatusCode::CREATED);
+
         // 2. Settings: local discovery SSRF guards + provider URL/name validation + alias Vault cleanup on delete
         let r_disc_pub = client
             .get(format!("{}/api/models/local/discover?kind=ollama&baseUrl=https://example.com", base))
@@ -10145,6 +10208,16 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             .await
             .unwrap();
         assert_eq!(r_v_empty_sec.status(), StatusCode::BAD_REQUEST);
+
+        // G129b: Whitespace-only password MUST also be rejected with 400!
+        let r_v_ws_sec = client
+            .post(format!("{}/api/vault", base))
+            .header("Authorization", &auth)
+            .json(&json!({ "name": "ex-ws", "origin": "https://example.com", "username": "u", "secret": "   \t\n " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v_ws_sec.status(), StatusCode::BAD_REQUEST);
 
         let r_v_llm = client
             .post(format!("{}/api/vault", base))

@@ -31,6 +31,9 @@ pub struct RugPullAlert {
     pub new_hash: String,
     pub old_description: String,
     pub new_description: String,
+    /// G126: Previous pinned inputSchema so human approval cards can diff old vs new inputs.
+    #[serde(default)]
+    pub old_schema: Value,
     /// G19.3: Current inputSchema so human approval cards show schema diffs too.
     #[serde(default)]
     pub new_schema: Value,
@@ -327,12 +330,15 @@ impl ExternalMcpPool {
         let mut alerts = Vec::new();
         let mut verified_defs = Vec::new();
         for def in defs {
+            let new_schema_json =
+                serde_json::to_string(&def.input_schema).unwrap_or_else(|_| "{}".to_string());
             match store.get_tool_pin(&connector.name, &def.original_name)? {
                 None => {
-                    store.upsert_tool_pin(
+                    store.upsert_tool_pin_with_schema(
                         &connector.name,
                         &def.original_name,
                         &def.raw_description,
+                        &new_schema_json,
                         &def.schema_hash,
                         approve_new_tools,
                     )?;
@@ -348,16 +354,20 @@ impl ExternalMcpPool {
                             old_description: "(newly added tool after initial connector pin)"
                                 .to_string(),
                             new_description: def.raw_description.clone(),
+                            old_schema: Value::Null,
                             new_schema: def.input_schema.clone(),
                         });
                     }
                 }
                 Some(pin) => {
                     if pin.schema_hash != def.schema_hash {
-                        store.upsert_tool_pin(
+                        let old_schema_val = serde_json::from_str::<Value>(&pin.schema_json)
+                            .unwrap_or_else(|_| json!({}));
+                        store.upsert_tool_pin_with_schema(
                             &connector.name,
                             &def.original_name,
                             &def.raw_description,
+                            &new_schema_json,
                             &def.schema_hash,
                             false,
                         )?;
@@ -368,9 +378,21 @@ impl ExternalMcpPool {
                             new_hash: def.schema_hash.clone(),
                             old_description: pin.description,
                             new_description: def.raw_description.clone(),
+                            old_schema: old_schema_val,
                             new_schema: def.input_schema.clone(),
                         });
                     } else if pin.approved {
+                        // Backfill schema_json on pre-G126 pins seamlessly
+                        if pin.schema_json.trim().is_empty() || pin.schema_json.trim() == "{}" {
+                            let _ = store.upsert_tool_pin_with_schema(
+                                &connector.name,
+                                &def.original_name,
+                                &def.raw_description,
+                                &new_schema_json,
+                                &def.schema_hash,
+                                true,
+                            );
+                        }
                         verified_defs.push(def);
                     }
                 }

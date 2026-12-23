@@ -829,6 +829,13 @@ impl PolicyEngine {
         self
     }
 
+    /// S2: Returns `true` if `path` (after strict symlink/parent canonicalization) hits the
+    /// unconditional filesystem hard denylist (used to filter `os_fs_list` / `os_fs_search` entries).
+    pub fn is_path_hard_denied(&self, path: &Path) -> bool {
+        let resolved = canonicalize_strict(path);
+        check_fs_hard_denylist(&resolved, self.protected_data_dir.as_deref()).is_some()
+    }
+
     /// S1: Grants a single-use human approval for an EXACT byte-for-byte shell command (valid 120s).
     pub fn grant_shell_once(&self, session_id: &str, command: &str) {
         self.grant_shell_once_with_approval(session_id, command, "operator_manual");
@@ -948,6 +955,15 @@ impl PolicyEngine {
     pub fn revoke_all_grants(&self) {
         self.approved_shell_once.lock().unwrap().clear();
         self.approved_mcp_once.lock().unwrap().clear();
+    }
+
+    /// G127: Revokes all unused single-use grants for `(connector_name, tool_name)` immediately
+    /// when a tool's description or schema changes.
+    pub fn revoke_mcp_grants_for_tool(&self, connector_name: &str, tool_name: &str) -> usize {
+        let mut map = self.approved_mcp_once.lock().unwrap();
+        let before = map.len();
+        map.retain(|(_, c, t, _, _), _| !(c == connector_name && t == tool_name));
+        before - map.len()
     }
 
     /// R16: Records that a session just invoked OS desktop window automation (`os_win_focus`).
@@ -1266,6 +1282,8 @@ impl PolicyEngine {
             "approval",
             "uab",
             "aside",
+            "ide.localhost",
+            "code-server",
             "127.0.0.1:4890",
             "127.0.0.1:4789",
             "localhost:4890",

@@ -3200,10 +3200,17 @@ mobPage.cdp.close();
   const vaultTabId = JSON.parse(rpcText(vaultTabRes)).tab.id;
   const vaultSnap = parseSnapshot(await mcpCall(g105Auto.token, 'browser_snapshot', { tabId: vaultTabId }));
   const searchEl = vaultSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+  const emailEl = vaultSnap.elements.find((e) => e.tag === 'input' && (e.type === 'email' || e.type === 'text'));
   const commentEl = vaultSnap.elements.find((e) => e.tag === 'textarea');
   const passEl = vaultSnap.elements.find((e) => e.tag === 'input' && e.type === 'password');
   const showPwBtn = vaultSnap.elements.find((e) => /show password/i.test(e.label || ''));
-  assert.ok(searchEl?.ref && commentEl?.ref && passEl?.ref && showPwBtn?.ref, `G118 missing /vault-login controls: ${JSON.stringify(vaultSnap.elements)}`);
+  assert.ok(searchEl?.ref && emailEl?.ref && commentEl?.ref && passEl?.ref && showPwBtn?.ref, `G118/G129 missing /vault-login controls: ${JSON.stringify(vaultSnap.elements)}`);
+  // G129c: Visible <label for="login-user">Email</label> MUST win over placeholder="you@example.com" (never "[attribute label with URL withheld]")!
+  assert.equal(
+    emailEl.label,
+    'Email',
+    `G129c VIOLATION: Email field label fell back to placeholder URL warning: ${JSON.stringify(emailEl)}`,
+  );
 
   // G118a: Filling password into search box or comment textarea MUST be refused!
   const fillSearch = await mcpCall(g105Auto.token, 'vault_fill', {
@@ -3419,6 +3426,87 @@ mobPage.cdp.close();
     );
   }
 
+  // 10. G128 LIVE 390px Settings Modal Fit Check across ALL 10 Settings pages (light + dark!)
+  await signedCorePage.cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 390,
+    height: 844,
+    deviceScaleFactor: 1,
+    mobile: true,
+  });
+  await sleep(300);
+  const settings390 = await signedCorePage.cdp.send('Runtime.evaluate', {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      document.getElementById('open-settings-btn')?.click();
+      await new Promise((r) => setTimeout(r, 300));
+      const btns = [...document.querySelectorAll('.snav-btn[data-ssec]')];
+      const pages = [];
+      for (const b of btns) {
+        b.click();
+        await new Promise((r) => setTimeout(r, 80));
+        const sec = b.dataset.ssec;
+        const shell = document.querySelector('.settings-shell');
+        const closeBtn = document.getElementById('close-settings-modal-btn');
+        const scrollEl = document.querySelector('.settings-body-scroll');
+        const activeSec = document.querySelector('.ssec.active');
+        const shellR = shell?.getBoundingClientRect();
+        const closeR = closeBtn?.getBoundingClientRect();
+        const overflows = [];
+        if (activeSec) {
+          for (const el of activeSec.querySelectorAll('select, input, button, a, code')) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            if (r.right > 391 || r.left < -1) {
+              overflows.push({
+                tag: el.tagName,
+                id: el.id || '',
+                text: (el.textContent || '').trim().slice(0, 32),
+                left: Math.round(r.left),
+                right: Math.round(r.right),
+              });
+            }
+          }
+        }
+        pages.push({
+          sec,
+          shellRight: shellR ? Math.round(shellR.right) : -1,
+          shellLeft: shellR ? Math.round(shellR.left) : -1,
+          closeLeft: closeR ? Math.round(closeR.left) : -1,
+          closeRight: closeR ? Math.round(closeR.right) : -1,
+          scrollOverflow: scrollEl ? scrollEl.scrollWidth - scrollEl.clientWidth : -1,
+          overflows,
+        });
+      }
+      document.getElementById('close-settings-modal-btn')?.click();
+      await new Promise((r) => setTimeout(r, 150));
+      const closed = document.getElementById('settings-modal-backdrop')?.classList.contains('hidden');
+      return { pageCount: pages.length, pages, closed };
+    })()`,
+  });
+  const s390 = settings390.result?.value || {};
+  assert.ok(s390.pageCount >= 10, `G128 expected 10 Settings pages, got ${s390.pageCount}`);
+  assert.equal(s390.closed, true, `G128 Close button failed to close Settings at 390px: ${JSON.stringify(s390)}`);
+  for (const p of s390.pages || []) {
+    assert.ok(
+      p.shellLeft >= 0 && p.shellRight <= 390,
+      `G128 VIOLATION: Settings shell overflowed 390px on "${p.sec}": ${JSON.stringify(p)}`,
+    );
+    assert.ok(
+      p.closeLeft >= 0 && p.closeRight <= 390,
+      `G128 VIOLATION: Settings Close button clipped off 390px on "${p.sec}": ${JSON.stringify(p)}`,
+    );
+    assert.ok(
+      p.scrollOverflow <= 2,
+      `G128 VIOLATION: horizontal scroll overflow (${p.scrollOverflow}px) on "${p.sec}": ${JSON.stringify(p)}`,
+    );
+    assert.equal(
+      p.overflows.length,
+      0,
+      `G128 VIOLATION: controls overflowed 390px on "${p.sec}": ${JSON.stringify(p.overflows)}`,
+    );
+  }
+
   // Clean up test approval & tabs
   await apiCore(`/api/approvals/${encodeURIComponent(g105AprId)}/resolve`, {
     method: 'POST',
@@ -3427,7 +3515,7 @@ mobPage.cdp.close();
   }).catch(() => {});
   mobileTab.cdp.close();
   signedCorePage.cdp.close();
-  console.log('[7c/8] G105–G111, G118 (Vault password field + Show-password screenshot mask), & G120 (Light theme + Settings contrast) PASS!');
+  console.log('[7c/8] G105–G111, G118 (Vault password + screenshot mask), G120 (Light theme), G128 (390px Settings), & G129c (Email label) PASS!');
 }
 
 if (SHOT_DIR) {

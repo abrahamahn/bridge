@@ -168,15 +168,13 @@ impl BlindVault {
             let dpapi_path = data_dir.join("vault.dpapi");
             if dpapi_path.exists() {
                 if let Ok(b64_blob) = std::fs::read_to_string(&dpapi_path) {
-                    let ps = format!(
-                        "Add-Type -AssemblyName System.Security; \
-                         $enc = [Convert]::FromBase64String('{}'); \
+                    let ps = "Add-Type -AssemblyName System.Security; \
+                         $enc = [Convert]::FromBase64String($env:UAB_DPAPI_IN); \
                          $dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
-                         [Convert]::ToBase64String($dec)",
-                        b64_blob.trim()
-                    );
+                         [Convert]::ToBase64String($dec)";
                     if let Ok(out) = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                        .env("UAB_DPAPI_IN", b64_blob.trim())
                         .output()
                         && out.status.success()
                         && let Ok(decoded) = base64::engine::general_purpose::STANDARD
@@ -239,15 +237,13 @@ impl BlindVault {
         #[cfg(target_os = "windows")]
         {
             let dpapi_path = data_dir.join("vault.dpapi");
-            let ps = format!(
-                "Add-Type -AssemblyName System.Security; \
-                 $raw = [Convert]::FromBase64String('{}'); \
+            let ps = "Add-Type -AssemblyName System.Security; \
+                 $raw = [Convert]::FromBase64String($env:UAB_DPAPI_IN); \
                  $enc = [System.Security.Cryptography.ProtectedData]::Protect($raw, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
-                 [Convert]::ToBase64String($enc)",
-                encoded
-            );
+                 [Convert]::ToBase64String($enc)";
             if let Ok(out) = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                .env("UAB_DPAPI_IN", &encoded)
                 .output()
                 && out.status.success()
             {
@@ -546,8 +542,10 @@ impl BlindVault {
         if trimmed_name.is_empty() {
             return Err(anyhow!("VAULT_NAME_REQUIRED: credential name is required"));
         }
-        if secret.is_empty() {
-            return Err(anyhow!("VAULT_SECRET_REQUIRED: credential secret is required"));
+        if secret.trim().is_empty() {
+            return Err(anyhow!(
+                "VAULT_SECRET_REQUIRED: credential secret cannot be blank or whitespace-only"
+            ));
         }
         let norm_origin = extract_origin(origin_url)
             .ok_or_else(|| VaultError::InvalidOrigin(origin_url.to_string()))?;

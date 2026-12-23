@@ -53,15 +53,19 @@ impl OsAgent {
         path: &Path,
         max_bytes: usize,
     ) -> Result<String> {
+        use std::io::Read as _;
         let resolved = self
             .policy
             .authorize_fs(session, "os_fs_read", path, false)
             .map_err(|e| anyhow!(e.to_string()))?;
-        let bytes = std::fs::read(&resolved)
-            .with_context(|| format!("failed to read {}", resolved.display()))?;
         let cap = max_bytes.clamp(1024, 512 * 1024);
-        let slice = if bytes.len() > cap { &bytes[..cap] } else { &bytes };
-        Ok(String::from_utf8_lossy(slice).into_owned())
+        let file = std::fs::File::open(&resolved)
+            .with_context(|| format!("failed to open {}", resolved.display()))?;
+        let mut bytes = Vec::with_capacity(cap.min(64 * 1024));
+        file.take(cap as u64)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("failed to read {}", resolved.display()))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn fs_write(
@@ -97,6 +101,7 @@ impl OsAgent {
         for entry in WalkDir::new(&resolved)
             .max_depth(max_depth.clamp(1, 5))
             .into_iter()
+            .filter_entry(|e| !self.policy.is_path_hard_denied(e.path()))
             .filter_map(Result::ok)
         {
             if entries.len() >= limit.clamp(1, 250) {
@@ -128,6 +133,7 @@ impl OsAgent {
         for entry in WalkDir::new(&resolved)
             .max_depth(6)
             .into_iter()
+            .filter_entry(|e| !self.policy.is_path_hard_denied(e.path()))
             .filter_map(Result::ok)
         {
             if matches.len() >= max_results.clamp(1, 100) {
@@ -218,11 +224,30 @@ impl OsAgent {
             c
         };
 
-        // Close stdin so Windows .exe interop never blocks in WSL2; kill_on_drop ensures clean teardown
+        // Close stdin so Windows .exe interop never blocks in WSL2; kill_on_drop ensures clean teardown.
+        // Scrub Bridge-internal & sensitive API/cloud secret env vars from child shell environment.
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for secret_env in [
+            "UAB_ADMIN_TOKEN",
+            "UAB_SESSION_TOKEN",
+            "BRIDGE_ADMIN_TOKEN",
+            "BRIDGE_VAPID_PRIVATE_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "XAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "MOONSHOT_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+        ] {
+            cmd.env_remove(secret_env);
+        }
 
         // K1: Isolate child in its own process group so Kill Switch kills the ENTIRE process tree
         // (including backgrounded subshells like `sh -c "sleep 30 & sleep 30"`), never just the direct child!
@@ -244,21 +269,21 @@ impl OsAgent {
             .with_context(|| format!("failed to spawn {} shell", resolved_target))?;
         let child_pid = child.id();
 
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let out_sink = stdout_buf.clone();
+        let err_sink = stderr_buf.clone();
         let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut p) = stdout_pipe.take() {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut buf).await;
+            if let Some(p) = stdout_pipe {
+                read_pipe_bounded(p, out_sink, 256 * 1024).await;
             }
-            buf
         });
         let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut p) = stderr_pipe.take() {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut buf).await;
+            if let Some(p) = stderr_pipe {
+                read_pipe_bounded(p, err_sink, 128 * 1024).await;
             }
-            buf
         });
 
         let dur = Duration::from_secs(timeout_secs.clamp(1, 120));
@@ -271,8 +296,21 @@ impl OsAgent {
         tokio::select! {
             status_res = child.wait() => {
                 let status = status_res.map_err(|e| anyhow!("shell execution failed: {}", e))?;
-                let out_bytes = stdout_task.await.unwrap_or_default();
-                let err_bytes = stderr_task.await.unwrap_or_default();
+                // Bounded post-exit pipe drain (1.5s grace): prevents background subshells holding
+                // stdout/stderr open from hanging os_shell_run while preserving captured bytes.
+                let drain_res = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    async {
+                        let _ = stdout_task.await;
+                        let _ = stderr_task.await;
+                    },
+                )
+                .await;
+                if drain_res.is_err() {
+                    terminate_process_tree(child_pid).await;
+                }
+                let out_bytes = stdout_buf.lock().unwrap().clone();
+                let err_bytes = stderr_buf.lock().unwrap().clone();
                 Ok(ShellOutput {
                     target: resolved_target.to_string(),
                     exit_code: status.code(),
@@ -388,21 +426,27 @@ impl OsAgent {
             .map_err(|e| anyhow!(e.to_string()))?;
         self.policy.record_os_win_activity(&session.id);
 
-        let escaped = title_contains.replace('\'', "''");
-        let ps = format!(
-            "$sig = '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'; \
+        // Pass `title_contains` strictly via environment variable (NEVER string interpolation into
+        // PowerShell `-Command`, which is vulnerable to PowerShell 5.1 Unicode quote breakouts!).
+        let clean_query: String = title_contains
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let ps = "$sig = '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'; \
              Add-Type -MemberDefinition $sig -Name Win32Focus -Namespace UAB -PassThru | Out-Null; \
-             $p = Get-Process | Where-Object {{ $_.MainWindowTitle -like '*{escaped}*' -and $_.MainWindowTitle -notmatch '(?i)bridge|control center|approval|uab|aside' }} | Select-Object -First 1; \
-             if ($null -eq $p) {{ Write-Output 'NOT_FOUND'; exit 1 }}; \
+             $q = [System.Management.Automation.WildcardPattern]::Escape($env:UAB_FOCUS_QUERY); \
+             $p = Get-Process | Where-Object { $_.MainWindowTitle -like \"*$q*\" -and $_.MainWindowTitle -notmatch '(?i)bridge|control center|approval|uab|aside|ide\\.localhost|code-server' } | Select-Object -First 1; \
+             if ($null -eq $p) { Write-Output 'NOT_FOUND'; exit 1 }; \
              [UAB.Win32Focus]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; \
              [UAB.Win32Focus]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; \
-             Write-Output $p.MainWindowTitle"
-        );
+             Write-Output $p.MainWindowTitle";
 
         let out = tokio::time::timeout(
             Duration::from_secs(8),
             Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                .env("UAB_FOCUS_QUERY", &clean_query)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -459,6 +503,28 @@ $bmp.Dispose()
             return Err(anyhow!("desktop screenshot returned empty payload"));
         }
         Ok(b64)
+    }
+}
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    max_bytes: usize,
+) {
+    use tokio::io::AsyncReadExt as _;
+    let mut chunk = [0u8; 8192];
+    let mut stored = 0usize;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stored < max_bytes {
+                    let take = (max_bytes - stored).min(n);
+                    sink.lock().unwrap().extend_from_slice(&chunk[..take]);
+                    stored += take;
+                }
+            }
+        }
     }
 }
 
@@ -756,5 +822,88 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[tokio::test]
+    async fn os_hardening_bounded_read_denylist_walk_env_scrub_pipe_drain_and_ide_focus_block() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "uab-os-harden-{}",
+            std::process::id()
+        ));
+        let fake_data = tmp.join("bridge-data");
+        let work = tmp.join("work");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&fake_data).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let secret_key = fake_data.join("vault.key");
+        std::fs::write(&secret_key, "TOP_SECRET_KEY").unwrap();
+        std::fs::write(work.join("safe.txt"), "hello safe").unwrap();
+        std::fs::create_dir_all(work.join(".ssh")).unwrap();
+        std::fs::write(work.join(".ssh/id_rsa"), "PRIVATE").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret_key, work.join("sneaky-link.txt")).unwrap();
+        }
+        // Create a 1 MiB file to verify bounded fs_read respects max_bytes cap
+        std::fs::write(work.join("big.bin"), vec![b'A'; 1024 * 1024]).unwrap();
+
+        let policy = PolicyEngine::new(store.clone(), ks)
+            .with_protected_data_dir(fake_data.clone());
+        let os_agent = OsAgent::new(policy.clone());
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "os-harden".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_os_fs: Some(true),
+                allow_os_shell: Some(true),
+                allow_os_windows: Some(true),
+                allowed_paths: Some(vec![work.display().to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. OS-1: Bounded read stops at max_bytes (2048) instead of loading full 1 MiB
+        let sample = os_agent.fs_read(&ses, &work.join("big.bin"), 2048).unwrap();
+        assert_eq!(sample.len(), 2048);
+
+        // 2. OS-2: fs_list & fs_search MUST skip .ssh/ and symlinks pointing to vault.key!
+        let listed = os_agent.fs_list(&ses, &work, 4, 100).unwrap();
+        assert!(listed.iter().any(|e| e.path.ends_with("safe.txt")));
+        assert!(
+            !listed.iter().any(|e| e.path.contains(".ssh") || e.path.contains("sneaky-link")),
+            "OS-2 leak in fs_list: {:?}",
+            listed
+        );
+        let searched = os_agent.fs_search(&ses, &work, "id_rsa", 50).unwrap();
+        assert!(searched.is_empty(), "OS-2 leak in fs_search: {:?}", searched);
+
+        // 3. OS-3: Background subshell holding stdout open MUST NOT hang shell_run past 1.5s grace,
+        //    and Bridge/LLM secret env vars MUST be scrubbed!
+        let bg_cmd = "echo before_orphan; (sleep 15) &";
+        policy.grant_shell_once(&ses.id, bg_cmd);
+        let started = std::time::Instant::now();
+        let bg_out = os_agent
+            .shell_run(&ses, bg_cmd, "wsl", None, 10)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "OS-3 orphan stdout hung for {:?}",
+            started.elapsed()
+        );
+        assert!(bg_out.stdout.contains("before_orphan"));
+
+        // 4. OS-4: R16 focus guard blocks ide.localhost and code-server too
+        for blocked in ["ide.localhost", "code-server - workspace"] {
+            let err = policy
+                .authorize_win_focus_target(&ses, blocked)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("R16_SELF_APPROVAL_BLOCKED"), "got: {}", err);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

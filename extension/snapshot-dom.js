@@ -800,7 +800,23 @@
   const computeOwnLabel = (el) => {
     const cached = ownLabelCache.get(el);
     if (cached) return cached;
-    const visibleLabel = visibleLabelOf(el).trim().replace(/\s+/g, ' ');
+    let visibleLabel = visibleLabelOf(el).trim().replace(/\s+/g, ' ');
+    // G129: For form inputs (<input>, <textarea>, <select>), read visible associated <label>
+    // text (still filtered through R1 visibleLabelOf!) before falling back to placeholder so
+    // `<label for="email">Email</label><input placeholder="you@example.com">` resolves to "Email".
+    if (!visibleLabel && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
+      const lblParts = [];
+      if (el.labels && el.labels.length) {
+        for (const lbl of Array.from(el.labels)) {
+          if (isElementHidden(lbl)) continue;
+          const t = visibleLabelOf(lbl).trim().replace(/\s+/g, ' ');
+          if (t) lblParts.push(t);
+        }
+      }
+      if (lblParts.length) {
+        visibleLabel = lblParts.join(' ').trim();
+      }
+    }
     const imgAltEl = el.querySelector ? el.querySelector('img[alt]') : null;
     const imgAlt = imgAltEl && !chain(imgAltEl).hidden ? (imgAltEl.getAttribute('alt') || '') : '';
     const attrLabel = (

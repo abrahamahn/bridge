@@ -1119,6 +1119,39 @@ function sessionNameById(sessionId) {
   return found?.name || sessionId;
 }
 
+function highlightInlineDiffPair(oldStr, newStr) {
+  const a = String(oldStr ?? '');
+  const b = String(newStr ?? '');
+  if (a === b) {
+    return { oldHtml: esc(a), newHtml: esc(b), changed: false };
+  }
+  const aChars = Array.from(a);
+  const bChars = Array.from(b);
+  let prefix = 0;
+  const minLen = Math.min(aChars.length, bChars.length);
+  while (prefix < minLen && aChars[prefix] === bChars[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    aChars[aChars.length - 1 - suffix] === bChars[bChars.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  const wrap = (chars, cls) => {
+    const pre = esc(chars.slice(0, prefix).join(''));
+    const mid = esc(chars.slice(prefix, chars.length - suffix).join(''));
+    const post = esc(suffix > 0 ? chars.slice(chars.length - suffix).join('') : '');
+    return mid ? `${pre}<mark class="${cls}">${mid}</mark>${post}` : `${pre}${post}`;
+  };
+  return {
+    oldHtml: wrap(aChars, 'apr-diff-hl apr-diff-hl-old'),
+    newHtml: wrap(bChars, 'apr-diff-hl apr-diff-hl-new'),
+    changed: true,
+  };
+}
+
 function renderApprovalCardHtml(a, isPending) {
   const rawFields = Array.isArray(a.fields) ? a.fields : [];
   const fieldMap = new Map();
@@ -1142,7 +1175,25 @@ function renderApprovalCardHtml(a, isPending) {
     }
     if (hiddenDetailKeys.has(f.key)) continue;
     if (
-      ['action', 'label', 'context', 'position', 'amount', 'channel', 'recipient', 'message', 'attachments', 'form', 'origin', 'session', 'critic'].includes(f.key) &&
+      [
+        'action',
+        'label',
+        'context',
+        'position',
+        'amount',
+        'channel',
+        'recipient',
+        'message',
+        'attachments',
+        'form',
+        'origin',
+        'session',
+        'critic',
+        'oldDescription',
+        'newDescription',
+        'oldInputs',
+        'newInputs',
+      ].includes(f.key) &&
       !fieldMap.has(f.key)
     ) {
       fieldMap.set(f.key, f);
@@ -1151,8 +1202,8 @@ function renderApprovalCardHtml(a, isPending) {
     }
   }
 
-  // G61 human-first card order:
-  // 1. What will happen  2. Item  3. Price / Recipient / Full message / Attachments / Form
+  // G61 + G126 human-first card order:
+  // 1. What will happen  2. Item  3. Diffs (for changed/new MCP tools) / Price / Recipient / Full message / Attachments / Form
   // 4. Site  5. Agent / session  6. Time left  7. Real critic warning (only if present)
   const rows = [];
   const actionF = fieldMap.get('action');
@@ -1172,6 +1223,36 @@ function renderApprovalCardHtml(a, isPending) {
   if (ctxF || posF) {
     const itemVal = [ctxF?.value, posF?.value].filter(Boolean).join(' · ');
     rows.push({ label: 'Item', value: itemVal });
+  }
+  const oldDescF = fieldMap.get('oldDescription');
+  const newDescF = fieldMap.get('newDescription');
+  if (oldDescF || newDescF) {
+    const oldVal = String(oldDescF?.value || '');
+    const newVal = String(newDescF?.value || '');
+    const isNewlyAdded = !oldVal || oldVal.startsWith('(newly added');
+    rows.push({
+      label: 'Description',
+      isDiff: true,
+      oldText: isNewlyAdded ? '' : oldVal,
+      newText: newVal,
+    });
+  }
+  const oldInpF = fieldMap.get('oldInputs');
+  const newInpF = fieldMap.get('newInputs');
+  if (oldInpF || newInpF) {
+    const oldVal = String(oldInpF?.value || '');
+    const newVal = String(newInpF?.value || '');
+    const isNewlyAdded = !oldVal || oldVal === '(none)' && (oldDescF?.value || '').startsWith('(newly added');
+    if (!isNewlyAdded && oldVal === newVal) {
+      rows.push({ label: 'Inputs', value: newVal || '(none)' });
+    } else {
+      rows.push({
+        label: 'Inputs',
+        isDiff: true,
+        oldText: isNewlyAdded ? '' : oldVal,
+        newText: newVal || '(none)',
+      });
+    }
   }
   if (fieldMap.has('amount')) {
     rows.push({ label: 'Price', value: fieldMap.get('amount').value, strong: true });
@@ -1230,11 +1311,19 @@ function renderApprovalCardHtml(a, isPending) {
 
   const fieldsHtml = rows.length
     ? `<div class="apr-fields">${rows
-        .map((r) =>
-          r.isMessage
-            ? `<div class="apr-field apr-field-block"><span class="apr-field-key">${esc(r.label)}</span><div class="apr-message-box">${esc(r.value)}</div></div>`
-            : `<div class="apr-field ${r.isWarn ? 'apr-field-warn' : ''}"><span class="apr-field-key">${esc(r.label)}</span><span class="apr-field-val ${r.strong ? 'apr-field-strong' : ''}">${esc(r.value)}</span></div>`,
-        )
+        .map((r) => {
+          if (r.isDiff) {
+            if (!r.oldText) {
+              return `<div class="apr-field apr-field-block"><span class="apr-field-key">${esc(r.label)}</span><div class="apr-diff-block"><div class="apr-diff-line apr-diff-new"><span class="apr-diff-tag" aria-label="New">+</span><span class="apr-diff-text"><mark class="apr-diff-hl apr-diff-hl-new">${esc(r.newText)}</mark></span></div></div></div>`;
+            }
+            const diff = highlightInlineDiffPair(r.oldText, r.newText);
+            return `<div class="apr-field apr-field-block"><span class="apr-field-key">${esc(r.label)}</span><div class="apr-diff-block"><div class="apr-diff-line apr-diff-old"><span class="apr-diff-tag" aria-label="Before">−</span><span class="apr-diff-text">${diff.oldHtml}</span></div><div class="apr-diff-line apr-diff-new"><span class="apr-diff-tag" aria-label="After">+</span><span class="apr-diff-text">${diff.newHtml}</span></div></div></div>`;
+          }
+          if (r.isMessage) {
+            return `<div class="apr-field apr-field-block"><span class="apr-field-key">${esc(r.label)}</span><div class="apr-message-box">${esc(r.value)}</div></div>`;
+          }
+          return `<div class="apr-field ${r.isWarn ? 'apr-field-warn' : ''}"><span class="apr-field-key">${esc(r.label)}</span><span class="apr-field-val ${r.strong ? 'apr-field-strong' : ''}">${esc(r.value)}</span></div>`;
+        })
         .join('')}</div>`
     : `<div class="row-sub">${esc(a.detail || '')}</div>`;
 
@@ -1880,22 +1969,80 @@ function wireEvents() {
       $('conn-cmd')?.focus();
       return;
     }
+    const slugifyConnector = (s) =>
+      String(s || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+    const candSlug = slugifyConnector(name);
+    const existingConn = (state.connectors || []).find(
+      (x) => slugifyConnector(x.connector?.name) === candSlug,
+    );
+    let overwrite = false;
+    if (existingConn) {
+      const ok = await confirmAction(
+        `Replace existing connector "${existingConn.connector.name}"? Its saved configuration and tool settings will be overwritten.`,
+        'Replace connector',
+      );
+      if (!ok) return;
+      overwrite = true;
+    }
     const submitBtn = $('conn-submit-btn');
     if (submitBtn?.disabled) return;
     if (submitBtn) {
       submitBtn.disabled = true;
       submitBtn.textContent = 'Connecting…';
     }
+    const buildPayload = (allowOverwrite) =>
+      connType === 'http'
+        ? {
+            name,
+            transport: 'http',
+            url: $('conn-url').value.trim(),
+            headers: kv,
+            overwrite: allowOverwrite,
+          }
+        : {
+            name,
+            transport: 'stdio',
+            command: tokens[0] || '',
+            args: tokens.slice(1),
+            env: kv,
+            overwrite: allowOverwrite,
+          };
     try {
-      const payload =
-        connType === 'http'
-          ? { name, transport: 'http', url: $('conn-url').value.trim(), headers: kv }
-          : { name, transport: 'stdio', command: tokens[0] || '', args: tokens.slice(1), env: kv };
-      const res = await api('/api/connectors', { method: 'POST', body: JSON.stringify(payload) });
+      const res = await api('/api/connectors', {
+        method: 'POST',
+        body: JSON.stringify(buildPayload(overwrite)),
+      });
       toast(`Connected (${res.discoveredTools || 0} tools)`);
       closeConnDialog();
       refreshAll();
     } catch (e) {
+      if (!overwrite && /CONNECTOR_DUPLICATE_NAME/i.test(e.message || '')) {
+        const ok = await confirmAction(
+          `A connector named "${name}" already exists. Replace its configuration and tool settings?`,
+          'Replace connector',
+        );
+        if (ok) {
+          try {
+            const res = await api('/api/connectors', {
+              method: 'POST',
+              body: JSON.stringify(buildPayload(true)),
+            });
+            toast(`Connected (${res.discoveredTools || 0} tools)`);
+            closeConnDialog();
+            refreshAll();
+            return;
+          } catch (e2) {
+            setConnErr(e2.message || 'Could not connect to MCP server.');
+            toast(e2.message, true);
+            return;
+          }
+        }
+        return;
+      }
       setConnErr(e.message || 'Could not connect to MCP server.');
       toast(e.message, true);
     } finally {

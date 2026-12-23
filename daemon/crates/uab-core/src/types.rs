@@ -193,6 +193,9 @@ pub struct CreateConnectorInput {
     #[serde(default)]
     pub headers: HashMap<String, String>,
     pub enabled: Option<bool>,
+    /// G129: Explicit confirmation required before replacing an existing connector with the same name.
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +277,9 @@ pub struct McpToolPin {
     pub connector_name: String,
     pub tool_name: String,
     pub description: String,
+    /// G126: Last pinned JSON inputSchema so changed-tool cards can show exact old vs new inputs.
+    #[serde(default)]
+    pub schema_json: String,
     pub schema_hash: String,
     pub approved: bool,
     /// G18: Operator-only flag marking THIS exact pinned `schema_hash` as read-only.

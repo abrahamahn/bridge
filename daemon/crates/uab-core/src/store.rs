@@ -369,6 +369,10 @@ impl Store {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE mcp_tool_pins ADD COLUMN schema_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE tasks ADD COLUMN record_replay INTEGER NOT NULL DEFAULT 0",
             [],
         );
@@ -1701,6 +1705,9 @@ impl Store {
                         connector_name: r.get("connector_name")?,
                         tool_name: r.get("tool_name")?,
                         description: r.get("description")?,
+                        schema_json: r
+                            .get::<_, String>("schema_json")
+                            .unwrap_or_else(|_| "{}".to_string()),
                         schema_hash: r.get("schema_hash")?,
                         approved: r.get::<_, i64>("approved")? != 0,
                         read_only: r.get::<_, i64>("read_only").unwrap_or(0) != 0,
@@ -1720,6 +1727,32 @@ impl Store {
         schema_hash: &str,
         approved: bool,
     ) -> Result<crate::types::McpToolPin> {
+        let existing_schema = self
+            .get_tool_pin(connector_name, tool_name)
+            .ok()
+            .flatten()
+            .map(|p| p.schema_json)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "{}".to_string());
+        self.upsert_tool_pin_with_schema(
+            connector_name,
+            tool_name,
+            description,
+            &existing_schema,
+            schema_hash,
+            approved,
+        )
+    }
+
+    pub fn upsert_tool_pin_with_schema(
+        &self,
+        connector_name: &str,
+        tool_name: &str,
+        description: &str,
+        schema_json: &str,
+        schema_hash: &str,
+        approved: bool,
+    ) -> Result<crate::types::McpToolPin> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let now = now_iso();
         // G18: Preserve operator `read_only` ONLY if `schema_hash` is unchanged;
@@ -1734,10 +1767,11 @@ impl Store {
             .and_then(|(old_hash, ro)| if old_hash == schema_hash { Some(ro) } else { None })
             .unwrap_or(0);
         conn.execute(
-            "INSERT INTO mcp_tool_pins (connector_name, tool_name, description, schema_hash, approved, read_only, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO mcp_tool_pins (connector_name, tool_name, description, schema_json, schema_hash, approved, read_only, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(connector_name, tool_name) DO UPDATE SET
                description = excluded.description,
+               schema_json = excluded.schema_json,
                schema_hash = excluded.schema_hash,
                approved = excluded.approved,
                read_only = excluded.read_only,
@@ -1746,6 +1780,7 @@ impl Store {
                 connector_name,
                 tool_name,
                 description,
+                schema_json,
                 schema_hash,
                 approved as i64,
                 existing_ro,
@@ -1756,6 +1791,7 @@ impl Store {
             connector_name: connector_name.to_string(),
             tool_name: tool_name.to_string(),
             description: description.to_string(),
+            schema_json: schema_json.to_string(),
             schema_hash: schema_hash.to_string(),
             approved,
             read_only: existing_ro != 0,
@@ -1797,6 +1833,9 @@ impl Store {
                         connector_name: r.get("connector_name")?,
                         tool_name: r.get("tool_name")?,
                         description: r.get("description")?,
+                        schema_json: r
+                            .get::<_, String>("schema_json")
+                            .unwrap_or_else(|_| "{}".to_string()),
                         schema_hash: r.get("schema_hash")?,
                         approved: r.get::<_, i64>("approved")? != 0,
                         read_only: r.get::<_, i64>("read_only").unwrap_or(0) != 0,
@@ -1815,6 +1854,9 @@ impl Store {
                 connector_name: r.get("connector_name")?,
                 tool_name: r.get("tool_name")?,
                 description: r.get("description")?,
+                schema_json: r
+                    .get::<_, String>("schema_json")
+                    .unwrap_or_else(|_| "{}".to_string()),
                 schema_hash: r.get("schema_hash")?,
                 approved: r.get::<_, i64>("approved")? != 0,
                 read_only: r.get::<_, i64>("read_only").unwrap_or(0) != 0,
@@ -1848,6 +1890,60 @@ impl Store {
             params![connector_name],
         )?;
         Ok(n)
+    }
+
+    /// G127: Cancels all pending `mcp_tool` approval cards (and stale `mcp_rugpull` cards for
+    /// older hashes) bound to `(connector_name, tool_name)` when a tool description/schema changes.
+    pub fn cancel_pending_mcp_approvals_for_tool(
+        &self,
+        connector_name: &str,
+        tool_name: &str,
+        new_hash: &str,
+        reason: &str,
+    ) -> Result<Vec<ApprovalRequest>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let now = now_iso();
+        let mut ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT p.approval_id FROM pending_mcp_calls p
+                 JOIN approvals a ON a.id = p.approval_id
+                 WHERE a.status = 'pending' AND p.connector_name = ?1 AND p.tool_name = ?2",
+            )?;
+            for r in stmt.query_map(params![connector_name, tool_name], |r| r.get::<_, String>(0))? {
+                ids.push(r?);
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT p.approval_id FROM pending_rugpull_pins p
+                 JOIN approvals a ON a.id = p.approval_id
+                 WHERE a.status = 'pending' AND p.connector_name = ?1 AND p.tool_name = ?2 AND p.expected_hash != ?3",
+            )?;
+            for r in stmt.query_map(params![connector_name, tool_name, new_hash], |r| {
+                r.get::<_, String>(0)
+            })? {
+                let aid = r?;
+                if !ids.contains(&aid) {
+                    ids.push(aid);
+                }
+            }
+        }
+        let mut cancelled = Vec::new();
+        for aid in ids {
+            if Self::cancel_approval_locked(&conn, &aid, reason, &now)?
+                && let Ok(Some(apr)) = conn
+                    .query_row(
+                        "SELECT * FROM approvals WHERE id = ?1",
+                        params![&aid],
+                        Self::map_approval,
+                    )
+                    .optional()
+            {
+                cancelled.push(apr);
+            }
+        }
+        Ok(cancelled)
     }
 
     // ---------- Crash-Resumable Tasks, Shapes-Only StepLog & Redacted Replays ----------

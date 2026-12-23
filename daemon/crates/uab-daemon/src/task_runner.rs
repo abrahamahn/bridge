@@ -950,14 +950,30 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
         }
 
         // Execute proposed tool calls strictly through `hub.handle_jsonrpc_with_context`
+        // Cap per-turn burst to 8 tool calls and enforce `max_steps` BEFORE every tool call!
+        const MAX_TOOL_CALLS_PER_TURN: usize = 8;
+        let total_proposed = step.tool_calls.len();
         let mut tool_summary_lines = Vec::new();
-        for call in step.tool_calls {
-            // G1d + G24: Check pause, deleted session, and kill switch BEFORE EVERY tool call!
+        for call in step.tool_calls.into_iter().take(MAX_TOOL_CALLS_PER_TURN) {
+            // G1d + G24: Check pause, max_steps, deleted session, and kill switch BEFORE EVERY tool call!
             let Ok(Some(live_task)) = hub.store.get_task(task_id) else {
                 return;
             };
             task = live_task;
             if task.status != "running" {
+                return;
+            }
+            if task.step_count >= task.max_steps {
+                if let Ok(Some(u)) = hub.store.steer_task(
+                    task_id,
+                    Some("paused"),
+                    Some(&format!(
+                        "Paused: reached maxSteps ({}/{})",
+                        task.step_count, task.max_steps
+                    )),
+                ) {
+                    hub.emit("task:updated", serde_json::to_value(&u).unwrap());
+                }
                 return;
             }
             match resolve_existing_task_session(hub, &task.session_id, &task.autonomy_mode) {
@@ -1035,6 +1051,13 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
             tool_summary_lines.push(format!(
                 "Tool `{}` (ok={}):\n{}",
                 call.name, !is_err, safe_out
+            ));
+        }
+        if total_proposed > MAX_TOOL_CALLS_PER_TURN {
+            tool_summary_lines.push(format!(
+                "[Note: {} additional proposed tool call(s) were skipped because a single planner turn is capped at {} tool calls.]",
+                total_proposed - MAX_TOOL_CALLS_PER_TURN,
+                MAX_TOOL_CALLS_PER_TURN
             ));
         }
 

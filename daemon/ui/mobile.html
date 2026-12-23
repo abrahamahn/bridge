@@ -9,7 +9,7 @@
     <link rel="manifest" href="/manifest.json" />
     <link rel="stylesheet" href="/styles.css" />
     <style>
-      :root { color-scheme: dark; }
+      :root { color-scheme: dark light; }
       body { background: #0c0c0e; color: #f4f4f5; margin: 0; font-family: system-ui, -apple-system, sans-serif; }
       .m-wrap { max-width: 520px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
       .m-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid #27272a; }
@@ -27,6 +27,19 @@
       .m-btn:focus-visible, .m-input:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
       .m-pill { font-size: 12px; padding: 3px 8px; border-radius: 999px; border: 1px solid #27272a; color: #a1a1aa; }
       .hidden { display: none !important; }
+      @media (prefers-color-scheme: light) {
+        body { background: #f8fafc; color: #0f172a; }
+        .m-head { border-bottom-color: #cbd5e1; }
+        .m-card { background: #ffffff; border-color: #cbd5e1; }
+        .m-meta { color: #475569; }
+        .m-field label { color: #334155; }
+        .m-input { background: #ffffff; color: #0f172a; border-color: #94a3b8; }
+        .m-btn { background: #f1f5f9; color: #0f172a; border-color: #94a3b8; }
+        .m-btn-primary { background: #0f172a; color: #ffffff; border-color: #0f172a; }
+        .m-btn-danger { background: #fee2e2; color: #991b1b; border-color: #fca5a5; }
+        .m-btn:focus-visible, .m-input:focus-visible { outline-color: #1d4ed8; }
+        .m-pill { border-color: #cbd5e1; color: #475569; background: #f1f5f9; }
+      }
       @media (prefers-reduced-motion: reduce) {
         *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
       }

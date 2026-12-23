@@ -1,5 +1,5 @@
 :root {
-  color-scheme: dark;
+  color-scheme: dark light;
   --bg: #0c0c0e;
   --surface: #131316;
   --surface-2: #1b1b20;
@@ -12,6 +12,49 @@
   --amber: #f59e0b;
   --red: #ef4444;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* L7: WCAG 4.5:1+ light theme honoring OS prefers-color-scheme */
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: rgba(15, 23, 42, 0.12);
+    --border-strong: rgba(15, 23, 42, 0.24);
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #475569;
+    --green: #15803d;
+    --amber: #b45309;
+    --red: #b91c1c;
+  }
+  .btn-primary { background: #0f172a; color: #ffffff; }
+  .btn-danger { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
+  .apr-field-warn .apr-field-val { color: #92400e; }
+  .form-error { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
+  .chat-turn.user .chat-msg-box { background: #e2e8f0; border-color: rgba(15, 23, 42, 0.12); color: #0f172a; }
+  .chat-turn.assistant .chat-msg-box { color: #0f172a; }
+  .pill-composer { background: #ffffff; border-color: rgba(15, 23, 42, 0.16); box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); }
+  .pill-composer:focus-within { border-color: rgba(15, 23, 42, 0.34); }
+  .pill-textarea::placeholder { color: #64748b; }
+  .ctx-chip { background: #f1f5f9; border-color: rgba(15, 23, 42, 0.14); }
+  .circle-icon-btn { border-color: rgba(15, 23, 42, 0.16); background: #f1f5f9; }
+  .send-circle-btn { background: #0f172a; color: #ffffff; }
+  .send-circle-btn:hover { background: #1e293b; }
+  .floating-pop, .model-pop, .connect-pop { background: #ffffff; box-shadow: 0 16px 40px rgba(15, 23, 42, 0.14); }
+  .model-pop-search input, .connect-pop-search input, .settings-search-wrap input { background: #f8fafc; }
+  .model-pop-foot { background: #f8fafc; }
+  .pop-item:hover, .pop-item.selected { background: rgba(15, 23, 42, 0.06); }
+  .settings-shell { background: #ffffff; box-shadow: 0 24px 64px rgba(15, 23, 42, 0.18); }
+  .settings-rail { background: #f8fafc; }
+  .settings-body { background: #ffffff; }
+  .s-card { background: #f8fafc; }
+  .snav-btn.active { background: #e2e8f0; color: #0f172a; }
+  .prov-icon-box { background: #ffffff; }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
+    outline-color: #1d4ed8;
+  }
 }
 
 * {

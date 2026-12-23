@@ -3,11 +3,19 @@ name = "uab-os"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "uab-shell-supervisor"
+path = "src/bin/uab_shell_supervisor.rs"
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 walkdir.workspace = true
 uab-core = { path = "../uab-core" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

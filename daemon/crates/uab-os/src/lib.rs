@@ -1,11 +1,19 @@
+pub mod supervisor;
+
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
 use uab_core::{AgentSession, PolicyEngine};
 use walkdir::WalkDir;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +25,12 @@ pub struct ShellOutput {
     pub timed_out: bool,
     #[serde(default)]
     pub killed_by_switch: bool,
+    #[serde(default)]
+    pub killed_by_session_stop: bool,
+    #[serde(default = "default_true")]
+    pub terminated_cleanly: bool,
+    #[serde(default)]
+    pub remaining_pids: Vec<u32>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -37,14 +51,50 @@ pub struct FsEntry {
     pub size: u64,
 }
 
+type SessionCancelMap = Arc<Mutex<HashMap<String, Vec<(u64, tokio::sync::watch::Sender<bool>)>>>>;
+
 #[derive(Clone)]
 pub struct OsAgent {
     policy: PolicyEngine,
+    session_cancels: SessionCancelMap,
+    next_shell_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl OsAgent {
     pub fn new(policy: PolicyEngine) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            session_cancels: Arc::new(Mutex::new(HashMap::new())),
+            next_shell_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        }
+    }
+
+    /// G134: Immediately terminates every running shell process group belonging to `session_id`
+    /// (called when a session is paused, revoked, or deleted).
+    pub fn cancel_session_shells(&self, session_id: &str) {
+        let senders: Vec<tokio::sync::watch::Sender<bool>> = {
+            let map = self.session_cancels.lock().unwrap();
+            map.get(session_id)
+                .map(|list| list.iter().map(|(_, tx)| tx.clone()).collect())
+                .unwrap_or_default()
+        };
+        for tx in senders {
+            tx.send_replace(true);
+        }
+    }
+
+    /// G134: Immediately terminates EVERY running shell process group across all sessions
+    /// (called on Core daemon graceful shutdown).
+    pub fn cancel_all_shells(&self) {
+        let senders: Vec<tokio::sync::watch::Sender<bool>> = {
+            let map = self.session_cancels.lock().unwrap();
+            map.values()
+                .flat_map(|list| list.iter().map(|(_, tx)| tx.clone()))
+                .collect()
+        };
+        for tx in senders {
+            tx.send_replace(true);
+        }
     }
 
     pub fn fs_read(
@@ -203,33 +253,73 @@ impl OsAgent {
                 stderr: String::new(),
                 timed_out: false,
                 killed_by_switch: false,
+                killed_by_session_stop: false,
+                terminated_cleanly: true,
+                remaining_pids: vec![],
                 dry_run: true,
             });
         }
 
-        let mut cmd = if resolved_target == "powershell" {
-            let mut c = Command::new("powershell.exe");
-            c.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                command,
-            ]);
-            c
+        let (shell_prog, shell_args): (&str, Vec<&str>) = if resolved_target == "powershell" {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    command,
+                ],
+            )
         } else {
             // G131: Avoid login/rc scripts so user profile secrets cannot leak into agent shells.
-            let mut c = Command::new("bash");
-            c.args(["--noprofile", "--norc", "-c", command]);
+            ("bash", vec!["--noprofile", "--norc", "-c", command])
+        };
+
+        // G134: On Linux, contain EVERY shell invocation inside a dedicated
+        // `PR_SET_CHILD_SUBREAPER` supervisor process with a stdin death-pipe so detached
+        // `setsid`, nested `setsid`, `nohup`, `disown`, and double-forked orphans can NEVER
+        // escape termination on Kill Switch, timeout, session stop, Core exit, or normal exit!
+        #[cfg(target_os = "linux")]
+        let status_file_guard = {
+            let p = std::env::temp_dir().join(format!(
+                "uab-shell-status-{}.json",
+                uuid::Uuid::new_v4().simple()
+            ));
+            TempFileGuard(p)
+        };
+        #[cfg(target_os = "linux")]
+        let (sup_bin, sup_prefix_args) = resolve_shell_supervisor_command().ok_or_else(|| {
+            anyhow!("SHELL_SUPERVISOR_UNAVAILABLE: uab-shell-supervisor binary not found; refusing unsupervised shell execution")
+        })?;
+
+        #[cfg(target_os = "linux")]
+        let mut cmd = {
+            let mut c = Command::new(&sup_bin);
+            c.args(&sup_prefix_args);
+            c.arg("--status-file");
+            c.arg(&status_file_guard.0);
+            c.arg("--");
+            c.arg(shell_prog);
+            c.args(&shell_args);
+            c
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = {
+            let mut c = Command::new(shell_prog);
+            c.args(&shell_args);
             c
         };
 
-        // G131: Close stdin, isolate with `env_clear()`, and pass ONLY a short allowlist of safe
-        // baseline runtime variables — never inheriting host/IDE/API tokens such as
+        // G131: Isolate with `env_clear()` and pass ONLY a short allowlist of safe baseline
+        // runtime variables — never inheriting host/IDE/API tokens such as
         // `ANTIGRAVITY_CSRF_TOKEN`, `UAB_ADMIN_TOKEN`, or cloud keys.
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
+        #[cfg(target_os = "linux")]
+        cmd.stdin(Stdio::piped());
+        #[cfg(not(target_os = "linux"))]
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env_clear();
@@ -268,9 +358,8 @@ impl OsAgent {
             }
         }
 
-        // K1: Isolate child in its own process group so Kill Switch kills the ENTIRE process tree
-        // (including backgrounded subshells like `sh -c "sleep 30 & sleep 30"`), never just the direct child!
-        #[cfg(unix)]
+        // Isolate non-Linux Unix child in its own process group too.
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             cmd.process_group(0);
         }
@@ -287,11 +376,30 @@ impl OsAgent {
             .spawn()
             .with_context(|| format!("failed to spawn {} shell", resolved_target))?;
         let child_pid = child.id();
+        // Hold stdin open as our death-pipe on Linux: dropping it (or Core exiting/SIGKILLing)
+        // triggers immediate EOF inside `uab-shell-supervisor`!
+        let mut death_pipe = child.stdin.take();
+
+        let shell_id = self
+            .next_shell_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (ses_cancel_tx, mut ses_cancel_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut map = self.session_cancels.lock().unwrap();
+            map.entry(session.id.clone())
+                .or_default()
+                .push((shell_id, ses_cancel_tx));
+        }
+        let _cancel_guard = SessionCancelGuard {
+            map: self.session_cancels.clone(),
+            session_id: session.id.clone(),
+            shell_id,
+        };
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let out_sink = stdout_buf.clone();
         let err_sink = stderr_buf.clone();
         let stdout_task = tokio::spawn(async move {
@@ -308,37 +416,21 @@ impl OsAgent {
         let dur = Duration::from_secs(timeout_secs.clamp(1, 120));
         let mut ks_rx = self.policy.kill_switch().subscribe();
 
-        // §5.8 Kill Switch (< 1s): race child completion against live KillSwitch watch & timeout!
+        // §5.8 Kill Switch (< 1s) + G134 session stop + timeout race!
         let sleep = tokio::time::sleep(dur);
         tokio::pin!(sleep);
 
-        tokio::select! {
+        enum ShellStopReason {
+            Normal(std::process::ExitStatus),
+            KillSwitch,
+            SessionStop,
+            Timeout,
+        }
+
+        let stop_reason = tokio::select! {
             status_res = child.wait() => {
                 let status = status_res.map_err(|e| anyhow!("shell execution failed: {}", e))?;
-                // Bounded post-exit pipe drain (1.5s grace): prevents background subshells holding
-                // stdout/stderr open from hanging os_shell_run while preserving captured bytes.
-                let drain_res = tokio::time::timeout(
-                    Duration::from_millis(1500),
-                    async {
-                        let _ = stdout_task.await;
-                        let _ = stderr_task.await;
-                    },
-                )
-                .await;
-                if drain_res.is_err() {
-                    terminate_process_tree(child_pid).await;
-                }
-                let out_bytes = stdout_buf.lock().unwrap().clone();
-                let err_bytes = stderr_buf.lock().unwrap().clone();
-                Ok(ShellOutput {
-                    target: resolved_target.to_string(),
-                    exit_code: status.code(),
-                    stdout: truncate_string(&String::from_utf8_lossy(&out_bytes), 32_000),
-                    stderr: truncate_string(&String::from_utf8_lossy(&err_bytes), 16_000),
-                    timed_out: false,
-                    killed_by_switch: false,
-                    dry_run: false,
-                })
+                ShellStopReason::Normal(status)
             }
             _ = async {
                 loop {
@@ -349,35 +441,162 @@ impl OsAgent {
                         std::future::pending::<()>().await;
                     }
                 }
-            } => {
-                terminate_process_tree(child_pid).await;
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                stdout_task.abort();
-                stderr_task.abort();
+            } => ShellStopReason::KillSwitch,
+            _ = async {
+                loop {
+                    if *ses_cancel_rx.borrow() {
+                        break;
+                    }
+                    if ses_cancel_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => ShellStopReason::SessionStop,
+            _ = &mut sleep => ShellStopReason::Timeout,
+        };
+
+        match stop_reason {
+            ShellStopReason::Normal(status) => {
+                drop(death_pipe.take());
+                let drain_res = tokio::time::timeout(Duration::from_millis(1500), async {
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                })
+                .await;
+                if drain_res.is_err() {
+                    terminate_process_tree(child_pid).await;
+                }
+                let out_bytes = stdout_buf.lock().unwrap().clone();
+                let err_bytes = stderr_buf.lock().unwrap().clone();
+                #[cfg(target_os = "linux")]
+                let (exit_code, terminated_cleanly, remaining_pids) =
+                    match read_supervisor_report(&status_file_guard.0) {
+                        Some(rep) => (rep.exit_code, rep.terminated_cleanly, rep.remaining_pids),
+                        None => (status.code(), false, vec![]),
+                    };
+                #[cfg(not(target_os = "linux"))]
+                let (exit_code, terminated_cleanly, remaining_pids) =
+                    (status.code(), true, Vec::<u32>::new());
+
+                let mut stderr_str = truncate_string(&String::from_utf8_lossy(&err_bytes), 16_000);
+                if !terminated_cleanly {
+                    let note = if remaining_pids.is_empty() {
+                        "WARNING: shell exited, but supervisor did not confirm an empty process group."
+                            .to_string()
+                    } else {
+                        format!(
+                            "WARNING: shell exited, but descendant process(es) are still running: {:?}",
+                            remaining_pids
+                        )
+                    };
+                    if !stderr_str.is_empty() {
+                        stderr_str.push('\n');
+                    }
+                    stderr_str.push_str(&note);
+                }
+
                 Ok(ShellOutput {
                     target: resolved_target.to_string(),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: "KILL_SWITCH_ACTIVE: running shell process tree terminated immediately by operator kill switch".to_string(),
+                    exit_code,
+                    stdout: truncate_string(&String::from_utf8_lossy(&out_bytes), 32_000),
+                    stderr: stderr_str,
                     timed_out: false,
-                    killed_by_switch: true,
+                    killed_by_switch: false,
+                    killed_by_session_stop: false,
+                    terminated_cleanly,
+                    remaining_pids,
                     dry_run: false,
                 })
             }
-            _ = &mut sleep => {
-                terminate_process_tree(child_pid).await;
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+            ShellStopReason::KillSwitch
+            | ShellStopReason::SessionStop
+            | ShellStopReason::Timeout => {
+                // Signal supervisor cleanly via death-pipe EOF + SIGTERM so it completes its
+                // verified-empty subreaper sweep and writes SupervisorReport!
+                drop(death_pipe.take());
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(pid) = child_pid {
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                        }
+                    }
+                    let wait_res =
+                        tokio::time::timeout(Duration::from_millis(2500), child.wait()).await;
+                    if wait_res.is_err() {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    terminate_process_tree(child_pid).await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
                 stdout_task.abort();
                 stderr_task.abort();
+
+                #[cfg(target_os = "linux")]
+                let (terminated_cleanly, remaining_pids) =
+                    match read_supervisor_report(&status_file_guard.0) {
+                        Some(rep) => (
+                            rep.terminated_cleanly && rep.remaining_pids.is_empty(),
+                            rep.remaining_pids,
+                        ),
+                        None => (false, vec![]),
+                    };
+                #[cfg(not(target_os = "linux"))]
+                let (terminated_cleanly, remaining_pids) = (true, Vec::<u32>::new());
+
+                let (killed_by_switch, killed_by_session_stop, timed_out, prefix) =
+                    match stop_reason {
+                        ShellStopReason::KillSwitch => (true, false, false, "KILL_SWITCH_ACTIVE"),
+                        ShellStopReason::SessionStop => (false, true, false, "SESSION_STOPPED"),
+                        ShellStopReason::Timeout => (false, false, true, "TIMEOUT"),
+                        ShellStopReason::Normal(_) => unreachable!(),
+                    };
+
+                // G134 (Honest result): ONLY report "terminated" once the supervisor confirmed the
+                // process group is completely empty; otherwise state exact remaining PIDs / unverified!
+                let stderr = if terminated_cleanly {
+                    match stop_reason {
+                        ShellStopReason::KillSwitch => {
+                            "KILL_SWITCH_ACTIVE: running shell process tree terminated immediately and confirmed empty by operator kill switch".to_string()
+                        }
+                        ShellStopReason::SessionStop => {
+                            "SESSION_STOPPED: running shell process tree terminated and confirmed empty".to_string()
+                        }
+                        ShellStopReason::Timeout => {
+                            format!(
+                                "Timed out after {}s; process tree terminated and confirmed empty",
+                                dur.as_secs()
+                            )
+                        }
+                        ShellStopReason::Normal(_) => unreachable!(),
+                    }
+                } else if !remaining_pids.is_empty() {
+                    format!(
+                        "{}: teardown incomplete; process(es) still running: {:?}",
+                        prefix, remaining_pids
+                    )
+                } else {
+                    format!(
+                        "{}: teardown unverified; supervisor exited without confirming an empty process group",
+                        prefix
+                    )
+                };
+
                 Ok(ShellOutput {
                     target: resolved_target.to_string(),
                     exit_code: None,
                     stdout: String::new(),
-                    stderr: format!("Timed out after {}s", dur.as_secs()),
-                    timed_out: true,
-                    killed_by_switch: false,
+                    stderr,
+                    timed_out,
+                    killed_by_switch,
+                    killed_by_session_stop,
+                    terminated_cleanly,
+                    remaining_pids,
                     dry_run: false,
                 })
             }
@@ -523,6 +742,81 @@ $bmp.Dispose()
         }
         Ok(b64)
     }
+}
+
+struct SessionCancelGuard {
+    map: SessionCancelMap,
+    session_id: String,
+    shell_id: u64,
+}
+
+impl Drop for SessionCancelGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap();
+        if let Some(list) = map.get_mut(&self.session_id) {
+            list.retain(|(id, _)| *id != self.shell_id);
+            if list.is_empty() {
+                map.remove(&self.session_id);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct TempFileGuard(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_supervisor_report(path: &Path) -> Option<supervisor::SupervisorReport> {
+    let raw = std::fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_shell_supervisor_command() -> Option<(PathBuf, Vec<String>)> {
+    if let Some(bin) = option_env!("CARGO_BIN_EXE_uab-shell-supervisor") {
+        let p = PathBuf::from(bin);
+        if p.is_file() {
+            return Some((p, vec![]));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join("uab-shell-supervisor");
+            if direct.is_file() {
+                return Some((direct, vec![]));
+            }
+            if let Some(parent_dir) = dir.parent() {
+                let up = parent_dir.join("uab-shell-supervisor");
+                if up.is_file() {
+                    return Some((up, vec![]));
+                }
+            }
+        }
+        // Built-in fallback when running as `uab-daemon` without a separate sibling binary
+        if exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "uab-daemon" || n.starts_with("uab-daemon."))
+        {
+            return Some((exe, vec!["--shell-supervisor".to_string()]));
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join("uab-shell-supervisor");
+            if cand.is_file() {
+                return Some((cand, vec![]));
+            }
+        }
+    }
+    None
 }
 
 async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
@@ -1030,5 +1324,265 @@ mod tests {
                 assert_ne!(name, "ANTIGRAVITY_CSRF_TOKEN");
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn g134_subreaper_kills_setsid_nested_setsid_and_double_fork_on_kill_timeout_normal_and_session_stop() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks.clone());
+        let os_agent = OsAgent::new(policy.clone());
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "g134-subreaper".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_os_shell: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "uab-g134-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let pid_is_alive = |pid: u32| -> bool {
+            let proc_dir = PathBuf::from(format!("/proc/{}", pid));
+            if !proc_dir.exists() {
+                return false;
+            }
+            if let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat"))
+                && let Some(rp) = stat.rfind(')')
+                && let Some(state) = stat.get(rp + 2..).and_then(|r| r.chars().next())
+                && (state == 'Z' || state == 'X')
+            {
+                return false;
+            }
+            unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        };
+
+        // Helper: build the 3 escape patterns (setsid, nested setsid, Python double-fork), each writing
+        // its escaped leaf PID to `pidfile` and holding an infinite sleep.
+        let build_cmd = |pattern: &str, pidfile: &Path, keep_fg_alive: bool| -> String {
+            let pf = pidfile.display().to_string();
+            let fg_tail = if keep_fg_alive {
+                "sleep 7199"
+            } else {
+                // Wait briefly until the detached leaf has written its PID, then exit normally!
+                "for i in $(seq 1 40); do [ -s \"$PF\" ] && break; sleep 0.02; done; echo normal_done"
+            };
+            match pattern {
+                "setsid" => format!(
+                    "PF='{pf}'; (setsid sh -c 'echo $$ > \"'$PF'\"; exec sleep 7200' >/dev/null 2>&1 &) ; {tail}",
+                    pf = pf,
+                    tail = fg_tail
+                ),
+                "nested_setsid" => format!(
+                    "PF='{pf}'; (setsid bash -c 'setsid sh -c \"echo \\$\\$ > {pf}; exec sleep 7200\" >/dev/null 2>&1 & sleep 7198' >/dev/null 2>&1 &) ; {tail}",
+                    pf = pf,
+                    tail = fg_tail
+                ),
+                "double_fork" => format!(
+                    "PF='{pf}'; python3 -c 'import os, time; p = os.fork();\nif p > 0: os._exit(0)\nos.setsid()\np2 = os.fork()\nif p2 > 0: os._exit(0)\nopen(\"{pf}\", \"w\").write(str(os.getpid()))\ntime.sleep(7200)' >/dev/null 2>&1 ; {tail}",
+                    pf = pf,
+                    tail = fg_tail
+                ),
+                _ => unreachable!(),
+            }
+        };
+
+        let wait_for_pidfile = |pidfile: PathBuf| async move {
+            for _ in 0..80 {
+                if let Ok(txt) = std::fs::read_to_string(&pidfile)
+                    && let Ok(pid) = txt.trim().parse::<u32>()
+                    && pid > 1
+                {
+                    return Some(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            None
+        };
+
+        // Matrix: 3 escape patterns × 3 triggers (kill_switch, timeout, normal_exit) = 9 cases!
+        for pattern in ["setsid", "nested_setsid", "double_fork"] {
+            // (A) Kill Switch trip
+            {
+                let pf = tmp.join(format!("{}-ks.pid", pattern));
+                let cmd = build_cmd(pattern, &pf, true);
+                policy.grant_shell_once(&ses.id, &cmd);
+                let pf_watch = pf.clone();
+                let ks_trip = ks.clone();
+                let tripper = tokio::spawn(async move {
+                    let spawned = wait_for_pidfile(pf_watch).await;
+                    assert!(spawned.is_some(), "G134 setup: {} failed to write pidfile", pattern);
+                    ks_trip.trip(format!("G134 kill switch test ({})", pattern));
+                    spawned.unwrap()
+                });
+                let out = os_agent.shell_run(&ses, &cmd, "wsl", None, 30).await.unwrap();
+                let leaf_pid = tripper.await.unwrap();
+                ks.reset();
+
+                assert!(out.killed_by_switch, "{} ks: expected killed_by_switch", pattern);
+                assert!(out.terminated_cleanly, "{} ks: expected terminated_cleanly: {:?}", pattern, out);
+                assert!(out.remaining_pids.is_empty(), "{} ks: remaining={:?}", pattern, out.remaining_pids);
+                assert!(out.stderr.contains("confirmed empty"), "{} ks stderr={}", pattern, out.stderr);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    !pid_is_alive(leaf_pid),
+                    "G134 VIOLATION: {} leaf PID {} survived Kill Switch!",
+                    pattern,
+                    leaf_pid
+                );
+            }
+
+            // (B) Timeout (1s)
+            {
+                let pf = tmp.join(format!("{}-to.pid", pattern));
+                let cmd = build_cmd(pattern, &pf, true);
+                policy.grant_shell_once(&ses.id, &cmd);
+                let out = os_agent.shell_run(&ses, &cmd, "wsl", None, 1).await.unwrap();
+                let leaf_pid: u32 = std::fs::read_to_string(&pf)
+                    .expect("timeout pidfile written")
+                    .trim()
+                    .parse()
+                    .unwrap();
+
+                assert!(out.timed_out, "{} timeout: expected timed_out", pattern);
+                assert!(out.terminated_cleanly, "{} timeout: expected terminated_cleanly: {:?}", pattern, out);
+                assert!(out.remaining_pids.is_empty());
+                assert!(out.stderr.contains("confirmed empty"), "{} timeout stderr={}", pattern, out.stderr);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    !pid_is_alive(leaf_pid),
+                    "G134 VIOLATION: {} leaf PID {} survived timeout!",
+                    pattern,
+                    leaf_pid
+                );
+            }
+
+            // (C) Normal exit (detached background job MUST NOT outlive the shell!)
+            {
+                let pf = tmp.join(format!("{}-norm.pid", pattern));
+                let cmd = build_cmd(pattern, &pf, false);
+                policy.grant_shell_once(&ses.id, &cmd);
+                let out = os_agent.shell_run(&ses, &cmd, "wsl", None, 10).await.unwrap();
+                let leaf_pid: u32 = std::fs::read_to_string(&pf)
+                    .expect("normal-exit pidfile written")
+                    .trim()
+                    .parse()
+                    .unwrap();
+
+                assert!(!out.timed_out && !out.killed_by_switch);
+                assert_eq!(out.exit_code, Some(0), "{} normal exit: {:?}", pattern, out);
+                assert!(out.stdout.contains("normal_done"));
+                assert!(out.terminated_cleanly, "{} normal exit: expected terminated_cleanly: {:?}", pattern, out);
+                assert!(out.remaining_pids.is_empty());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    !pid_is_alive(leaf_pid),
+                    "G134 VIOLATION: {} leaf PID {} outlived normal shell exit!",
+                    pattern,
+                    leaf_pid
+                );
+            }
+        }
+
+        // (D) Session stop kills detached setsid child immediately (`cancel_session_shells`)!
+        {
+            let pf = tmp.join("setsid-session-stop.pid");
+            let cmd = build_cmd("setsid", &pf, true);
+            policy.grant_shell_once(&ses.id, &cmd);
+            let pf_watch = pf.clone();
+            let os_cancel = os_agent.clone();
+            let sid = ses.id.clone();
+            let stopper = tokio::spawn(async move {
+                let spawned = wait_for_pidfile(pf_watch).await.expect("session-stop pidfile");
+                os_cancel.cancel_session_shells(&sid);
+                spawned
+            });
+            let out = os_agent.shell_run(&ses, &cmd, "wsl", None, 30).await.unwrap();
+            let leaf_pid = stopper.await.unwrap();
+            assert!(out.killed_by_session_stop, "expected killed_by_session_stop: {:?}", out);
+            assert!(out.terminated_cleanly && out.remaining_pids.is_empty());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !pid_is_alive(leaf_pid),
+                "G134 VIOLATION: setsid leaf PID {} survived session stop!",
+                leaf_pid
+            );
+        }
+
+        // (E) Core graceful-shutdown `cancel_all_shells` kills detached setsid child immediately!
+        {
+            let pf = tmp.join("setsid-core-shutdown.pid");
+            let cmd = format!(
+                "(setsid bash -c 'echo $$ > \"{}\"; exec sleep 7200' >/dev/null 2>&1 &) ; sleep 7199",
+                pf.display()
+            );
+            policy.grant_shell_once(&ses.id, &cmd);
+            let pf_watch = pf.clone();
+            let os_cancel = os_agent.clone();
+            let stopper = tokio::spawn(async move {
+                let spawned = wait_for_pidfile(pf_watch).await.expect("shutdown pidfile");
+                os_cancel.cancel_all_shells();
+                spawned
+            });
+            let out = os_agent.shell_run(&ses, &cmd, "wsl", None, 30).await.unwrap();
+            let leaf_pid = stopper.await.unwrap();
+            assert!(out.killed_by_session_stop && out.terminated_cleanly && out.remaining_pids.is_empty());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !pid_is_alive(leaf_pid),
+                "G134 VIOLATION: setsid leaf PID {} survived Core shutdown cancel_all_shells!",
+                leaf_pid
+            );
+        }
+
+        // (F) Core SIGKILL simulation: dropping supervisor stdin death-pipe (with zero SIGTERM)
+        // tears down detached setsid child cleanly!
+        {
+            let pf = tmp.join("setsid-deathpipe.pid");
+            let sf = tmp.join("setsid-deathpipe-status.json");
+            let cmd = format!(
+                "(setsid bash -c 'echo $$ > \"{}\"; exec sleep 7200' >/dev/null 2>&1 &) ; sleep 7199",
+                pf.display()
+            );
+            let (sup_bin, sup_args) = resolve_shell_supervisor_command().expect("supervisor binary");
+            let mut sup = tokio::process::Command::new(&sup_bin)
+                .args(&sup_args)
+                .arg("--status-file")
+                .arg(&sf)
+                .arg("--")
+                .arg("bash")
+                .args(["--noprofile", "--norc", "-c", &cmd])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn supervisor");
+            let death_pipe = sup.stdin.take();
+            let leaf_pid = wait_for_pidfile(pf).await.expect("deathpipe pidfile");
+            assert!(pid_is_alive(leaf_pid), "leaf should be alive before death-pipe drop");
+            // Simulate sudden Core SIGKILL: drop stdin pipe without sending SIGTERM!
+            drop(death_pipe);
+            let st = tokio::time::timeout(Duration::from_secs(3), sup.wait())
+                .await
+                .expect("supervisor should exit promptly on stdin EOF")
+                .expect("wait supervisor");
+            assert!(st.success(), "supervisor should exit 0 after clean teardown");
+            let rep = read_supervisor_report(&sf).expect("status report written");
+            assert!(rep.terminated_cleanly && rep.remaining_pids.is_empty(), "report={:?}", rep);
+            assert!(
+                !pid_is_alive(leaf_pid),
+                "G134 VIOLATION: setsid leaf PID {} survived Core SIGKILL (death-pipe EOF)!",
+                leaf_pid
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

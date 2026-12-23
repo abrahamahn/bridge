@@ -48,6 +48,7 @@ jobs:
         run: |
           cargo clippy --manifest-path daemon/Cargo.toml --workspace --all-targets -- -D warnings
           cargo build --manifest-path daemon/Cargo.toml -p uab-daemon --bin uab-ide-supervisor
+          cargo build --manifest-path daemon/Cargo.toml -p uab-os --bin uab-shell-supervisor
           cargo test --manifest-path daemon/Cargo.toml --workspace -- --nocapture
 
   redteam-dom-chromium:
@@ -84,7 +85,7 @@ jobs:
         with:
           workspaces: daemon -> target
       - name: Build TypeScript Relay & Rust Bridge Core
-        run: pnpm install --frozen-lockfile && pnpm build && cargo build --manifest-path daemon/Cargo.toml -p uab-daemon
+        run: pnpm install --frozen-lockfile && pnpm build && cargo build --manifest-path daemon/Cargo.toml -p uab-daemon -p uab-os --bin uab-daemon --bin uab-ide-supervisor --bin uab-shell-supervisor
       - name: Execute Live End-to-End Verification Suite
         run: node tests/e2e-live-smoke.mjs
       - name: Install pinned Playwright Chromium for Live Extension + Core QA

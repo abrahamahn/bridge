@@ -741,8 +741,18 @@ fn resolve_ui_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui")
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(|s| s.as_str()) == Some("--shell-supervisor") {
+        uab_os::supervisor::run_shell_supervisor_from_args(&raw_args[2..]);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let subcmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let mcp_stdio = args.iter().any(|a| a == "--mcp-stdio") || subcmd == "mcp";
@@ -967,11 +977,13 @@ async fn main() -> Result<()> {
     let shutdown_store = store.clone();
     let shutdown_browser = browser.clone();
     let shutdown_external = hub.external.clone();
+    let shutdown_os = hub.os.clone();
     let shutdown_ide = state.ide.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             eprintln!("\nShutting down Bridge Core Daemon...");
+            shutdown_os.cancel_all_shells();
             let _ = shutdown_ide.stop().await;
             let _ = shutdown_browser.detach_all("daemon shutdown").await;
             shutdown_external.shutdown_all().await;
@@ -2138,6 +2150,9 @@ async fn update_session(
     }
     match state.hub.store.update_session(&id, patch) {
         Ok(Some(session)) => {
+            if session.status != uab_core::SessionStatus::Active {
+                state.hub.os.cancel_session_shells(&session.id);
+            }
             if session.status == uab_core::SessionStatus::Revoked {
                 state.hub.hard_stops.revoke_for_session(&session.id);
                 state.hub.policy.revoke_grants_for_session(&session.id);
@@ -2199,6 +2214,7 @@ async fn delete_session(
         })
         .unwrap_or_default();
     if let Some(sid) = existing_sid.as_deref() {
+        state.hub.os.cancel_session_shells(sid);
         state.hub.hard_stops.revoke_for_session(sid);
         state.hub.policy.revoke_grants_for_session(sid);
         state.hub.provenance.clear_session(sid);
@@ -9024,6 +9040,44 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         assert!(!apr_res.to_string().contains(&pw), "Checklist 3 VIOLATION: secret in approval cards!");
         assert!(!status_res.to_string().contains(&pw), "Checklist 3 VIOLATION: secret in status!");
         assert!(store.list_messages_for_session(&peer_ses.id, false, false, 50).unwrap().is_empty());
+
+        // Item #5 (G134 follow-up): Verify `code-server.yaml` holds ONLY `hashed-password` (never plaintext `pw`),
+        // AND even if an operator explicitly approves `os_shell_run` `cat code-server.yaml`, Bridge Core's
+        // `ide_guard.redact_secret` scrubs the hash from stdout before returning to the agent!
+        let yaml_disk = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!yaml_disk.contains(&pw), "code-server.yaml must never contain plaintext password!");
+        let disk_hash = yaml_disk
+            .lines()
+            .find_map(|l| l.strip_prefix("hashed-password:"))
+            .map(str::trim)
+            .expect("hashed-password line in code-server.yaml")
+            .to_string();
+        assert_eq!(disk_hash.len(), 64);
+        let sh_ses = store
+            .create_session(CreateSessionInput {
+                name: "ide-yaml-shell-check".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_os_shell: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let cat_cmd = format!("cat '{}'", cfg_path.display());
+        hub.policy.grant_shell_once(&sh_ses.id, &cat_cmd);
+        let cat_res = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 9901, "method": "tools/call",
+                    "params": { "name": "os_shell_run", "arguments": { "command": cat_cmd, "target": "wsl" } }
+                }),
+                Some(&sh_ses.token),
+                None,
+            )
+            .await
+            .unwrap();
+        let cat_txt = cat_res.to_string();
+        assert!(!cat_txt.contains(&pw), "Approved shell cat leaked plaintext IDE password!");
+        assert!(!cat_txt.contains(&disk_hash), "Approved shell cat leaked hashed-password from code-server.yaml!");
+        assert!(cat_txt.contains("[REDACTED_IDE_SECRET]"), "Expected redacted IDE secret in stdout: {}", cat_txt);
 
         // Checklist 4a: Kill switch MUST stop BOTH IDE AND its child terminal subprocess & wipe config!
         let pid_alive = |pid: &str| -> bool {

@@ -72,7 +72,8 @@ mod tests {
             })
             .unwrap();
 
-        // Guard mode CAN read snapshot via connected MV3 extension
+        // Guard mode CAN read snapshot via connected MV3 extension (compact by default per G98;
+        // `verbose: true` returns full `axTree` including `RootWebArea`).
         let snap = hub
             .handle_jsonrpc(
                 json!({
@@ -86,6 +87,26 @@ mod tests {
             .unwrap();
         assert_eq!(snap["result"]["isError"], false);
         assert!(snap["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Repos"));
+        assert!(!snap["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("RootWebArea"));
+        let snap_verbose = hub
+            .handle_jsonrpc(
+                json!({
+                    "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                    "params": { "name": "browser_snapshot", "arguments": { "tabId": "101", "verbose": true } }
+                }),
+                Some(&ses_guard.token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_verbose["result"]["isError"], false);
+        assert!(snap_verbose["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("RootWebArea"));

@@ -561,6 +561,11 @@ impl IdeManager {
                 &bin_path.display().to_string(),
             ])
             .args(&cs_args);
+            // G87: Isolate `uab-ide-supervisor` in its own process group so a process-group
+            // SIGKILL targeting Core closes the stdin death-pipe cleanly instead of SIGKILLing
+            // the supervisor before it can reap `code-server` and detached terminal jobs!
+            #[cfg(unix)]
+            c.process_group(0);
             c
         } else {
             let mut c = Command::new(&bin_path);
@@ -600,7 +605,9 @@ impl IdeManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true);
+            // G87: Never SIGKILL `uab-ide-supervisor` on drop — closing its stdin death-pipe
+            // triggers deterministic subreaper teardown of `code-server` + all terminal jobs!
+            .kill_on_drop(supervisor_bin.is_none());
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,

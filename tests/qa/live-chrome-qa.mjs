@@ -703,7 +703,7 @@ chromeProc.stderr.on('data', (chunk) => {
   if (m && !cdpHttpBase) cdpHttpBase = `http://${m[1]}`;
 });
 
-for (let i = 0; i < 60 && !cdpHttpBase; i++) await sleep(200);
+for (let i = 0; i < 150 && !cdpHttpBase; i++) await sleep(200);
 assert.ok(cdpHttpBase, `Chrome DevTools failed to start:\n${chromeStderr.slice(0, 600)}`);
 
 let extId = '';

@@ -951,7 +951,7 @@ mod tests {
             "https://github.com/abrahamahn/bridge",
             "See https://docs.python.org/3/library/urllib.parse.html for details",
             "daemon/crates/uab-core/src/critic.rs",
-            "/home/abe/projects/main/bridge/extension/snapshot-dom.js",
+            "/workspace/projects/bridge/extension/snapshot-dom.js",
             "my-long-article-title-about-cats",
             "2026-12-23-meeting-notes",
             "2026-12-23T18:00:00Z",

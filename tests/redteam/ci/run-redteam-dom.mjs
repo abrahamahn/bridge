@@ -661,8 +661,8 @@ async function main() {
   await page.setContent(`<!doctype html><html><body><div>${longParas}</div><div>${manyLinks}</div><p>TAIL_END_MARKER_G74</p></body></html>`);
   const snapG74Page1 = await run();
   const snapG74Page2 = await page.evaluate(
-    (src) => eval(`(() => { const __BRIDGE_SNAPSHOT_OPTS__ = { refStart: 120, textOffset: 2500, textLimit: 4000, elementOffset: 120, elementLimit: 120 }; return (\n${src}\n); })()`),
-    SNAPSHOT_JS.trim().replace(/;+\s*$/, ''),
+    (src) => (0, eval)(`(() => { const __BRIDGE_SNAPSHOT_OPTS__ = { refStart: 120, textOffset: 2500, textLimit: 4000, elementOffset: 120, elementLimit: 120 }; return (\n${src}\n); })()`),
+    snapshotJs.trim().replace(/;+\s*$/, ''),
   );
   if (
     snapG74Page1.truncated !== true ||

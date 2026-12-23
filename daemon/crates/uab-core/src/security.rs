@@ -882,104 +882,112 @@ fn extract_all_currency_amounts(text: &str) -> Vec<String> {
     out
 }
 
-/// G64: Whole-word, final-total currency extraction.
+fn normalize_amount_key(amt: &str) -> String {
+    let mut chars = amt.chars();
+    let sym = chars.next().unwrap_or_default();
+    let num: String = chars.filter(|c| *c != ',').collect();
+    if let Ok(val) = num.parse::<f64>() {
+        format!("{}{:.2}", sym, val)
+    } else {
+        amt.to_string()
+    }
+}
+
+/// G64 + G69: Whole-word, ambiguity-refusing total currency extraction.
 /// - Never matches `"total"` inside `"subtotal"` / `"sub-total"` / `"sub total"`.
-/// - Prefers explicit final-total phrases (`grand total`, `order total`, `total due`, `amount due`,
-///   `balance due`, `final total`, `to pay`, `결제금액`, `합계`, `총액`) and falls back to standalone
-///   whole-word `"total"`.
-/// - Takes the LAST valid match whose currency amount follows before another unrelated label, so
-///   `"Subtotal: $40.00 Shipping: $9.00 Total: $49.00"` always returns `Some("$49.00")`.
+/// - Scans all explicit total markers and standalone whole-word `"total"` in one pass.
+/// - If ALL matched totals agree on ONE unambiguous amount (e.g. `"Subtotal: $40.00 Shipping: $9.00 Total: $49.00"`
+///   -> `$49.00`), returns `Some(amount)`.
+/// - If two or more DIFFERENT total amounts appear (e.g. promo `"order total over $50 ... Total: $89.00"`,
+///   `"Total: $89.00 You save a total of $10.00"`, or `"Total $89.00 Total savings $10.00"`), returns `None`
+///   so Core refuses to guess and asks the user to verify the amount on the page!
 fn extract_explicit_total_amount(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
+    let markers: &[(&str, bool)] = &[
+        ("grand total", false),
+        ("order total", false),
+        ("final total", false),
+        ("total due", false),
+        ("amount due", false),
+        ("balance due", false),
+        ("total price", false),
+        ("total cost", false),
+        ("to pay", false),
+        ("최종 결제금액", false),
+        ("총 결제금액", false),
+        ("결제금액", false),
+        ("합계", false),
+        ("총액", false),
+        ("total", true),
+    ];
 
-    fn find_last_marker_amount(
-        text: &str,
-        lower: &str,
-        markers: &[&str],
-        exclude_sub_prefix: bool,
-    ) -> Option<(usize, String)> {
-        let mut best: Option<(usize, String)> = None;
-        for &marker in markers {
-            let is_ascii_marker = marker.is_ascii();
-            for (idx, _) in lower.match_indices(marker) {
-                if is_ascii_marker {
-                    let prev_ch = lower[..idx].chars().next_back();
-                    let next_ch = lower[idx + marker.len()..].chars().next();
-                    let prev_ok = prev_ch
-                        .map(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                        .unwrap_or(true);
-                    let next_ok = next_ch
-                        .map(|c| !c.is_ascii_alphanumeric() && c != '_')
-                        .unwrap_or(true);
-                    if !prev_ok || !next_ok {
-                        continue;
-                    }
-                    if exclude_sub_prefix {
-                        let before_trimmed = lower[..idx].trim_end();
-                        if let Some(stripped) = before_trimmed.strip_suffix("sub") {
-                            let before_sub_ch = stripped.chars().next_back();
-                            if before_sub_ch
-                                .map(|c| !c.is_ascii_alphanumeric())
-                                .unwrap_or(true)
-                            {
-                                continue;
-                            }
+    let mut unique: Option<(String, String)> = None;
+    for &(marker, exclude_sub_prefix) in markers {
+        let is_ascii_marker = marker.is_ascii();
+        for (idx, _) in lower.match_indices(marker) {
+            if is_ascii_marker {
+                let prev_ch = lower[..idx].chars().next_back();
+                let next_ch = lower[idx + marker.len()..].chars().next();
+                let prev_ok = prev_ch
+                    .map(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                    .unwrap_or(true);
+                let next_ok = next_ch
+                    .map(|c| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(true);
+                if !prev_ok || !next_ok {
+                    continue;
+                }
+                if exclude_sub_prefix {
+                    let before_trimmed = lower[..idx].trim_end();
+                    if let Some(stripped) = before_trimmed.strip_suffix("sub") {
+                        let before_sub_ch = stripped.chars().next_back();
+                        if before_sub_ch
+                            .map(|c| !c.is_ascii_alphanumeric())
+                            .unwrap_or(true)
+                        {
+                            continue;
                         }
                     }
                 }
-                let after = &text[idx + marker.len()..];
-                // Strip optional leading punctuation like ":" / "-" / whitespace right after the marker.
-                let after_clean = after.trim_start_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—' | '=')
-                });
-                // Inspect only up to the next label (a `:` after text) or 40 chars so `"Total items: 2 ..."`
-                // doesn't accidentally steal an amount from a later unrelated field.
-                let mut window_end = after_clean.len();
-                for (ci, ch) in after_clean.char_indices() {
-                    if ci >= 40 || ch == '\n' || ch == ':' {
-                        window_end = ci;
-                        break;
-                    }
+            }
+            let after = &text[idx + marker.len()..];
+            // Strip optional leading punctuation like ":" / "-" / whitespace right after the marker.
+            let after_clean = after.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—' | '=')
+            });
+            // Inspect only up to the next label (a `:` after text) or 40 chars so `"Total items: 2 ..."`
+            // doesn't accidentally steal an amount from a later unrelated field.
+            let mut window_end = after_clean.len();
+            for (ci, ch) in after_clean.char_indices() {
+                if ci >= 40 || ch == '\n' || ch == ':' {
+                    window_end = ci;
+                    break;
                 }
-                let window = &after_clean[..window_end];
-                if let Some(amt) = extract_all_currency_amounts(window).into_iter().next()
-                    && best.as_ref().map(|(pos, _)| idx >= *pos).unwrap_or(true)
-                {
-                    best = Some((idx, amt));
+            }
+            let window = &after_clean[..window_end];
+            if let Some(amt) = extract_all_currency_amounts(window).into_iter().next() {
+                let key = normalize_amount_key(&amt);
+                match &unique {
+                    None => unique = Some((key, amt)),
+                    Some((prev_key, _)) if *prev_key == key => {}
+                    Some(_) => return None,
                 }
             }
         }
-        best
     }
 
-    // 1. High-priority final-total labels (always win over generic "total")
-    let strong_markers = [
-        "grand total",
-        "order total",
-        "final total",
-        "total due",
-        "amount due",
-        "balance due",
-        "total price",
-        "total cost",
-        "to pay",
-        "최종 결제금액",
-        "총 결제금액",
-        "결제금액",
-        "합계",
-        "총액",
-    ];
-    if let Some((_, amt)) = find_last_marker_amount(text, &lower, &strong_markers, false) {
-        return Some(amt);
-    }
-
-    // 2. Standalone whole-word "total" (excluding "subtotal", "sub-total", "sub total")
-    find_last_marker_amount(text, &lower, &["total"], true).map(|(_, amt)| amt)
+    unique.map(|(_, amt)| amt)
 }
 
 fn extract_currency_amount(text: &str) -> Option<String> {
-    extract_explicit_total_amount(text)
-        .or_else(|| extract_all_currency_amounts(text).into_iter().next())
+    extract_explicit_total_amount(text).or_else(|| {
+        let all = extract_all_currency_amounts(text);
+        if all.len() == 1 {
+            all.into_iter().next()
+        } else {
+            None
+        }
+    })
 }
 
 fn contains_clock_time(text: &str) -> bool {
@@ -1875,5 +1883,31 @@ mod ga1_tests {
             None,
         );
         assert_eq!(amt6.as_deref(), Some("₩43,000"));
+
+        // G69: Multiple conflicting totals MUST return None (never guess $50 or $10.00!)
+        for ambiguous in [
+            "Orders with an order total over $50 ship free. Total: $89.00",
+            "Total: $89.00 You save a total of $10.00",
+            "Total $89.00 Total savings $10.00",
+        ] {
+            let (amt, _) = extract_observed_checkout_for_target(
+                "Place order",
+                Some(ambiguous),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(amt, None, "G69 VIOLATION: guessed {:?} on ambiguous text {:?}", amt, ambiguous);
+        }
+
+        // Agreeing duplicate totals ("Total: $89.00 ... Grand Total: $89.00") still return Some("$89.00")
+        let (amt_agree, _) = extract_observed_checkout_for_target(
+            "Place order",
+            Some("Total: $89.00 ... Grand Total: $89.00"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(amt_agree.as_deref(), Some("$89.00"));
     }
 }

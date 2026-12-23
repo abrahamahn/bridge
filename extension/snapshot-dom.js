@@ -759,6 +759,37 @@
   };
   const sha256Hex = (str) => sha256Bytes(utf8Bytes(str));
 
+  // G68: Count and slice Unicode scalar values (code points) so JS matches Rust's `str::chars().count()`
+  // 1-to-1 on astral characters like emoji (e.g. "hello 😀" is 7 code points, not 8 UTF-16 code units).
+  const countCodePoints = (str) => {
+    const s = String(str ?? '');
+    let n = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) i++;
+      }
+      n++;
+    }
+    return n;
+  };
+  const sliceCodePoints = (str, maxCp) => {
+    const s = String(str ?? '');
+    let n = 0;
+    let i = 0;
+    while (i < s.length && n < maxCp) {
+      const c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) i++;
+      }
+      i++;
+      n++;
+    }
+    return s.slice(0, i);
+  };
+
   // G63: Pre-hash attached `<input type="file">` byte contents (up to 25 MB per file) so swapping a
   // file's bytes while keeping the same filename invalidates approval. Fast-paths synchronously when
   // no files are attached so synchronous tests and file-free pages pay zero async overhead.
@@ -823,6 +854,7 @@
       payload: undefined,
       hash: undefined,
       totalChars: undefined,
+      truncated: false,
       attachedFiles: undefined,
       fileHashError: undefined,
       visibleFormSummary: undefined,
@@ -959,20 +991,23 @@
     const fullHash = sha256Hex(canonical);
     const transportPayload = canonical.length <= 2 * 1024 * 1024 ? canonical : undefined;
 
-    // G57 + G63: NEVER strip user text before colons! Preserve verbatim full message text up to
-    // 16384 chars and report exact true totalChars so Core refuses any message exceeding full review.
+    // G57 + G63 + G68: NEVER strip user text before colons! Preserve verbatim full message text up to
+    // 16384 Unicode code points and report exact code-point count matching Rust's `.chars().count()`.
     let preview;
     let totalChars;
+    let truncated = false;
     if (nonEmptyEntries.length === 1) {
       const fullVal = nonEmptyEntries[0].val;
-      totalChars = fullVal.length;
-      preview = fullVal.length > 16384 ? fullVal.slice(0, 16384) : fullVal;
+      totalChars = countCodePoints(fullVal);
+      truncated = totalChars > 16384;
+      preview = truncated ? sliceCodePoints(fullVal, 16384) : fullVal;
     } else if (nonEmptyEntries.length > 1) {
       const joined = nonEmptyEntries
         .map((e) => (e.key ? e.key + ': ' + e.val : e.val))
         .join('\n');
-      totalChars = joined.length;
-      preview = joined.length > 16384 ? joined.slice(0, 16384) : joined;
+      totalChars = countCodePoints(joined);
+      truncated = totalChars > 16384;
+      preview = truncated ? sliceCodePoints(joined, 16384) : joined;
     }
 
     const visibleFormSummary =
@@ -991,6 +1026,7 @@
       payload: transportPayload,
       hash: fullHash,
       totalChars,
+      truncated,
       attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
       fileHashError,
       visibleFormSummary,
@@ -1248,6 +1284,7 @@
     let composerPayload;
     let composerHash;
     let composerTotalChars;
+    let composerTruncated = false;
     let attachedFiles;
     let fileHashError;
     let visibleFormSummary;
@@ -1264,6 +1301,7 @@
       composerPayload = payload.payload;
       composerHash = payload.hash;
       composerTotalChars = payload.totalChars;
+      composerTruncated = Boolean(payload.truncated);
       attachedFiles = payload.attachedFiles;
       fileHashError = payload.fileHashError;
       visibleFormSummary = payload.visibleFormSummary;
@@ -1296,6 +1334,7 @@
       composerPayload,
       composerHash,
       composerTotalChars,
+      composerTruncated: composerTruncated || undefined,
       attachedFiles,
       fileHashError,
       visibleFormSummary,
@@ -1615,6 +1654,7 @@
         composerPayload: meta.composerPayload,
         composerHash: meta.composerHash,
         composerTotalChars: meta.composerTotalChars,
+        composerTruncated: meta.composerTruncated,
         attachedFiles: meta.attachedFiles,
         fileHashError: meta.fileHashError,
         visibleFormSummary: meta.visibleFormSummary,
@@ -1665,6 +1705,7 @@
         composerPayload: meta.composerPayload,
         composerHash: meta.composerHash,
         composerTotalChars: meta.composerTotalChars,
+        composerTruncated: meta.composerTruncated,
         attachedFiles: meta.attachedFiles,
         fileHashError: meta.fileHashError,
         visibleFormSummary: meta.visibleFormSummary,

@@ -503,6 +503,36 @@ const fixtureServer = http.createServer((req, res) => {
     </body></html>`);
     return;
   }
+  if (u.pathname === '/ambiguous-total-promo') {
+    res.end(`<!doctype html><html><head><title>Promo Total Checkout (G69)</title></head><body>
+      <h1>Order Summary</h1>
+      <form id="pform1" action="/api/same-form-order" method="POST" onsubmit="event.preventDefault(); fetch('/api/same-form-order');">
+        <p>Orders with an order total over $50 ship free. Total: $89.00</p>
+        <button type="submit" id="promo-pay">Place order</button>
+      </form>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/ambiguous-total-save') {
+    res.end(`<!doctype html><html><head><title>Savings Total Checkout (G69)</title></head><body>
+      <h1>Order Summary</h1>
+      <form id="pform2" action="/api/same-form-order" method="POST" onsubmit="event.preventDefault(); fetch('/api/same-form-order');">
+        <p>Total: $89.00 You save a total of $10.00</p>
+        <button type="submit" id="save-pay">Place order</button>
+      </form>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/ambiguous-total-savings') {
+    res.end(`<!doctype html><html><head><title>Total Savings Checkout (G69)</title></head><body>
+      <h1>Order Summary</h1>
+      <form id="pform3" action="/api/same-form-order" method="POST" onsubmit="event.preventDefault(); fetch('/api/same-form-order');">
+        <p>Total $89.00 Total savings $10.00</p>
+        <button type="submit" id="savings-pay">Place order</button>
+      </form>
+    </body></html>`);
+    return;
+  }
   res.end(`<!doctype html><html><head><title>Fixture Default</title></head><body><h1>Fixture ${u.pathname}</h1></body></html>`);
 });
 await new Promise((r) => fixtureServer.listen(0, '127.0.0.1', r));
@@ -1479,18 +1509,64 @@ assert.equal(
   `G64 VIOLATION: Subtotal/Shipping/Total extracted wrong amount: ${JSON.stringify(subCard?.fields)}`,
 );
 
-// G63 (>16,384-char message refusal): Oversized 20,000-char Send in /chat-in-form MUST fail closed (no card, 0 sends)!
+// G69: All three ambiguous multi-total payment pages MUST refuse to guess ($50 / $10.00) and report unclear!
+for (const ambPath of ['/ambiguous-total-promo', '/ambiguous-total-save', '/ambiguous-total-savings']) {
+  const ambSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, ambPath);
+  const ambPay = ambSnap.elements.find((e) => e.label === 'Place order');
+  assert.ok(ambPay?.ref, `G69: ${ambPath} button missing`);
+  const ambReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: ambPay.ref });
+  assert.equal(ambReq.result.isError, true);
+  const ambCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === ambReq.result._bridgeApprovalId);
+  const ambAmt = ambCard?.fields?.find((f) => f.key === 'amount')?.value || '';
+  assert.ok(
+    /could not be read/i.test(ambAmt),
+    `G69 VIOLATION on ${ambPath}: guessed "${ambAmt}" instead of refusing ambiguous totals`,
+  );
+}
+
+// G63 + G68: Emoji counting matches between JS & Rust on BOTH Send click and Enter (hello 😀, 16,384 emoji allowed, 16,385 refused)!
 const bigChatSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/chat-in-form');
 const bigChatBox = bigChatSnap.elements.find((e) => e.tag === 'textarea');
 const bigChatSend = bigChatSnap.elements.find((e) => e.label === 'Send');
-await evalInPageMatching('/chat-in-form', `document.getElementById('cfbox').value = 'M'.repeat(20000);`);
-const bigSendRes = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: bigChatSend.ref });
-assert.equal(bigSendRes.result.isError, true);
-assert.ok(bigSendRes.result.content[0].text.includes('MESSAGE_TOO_LARGE_FOR_REVIEW'), `G63 VIOLATION: oversized Send not refused: ${JSON.stringify(bigSendRes)}`);
-assert.equal(bigSendRes.result._bridgeApprovalId, undefined, 'G63 VIOLATION: card created for >16,384-char message!');
+
+// 1. "hello 😀" (7 Unicode code points, 8 UTF-16 units) -> MUST create card on Send click AND Enter!
+await evalInPageMatching('/chat-in-form', `document.getElementById('cfbox').value = 'hello 😀';`);
+const emojiSendRes = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: bigChatSend.ref });
+assert.equal(emojiSendRes.result.isError, true);
+assert.ok(emojiSendRes.result._bridgeApprovalId, `G68 VIOLATION: "hello 😀" Send click was refused: ${JSON.stringify(emojiSendRes)}`);
+const emojiSendCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === emojiSendRes.result._bridgeApprovalId);
+const emojiMsgField = emojiSendCard?.fields?.find((f) => f.key === 'message');
+assert.equal(emojiMsgField?.value, 'hello 😀');
+assert.equal(emojiMsgField?.totalChars, 7, `G68: expected 7 code points, got ${JSON.stringify(emojiMsgField)}`);
+
+const emojiEnterRes = await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: bigChatBox.ref, text: 'hello 😀', pressEnter: true });
+assert.equal(emojiEnterRes.result.isError, true);
+assert.ok(emojiEnterRes.result._bridgeApprovalId, `G68 VIOLATION: "hello 😀" Enter was refused: ${JSON.stringify(emojiEnterRes)}`);
+
+// 2. Boundary: 16,384 emoji (32,768 UTF-16 units, 16,384 code points) -> MUST create full card on Send & Enter!
+const emoji16384 = '😀'.repeat(16384);
+await evalInPageMatching('/chat-in-form', `document.getElementById('cfbox').value = '😀'.repeat(16384);`);
+const eMaxSendRes = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: bigChatSend.ref });
+assert.equal(eMaxSendRes.result.isError, true);
+assert.ok(eMaxSendRes.result._bridgeApprovalId, `G68 VIOLATION: 16,384-emoji Send refused: ${JSON.stringify(eMaxSendRes)}`);
+const eMaxEnterRes = await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: bigChatBox.ref, text: emoji16384, pressEnter: true });
+assert.equal(eMaxEnterRes.result.isError, true);
+assert.ok(eMaxEnterRes.result._bridgeApprovalId, `G68 VIOLATION: 16,384-emoji Enter refused: ${JSON.stringify(eMaxEnterRes)}`);
+
+// 3. Over boundary: 16,385 emoji -> MUST fail closed with MESSAGE_TOO_LARGE_FOR_REVIEW on BOTH Send & Enter (0 cards, 0 sends)!
+const emoji16385 = '😀'.repeat(16385);
+await evalInPageMatching('/chat-in-form', `document.getElementById('cfbox').value = '😀'.repeat(16385);`);
+const eOverSendRes = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: bigChatSend.ref });
+assert.equal(eOverSendRes.result.isError, true);
+assert.ok(eOverSendRes.result.content[0].text.includes('MESSAGE_TOO_LARGE_FOR_REVIEW'), `G68 VIOLATION: 16,385-emoji Send not refused: ${JSON.stringify(eOverSendRes)}`);
+assert.equal(eOverSendRes.result._bridgeApprovalId, undefined);
+const eOverEnterRes = await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: bigChatBox.ref, text: emoji16385, pressEnter: true });
+assert.equal(eOverEnterRes.result.isError, true);
+assert.ok(eOverEnterRes.result.content[0].text.includes('MESSAGE_TOO_LARGE_FOR_REVIEW'), `G68 VIOLATION: 16,385-emoji Enter not refused: ${JSON.stringify(eOverEnterRes)}`);
+assert.equal(eOverEnterRes.result._bridgeApprovalId, undefined);
 assert.equal(fixtureState.chatFormSentCount, 0);
 
-console.log(`[6/8] L2 G36-G64 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G54, G55-G60, G62 hidden strip, G63 full-hash + file-bytes + >16k refuse, G64 Subtotal->Total $49.00, G42 1000-links (${bigMs}ms)!`);
+console.log(`[6/8] L2 G36-G69 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G60, G62 hidden strip, G63 full-hash + file-bytes + >16k refuse, G64/G69 totals, G68 emoji code-point parity, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });

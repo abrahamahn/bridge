@@ -872,9 +872,7 @@ async function detachTab(tabId) {
 
 async function detachAll(reason = '') {
   const ids = Array.from(state.attachedTabs);
-  for (const tabId of ids) {
-    await detachTab(tabId);
-  }
+  await Promise.all(ids.map((tabId) => detachTab(tabId)));
   publishExtensionStatus();
   return { count: ids.length, reason };
 }

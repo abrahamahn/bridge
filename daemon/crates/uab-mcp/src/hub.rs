@@ -88,6 +88,7 @@ struct ObservedRefMeta {
     composer_payload: Option<String>,
     composer_hash: Option<String>,
     composer_total_chars: Option<usize>,
+    composer_truncated: bool,
     attached_files: Vec<String>,
     file_hash_error: Option<String>,
     visible_form_summary: Option<String>,
@@ -570,6 +571,10 @@ impl UniversalMcpHub {
                     .get("composerTotalChars")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize);
+                let composer_truncated = el
+                    .get("composerTruncated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let attached_files: Vec<String> = el
                     .get("attachedFiles")
                     .and_then(|v| v.as_array())
@@ -659,6 +664,7 @@ impl UniversalMcpHub {
                         composer_payload,
                         composer_hash,
                         composer_total_chars,
+                        composer_truncated,
                         attached_files,
                         file_hash_error,
                         visible_form_summary,
@@ -929,6 +935,7 @@ impl UniversalMcpHub {
                 merged_meta.composer_payload = live_ref.composer_payload.clone();
                 merged_meta.composer_hash = live_ref.composer_hash.clone();
                 merged_meta.composer_total_chars = live_ref.composer_total_chars;
+                merged_meta.composer_truncated = live_ref.composer_truncated;
                 merged_meta.attached_files = live_ref.attached_files.clone();
                 merged_meta.file_hash_error = live_ref.file_hash_error.clone();
                 merged_meta.visible_form_summary = live_ref.visible_form_summary.clone();
@@ -3873,7 +3880,8 @@ impl UniversalMcpHub {
                             .map(|s| s.chars().count())
                             .unwrap_or(0);
                         let total_chars = click_message_total_chars.unwrap_or(preview_chars);
-                        if total_chars > MAX_APPROVAL_MESSAGE_CHARS
+                        if verified.meta.composer_truncated
+                            || total_chars > MAX_APPROVAL_MESSAGE_CHARS
                             || (total_chars > 0 && preview_chars < total_chars)
                         {
                             let reason = format!(

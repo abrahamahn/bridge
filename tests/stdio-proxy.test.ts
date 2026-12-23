@@ -6,7 +6,7 @@ import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AntigravityAdapter } from '../src/adapters/antigravity.js';
 import { AsideAdapter } from '../src/adapters/aside.js';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, readAdminToken } from '../src/config.js';
 import { DeliveryWorker } from '../src/core/delivery.js';
 import { BridgeRouter } from '../src/core/router.js';
 import { createBridgeMcpServer } from '../src/mcp/server.js';
@@ -275,5 +275,84 @@ describe('G77: dynamic stdio MCP proxy reconnect & no double-send', () => {
     expect(standaloneCreated).toBe(false);
     const errResp = responses.find((r) => 'id' in r && r.id === 99) as any;
     expect(errResp?.error?.message).toMatch(/interrupted mid-request|avoid duplicate/i);
+  });
+
+  it('G82: returns matching JSON-RPC error without resending on 401 JSON, 500 text, 204, or empty body, and readAdminToken reads only admin.token', async () => {
+    const port = await getFreePort();
+    const http = await import('node:http');
+    let postCount = 0;
+    const cases = [
+      { status: 401, ct: 'application/json', body: JSON.stringify({ ok: false, error: 'unauthorized' }), expectMatch: /401.*unauthorized/i },
+      { status: 500, ct: 'text/plain', body: 'Internal Server Error', expectMatch: /500.*Internal Server Error/i },
+      { status: 200, ct: 'application/json', body: '', expectMatch: /200.*empty body/i },
+      { status: 204, ct: '', body: '', expectMatch: /204.*without a JSON-RPC response/i },
+    ];
+    let caseIdx = 0;
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/api/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      postCount++;
+      const c = cases[caseIdx++];
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(c.status, c.ct ? { 'Content-Type': c.ct } : undefined);
+        res.end(c.body);
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(port, '127.0.0.1', () => resolve()));
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    });
+
+    let standaloneCreated = false;
+    const responses: JSONRPCMessage[] = [];
+    const bridge = createDynamicStdioBridge({
+      baseUrl: `http://127.0.0.1:${port}`,
+      role: 'antigravity',
+      getAdminToken: () => 'tok',
+      healthTimeoutMs: 400,
+      createStandalone: () => {
+        standaloneCreated = true;
+        throw new Error('Standalone MUST NOT run after HTTP response');
+      },
+      sendResponse: async (m) => {
+        responses.push(m);
+      },
+    });
+    cleanups.push(() => bridge.close());
+
+    for (let i = 0; i < cases.length; i++) {
+      const reqId = 200 + i;
+      const mode = await bridge.handleMessage({
+        jsonrpc: '2.0',
+        id: reqId,
+        method: 'tools/call',
+        params: { name: 'bridge_list_my_bindings', arguments: {} },
+      });
+      expect(mode).toBe('proxy');
+      const errResp = responses.find((r) => 'id' in r && r.id === reqId) as any;
+      expect(errResp?.jsonrpc).toBe('2.0');
+      expect(errResp?.id).toBe(reqId);
+      expect(errResp?.error?.message).toMatch(cases[i].expectMatch);
+    }
+    expect(postCount).toBe(cases.length);
+    expect(standaloneCreated).toBe(false);
+
+    // G82: readAdminToken reads only <dataDir>/admin.token without creating files or calling loadConfig()
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-g82-tok-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const prevEnv = process.env.BRIDGE_ADMIN_TOKEN;
+    delete process.env.BRIDGE_ADMIN_TOKEN;
+    try {
+      expect(readAdminToken(tmpDir)).toBe('');
+      expect(fs.existsSync(path.join(tmpDir, 'admin.token'))).toBe(false);
+      fs.writeFileSync(path.join(tmpDir, 'admin.token'), 'agb_admin_g82_token_1234567890\n', { mode: 0o600 });
+      expect(readAdminToken(tmpDir)).toBe('agb_admin_g82_token_1234567890');
+    } finally {
+      if (prevEnv !== undefined) process.env.BRIDGE_ADMIN_TOKEN = prevEnv;
+    }
   });
 });

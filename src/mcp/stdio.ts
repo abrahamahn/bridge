@@ -7,6 +7,7 @@ import { AntigravityAdapter } from '../adapters/antigravity.js';
 import { AsideAdapter } from '../adapters/aside.js';
 import {
   loadConfig,
+  readAdminToken,
   writeRuntimeAntigravityCredentials,
 } from '../config.js';
 import { BridgeRouter } from '../core/router.js';
@@ -176,7 +177,34 @@ export function createDynamicStdioBridge(
     return inst;
   };
 
+  const isJsonRpcResponse = (val: unknown): val is JSONRPCMessage => {
+    if (!val || typeof val !== 'object') return false;
+    const obj = val as Record<string, unknown>;
+    return (
+      obj.jsonrpc === '2.0' &&
+      ('result' in obj || 'error' in obj)
+    );
+  };
+
+  const emitProxyError = async (
+    message: JSONRPCMessage,
+    code: number,
+    detail: string,
+  ): Promise<void> => {
+    if ('id' in message && message.id !== undefined) {
+      await opts.sendResponse({
+        jsonrpc: '2.0',
+        id: message.id,
+        error: {
+          code,
+          message: detail,
+        },
+      });
+    }
+  };
+
   const forwardHttp = async (message: JSONRPCMessage): Promise<void> => {
+    const hasId = 'id' in message && message.id !== undefined;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
@@ -195,39 +223,86 @@ export function createDynamicStdioBridge(
       });
 
       if (res.status === 202 || res.status === 204) {
+        if (hasId) {
+          await emitProxyError(
+            message,
+            -32000,
+            `Bridge relay at ${opts.baseUrl} returned HTTP ${res.status} without a JSON-RPC response.`,
+          );
+        }
         return;
       }
 
       const contentType = res.headers.get('content-type') ?? '';
       const rawText = await res.text();
-      if (!rawText.trim()) return;
+      if (!rawText.trim()) {
+        if (hasId) {
+          await emitProxyError(
+            message,
+            -32000,
+            `Bridge relay at ${opts.baseUrl} returned HTTP ${res.status} with an empty body.`,
+          );
+        }
+        return;
+      }
 
       if (contentType.includes('text/event-stream')) {
-        for (const parsed of extractSseJsonPayloads(rawText)) {
-          await opts.sendResponse(parsed);
+        const payloads = extractSseJsonPayloads(rawText).filter(isJsonRpcResponse);
+        if (payloads.length > 0) {
+          for (const parsed of payloads) {
+            await opts.sendResponse(parsed);
+          }
+          return;
+        }
+        if (hasId) {
+          await emitProxyError(
+            message,
+            -32000,
+            `Bridge relay at ${opts.baseUrl} returned HTTP ${res.status} SSE stream with no JSON-RPC response.`,
+          );
         }
         return;
       }
 
       try {
-        const parsed = JSON.parse(rawText) as JSONRPCMessage;
-        await opts.sendResponse(parsed);
+        const parsed = JSON.parse(rawText) as unknown;
+        if (isJsonRpcResponse(parsed)) {
+          await opts.sendResponse(parsed);
+          return;
+        }
+        // G82: Non-JSON-RPC JSON (e.g. HTTP 401 {"ok":false,"error":"unauthorized"} or 500 JSON):
+        // return a proper JSON-RPC error carrying the original request id without resending!
+        if (hasId) {
+          const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+          const errDetail =
+            (typeof obj?.error === 'string' && obj.error.trim()) ||
+            (typeof obj?.message === 'string' && obj.message.trim()) ||
+            rawText.trim().slice(0, 200);
+          await emitProxyError(
+            message,
+            -32000,
+            `Bridge relay at ${opts.baseUrl} returned HTTP ${res.status} (${errDetail}).`,
+          );
+        }
       } catch {
-        // ignore unparseable response on notifications
+        // G82: Non-JSON error body (HTML/text 500, proxy error, etc.): emit JSON-RPC error for requests
+        if (hasId) {
+          const snippet = rawText.trim().replace(/\s+/g, ' ').slice(0, 200);
+          await emitProxyError(
+            message,
+            -32000,
+            `Bridge relay at ${opts.baseUrl} returned non-JSON HTTP ${res.status} (${snippet}).`,
+          );
+        }
       }
     } catch (err) {
       // G77: Never re-execute in standalone after HTTP transmission started, so a
       // message already persisted by the relay is never duplicated!
-      if ('id' in message && message.id !== undefined) {
-        await opts.sendResponse({
-          jsonrpc: '2.0',
-          id: message.id,
-          error: {
-            code: -32603,
-            message: `Bridge relay at ${opts.baseUrl} interrupted mid-request (${err instanceof Error ? err.message : String(err)}). Check delivery status before retrying to avoid duplicate sends.`,
-          },
-        });
-      }
+      await emitProxyError(
+        message,
+        -32603,
+        `Bridge relay at ${opts.baseUrl} interrupted mid-request (${err instanceof Error ? err.message : String(err)}). Check delivery status before retrying to avoid duplicate sends.`,
+      );
     }
   };
 
@@ -298,8 +373,9 @@ async function main() {
   const bridge = createDynamicStdioBridge({
     baseUrl,
     role,
-    // Re-read token dynamically in case the relay started/rotated it after stdio launched
-    getAdminToken: () => loadConfig().adminToken,
+    // G82: Read ONLY the admin.token file (or env var) on each message without re-running
+    // full loadConfig() / discoverAsideBinary().
+    getAdminToken: () => readAdminToken(config.dataDir),
     extraHeaders,
     directOnly: process.env.AGASIDE_STDIO_DIRECT === '1',
     createStandalone: () => {

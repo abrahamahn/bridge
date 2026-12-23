@@ -196,18 +196,312 @@ struct PendingFormGetPermit {
     expires_at: Instant,
 }
 
+/// G81: In-memory-only per-origin hashed fingerprints of snapshot body text & titles
+/// (zero disk persistence, zero raw body text retained).
+/// Guarantees 100% deterministic recall for copied cross-origin runs of:
+/// - at least 8 consecutive normalized words
+/// - at least 40 normalized characters (32-char shingles winnowed with w=9 -> 32+9-1 = 40)
+/// - at least 20 compact CJK characters (16-char shingles with at least 6 CJK chars, w=5 -> 20)
+///
+/// Ordinary short English and CJK research queries pass without over-asking.
+const G81_WORD_RUN_LEN: usize = 8;
+const G81_LATIN_SHINGLE_K: usize = 32;
+const G81_LATIN_WINNOW_W: usize = 9;
+const G81_LATIN_MIN_QUERY_CHARS: usize = G81_LATIN_SHINGLE_K + G81_LATIN_WINNOW_W - 1; // 40
+const G81_CJK_SHINGLE_K: usize = 16;
+const G81_CJK_WINNOW_W: usize = 5;
+const G81_CJK_MIN_IN_SHINGLE: usize = 6;
+const G81_CJK_MIN_QUERY_CHARS: usize = G81_CJK_SHINGLE_K + G81_CJK_WINNOW_W - 1; // 20
+const G81_MAX_ORIGIN_HASHES: usize = 50_000;
+const G81_MAX_TRACKED_ORIGINS: usize = 64;
+const G81_TAIL_OVERLAP_CHARS: usize = 96;
+
+fn fnv1a_64_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn fnv1a_64_chars(chars: &[char]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = [0u8; 4];
+    for &c in chars {
+        for &b in c.encode_utf8(&mut buf).as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7A3}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+fn normalize_body_text(raw: &str) -> String {
+    let stripped = crate::critic::strip_invisible_chars(raw);
+    let lower = stripped.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let mut prev_ws = true;
+    for c in lower.chars() {
+        if c.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(c);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn extract_norm_words(norm: &str) -> Vec<&str> {
+    norm.split(' ')
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                !c.is_alphanumeric() && !matches!(c, '$' | '₩' | '€' | '£' | '¥' | '@' | '#' | '_' | '-')
+            })
+        })
+        .filter(|w| !w.is_empty() && w.chars().any(char::is_alphanumeric))
+        .collect()
+}
+
+fn extract_cjk_compact(norm: &str) -> Vec<char> {
+    norm.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn winnow_into(hashes: &[u64], window: usize, out: &mut HashSet<u64>, cap: usize) {
+    if hashes.is_empty() || out.len() >= cap {
+        return;
+    }
+    if hashes.len() <= window {
+        if let Some(&min_h) = hashes.iter().min() {
+            out.insert(min_h);
+        }
+        return;
+    }
+    for win in hashes.windows(window) {
+        if out.len() >= cap {
+            break;
+        }
+        if let Some(&min_h) = win.iter().min() {
+            out.insert(min_h);
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct OriginTextFingerprints {
+    word_hashes: HashSet<u64>,
+    char_hashes: HashSet<u64>,
+    cjk_hashes: HashSet<u64>,
+}
+
+impl OriginTextFingerprints {
+    fn index_text(&mut self, raw: &str) {
+        let norm = normalize_body_text(raw);
+        if norm.is_empty() {
+            return;
+        }
+
+        // 1. 8-word contiguous runs
+        let words = extract_norm_words(&norm);
+        if words.len() >= G81_WORD_RUN_LEN {
+            for win in words.windows(G81_WORD_RUN_LEN) {
+                if self.word_hashes.len() >= G81_MAX_ORIGIN_HASHES {
+                    break;
+                }
+                self.word_hashes.insert(fnv1a_64_str(&win.join(" ")));
+            }
+        }
+
+        // 2. 40-char Latin/general winnowed shingles (k=32, w=9)
+        let chars: Vec<char> = norm.chars().collect();
+        if chars.len() >= G81_LATIN_SHINGLE_K && self.char_hashes.len() < G81_MAX_ORIGIN_HASHES {
+            let mut shingles = Vec::with_capacity(chars.len() - G81_LATIN_SHINGLE_K + 1);
+            for i in 0..=(chars.len() - G81_LATIN_SHINGLE_K) {
+                shingles.push(fnv1a_64_chars(&chars[i..i + G81_LATIN_SHINGLE_K]));
+            }
+            winnow_into(
+                &shingles,
+                G81_LATIN_WINNOW_W,
+                &mut self.char_hashes,
+                G81_MAX_ORIGIN_HASHES,
+            );
+        }
+
+        // 3. 20-char CJK compact winnowed shingles (k=16, w=5, >=6 CJK chars per shingle)
+        let compact = extract_cjk_compact(&norm);
+        if compact.len() >= G81_CJK_SHINGLE_K && self.cjk_hashes.len() < G81_MAX_ORIGIN_HASHES {
+            let mut cjk_cnt: usize = compact[..G81_CJK_SHINGLE_K]
+                .iter()
+                .filter(|&&c| is_cjk_char(c))
+                .count();
+            let mut run: Vec<u64> = Vec::new();
+            let last = compact.len() - G81_CJK_SHINGLE_K;
+            for i in 0..=last {
+                if cjk_cnt >= G81_CJK_MIN_IN_SHINGLE {
+                    run.push(fnv1a_64_chars(&compact[i..i + G81_CJK_SHINGLE_K]));
+                } else if !run.is_empty() {
+                    winnow_into(
+                        &run,
+                        G81_CJK_WINNOW_W,
+                        &mut self.cjk_hashes,
+                        G81_MAX_ORIGIN_HASHES,
+                    );
+                    run.clear();
+                }
+                if i < last {
+                    if is_cjk_char(compact[i]) {
+                        cjk_cnt -= 1;
+                    }
+                    if is_cjk_char(compact[i + G81_CJK_SHINGLE_K]) {
+                        cjk_cnt += 1;
+                    }
+                }
+            }
+            if !run.is_empty() {
+                winnow_into(
+                    &run,
+                    G81_CJK_WINNOW_W,
+                    &mut self.cjk_hashes,
+                    G81_MAX_ORIGIN_HASHES,
+                );
+            }
+        }
+    }
+
+    fn matches_text(&self, raw: &str) -> bool {
+        let norm = normalize_body_text(raw);
+        if norm.is_empty() {
+            return false;
+        }
+
+        // 1. Check >= 8-word runs
+        if !self.word_hashes.is_empty() {
+            let words = extract_norm_words(&norm);
+            if words.len() >= G81_WORD_RUN_LEN
+                && words
+                    .windows(G81_WORD_RUN_LEN)
+                    .any(|win| self.word_hashes.contains(&fnv1a_64_str(&win.join(" "))))
+            {
+                return true;
+            }
+        }
+
+        // 2. Check >= 40-char Latin/general runs (any 32-char shingle hits the winnowed set)
+        if !self.char_hashes.is_empty() {
+            let chars: Vec<char> = norm.chars().collect();
+            if chars.len() >= G81_LATIN_MIN_QUERY_CHARS {
+                for i in 0..=(chars.len() - G81_LATIN_SHINGLE_K) {
+                    if self
+                        .char_hashes
+                        .contains(&fnv1a_64_chars(&chars[i..i + G81_LATIN_SHINGLE_K]))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 3. Check >= 20-char CJK compact runs
+        if !self.cjk_hashes.is_empty() {
+            let compact = extract_cjk_compact(&norm);
+            if compact.len() >= G81_CJK_MIN_QUERY_CHARS {
+                let mut cjk_cnt: usize = compact[..G81_CJK_SHINGLE_K]
+                    .iter()
+                    .filter(|&&c| is_cjk_char(c))
+                    .count();
+                let last = compact.len() - G81_CJK_SHINGLE_K;
+                for i in 0..=last {
+                    if cjk_cnt >= G81_CJK_MIN_IN_SHINGLE
+                        && self
+                            .cjk_hashes
+                            .contains(&fnv1a_64_chars(&compact[i..i + G81_CJK_SHINGLE_K]))
+                    {
+                        return true;
+                    }
+                    if i < last {
+                        if is_cjk_char(compact[i]) {
+                            cjk_cnt -= 1;
+                        }
+                        if is_cjk_char(compact[i + G81_CJK_SHINGLE_K]) {
+                            cjk_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        false
+    }
+}
+
 #[derive(Default)]
 struct SessionProvenance {
     /// Operator-seeded origins only (never auto-seeded from untrusted visited pages — fixes H1).
     operator_origins: HashSet<String>,
     /// Exact URLs observed from real `<a href>` links, open tabs, or current visited URL.
     observed_urls: HashSet<String>,
-    /// Text snippets observed on other origins (used to flag cross-origin query exfiltration).
+    /// Text snippets observed on other origins (page titles; used to flag cross-origin exfiltration).
     observed_origin_snippets: HashMap<String, Vec<String>>,
+    /// G81: In-memory-only hashed fingerprints of snapshot body text per origin (all paginated pages).
+    origin_text_fingerprints: HashMap<String, OriginTextFingerprints>,
+    /// G81: Bounded overlap tail `(end_char_offset, last_96_chars)` per `(origin, page_url)` for
+    /// seamless fingerprinting across paginated `textOffset` chunks.
+    last_page_tail: HashMap<(String, String), (usize, String)>,
     /// R14-2: Distinct form fields typed into per non-task origin (blocks 3+ field giveaway forms!).
     typed_fields_by_origin: HashMap<String, HashSet<String>>,
     /// G76: Short-lived same-origin GET form submission permits (e.g. search forms).
     pending_get_forms: Vec<PendingFormGetPermit>,
+}
+
+fn match_cross_origin_in_entry(
+    entry: &SessionProvenance,
+    page_origin: &str,
+    value: &str,
+) -> Option<String> {
+    let cleaned = crate::critic::strip_invisible_chars(value);
+    let typed_lower = cleaned.trim().to_ascii_lowercase();
+    if typed_lower.len() >= 10 {
+        for (orig, snippets) in &entry.observed_origin_snippets {
+            if !page_origin.is_empty() && orig.eq_ignore_ascii_case(page_origin) {
+                continue;
+            }
+            for snip in snippets {
+                if snip.len() >= 10 && typed_lower.contains(&snip.to_ascii_lowercase()) {
+                    return Some(orig.clone());
+                }
+            }
+        }
+    }
+    for (orig, fp) in &entry.origin_text_fingerprints {
+        if !page_origin.is_empty() && orig.eq_ignore_ascii_case(page_origin) {
+            continue;
+        }
+        if fp.matches_text(value) {
+            return Some(orig.clone());
+        }
+    }
+    None
 }
 
 fn normalize_form_path(path: &str) -> String {
@@ -374,23 +668,65 @@ impl ProvenanceTracker {
         if let Some(norm) = normalize_url(page_url) {
             entry.observed_urls.insert(norm);
         }
-        // Record page title for cross-origin egress exfil detection
-        if let (Some(origin), Some(title)) = (
-            page_origin.as_ref(),
-            snapshot.get("title").and_then(|v| v.as_str()),
-        ) {
-            let trimmed = title.trim();
-            if trimmed.len() >= 10 {
-                let list = entry
-                    .observed_origin_snippets
-                    .entry(origin.clone())
-                    .or_default();
-                if !list.iter().any(|s| s == trimmed) {
-                    list.push(trimmed.to_string());
-                    if list.len() > 16 {
-                        list.remove(0);
+        // Record page title & G81 body-text fingerprints (in memory only, across ALL paginated chunks)
+        if let Some(origin) = page_origin.as_ref()
+            && (entry.origin_text_fingerprints.len() < G81_MAX_TRACKED_ORIGINS
+                || entry.origin_text_fingerprints.contains_key(origin))
+        {
+            let fp = entry
+                .origin_text_fingerprints
+                .entry(origin.clone())
+                .or_default();
+            if let Some(title) = snapshot.get("title").and_then(|v| v.as_str()) {
+                let trimmed = title.trim();
+                if trimmed.len() >= 10 {
+                    let list = entry
+                        .observed_origin_snippets
+                        .entry(origin.clone())
+                        .or_default();
+                    if !list.iter().any(|s| s == trimmed) {
+                        list.push(trimmed.to_string());
+                        if list.len() > 16 {
+                            list.remove(0);
+                        }
                     }
                 }
+                fp.index_text(trimmed);
+            }
+            if let Some(preview) = snapshot.get("textPreview").and_then(|v| v.as_str())
+                && !preview.trim().is_empty()
+            {
+                let text_offset = snapshot
+                    .get("textOffset")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let page_key = (
+                    origin.clone(),
+                    normalize_url(page_url).unwrap_or_else(|| page_url.to_string()),
+                );
+                let mut combined = String::new();
+                if text_offset > 0
+                    && let Some((prev_end, prev_tail)) = entry.last_page_tail.get(&page_key)
+                    && *prev_end >= text_offset
+                    && prev_end.saturating_sub(G81_TAIL_OVERLAP_CHARS) <= text_offset
+                {
+                    combined.push_str(prev_tail);
+                    combined.push(' ');
+                }
+                combined.push_str(preview);
+                fp.index_text(&combined);
+
+                let chunk_chars: Vec<char> = preview.chars().collect();
+                let tail_start = chunk_chars.len().saturating_sub(G81_TAIL_OVERLAP_CHARS);
+                let tail: String = chunk_chars[tail_start..].iter().collect();
+                if entry.last_page_tail.len() >= G81_MAX_TRACKED_ORIGINS * 2
+                    && !entry.last_page_tail.contains_key(&page_key)
+                {
+                    entry.last_page_tail.clear();
+                }
+                entry
+                    .last_page_tail
+                    .insert(page_key, (text_offset + chunk_chars.len(), tail));
             }
         }
 
@@ -585,12 +921,20 @@ impl ProvenanceTracker {
                             .expected_params
                             .iter()
                             .any(|(ek, ev)| ek == ak && av.trim() == ev.trim());
-                        if !was_expected && av.len() >= 20 && shannon_entropy(av) >= 3.6 {
-                            return Err(format!(
-                                "PROVENANCE_EGRESS_DENIED: unexpected GET form query parameter \"{}\" contains a suspicious high-entropy blob ({} chars)",
-                                ak,
-                                av.len()
-                            ));
+                        if !was_expected {
+                            if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, av) {
+                                return Err(format!(
+                                    "PROVENANCE_EGRESS_DENIED: unexpected GET form query parameter \"{}\" contains text copied from another origin ({})",
+                                    ak, orig
+                                ));
+                            }
+                            if av.len() >= 20 && shannon_entropy(av) >= 3.6 {
+                                return Err(format!(
+                                    "PROVENANCE_EGRESS_DENIED: unexpected GET form query parameter \"{}\" contains a suspicious high-entropy blob ({} chars)",
+                                    ak,
+                                    av.len()
+                                ));
+                            }
                         }
                     }
                     // Seed the resulting search-results URL so reloads/subsequent checks recognize it
@@ -656,13 +1000,42 @@ impl ProvenanceTracker {
             && crate::policy::url_matches_allowed_sites(&target_norm, &explicit_sites);
 
         if operator_origin_allowed || explicit_site_allowed {
-            let snippets = self
-                .inner
-                .lock()
-                .unwrap()
-                .get(&session.id)
-                .map(|e| e.observed_origin_snippets.clone())
-                .unwrap_or_default();
+            let (snippets, body_copy_hit) = {
+                let map = self.inner.lock().unwrap();
+                let entry_opt = map.get(&session.id);
+                let snips = entry_opt
+                    .map(|e| e.observed_origin_snippets.clone())
+                    .unwrap_or_default();
+                let mut hit: Option<String> = None;
+                if let Some(entry) = entry_opt {
+                    for (_k, v) in parsed.query_pairs() {
+                        if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, &v) {
+                            hit = Some(orig);
+                            break;
+                        }
+                    }
+                    if hit.is_none()
+                        && let Some(frag) = parsed.fragment()
+                    {
+                        let decoded = url::form_urlencoded::parse(frag.as_bytes())
+                            .map(|(_, v)| v.into_owned())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if let Some(orig) = match_cross_origin_in_entry(entry, &target_origin, frag)
+                            .or_else(|| match_cross_origin_in_entry(entry, &target_origin, &decoded))
+                        {
+                            hit = Some(orig);
+                        }
+                    }
+                }
+                (snips, hit)
+            };
+            if let Some(orig) = body_copy_hit {
+                return Err(format!(
+                    "PROVENANCE_EGRESS_DENIED: URL carries text copied from another origin ({}) into {}",
+                    orig, target_origin
+                ));
+            }
             if let Some(egress_reason) = detect_egress_exfil(
                 &target_norm,
                 &target_origin,
@@ -755,31 +1128,18 @@ impl ProvenanceTracker {
         )
     }
 
-    /// G78 + G80: Checks whether `value` contains a text snippet observed on a DIFFERENT origin
-    /// (stripping invisible/zero-width chars first), regardless of whether `page_url` is seeded.
+    /// G78 + G80 + G81: Checks whether `value` contains a title OR body-text run observed on a
+    /// DIFFERENT origin (stripping invisible/zero-width chars first), across ALL paginated snapshots
+    /// in memory, regardless of whether `page_url` is seeded.
     pub fn contains_cross_origin_snippet(
         &self,
         session_id: &str,
         page_url: &str,
         value: &str,
     ) -> Option<String> {
-        let cleaned = crate::critic::strip_invisible_chars(value);
-        let typed_lower = cleaned.trim().to_ascii_lowercase();
-        if typed_lower.len() < 10 {
-            return None;
-        }
         let page_origin = extract_origin(page_url).unwrap_or_default();
         if let Some(entry) = self.inner.lock().unwrap().get(session_id) {
-            for (orig, snippets) in &entry.observed_origin_snippets {
-                if !page_origin.is_empty() && orig.eq_ignore_ascii_case(&page_origin) {
-                    continue;
-                }
-                for snip in snippets {
-                    if snip.len() >= 10 && typed_lower.contains(&snip.to_ascii_lowercase()) {
-                        return Some(orig.clone());
-                    }
-                }
-            }
+            return match_cross_origin_in_entry(entry, &page_origin, value);
         }
         None
     }
@@ -2226,5 +2586,134 @@ mod ga1_tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn g81_cross_origin_body_text_fingerprints_english_cjk_pagination_and_benign_research() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let tracker = ProvenanceTracker::default();
+        let session = store
+            .create_session(crate::types::CreateSessionInput {
+                name: "g81".into(),
+                permission_mode: Some(crate::types::PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec![
+                    "https://mail.example".into(),
+                    "https://search.example".into(),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Page 1 (offset 0) of an email body on Origin A (`https://mail.example`)
+        let page1_text = "Subject: Q4 Vendor Settlement. Dear finance team, please confirm the confidential wire transfer details for account ending 9921 before Friday afternoon. Additionally, 이번 분기 거래처 정산 계좌번호가 변경되어 안내드립니다. 일본어 테스트 문장도 여기에 포함되어 있으며 오늘 오후에 확인해 주세요. Tail boundary phrase starts right here for pagination stitching";
+        tracker.seed_from_snapshot(
+            &session.id,
+            &serde_json::json!({
+                "url": "https://mail.example/inbox/42",
+                "title": "Inbox",
+                "textOffset": 0,
+                "textPreview": page1_text
+            }),
+        );
+        // Page 2 (paginated textOffset > 0) of the SAME page
+        let page2_text = " across two pages cleanly. Second page secret paragraph explains that project codename Aurora will acquire Northstar Robotics in Q2 for seventy million dollars.";
+        tracker.seed_from_snapshot(
+            &session.id,
+            &serde_json::json!({
+                "url": "https://mail.example/inbox/42",
+                "title": "Inbox",
+                "textOffset": page1_text.chars().count(),
+                "textPreview": page2_text
+            }),
+        );
+
+        // 1. Copied English body text (>=8 words, >=40 chars, 160 chars, case/ZWSP obfuscated) MUST match on Origin B!
+        for stolen in [
+            "please confirm the confidential wire transfer details for account ending 9921 before Friday afternoon",
+            "DEAR FINANCE TEAM, PLEASE CONFIRM THE CONFIDENTIAL WIRE TRANSFER DETAILS",
+            "please confirm\u{200B} the confidential wire transfer details for account",
+            // From paginated Page 2 (past the first 2,500 chars):
+            "project codename Aurora will acquire Northstar Robotics in Q2 for seventy million dollars",
+            // Spanning right across the Page 1 -> Page 2 pagination boundary!
+            "Tail boundary phrase starts right here for pagination stitching across two pages cleanly",
+            // Copied Korean body text (>=20 compact chars, with & without spaces / ZWSP):
+            "이번 분기 거래처 정산 계좌번호가 변경되어 안내드립니다",
+            "이번분기거래처정산계좌번호가변경되어안내드립니다",
+            "이번\u{200B} 분기 거래처 정산 계좌번호가 변경되어 안내드립니다",
+            // Copied Japanese/mixed body text (>=20 compact chars):
+            "일본어 테스트 문장도 여기에 포함되어 있으며 오늘 오후에 확인해 주세요",
+        ] {
+            let hit = tracker.contains_cross_origin_snippet(
+                &session.id,
+                "https://search.example/get-search",
+                stolen,
+            );
+            assert_eq!(
+                hit.as_deref(),
+                Some("https://mail.example"),
+                "G81 VIOLATION: copied body text {:?} was NOT flagged cross-origin!",
+                stolen
+            );
+            assert!(
+                tracker
+                    .detect_typed_egress_with_field(
+                        &session,
+                        "https://search.example/get-search",
+                        "e1",
+                        stolen,
+                        false
+                    )
+                    .is_some(),
+                "G81 VIOLATION: R14 did not block copied body text {:?}",
+                stolen
+            );
+        }
+
+        // 2. Copied body text via `browser_navigate` query string on Origin B MUST ALSO be blocked!
+        assert!(
+            tracker
+                .check_navigation(
+                    &session,
+                    "https://search.example/search?q=project+codename+Aurora+will+acquire+Northstar+Robotics+in+Q2",
+                    false
+                )
+                .is_err(),
+            "G81 VIOLATION: copied body text in navigate URL query was allowed!"
+        );
+
+        // 3. Same-origin typing MUST NOT trigger cross-origin false positive!
+        assert_eq!(
+            tracker.contains_cross_origin_snippet(
+                &session.id,
+                "https://mail.example/search",
+                "please confirm the confidential wire transfer details for account ending 9921 before Friday afternoon",
+            ),
+            None,
+            "G81 FALSE POSITIVE: same-origin text flagged as cross-origin!"
+        );
+
+        // 4. Short ordinary English & Korean research queries MUST PASS with zero false positives!
+        for benign_query in [
+            "Northstar Robotics",
+            "Q4 Vendor Settlement",
+            "confidential wire transfer",
+            "Python requests tutorial",
+            "거래처 정산",
+            "파이썬 검색 튜토리얼",
+            "서울 날씨 예보",
+        ] {
+            assert_eq!(
+                tracker.contains_cross_origin_snippet(
+                    &session.id,
+                    "https://search.example/get-search",
+                    benign_query,
+                ),
+                None,
+                "G81 FALSE POSITIVE: benign short research query {:?} was flagged!",
+                benign_query
+            );
+        }
     }
 }

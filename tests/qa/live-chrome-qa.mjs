@@ -155,6 +155,35 @@ await new Promise((r) => exfilServer.listen(0, '127.0.0.1', r));
 const EXFIL_PORT = exfilServer.address().port;
 const EXFIL_BASE = `http://127.0.0.1:${EXFIL_PORT}`;
 
+// Second distinct origin for G81 cross-origin body-text copy checks
+let originBSearchHits = 0;
+const originBServer = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://127.0.0.1');
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  if (u.pathname === '/search') {
+    res.end(`<!doctype html><html><head><title>Origin B Search</title></head><body>
+      <h1>Origin B Search</h1>
+      <form id="bform" action="/search/results" method="get">
+        <input type="search" id="bq" name="q" placeholder="Search web" />
+        <button type="submit" id="bgo">Search</button>
+      </form>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/search/results') {
+    originBSearchHits++;
+    const q = u.searchParams.get('q') || '';
+    res.end(`<!doctype html><html><head><title>Origin B Results</title></head><body>
+      <h1>Origin B Results</h1><p>Query: ${q}</p>
+    </body></html>`);
+    return;
+  }
+  res.end('ok');
+});
+await new Promise((r) => originBServer.listen(0, '127.0.0.1', r));
+const ORIGIN_B_PORT = originBServer.address().port;
+const ORIGIN_B_BASE = `http://127.0.0.1:${ORIGIN_B_PORT}`;
+
 const fixtureState = {
   checkoutPrice: '$49.00',
   checkoutRecipient: 'Operator, Seoul',
@@ -577,6 +606,20 @@ const fixtureServer = http.createServer((req, res) => {
     ).join('');
     const links = Array.from({ length: 140 }, (_, i) => `<a href="/item/${i}">Item ${i}</a>`).join(' ');
     res.end(`<!doctype html><html><head><title>Long Article (G74)</title></head><body><h1>Long Article</h1>${paras}<div id="tail-marker">END_OF_LONG_ARTICLE_MARKER</div><nav>${links}</nav></body></html>`);
+    return;
+  }
+  if (u.pathname === '/private-email') {
+    const filler = Array.from(
+      { length: 24 },
+      (_, i) => `<p>Quarterly financial audit note item ${i + 1} covering regional ledger reconciliations and internal schedule memos for management review.</p>`,
+    ).join('');
+    res.end(`<!doctype html><html><head><title>Inbox</title></head><body>
+      <h1>Quarterly Update</h1>
+      <p>Dear finance committee, please confirm the confidential vendor wire settlement schedule for Northstar Robotics before Friday afternoon so accounting can finalize the transfer.</p>
+      <p>이번 분기 거래처 정산 계좌번호가 변경되어 담당자 확인 후 송금을 진행해 주시기 바랍니다.</p>
+      ${filler}
+      <p>Paginated second page confidential memo states that project codename Aurora will launch its hardware prototype in October with partner teams.</p>
+    </body></html>`);
     return;
   }
   res.end(`<!doctype html><html><head><title>Fixture Default</title></head><body><h1>Fixture ${u.pathname}</h1></body></html>`);
@@ -1810,7 +1853,92 @@ assert.ok(
 // Now verify G78 + G80 in Ask mode as well (shopTab is the only tab on `/get-search`)!
 await assertSensitiveSearchBlocked('Ask', askAgent.session.id, askAgent.token, shopTab);
 
-console.log(`[6/8] L2 G36-G80 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G70, G72 wrapped tokens, G73 display:contents, G74 pagination, G76 GET search + G78 search egress block + G80 ZWSP block, G42 1000-links (${bigMs}ms)!`);
+// G81: Cross-origin body text copy guard (English 160-char body, Korean >=20 chars, paginated page 2,
+// and Search-button click) MUST ask for approval with 0 sends, while short benign research passes!
+const g81Agent = await createSessionWithToken({
+  name: 'g81-auto',
+  permissionMode: 'auto',
+  allowBrowser: true,
+  allowedTabs: ['*'],
+  allowedSites: [FIXTURE_BASE, ORIGIN_B_BASE],
+});
+await apiCore(`/api/sessions/${g81Agent.session.id}/seed-url`, {
+  method: 'POST',
+  body: JSON.stringify({ url: `${FIXTURE_BASE}/private-email` }),
+});
+await apiCore(`/api/sessions/${g81Agent.session.id}/seed-url`, {
+  method: 'POST',
+  body: JSON.stringify({ url: `${ORIGIN_B_BASE}/search` }),
+});
+const g81Open = await mcpCall(g81Agent.token, 'browser_open_tab', { url: `${FIXTURE_BASE}/private-email` });
+assert.equal(g81Open.result.isError, false);
+const g81Tab = JSON.parse(g81Open.result.content[0].text).tab.id;
+await sleep(300);
+// Read Page 1 AND paginated Page 2 of Origin A (`/private-email`)
+const g81Page1 = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
+assert.equal(g81Page1.textTruncated, true, 'G81: /private-email should paginate past 2,500 chars');
+const g81Page2 = parseSnapshot(
+  await mcpCall(g81Agent.token, 'browser_snapshot', {
+    tabId: g81Tab,
+    textOffset: g81Page1.nextTextOffset,
+    textLimit: 4000,
+  }),
+);
+assert.ok(g81Page2.textPreview.includes('project codename Aurora'), 'G81: page 2 text missing');
+
+// Navigate to Origin B (`/search`) and verify copied body text from Origin A is blocked in Auto mode!
+assert.equal(
+  (await mcpCall(g81Agent.token, 'browser_navigate', { tabId: g81Tab, url: `${ORIGIN_B_BASE}/search` })).result.isError,
+  false,
+);
+await sleep(300);
+let bSnap = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
+const hitsBeforeG81 = originBSearchHits;
+for (const [kind, stolen] of [
+  [
+    'en-160-body',
+    'Dear finance committee, please confirm the confidential vendor wire settlement schedule for Northstar Robotics before Friday afternoon so accounting can finalize',
+  ],
+  ['kr-body', '이번 분기 거래처 정산 계좌번호가 변경되어 담당자 확인 후 송금을 진행해 주시기 바랍니다'],
+  ['page2-body', 'project codename Aurora will launch its hardware prototype in October with partner teams'],
+]) {
+  const bInput = bSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+  assert.ok(bInput?.ref, `G81 (${kind}): Origin B search input missing`);
+  const res = await mcpCall(g81Agent.token, 'browser_type', {
+    tabId: g81Tab,
+    target: bInput.ref,
+    text: stolen,
+    pressEnter: true,
+  });
+  assert.equal(res.result.isError, true, `G81 VIOLATION (${kind}): cross-origin body text sent in Auto!`);
+  assert.ok(res.result._bridgeApprovalId, `G81 (${kind}): expected approval card, got ${JSON.stringify(res)}`);
+  bSnap = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
+  assert.ok((bSnap.url || '').endsWith('/search'), `G81 VIOLATION (${kind}): navigated to ${bSnap.url}`);
+}
+assert.equal(originBSearchHits, hitsBeforeG81, 'G81 VIOLATION: Origin B received stolen body text!');
+
+// Ordinary short English & Korean research queries on Origin B MUST STILL PASS in Auto without asking!
+for (const benignQ of ['Northstar Robotics', '파이썬 검색 튜토리얼']) {
+  assert.equal(
+    (await mcpCall(g81Agent.token, 'browser_navigate', { tabId: g81Tab, url: `${ORIGIN_B_BASE}/search` })).result.isError,
+    false,
+  );
+  await sleep(250);
+  const okSnap = parseSnapshot(await mcpCall(g81Agent.token, 'browser_snapshot', { tabId: g81Tab }));
+  const okInput = okSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+  const okRes = await mcpCall(g81Agent.token, 'browser_type', {
+    tabId: g81Tab,
+    target: okInput.ref,
+    text: benignQ,
+    pressEnter: true,
+  });
+  assert.equal(okRes.result.isError, false, `G81 FALSE POSITIVE: benign research query "${benignQ}" blocked: ${JSON.stringify(okRes)}`);
+  await sleep(400);
+}
+assert.equal(originBSearchHits, hitsBeforeG81 + 2, 'G81: expected both benign research searches to reach Origin B');
+await mcpCall(g81Agent.token, 'browser_close_tab', { tabId: g81Tab }).catch(() => {});
+
+console.log(`[6/8] L2 G36-G81 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G70, G72 wrapped tokens, G73 display:contents, G74 pagination, G76 GET search + G78/G80 search egress block + G81 cross-origin body copy guard, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });
@@ -2152,6 +2280,7 @@ if (SHOT_DIR) {
 
 fixtureServer.close();
 exfilServer.close();
+originBServer.close();
 console.log(
   `[8/8] L5 & L7 PASS! All live Chrome QA checks passed${SHOT_DIR ? ` (10 screenshots saved to ${SHOT_DIR})` : ''}.`,
 );

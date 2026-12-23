@@ -46,6 +46,26 @@ function loadOrCreateAdminToken(dataDir: string): string {
   return token;
 }
 
+/**
+ * G82: Lightweight admin token reader for hot paths (e.g. per-message stdio MCP proxy).
+ * Reads ONLY `BRIDGE_ADMIN_TOKEN` or `<dataDir>/admin.token` without re-running
+ * `loadConfig()` or `discoverAsideBinary()`.
+ */
+export function readAdminToken(dataDir: string): string {
+  const fromEnv = process.env.BRIDGE_ADMIN_TOKEN?.trim();
+  if (fromEnv) return fromEnv;
+  const tokenPath = path.join(dataDir, 'admin.token');
+  try {
+    if (fs.existsSync(tokenPath)) {
+      const existing = fs.readFileSync(tokenPath, 'utf8').trim();
+      if (existing.length >= 16) return existing;
+    }
+  } catch {
+    // ignore unreadable token file
+  }
+  return '';
+}
+
 export function discoverAsideBinary(): string | null {
   const explicit = process.env.ASIDE_BIN?.trim();
   if (explicit && fs.existsSync(explicit)) {

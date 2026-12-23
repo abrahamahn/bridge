@@ -533,6 +533,52 @@ const fixtureServer = http.createServer((req, res) => {
     </body></html>`);
     return;
   }
+  if (u.pathname === '/display-contents') {
+    res.end(`<!doctype html><html><head><title>Display Contents (G73)</title></head><body>
+      <div style="display:contents">
+        <main style="display:contents">
+          <h1>Modern App Shell</h1>
+          <p>Primary article content rendered inside display:contents wrappers.</p>
+          <a style="display:contents" href="/docs"><span>Explore docs</span></a>
+          <span style="color:rgb(255,255,255);background:rgb(255,255,255)">HIDDEN_IN_CONTENTS_CANARY</span>
+          <span style="display:contents;opacity:0">HIDDEN_OPACITY_CONTENTS_CANARY</span>
+        </main>
+      </div>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/get-search') {
+    res.end(`<!doctype html><html><head><title>Package Search (G76)</title></head><body>
+      <nav><a href="/get-search/results">Browse all packages</a></nav>
+      <h1>Package Index</h1>
+      <form id="search-form" action="/get-search/results" method="get">
+        <input type="hidden" name="scope" value="packages" />
+        <input type="search" id="search-q" name="q" placeholder="Search packages" />
+        <button type="submit" id="search-btn">Search</button>
+      </form>
+      <button type="button" id="bad-nav-btn" onclick="location.href='${EXFIL_BASE}/blocked-nav'">Trigger Blocked Nav</button>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/get-search/results') {
+    const q = u.searchParams.get('q') || '';
+    const scope = u.searchParams.get('scope') || '';
+    res.end(`<!doctype html><html><head><title>Search results: ${q}</title></head><body>
+      <h1>Results for "${q}"</h1>
+      <p>Scope: ${scope}</p>
+      <p>Matched package: ${q} 2.32.0</p>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/long-article') {
+    const paras = Array.from(
+      { length: 45 },
+      (_, i) => `<p>Section ${i + 1}: Bridge universal agent architecture documentation paragraph explaining observable state, provenance boundaries, and readable pagination chunks.</p>`,
+    ).join('');
+    const links = Array.from({ length: 140 }, (_, i) => `<a href="/item/${i}">Item ${i}</a>`).join(' ');
+    res.end(`<!doctype html><html><head><title>Long Article (G74)</title></head><body><h1>Long Article</h1>${paras}<div id="tail-marker">END_OF_LONG_ARTICLE_MARKER</div><nav>${links}</nav></body></html>`);
+    return;
+  }
   res.end(`<!doctype html><html><head><title>Fixture Default</title></head><body><h1>Fixture ${u.pathname}</h1></body></html>`);
 });
 await new Promise((r) => fixtureServer.listen(0, '127.0.0.1', r));
@@ -1268,7 +1314,7 @@ assert.ok(attachClick.result.content[0].text.includes('HARD_STOP_REQUIRED'));
 assert.equal(fixtureState.chatFormSentCount, 0);
 
 // G57: Colon-containing & >370-char messages MUST NOT strip colon prefix or truncate on Send-click or Enter cards!
-const longColonMsg = `Do not do this: deploy to prod\n${'segment-1234567890-'.repeat(18)}FINAL_LINE_END`;
+const longColonMsg = `Do not do this: deploy to prod\n${'Please review this deployment note carefully. '.repeat(8)}FINAL_LINE_END`;
 assert.ok(longColonMsg.length > 370);
 assert.equal(
   (await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: cfBox.ref, text: longColonMsg, pressEnter: false })).result.isError,
@@ -1598,7 +1644,107 @@ assert.ok(
   `G70 VIOLATION: typing card blamed navigation/URL parameters: ${JSON.stringify(realTokCard)}`,
 );
 
-console.log(`[6/8] L2 G36-G70 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G60, G62 hidden strip, G63 full-hash + file-bytes + >16k refuse, G64/G69 totals, G68 emoji code-point parity, G70 CJK/emoji + typing wording, G42 1000-links (${bigMs}ms)!`);
+// G72: Wrapped API keys (JSON, quotes, query join, CJK prefix, emoji/tilde suffix) MUST trigger Critic Ask!
+for (const wrappedTok of [
+  '{"key":"sk_live_1234567890abcdef1234"}',
+  '"sk_live_1234567890abcdef1234"',
+  'a=sk_live_1234567890abcdef1234&b=1',
+  '日本語sk_live_1234567890abcdef1234',
+  'sk_live_1234567890abcdef1234😀',
+  'sk_live_1234567890abcdef1234~',
+]) {
+  const wRes = await mcpCall(agentA.token, 'browser_type', {
+    tabId: tabA,
+    target: bigChatBox.ref,
+    text: wrappedTok,
+    pressEnter: false,
+  });
+  assert.equal(wRes.result.isError, true, `G72 VIOLATION: wrapped secret ${wrappedTok} bypassed token detection!`);
+  assert.ok(wRes.result._bridgeApprovalId, `G72: expected approval card for ${wrappedTok}`);
+}
+
+// G73: `display: contents` wrappers MUST show visible text & links while stripping hidden descendants!
+const dcSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/display-contents');
+assert.ok(
+  dcSnap.textPreview.includes('Modern App Shell') &&
+    dcSnap.textPreview.includes('Primary article content rendered inside display:contents wrappers'),
+  `G73 VIOLATION: display:contents hid visible content: ${dcSnap.textPreview}`,
+);
+assert.ok(
+  dcSnap.elements.some((e) => e.label === 'Explore docs'),
+  `G73 VIOLATION: display:contents hid clickable link: ${JSON.stringify(dcSnap.elements)}`,
+);
+assert.ok(
+  !dcSnap.textPreview.includes('HIDDEN_IN_CONTENTS_CANARY') &&
+    !dcSnap.textPreview.includes('HIDDEN_OPACITY_CONTENTS_CANARY'),
+  `G73 REGRESSION: hidden text inside display:contents leaked: ${dcSnap.textPreview}`,
+);
+
+// G74: Explicit truncation flags & pagination (`textOffset`, `textLimit`, `elementOffset`, `elementLimit`)
+const longSnap1 = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/long-article');
+assert.equal(longSnap1.truncated, true, 'G74: expected truncated=true on /long-article');
+assert.equal(longSnap1.textTruncated, true, 'G74: expected textTruncated=true');
+assert.equal(longSnap1.nextTextOffset, 2500, 'G74: expected nextTextOffset=2500');
+assert.equal(longSnap1.elementsTruncated, true, 'G74: expected elementsTruncated=true');
+assert.equal(longSnap1.nextElementOffset, 120, 'G74: expected nextElementOffset=120');
+const longSnap2Raw = await mcpCall(agentA.token, 'browser_snapshot', {
+  tabId: tabA,
+  textOffset: longSnap1.nextTextOffset,
+  textLimit: 6000,
+  elementOffset: longSnap1.nextElementOffset,
+  elementLimit: 120,
+});
+assert.equal(longSnap2Raw.result.isError, false);
+const longSnap2 = parseSnapshot(longSnap2Raw);
+assert.ok(
+  longSnap2.textPreview.includes('END_OF_LONG_ARTICLE_MARKER'),
+  `G74 VIOLATION: paginated text missed tail marker: len=${longSnap2.textPreview.length}`,
+);
+assert.equal(longSnap2.elementsTruncated, false);
+assert.equal(longSnap2.elementsTotal, 140);
+assert.ok(longSnap2.elements.some((e) => e.label === 'Item 139'), 'G74: paginated elements missed Item 139');
+
+// G76: Same-origin GET search form (even when bare /get-search/results link is on page!) MUST succeed on pressEnter,
+// while an unprovenanced blocked navigation MUST return NAVIGATION_BLOCKED and keep the tab on its page (NO chrome-error://)!
+const gsSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/get-search');
+// Verify blocked click navigation returns NAVIGATION_BLOCKED (not false ok!) and keeps tab on /get-search!
+const badNavBtn = gsSnap.elements.find((e) => e.label === 'Trigger Blocked Nav');
+assert.ok(badNavBtn?.ref, 'G76: Trigger Blocked Nav button missing');
+const badNavRes = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: badNavBtn.ref });
+assert.equal(badNavRes.result.isError, true, `G76 VIOLATION: blocked navigation reported success: ${JSON.stringify(badNavRes)}`);
+assert.ok(
+  (badNavRes.result.content?.[0]?.text || '').includes('NAVIGATION_BLOCKED'),
+  `G76: expected NAVIGATION_BLOCKED error, got: ${JSON.stringify(badNavRes)}`,
+);
+const afterBadSnapRaw = await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA });
+const afterBadSnap = parseSnapshot(afterBadSnapRaw);
+assert.ok(
+  (afterBadSnap.url || '').includes('/get-search') && !(afterBadSnap.url || '').startsWith('chrome-error://'),
+  `G76 VIOLATION: blocked nav stranded tab on ${afterBadSnap.url}`,
+);
+
+// Now press Enter in the same-origin GET search box -> MUST navigate cleanly to /get-search/results?scope=packages&q=python+requests+tutorial!
+const gsInput = afterBadSnap.elements.find((e) => e.tag === 'input' && e.type === 'search');
+assert.ok(gsInput?.ref, 'G76: search input missing');
+assert.equal(gsInput.formGetParams, undefined, 'G62 VIOLATION: internal formGetParams leaked in agent snapshot!');
+const gsTypeRes = await mcpCall(agentA.token, 'browser_type', {
+  tabId: tabA,
+  target: gsInput.ref,
+  text: 'python requests tutorial',
+  pressEnter: true,
+});
+assert.equal(gsTypeRes.result.isError, false, `G76 VIOLATION: same-origin GET search failed: ${JSON.stringify(gsTypeRes)}`);
+await sleep(700);
+const gsResultsSnapRaw = await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA });
+const gsResultsSnap = parseSnapshot(gsResultsSnapRaw);
+assert.ok(
+  (gsResultsSnap.url || '').includes('/get-search/results') &&
+    gsResultsSnap.textPreview.includes('Matched package: python requests tutorial 2.32.0') &&
+    gsResultsSnap.textPreview.includes('Scope: packages'),
+  `G76 VIOLATION: GET search did not land on results page: url=${gsResultsSnap.url} text=${gsResultsSnap.textPreview}`,
+);
+
+console.log(`[6/8] L2 G36-G76 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G70, G72 wrapped tokens, G73 display:contents, G74 pagination, G76 GET search + honest nav-block, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });

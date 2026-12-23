@@ -296,8 +296,33 @@ describe('Archived/deleted session invalidation (G71 hardened)', () => {
     expect(store.getBindingById(b3.id)!.status).toBe('active');
     expect(store.getBindingById(b4.id)!.status).toBe('active');
 
-    const audit = store.listAuditEvents(10);
-    expect(audit.some((e) => e.eventType === 'liveness_mass_failure_aborted')).toBe(true);
+    const audit = store.listAuditEvents(50);
+    const abortedEvents = audit.filter((e) => e.eventType === 'liveness_mass_failure_aborted');
+    // G75: 5 consecutive outage polls MUST log liveness_mass_failure_aborted ONCE, not 5 times!
+    expect(abortedEvents.length).toBe(1);
+
+    // G75: Recover to healthy -> logs liveness_mass_failure_recovered ONCE (not on subsequent healthy polls)
+    antigravity.listActiveConversationIds = async () => ({
+      complete: true,
+      ids: new Set(['c1', 'c2', 'c3', 'c4']),
+      archivedIds: new Set(),
+    });
+    antigravity.checkConversationLiveness = async () => ({ state: 'active' });
+    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    const afterRecovery = store.listAuditEvents(50);
+    expect(afterRecovery.filter((e) => e.eventType === 'liveness_mass_failure_recovered').length).toBe(1);
+    expect(afterRecovery.filter((e) => e.eventType === 'liveness_mass_failure_aborted').length).toBe(1);
+
+    // A brand-new subsequent outage logs a fresh liveness_mass_failure_aborted once
+    antigravity.checkConversationLiveness = async () => ({
+      state: 'deleted',
+      reason: 'Antigravity conversation deleted',
+    });
+    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    expect((await watcher.pollOnce()).bindingsInvalidated).toBe(0);
+    const afterSecondOutage = store.listAuditEvents(50);
+    expect(afterSecondOutage.filter((e) => e.eventType === 'liveness_mass_failure_aborted').length).toBe(2);
   });
 
   it('fails queued messages and marks binding invalid immediately when DeliveryWorker encounters a specifically confirmed deleted Aside session', async () => {

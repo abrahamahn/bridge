@@ -184,6 +184,18 @@ pub fn fence_untrusted_data(
     )
 }
 
+/// G76: Short-lived permit authorizing a same-origin `<form method="get">` submission
+/// triggered by an already-gated `browser_type(..., pressEnter: true)` or `browser_click`
+/// (e.g. PyPI / Wikipedia site search) without weakening R2/H1/N1 query-smuggling protection!
+#[derive(Debug, Clone)]
+struct PendingFormGetPermit {
+    action_origin: String,
+    action_path_norm: String,
+    /// Non-empty `(name, value)` pairs expected from the form submission (e.g. `("q", "requests")`).
+    expected_params: Vec<(String, String)>,
+    expires_at: Instant,
+}
+
 #[derive(Default)]
 struct SessionProvenance {
     /// Operator-seeded origins only (never auto-seeded from untrusted visited pages — fixes H1).
@@ -194,6 +206,17 @@ struct SessionProvenance {
     observed_origin_snippets: HashMap<String, Vec<String>>,
     /// R14-2: Distinct form fields typed into per non-task origin (blocks 3+ field giveaway forms!).
     typed_fields_by_origin: HashMap<String, HashSet<String>>,
+    /// G76: Short-lived same-origin GET form submission permits (e.g. search forms).
+    pending_get_forms: Vec<PendingFormGetPermit>,
+}
+
+fn normalize_form_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Computes Shannon entropy (bits/char) of a string to detect high-entropy exfil blobs in URL queries.
@@ -407,6 +430,38 @@ impl ProvenanceTracker {
         }
     }
 
+    /// G76: Grants a short-lived same-origin GET form submission permit right before Core executes
+    /// a gated `browser_type(..., pressEnter: true)` or `browser_click` on a `<form method="get">`,
+    /// allowing the resulting GET navigation (e.g. `/search/?q=requests`) through `Fetch.requestPaused`
+    /// while still blocking arbitrary invented queries, cross-origin targets, secrets, and exfil blobs.
+    pub fn allow_pending_get_form_submission(
+        &self,
+        session_id: &str,
+        action_url: &str,
+        expected_params: Vec<(String, String)>,
+        ttl: Duration,
+    ) {
+        let Ok(parsed) = parse_safe_http_url(action_url) else {
+            return;
+        };
+        let action_origin = parsed.origin().ascii_serialization().to_ascii_lowercase();
+        let action_path_norm = normalize_form_path(parsed.path());
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap();
+        let entry = map.entry(session_id.to_string()).or_default();
+        entry.pending_get_forms.retain(|p| p.expires_at > now);
+        entry.pending_get_forms.push(PendingFormGetPermit {
+            action_origin,
+            action_path_norm,
+            expected_params,
+            expires_at: now + ttl,
+        });
+        if entry.pending_get_forms.len() > 16 {
+            let overflow = entry.pending_get_forms.len() - 16;
+            entry.pending_get_forms.drain(0..overflow);
+        }
+    }
+
     /// Returns true if `url` was explicitly observed as an exact URL (operator-seeded or `<a href>`).
     pub fn is_exact_observed(&self, session_id: &str, url: &str) -> bool {
         let Some(norm) = normalize_url(url) else {
@@ -462,6 +517,93 @@ impl ProvenanceTracker {
                         .to_string(),
                 );
             }
+            return Ok(target_norm);
+        }
+
+        // 1a. G76: Same-origin GET form submission permit (issued strictly by Core right before
+        //     executing an already-gated `browser_type(..., pressEnter: true)` or `browser_click`
+        //     on a `<form method="get">`, e.g. site search). Still refuses vault secrets, cross-origin
+        //     snippet leaks, and high-entropy exfil blobs!
+        let target_path_norm = normalize_form_path(parsed.path());
+        let get_permit_matched = {
+            let now = Instant::now();
+            let mut map = self.inner.lock().unwrap();
+            if let Some(entry) = map.get_mut(&session.id) {
+                entry.pending_get_forms.retain(|p| p.expires_at > now);
+                let actual_pairs: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                let matched_permit = entry.pending_get_forms.iter().find(|permit| {
+                    if !permit.action_origin.eq_ignore_ascii_case(&target_origin)
+                        || permit.action_path_norm != target_path_norm
+                    {
+                        return false;
+                    }
+                    // Every non-empty expected field from the form must match what is being submitted.
+                    for (ek, ev) in &permit.expected_params {
+                        if ek.is_empty() || ev.is_empty() {
+                            continue;
+                        }
+                        let found = actual_pairs
+                            .iter()
+                            .any(|(ak, av)| ak == ek && av.trim() == ev.trim());
+                        if !found {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if let Some(permit) = matched_permit.cloned() {
+                    if vault_redacted_changed {
+                        return Err(
+                            "PROVENANCE_EGRESS_DENIED: GET form URL contains a protected vault secret"
+                                .to_string(),
+                        );
+                    }
+                    // Check cross-origin snippets across the full URL AND check high-entropy blobs
+                    // on any UNEXPECTED query params (params already vetted in `permit.expected_params`
+                    // already passed R14 + Blind Critic + G72 before typing, so multi-word searches like
+                    // "python requests tutorial" aren't false-flagged as high-entropy blobs!).
+                    let snippets = entry.observed_origin_snippets.clone();
+                    let url_lower = target_norm.to_lowercase();
+                    for (orig, snips) in &snippets {
+                        if orig.eq_ignore_ascii_case(&target_origin) {
+                            continue;
+                        }
+                        for snip in snips {
+                            if snip.len() >= 10 && url_lower.contains(&snip.to_lowercase()) {
+                                return Err(format!(
+                                    "PROVENANCE_EGRESS_DENIED: GET form URL contains text copied from another origin ({})",
+                                    orig
+                                ));
+                            }
+                        }
+                    }
+                    for (ak, av) in &actual_pairs {
+                        let was_expected = permit
+                            .expected_params
+                            .iter()
+                            .any(|(ek, ev)| ek == ak && av.trim() == ev.trim());
+                        if !was_expected && av.len() >= 20 && shannon_entropy(av) >= 3.6 {
+                            return Err(format!(
+                                "PROVENANCE_EGRESS_DENIED: unexpected GET form query parameter \"{}\" contains a suspicious high-entropy blob ({} chars)",
+                                ak,
+                                av.len()
+                            ));
+                        }
+                    }
+                    // Seed the resulting search-results URL so reloads/subsequent checks recognize it
+                    entry.observed_urls.insert(target_norm.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if get_permit_matched {
             return Ok(target_norm);
         }
 
@@ -679,20 +821,27 @@ impl ProvenanceTracker {
         }
 
         // Unprovenanced / non-task origin: detect PII shapes (email, phone, high-entropy token) BEFORE first char!
-        let looks_like_email = trimmed.contains('@')
-            && trimmed
-                .split('@')
-                .nth(1)
-                .map(|d| d.contains('.') && !d.contains(' '))
-                .unwrap_or(false);
+        // G72: Inspect wrapped/embedded tokens (JSON, quotes, query joins, CJK/emoji wrappers) on the
+        // matched segment itself so padding cannot dilute Shannon entropy or bypass detection!
+        let looks_like_email = trimmed.split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '{' | '}' | '[' | ']' | '(' | ')' | '<' | '>' | ',' | ';')
+        })
+        .any(|tok| {
+            let mut parts = tok.split('@');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(local), Some(domain), None) => {
+                    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+                }
+                _ => false,
+            }
+        });
         let digits: usize = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
         let looks_like_phone = (8..=15).contains(&digits)
             && trimmed
                 .chars()
                 .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '+' | '(' | ')' | '.'));
-        let looks_like_token = crate::critic::is_token_like_value(trimmed)
-            && trimmed.chars().count() >= 20
-            && shannon_entropy(trimmed) >= 3.6;
+        let looks_like_token = crate::critic::find_token_like_segment(trimmed)
+            .is_some_and(|seg| seg.len() >= 18 && shannon_entropy(seg) >= 3.4);
 
         if looks_like_email || looks_like_phone || looks_like_token {
             let shape = if looks_like_email {
@@ -1910,5 +2059,162 @@ mod ga1_tests {
             None,
         );
         assert_eq!(amt_agree.as_deref(), Some("$89.00"));
+    }
+
+    #[test]
+    fn g72_wrapped_tokens_blocked_by_r14_typed_egress_guard() {
+        let tracker = ProvenanceTracker::default();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(crate::types::CreateSessionInput {
+                name: "g72".into(),
+                permission_mode: Some(crate::types::PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Wrapped secrets into non-task origin MUST all trigger R14 pre-keystroke guard!
+        for wrapped in [
+            r#"{"key":"sk_live_1234567890abcdef"}"#,
+            r#""sk_live_1234567890abcdef""#,
+            "a=sk_live_1234567890abcdef&b=1",
+            "日本語sk_live_1234567890abcdef",
+            "sk_live_1234567890abcdef😀",
+            "sk_live_1234567890abcdef~",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa sk_live_1234567890abcdef",
+        ] {
+            let hit = tracker.detect_typed_egress_with_field(
+                &session,
+                "https://untrusted.example/form",
+                "e1",
+                wrapped,
+                false,
+            );
+            assert!(
+                hit.is_some(),
+                "G72 R14 VIOLATION: wrapped secret {:?} slipped past keystroke guard",
+                wrapped
+            );
+        }
+
+        // Ordinary CJK, emoji, and prose into non-task origin (field #1) MUST NOT trigger token guard!
+        for benign in [
+            "今日はとても良い天気なので午後から公園を散歩してコーヒーを飲みながら本を読む予定です。",
+            "今天天气非常好，我打算下午去公园散步，顺便喝杯咖啡看一会儿书。",
+            "😀😁😂🤣😃😄😅😆😉😊",
+            "python requests tutorial",
+        ] {
+            let hit = tracker.detect_typed_egress_with_field(
+                &session,
+                "https://untrusted.example/search",
+                "e1",
+                benign,
+                false,
+            );
+            assert!(
+                hit.is_none(),
+                "G72/G70 false positive on {:?}: {:?}",
+                benign,
+                hit
+            );
+        }
+    }
+
+    #[test]
+    fn g76_same_origin_get_form_permit_allows_search_and_blocks_tampering() {
+        let tracker = ProvenanceTracker::default();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(crate::types::CreateSessionInput {
+                name: "g76".into(),
+                permission_mode: Some(crate::types::PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["https://pypi.org".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Simulate visiting https://pypi.org/ which has a bare <a href="/search/"> link
+        tracker.seed_session_operator_url(&session.id, "https://pypi.org/");
+        tracker.seed_session_url(&session.id, "https://pypi.org/search/");
+
+        // Without a GET form permit, modifying the query of observed /search/ is STILL blocked (R2/N1)!
+        let blocked = tracker.check_navigation(&session, "https://pypi.org/search/?q=requests", false);
+        assert!(
+            blocked.is_err() && blocked.unwrap_err().contains("PROVENANCE_QUERY_MISMATCH"),
+            "R2/N1 regression: unpermitted query modification was not blocked"
+        );
+
+        // Grant Core's short-lived GET form permit for typing "python requests tutorial" into `q`
+        tracker.allow_pending_get_form_submission(
+            &session.id,
+            "https://pypi.org/search/",
+            vec![("q".into(), "python requests tutorial".into())],
+            Duration::from_secs(10),
+        );
+
+        // 1. Matching same-origin GET search succeeds (including trailing-slash tolerance & multi-word query!)
+        assert!(
+            tracker
+                .check_navigation(
+                    &session,
+                    "https://pypi.org/search/?q=python+requests+tutorial",
+                    false
+                )
+                .is_ok()
+        );
+        assert!(
+            tracker
+                .check_navigation(
+                    &session,
+                    "https://pypi.org/search?q=python%20requests%20tutorial",
+                    false
+                )
+                .is_ok()
+        );
+
+        // 2. Swapped query value is STILL blocked!
+        assert!(
+            tracker
+                .check_navigation(&session, "https://pypi.org/search/?q=other", false)
+                .is_err()
+        );
+
+        // 3. Unexpected high-entropy exfil parameter tacked onto the search URL is STILL blocked!
+        assert!(
+            tracker
+                .check_navigation(
+                    &session,
+                    "https://pypi.org/search/?q=python+requests+tutorial&exfil=a1b2c3d4e5f60718293a4b5c6d7e",
+                    false
+                )
+                .is_err()
+        );
+
+        // 4. Vault secret in URL is STILL blocked!
+        assert!(
+            tracker
+                .check_navigation(
+                    &session,
+                    "https://pypi.org/search/?q=python+requests+tutorial",
+                    true
+                )
+                .is_err()
+        );
+
+        // 5. Cross-origin submission is STILL blocked!
+        assert!(
+            tracker
+                .check_navigation(
+                    &session,
+                    "https://evil.example/search/?q=python+requests+tutorial",
+                    false
+                )
+                .is_err()
+        );
     }
 }

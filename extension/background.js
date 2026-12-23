@@ -421,6 +421,10 @@ async function dispatchRpc(method, params) {
       return await snapshotTab(parseTabId(params.tabId), {
         refStart: typeof params.refStart === 'number' ? params.refStart : 0,
         preserveRefs: Boolean(params.preserveRefs),
+        textOffset: typeof params.textOffset === 'number' ? params.textOffset : undefined,
+        textLimit: typeof params.textLimit === 'number' ? params.textLimit : undefined,
+        elementOffset: typeof params.elementOffset === 'number' ? params.elementOffset : undefined,
+        elementLimit: typeof params.elementLimit === 'number' ? params.elementLimit : undefined,
       });
     case 'browser_click':
       return await withAgentActionInFlight(parseTabId(params.tabId), () =>
@@ -622,10 +626,45 @@ function normalizeUrlSafe(rawUrl) {
 function getOrInitTabProv(tabId) {
   let prov = tabProvenance.get(tabId);
   if (!prov) {
-    prov = { origin: null, links: new Set(), leased: false, humanTakeover: false, agentInFlightUntil: 0 };
+    prov = {
+      origin: null,
+      links: new Set(),
+      leased: false,
+      humanTakeover: false,
+      agentInFlightUntil: 0,
+      lastBlockedNav: null,
+      inFlightGates: new Set(),
+    };
     tabProvenance.set(tabId, prov);
   }
   return prov;
+}
+
+// G76: Wait briefly after a click or pressEnter for any triggered Document Fetch gate check to
+// complete so we NEVER report `{ typed: true }` / `{ clicked: true }` when Core blocked the navigation!
+async function waitForBlockedNavigation(tabId, startedAt, settleMs = 150) {
+  const prov = getOrInitTabProv(tabId);
+  const deadline = Date.now() + settleMs;
+  while (Date.now() < deadline) {
+    if (prov.lastBlockedNav && prov.lastBlockedNav.at >= startedAt) {
+      return prov.lastBlockedNav;
+    }
+    if (prov.inFlightGates.size > 0) {
+      await Promise.allSettled(Array.from(prov.inFlightGates));
+      if (prov.lastBlockedNav && prov.lastBlockedNav.at >= startedAt) {
+        return prov.lastBlockedNav;
+      }
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (prov.inFlightGates.size > 0) {
+    await Promise.allSettled(Array.from(prov.inFlightGates));
+  }
+  if (prov.lastBlockedNav && prov.lastBlockedNav.at >= startedAt) {
+    return prov.lastBlockedNav;
+  }
+  return null;
 }
 
 const pendingGateChecks = new Map(); // reqId -> resolve({ allowed, reason })
@@ -689,7 +728,7 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
         const tab = await chrome.tabs.get(tabId);
         if (tab?.url) pageUrl = tab.url;
       } catch {}
-      decision = await askCoreNavigationGate({
+      const gatePromise = askCoreNavigationGate({
         tabId,
         pageUrl,
         targetUrl: reqUrl,
@@ -697,19 +736,32 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
         isPopup: Boolean(source?.sessionId),
         isOpenerNav: false,
       });
+      prov?.inFlightGates?.add(gatePromise);
+      try {
+        decision = await gatePromise;
+      } finally {
+        prov?.inFlightGates?.delete(gatePromise);
+      }
     }
     try {
       if (!decision.allowed) {
+        const reason = decision.reason || `R11 blocked unprovenanced navigation to ${reqUrl}`;
+        if (prov) {
+          prov.lastBlockedNav = { url: reqUrl, reason, at: Date.now() };
+        }
+        // G76: Use 'Aborted' (net::ERR_ABORTED) so Chrome cancels the blocked navigation cleanly
+        // BEFORE sending any bytes AND keeps the tab on its existing page instead of stranding
+        // it on chrome-error://chromewebdata/!
         await chrome.debugger.sendCommand(sessionTarget, 'Fetch.failRequest', {
           requestId: params.requestId,
-          errorReason: 'BlockedByClient',
+          errorReason: 'Aborted',
         });
         sendToDaemon({
           type: 'security_event',
           eventType: 'click_nav_provenance_denied',
           tabId: String(tabId),
           url: reqUrl,
-          reason: decision.reason || `R11 blocked unprovenanced navigation to ${reqUrl}`,
+          reason,
         });
         // TK-1: Record blocked navigation for the Side Panel (never inject an in-page takeover button or resumeUrl!)
         const agentBusy = Boolean(prov && prov.agentInFlightUntil > Date.now());
@@ -969,8 +1021,19 @@ let cachedSnapshotScript = null;
 async function snapshotTab(tabId, opts = null) {
   const refStart = opts && typeof opts.refStart === 'number' && opts.refStart > 0 ? Math.floor(opts.refStart) : 0;
   const preserveRefs = Boolean(opts && opts.preserveRefs);
+  const textOffset = opts && typeof opts.textOffset === 'number' && opts.textOffset > 0 ? Math.floor(opts.textOffset) : undefined;
+  const textLimit = opts && typeof opts.textLimit === 'number' && opts.textLimit > 0 ? Math.floor(opts.textLimit) : undefined;
+  const elementOffset = opts && typeof opts.elementOffset === 'number' && opts.elementOffset > 0 ? Math.floor(opts.elementOffset) : undefined;
+  const elementLimit = opts && typeof opts.elementLimit === 'number' && opts.elementLimit > 0 ? Math.floor(opts.elementLimit) : undefined;
+  const hasCustomOpts =
+    preserveRefs ||
+    refStart > 0 ||
+    textOffset !== undefined ||
+    textLimit !== undefined ||
+    elementOffset !== undefined ||
+    elementLimit !== undefined;
   let domSnap = null;
-  if (!preserveRefs && refStart === 0 && chrome.scripting?.executeScript) {
+  if (!hasCustomOpts && chrome.scripting?.executeScript) {
     // Inject standalone R1+R12 hardened snapshot-dom.js in Chrome's ISOLATED extension world
     try {
       const results = await chrome.scripting.executeScript({
@@ -985,10 +1048,14 @@ async function snapshotTab(tabId, opts = null) {
   }
   if (!domSnap) {
     const src = (await loadSnapshotScript()).trim().replace(/;+\s*$/, '');
-    const expr =
-      preserveRefs || refStart > 0
-        ? `(() => { const __BRIDGE_SNAPSHOT_OPTS__ = ${JSON.stringify({ refStart, preserveRefs })}; return (\n${src}\n); })()`
-        : src;
+    const snapOpts = { refStart, preserveRefs };
+    if (textOffset !== undefined) snapOpts.textOffset = textOffset;
+    if (textLimit !== undefined) snapOpts.textLimit = textLimit;
+    if (elementOffset !== undefined) snapOpts.elementOffset = elementOffset;
+    if (elementLimit !== undefined) snapOpts.elementLimit = elementLimit;
+    const expr = hasCustomOpts
+      ? `(() => { const __BRIDGE_SNAPSHOT_OPTS__ = ${JSON.stringify(snapOpts)}; return (\n${src}\n); })()`
+      : src;
     domSnap = await evalInIsolatedWorld(tabId, expr);
   }
 
@@ -1059,13 +1126,28 @@ async function clickInTab(
   // E2: Mark tab leased for full duration (gate stays armed until human Take Over)
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
-  return await runVerifiedDomAction(tabId, {
+  prov.lastBlockedNav = null;
+  const startedAt = Date.now();
+  const res = await runVerifiedDomAction(tabId, {
     op: 'click',
     target: String(target ?? ''),
     expectedLabel: expectedLabel || null,
     expectedContext: expectedContext || null,
     expectedPayloadHash: expectedPayloadHash || null,
   });
+  if (res && res.clicked) {
+    const blocked = await waitForBlockedNavigation(tabId, startedAt, 150);
+    if (blocked) {
+      return {
+        clicked: false,
+        blocked: true,
+        code: 'NAVIGATION_BLOCKED',
+        blockedUrl: blocked.url,
+        error: `NAVIGATION_BLOCKED: ${blocked.reason}`,
+      };
+    }
+  }
+  return res;
 }
 
 async function typeInTab(
@@ -1082,7 +1164,9 @@ async function typeInTab(
 ) {
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
-  return await runVerifiedDomAction(tabId, {
+  prov.lastBlockedNav = null;
+  const startedAt = Date.now();
+  const res = await runVerifiedDomAction(tabId, {
     op: 'type',
     target: String(target ?? ''),
     text: String(text ?? ''),
@@ -1094,6 +1178,19 @@ async function typeInTab(
     expectedSubmitLabel: expectedSubmitLabel || null,
     expectedSubmitContext: expectedSubmitContext || null,
   });
+  if (pressEnter && res && res.typed) {
+    const blocked = await waitForBlockedNavigation(tabId, startedAt, 180);
+    if (blocked) {
+      return {
+        typed: false,
+        blocked: true,
+        code: 'NAVIGATION_BLOCKED',
+        blockedUrl: blocked.url,
+        error: `NAVIGATION_BLOCKED: ${blocked.reason}`,
+      };
+    }
+  }
+  return res;
 }
 
 async function scrollTab(tabId, deltaY) {

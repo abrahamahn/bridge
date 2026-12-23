@@ -1,6 +1,6 @@
 # ADR-0003: Embedded Local IDE Inside Bridge
 
-- **Status:** Draft / Proposed (2026-12-23 — design only, not yet implemented)
+- **Status:** Accepted Draft (2026-12-23 — updated with `code-server` 4.151.0+ & `ide.localhost` isolation)
 - **Owner:** Abe
 - **Related:** [`ADR-0002`](0002-full-chromium-fork.md), [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md)
 
@@ -9,50 +9,57 @@
 Bridge's five-part goal is a single local universal agent app combining:
 **IDE + Browser + Browser agent + OS agent + Relay**.
 
-Writing a full code editor, language-server client, git diff viewer, and integrated terminal from scratch would take months and distract from Bridge's browser/agent/security core. Instead, Bridge can embed an MIT-licensed VS Code web server managed by Core (`uab-daemon`) and opened as a privileged tab inside Bridge's Chromium browser.
+Writing a full code editor, language-server client, git diff viewer, and integrated terminal from scratch would take months and distract from Bridge's browser/agent/security core. Instead, Bridge runs an MIT-licensed VS Code web server managed by Core (`uab-daemon`) and opens it as a privileged tab inside Bridge's Chromium browser.
 
 ## 2. Candidate Evaluation: `code-server` vs. `OpenVSCode Server`
 
 | Criterion | `code-server` (Coder, MIT) | `OpenVSCode Server` (Gitpod, MIT) |
 |---|---|---|
 | License | MIT | MIT |
-| Upstream sync | Tracks VS Code releases closely; widely deployed | Tracks VS Code directly with minimal patches |
-| Windows native support | Official releases target Linux/macOS (Windows runs via WSL or npm source build) | Official releases target Linux/macOS (Windows via WSL) |
-| Auth / token model | Built-in `--auth password` / hashed password / cookie or reverse-proxy auth | Built-in `--connection-token` / `--connection-token-file` per-launch secret |
-| Extension marketplace | Open VSX Registry by default | Open VSX Registry by default |
-| Footprint & maintenance | Single Node runtime bundle; active community | Smaller patch delta vs. upstream VS Code web |
+| Maintenance cadence | Actively released (latest release Dec 2026, `>= 4.151.0`) | Slower release cadence (latest observed release Feb 2026) |
+| Runtime target | Linux/WSL & macOS (no native Windows release — runs in WSL alongside dev workspaces) | Linux/WSL & macOS |
+| Auth / config model | `--auth password` via `0600` YAML config (`password:` never in `argv`) | `--connection-token-file` |
+| Hardening flags | `--disable-proxy`, `--disable-file-cache`, `--disable-telemetry`, `--bind-addr 127.0.0.1:<port>` | Limited built-in proxy/cache disable flags |
+| Extension marketplace | Open VSX Registry (`https://open-vsx.org`) | Open VSX Registry |
 
-### Recommendation (Draft)
+### Decision
 
-- **Prefer `OpenVSCode Server` (MIT)** as the default backend for v1 because `--connection-token-file` maps 1-to-1 onto Core's per-launch random secret and `0600` file model, with minimal downstream patches on top of upstream VS Code Web. Keep the launcher behind a thin `IdeBackend` trait in `uab-daemon` so `code-server` can be swapped in without changing UI or security boundaries.
-- **Extensions:** Use **Open VSX** exclusively (`https://open-vsx.org`). Microsoft's Visual Studio Marketplace terms prohibit non-Microsoft products from connecting to it.
-- **Platform note (Windows + WSL):** On Windows, launch the IDE server inside WSL (matching Abe's dev workspace) or via a local Windows-compatible Node bundle once validated; bind strictly to `127.0.0.1` on an ephemeral high port chosen by Core.
+- **Use `code-server >= 4.151.0` (MIT)** managed by Core (`uab-daemon`) in WSL/Linux (behind a thin `IdeManager` abstraction so backends stay swappable).
+- **Extensions:** Use **Open VSX** exclusively. Microsoft's Visual Studio Marketplace terms prohibit non-Microsoft products from connecting to it.
 
 ## 3. Lifecycle & Startup
 
-1. Core (`uab-daemon`) owns the IDE child process (never started automatically by web content or agents).
-2. On user click (`Open IDE` in Bridge) or explicit operator API call (`POST /api/ide/start`), Core:
-   - Generates a fresh 256-bit random connection token stored only in memory + a `0600` temp token file (removed on exit).
-   - Binds the IDE server exclusively to `127.0.0.1:<ephemeral_port>` with `--connection-token-file`.
-   - Ties the child process group to Core's shutdown handler and Global Kill Switch cleanup.
-3. Bridge opens the IDE in a dedicated tab (`http://127.0.0.1:<port>/?tkn=...` exchanged immediately into an `HttpOnly; SameSite=Strict` session cookie, or proxied through a dedicated privileged Core origin so the token never stays in browser history).
+1. Core (`uab-daemon`) owns the `code-server` child process (never started automatically by web pages or MCP agents).
+2. On explicit operator request (`POST /api/ide/start` behind Core admin auth), Core:
+   - Validates the requested workspace folder exists and is a directory.
+   - Allocates a free ephemeral port on `127.0.0.1`.
+   - Generates a fresh 256-bit random password written ONLY to an ephemeral `0600` config file inside Core's protected runtime directory (never passed in CLI `argv`, never logged, deleted on stop/drop).
+   - Launches `code-server` in its own process group (`process_group(0)`) with:
+     - `--bind-addr 127.0.0.1:<port>`
+     - `--auth password`
+     - `--config <0600_config_path>`
+     - `--disable-proxy` (prevents arbitrary port-forwarding through `/proxy/<port>`!)
+     - `--disable-file-cache`
+     - `--disable-telemetry`
+     - `--disable-update-check`
+   - Registers the active port in Core's `IdeOriginGuard` BEFORE spawning the child so zero startup race exists.
+3. Bridge opens the IDE on its **own dedicated loopback hostname**: `http://ide.localhost:<port>/?folder=<workspace>` (RFC 6761 `.localhost` resolves to `127.0.0.1` in Chromium while isolating cookies from `http://127.0.0.1:4890` and `http://127.0.0.1:4789`, because browsers share cookies across ports on the same host!).
 
-## 4. Security Boundaries (Non-Negotiable)
+## 4. Security Boundaries (Non-Negotiable — `R-IDE-1` through `R-IDE-6`)
 
 Because the IDE includes an integrated terminal and arbitrary workspace write access, **its origin is privileged — equivalent to local OS shell execution**:
 
-1. **Loopback + per-launch secret:** Bind strictly to `127.0.0.1` with a fresh per-launch secret; reject non-loopback `Host` headers and cross-origin `Origin` headers (matching Bridge Core's S0/R5 lockdown).
-2. **Inaccessible to web pages:** Ordinary web pages and tabs must never be able to fetch, frame (`X-Frame-Options: DENY` / `frame-ancestors 'none'`), navigate to, or open popups pointing at the IDE origin (enforced in Core's `ProvenanceTracker` + `Extension` Fetch gate).
-3. **Hard-blocked from the Browser Agent (R-IDE-1):** `browser_snapshot`, `browser_click`, `browser_type`, `browser_navigate`, `browser_open_tab`, `browser_screenshot`, and `browser_get_attribute` MUST hard-deny the IDE origin and any IDE tab in **all** modes (`Guard`, `Ask`, and `Auto`).
-   - Rationale: if a browser agent could click or type inside the IDE tab, it could type arbitrary commands into the IDE's integrated terminal and completely bypass `os_shell_run` approvals and `os_fs` path allowlists.
-   - Agents must continue interacting with code exclusively through `os_fs_*` and `os_shell_run` under Bridge's existing policy and approval gates.
-4. **No secret leakage:** Never expose the IDE connection token or port in MCP tool outputs, snapshots, or peer relay messages.
+1. **`R-IDE-1` — Hard-block ALL Browser Agent tools:** `browser_open_tab`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_select_option`, `browser_scroll`, `browser_screenshot`, and `browser_get_attribute` MUST immediately reject (`IDE_ORIGIN_FORBIDDEN`) any URL or tab matching `ide.localhost` (any port) OR `127.0.0.1:<ide_port>` / `localhost:<ide_port>` / `[::1]:<ide_port>` in **all** permission modes (`Guard`, `Ask`, and `Auto`), even if `allowedSites` is `["*"]`! `browser_tabs` omits privileged IDE tabs from agent listings.
+   - Rationale: if a browser agent could read, click, or type into the IDE tab, it could execute arbitrary commands in the IDE terminal and bypass `os_shell_run` approvals and `os_fs` path allowlists. Agents must keep using `os_fs_*` and `os_shell_run`.
+2. **`R-IDE-2` — Inaccessible to web pages:** Core's `gate_triggered_navigation` and `ProvenanceTracker` hard-block any web page link navigation, form submission, redirect, or popup targeting `ide.localhost` or the active IDE port.
+3. **`R-IDE-3` — Cookie & host isolation:** Served strictly on `ide.localhost:<port>` (never `127.0.0.1` in browser tabs), with `--disable-proxy` and `--disable-file-cache` enabled on `code-server`.
+4. **`R-IDE-4` — Secret hygiene:** Per-launch random password lives ONLY in a `0600` config file (deleted on stop/exit), NEVER in process `argv`, NEVER in `GET /api/ide/status`, NEVER in audit logs, and Core's `uab-os` hard denylist blocks `os_fs_*` from reading Bridge's IDE runtime secret directory. Password reveal requires an explicit admin `POST /api/ide/reveal-password` with `X-Bridge-User-Gesture: trusted`.
+5. **`R-IDE-5` — Operator-only lifecycle:** Only Core admin endpoints (`/api/ide/*`) can start/stop the IDE; MCP agents have zero tools to start, stop, or inspect the IDE password or port.
+6. **`R-IDE-6` — Clean teardown:** Core kills the `code-server` process group and wipes its `0600` config file on `/api/ide/stop` and daemon shutdown.
 
-## 5. Minimal v1 Scope (When Approved to Build)
+## 5. Minimal v1 Scope
 
-Do not build the IDE until this ADR is accepted and M0 Chromium build milestones are in motion. First milestone scope:
-
-- Start/stop IDE server from Bridge Control Center (`Open folder` picker).
-- Open a local folder, edit files, and save.
-- Integrated terminal for the human operator.
-- Core enforcement tests proving web pages and browser-agent tools (`browser_*`) cannot reach, read, click, or type into the IDE origin.
+- Core-managed `IdeManager` + `IdeOriginGuard` enforcing `R-IDE-1`..`R-IDE-6` across `uab-core`, `uab-mcp`, `uab-os`, and `uab-daemon`.
+- Minimal `IDE` tab in Bridge Core Control Center (folder picker/input, Start / Stop / Open `ide.localhost` tab / Copy password, live status).
+- Automated security test suite verifying `R-IDE-1`..`R-IDE-6` (blocked browser agent tools even in Auto `["*"]`, blocked web navigation/forms/popups, secret file denylist, no password in argv/status).
+- Integration with local `code-server >= 4.151.0`: open folder, edit file, save, integrated terminal.

@@ -171,6 +171,8 @@ export class VerificationAutoWatcher {
   >();
   /** G71: Consecutive confirmed dead-liveness polls per `<app>:<sessionId>` before invalidating. */
   private readonly deadLivenessStreak = new Map<string, { count: number; reason: string }>();
+  /** G75: Apps currently inside a mass-failure circuit-breaker outage (dedup audit logging). */
+  private readonly activeMassFailureApps = new Set<'aside' | 'antigravity'>();
   private readonly minConsecutiveDeadChecks: number;
 
   constructor(
@@ -355,29 +357,50 @@ export class VerificationAutoWatcher {
     for (const sid of healthySessionIds) {
       this.deadLivenessStreak.delete(`${app}:${sid}`);
     }
-    if (deadCandidates.length === 0) return 0;
-
     const massFailure =
-      (totalTrackedSessions >= 2 && deadCandidates.length === totalTrackedSessions) ||
-      (deadCandidates.length >= 3 && deadCandidates.length * 2 >= totalTrackedSessions);
+      deadCandidates.length > 0 &&
+      ((totalTrackedSessions >= 2 && deadCandidates.length === totalTrackedSessions) ||
+        (deadCandidates.length >= 3 && deadCandidates.length * 2 >= totalTrackedSessions));
     if (massFailure) {
       for (const c of deadCandidates) {
         this.deadLivenessStreak.delete(`${app}:${c.sessionId}`);
       }
-      this.router.store.recordAudit({
-        eventType: 'liveness_mass_failure_aborted',
-        actor: 'watcher',
-        allowed: false,
-        reason: `G71 circuit breaker: ${deadCandidates.length}/${totalTrackedSessions} ${app} sessions reported dead simultaneously — treating as service/API issue and invalidating 0 bindings.`,
-        details: {
-          app,
-          deadCount: deadCandidates.length,
-          totalTrackedSessions,
-          sessionIds: deadCandidates.map((c) => c.sessionId),
-        },
-      });
+      // G75: Log mass-failure circuit breaker ONCE when entering the outage state (not every poll).
+      if (!this.activeMassFailureApps.has(app)) {
+        this.activeMassFailureApps.add(app);
+        this.router.store.recordAudit({
+          eventType: 'liveness_mass_failure_aborted',
+          actor: 'watcher',
+          allowed: false,
+          reason: `G71 circuit breaker: ${deadCandidates.length}/${totalTrackedSessions} ${app} sessions reported dead simultaneously — treating as service/API issue and invalidating 0 bindings.`,
+          details: {
+            app,
+            deadCount: deadCandidates.length,
+            totalTrackedSessions,
+            sessionIds: deadCandidates.map((c) => c.sessionId),
+          },
+        });
+      }
       return 0;
     }
+
+    // G75: Log recovery ONCE when an app exits mass-failure state.
+    if (this.activeMassFailureApps.delete(app)) {
+      this.router.store.recordAudit({
+        eventType: 'liveness_mass_failure_recovered',
+        actor: 'watcher',
+        allowed: true,
+        reason: `G71 circuit breaker recovered for ${app} (${healthySessionIds.length}/${totalTrackedSessions} sessions healthy).`,
+        details: {
+          app,
+          healthyCount: healthySessionIds.length,
+          deadCount: deadCandidates.length,
+          totalTrackedSessions,
+        },
+      });
+    }
+
+    if (deadCandidates.length === 0) return 0;
 
     let invalidated = 0;
     for (const c of deadCandidates) {

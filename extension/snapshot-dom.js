@@ -109,6 +109,18 @@
   };
 
   const docH = Math.max(document.documentElement.scrollHeight || 0, window.innerHeight || 0);
+  // G73: Dedicated Range for measuring `display: contents` boxes (whose own getBoundingClientRect is 0x0)
+  // without clobbering the text-node `range` below.
+  const elRange = document.createRange();
+  const visibleBoxOf = (el) => {
+    if (el && el.nodeType === 1 && cs(el).display === 'contents') {
+      try {
+        elRange.selectNodeContents(el);
+        return elRange.getBoundingClientRect();
+      } catch {}
+    }
+    return el.getBoundingClientRect();
+  };
   // Per-element checks that do not depend on which descendant is asking (memoized; rev 4 perf).
   const ownCache = new WeakMap();
   const ownHidden = (cur) => {
@@ -126,6 +138,11 @@
       if (!Number.isNaN(ti) && Math.abs(ti) > 500) return true;
       const fs = parseFloat(st.fontSize);
       if (!Number.isNaN(fs) && fs < 6) return true;
+      // G73: CSS `display: contents` generates no box of its own (getBoundingClientRect() is always 0x0)
+      // while its children render normally (used by GitHub, MDN, BBC News, React/Radix wrappers).
+      // Keep all non-box hiding checks above (hidden, aria-hidden, visibility, opacity, font-size, filter)
+      // active, and let each descendant box/text node enforce its own size, contrast, and clipping!
+      if (st.display === 'contents') return false;
       const rect = cur.getBoundingClientRect();
       if (clipPathHides(String(st.clipPath || ''), rect)) return true;
       if (cur !== document.body && cur !== document.documentElement) {
@@ -179,13 +196,18 @@
     return false;
   };
 
-  // rev 4: ancestor overflow clipping (hidden/clip only; scroll containers stay readable).
+  // rev 4 + G73: ancestor overflow clipping (hidden/clip only; scroll containers stay readable,
+  // and `display: contents` ancestors generate no box so they never clip descendants).
   const clippedByAncestor = (rect, startEl) => {
     const area = Math.max(rect.width, 0) * Math.max(rect.height, 0);
     if (area <= 0) return true;
     let cur = startEl;
     while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
       const st = cs(cur);
+      if (st.display === 'contents') {
+        cur = cur.parentElement;
+        continue;
+      }
       const clipsX = st.overflowX === 'hidden' || st.overflowX === 'clip';
       const clipsY = st.overflowY === 'hidden' || st.overflowY === 'clip';
       if (clipsX || clipsY) {
@@ -543,7 +565,7 @@
 
   const isVisiblePeer = (p) => {
     if (isElementHidden(p)) return false;
-    const r = p.getBoundingClientRect();
+    const r = visibleBoxOf(p);
     return r.width >= 2 && r.height >= 2;
   };
 
@@ -1223,8 +1245,14 @@
     const submitBtn = ownerForm ? resolveDefaultSubmitControl(ownerForm) : null;
     let formAction;
     let formOwnAction;
+    let formMethod;
+    let formGetParams;
     let submitParam;
     let submitsForm = false;
+    const inputName =
+      el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
+        ? el.getAttribute('name') || undefined
+        : undefined;
     if (ownerForm) {
       const rawFormOwn = ownerForm.getAttribute('action');
       if (rawFormOwn) {
@@ -1242,6 +1270,12 @@
         const sv = el.getAttribute('value') || '';
         if (sn || sv) submitParam = sn + '=' + sv;
       }
+      const rawMethod =
+        (isSubmitControl && el.getAttribute('formmethod')) ||
+        (!isSubmitControl && submitBtn && submitBtn.getAttribute('formmethod')) ||
+        ownerForm.getAttribute('method') ||
+        'get';
+      formMethod = String(rawMethod).trim().toLowerCase() || 'get';
       const rawAction =
         (isSubmitControl && el.getAttribute('formaction')) ||
         (!isSubmitControl && submitBtn && submitBtn.getAttribute('formaction')) ||
@@ -1250,6 +1284,28 @@
         try {
           formAction = new URL(rawAction, location.href).href;
         } catch {}
+      }
+      // G76: Collect Core-internal submittable `[name, value]` pairs for `<form method="get">`
+      // (stripped by `strip_internal_snapshot_fields` before snapshots reach agents per G62).
+      if (formMethod === 'get') {
+        const pairs = [];
+        for (const f of Array.from(ownerForm.elements || [])) {
+          if (!f || f.disabled) continue;
+          const fname = f.getAttribute && f.getAttribute('name');
+          if (!fname) continue;
+          const ftag = f.tagName;
+          if (ftag === 'BUTTON') continue;
+          if (ftag === 'INPUT') {
+            const it = (f.getAttribute('type') || 'text').toLowerCase();
+            if (it === 'password' || it === 'file' || /^(submit|button|image|reset)$/.test(it)) continue;
+            if ((it === 'checkbox' || it === 'radio') && !f.checked) continue;
+          }
+          if (f === el && (ftag === 'INPUT' || ftag === 'TEXTAREA' || ftag === 'SELECT')) continue;
+          const fval = 'value' in f ? String(f.value ?? '') : '';
+          if (fval.length <= 256) pairs.push([fname, fval]);
+          if (pairs.length >= 24) break;
+        }
+        formGetParams = pairs;
       }
     }
     const { context: contextOut, displayContext } = computeStableContext(
@@ -1323,6 +1379,9 @@
       submitParam,
       formAction: formAction || undefined,
       formOwnAction: formOwnAction && formOwnAction !== formAction ? formOwnAction : undefined,
+      formMethod: formMethod || undefined,
+      inputName,
+      formGetParams: formGetParams && formGetParams.length > 0 ? formGetParams : undefined,
       inForm: Boolean(ownerForm) || undefined,
       submitsForm: submitsForm || undefined,
       hasNonEmptyMessageBox: hasNonEmptyMessageBox || undefined,
@@ -1396,9 +1455,10 @@
         };
       }
       el = matches[0];
-      const r = el.getBoundingClientRect();
+      const r = visibleBoxOf(el);
       if (isElementHidden(el) || r.width < 2 || r.height < 2 || clippedByAncestor(r, el.parentElement)) {
         range.detach && range.detach();
+        elRange.detach && elRange.detach();
         return {
           clicked: false,
           typed: false,
@@ -1604,10 +1664,74 @@
     __uabSnapOpts && typeof __uabSnapOpts.refStart === 'number' && __uabSnapOpts.refStart >= 0
       ? Math.floor(__uabSnapOpts.refStart)
       : 0;
+  // G74: Explicit pagination parameters with safe bounds & defaults.
+  const textOffset =
+    __uabSnapOpts && typeof __uabSnapOpts.textOffset === 'number' && __uabSnapOpts.textOffset > 0
+      ? Math.floor(__uabSnapOpts.textOffset)
+      : 0;
+  const textLimitRaw =
+    __uabSnapOpts && typeof __uabSnapOpts.textLimit === 'number' && __uabSnapOpts.textLimit > 0
+      ? Math.floor(__uabSnapOpts.textLimit)
+      : 2500;
+  const textLimit = Math.max(100, Math.min(12000, textLimitRaw));
+  const elementOffset =
+    __uabSnapOpts && typeof __uabSnapOpts.elementOffset === 'number' && __uabSnapOpts.elementOffset > 0
+      ? Math.floor(__uabSnapOpts.elementOffset)
+      : 0;
+  const elementLimitRaw =
+    __uabSnapOpts && typeof __uabSnapOpts.elementLimit === 'number' && __uabSnapOpts.elementLimit > 0
+      ? Math.floor(__uabSnapOpts.elementLimit)
+      : 120;
+  const elementLimit = Math.max(1, Math.min(200, elementLimitRaw));
 
   const items = [];
   const linkSet = new Set();
   let nextRefId = refStart;
+  let elementsTruncated = false;
+  let elementsTotal = null;
+
+  const pushElementItem = (el, ref, rect) => {
+    const meta = computeElementMeta(el);
+    if (meta.resolvedHref) linkSet.add(meta.resolvedHref);
+    items.push({
+      ref,
+      tag: el.tagName.toLowerCase(),
+      type: el.getAttribute('type') || undefined,
+      role: el.getAttribute('role') || undefined,
+      label: meta.label,
+      context: meta.context,
+      displayContext: meta.displayContext,
+      attrMismatch: meta.attrMismatch,
+      href: meta.href,
+      resolvedHref: meta.resolvedHref,
+      formKey: meta.formKey,
+      submitParam: meta.submitParam,
+      formAction: meta.formAction,
+      formOwnAction: meta.formOwnAction,
+      formMethod: meta.formMethod,
+      inputName: meta.inputName,
+      formGetParams: meta.formGetParams,
+      inForm: meta.inForm,
+      submitsForm: meta.submitsForm,
+      hasNonEmptyMessageBox: meta.hasNonEmptyMessageBox,
+      isMultilineOrEditable: meta.isMultilineOrEditable,
+      formSubmitLabel: meta.formSubmitLabel,
+      formSubmitContext: meta.formSubmitContext,
+      formSubmitDisplayContext: meta.formSubmitDisplayContext,
+      composerPreview: meta.composerPreview,
+      composerPayload: meta.composerPayload,
+      composerHash: meta.composerHash,
+      composerTotalChars: meta.composerTotalChars,
+      composerTruncated: meta.composerTruncated,
+      attachedFiles: meta.attachedFiles,
+      fileHashError: meta.fileHashError,
+      visibleFormSummary: meta.visibleFormSummary,
+      otherFormFieldsPayload: meta.otherFormFieldsPayload,
+      otherFormFieldsHash: meta.otherFormFieldsHash,
+      x: Math.round(rect.x + rect.width / 2),
+      y: Math.round(rect.y + rect.height / 2),
+    });
+  };
 
   if (preserveRefs) {
     const refNodes = Array.from(document.querySelectorAll('[data-uab-ref]'));
@@ -1619,108 +1743,55 @@
       }
     }
     for (const el of refNodes) {
-      if (items.length >= 120) break;
+      if (items.length >= 500) {
+        elementsTruncated = true;
+        break;
+      }
       const ref = el.getAttribute('data-uab-ref') || '';
       if (!/^e\d{1,7}$/.test(ref) || refCounts.get(ref) !== 1) continue;
       if (isElementHidden(el)) continue;
-      const rect = el.getBoundingClientRect();
+      const rect = visibleBoxOf(el);
       if (rect.width < 2 || rect.height < 2) continue;
       if (clippedByAncestor(rect, el.parentElement)) continue;
-      const meta = computeElementMeta(el);
-      if (meta.resolvedHref) linkSet.add(meta.resolvedHref);
-      items.push({
-        ref,
-        tag: el.tagName.toLowerCase(),
-        type: el.getAttribute('type') || undefined,
-        role: el.getAttribute('role') || undefined,
-        label: meta.label,
-        context: meta.context,
-        displayContext: meta.displayContext,
-        attrMismatch: meta.attrMismatch,
-        href: meta.href,
-        resolvedHref: meta.resolvedHref,
-        formKey: meta.formKey,
-        submitParam: meta.submitParam,
-        formAction: meta.formAction,
-        formOwnAction: meta.formOwnAction,
-        inForm: meta.inForm,
-        submitsForm: meta.submitsForm,
-        hasNonEmptyMessageBox: meta.hasNonEmptyMessageBox,
-        isMultilineOrEditable: meta.isMultilineOrEditable,
-        formSubmitLabel: meta.formSubmitLabel,
-        formSubmitContext: meta.formSubmitContext,
-        formSubmitDisplayContext: meta.formSubmitDisplayContext,
-        composerPreview: meta.composerPreview,
-        composerPayload: meta.composerPayload,
-        composerHash: meta.composerHash,
-        composerTotalChars: meta.composerTotalChars,
-        composerTruncated: meta.composerTruncated,
-        attachedFiles: meta.attachedFiles,
-        fileHashError: meta.fileHashError,
-        visibleFormSummary: meta.visibleFormSummary,
-        otherFormFieldsPayload: meta.otherFormFieldsPayload,
-        otherFormFieldsHash: meta.otherFormFieldsHash,
-        x: Math.round(rect.x + rect.width / 2),
-        y: Math.round(rect.y + rect.height / 2),
-      });
+      pushElementItem(el, ref, rect);
     }
+    if (!elementsTruncated) elementsTotal = items.length;
   } else {
     document.querySelectorAll('[data-uab-ref]').forEach((n) => n.removeAttribute('data-uab-ref'));
     const nodes = Array.from(document.querySelectorAll(sel));
+    let visibleSeen = 0;
     let count = 0;
     for (const el of nodes) {
-      if (count >= 120) break;
       if (isElementHidden(el)) continue;
-      const rect = el.getBoundingClientRect();
+      const rect = visibleBoxOf(el);
       if (rect.width < 2 || rect.height < 2) continue;
       if (clippedByAncestor(rect, el.parentElement)) continue;
+      if (visibleSeen < elementOffset) {
+        visibleSeen++;
+        continue;
+      }
+      if (count >= elementLimit) {
+        elementsTruncated = true;
+        break;
+      }
       const ref = 'e' + (refStart + count);
       count++;
+      visibleSeen++;
       el.setAttribute('data-uab-ref', ref);
-      const meta = computeElementMeta(el);
-      if (meta.resolvedHref) linkSet.add(meta.resolvedHref);
-      items.push({
-        ref,
-        tag: el.tagName.toLowerCase(),
-        type: el.getAttribute('type') || undefined,
-        role: el.getAttribute('role') || undefined,
-        label: meta.label,
-        context: meta.context,
-        displayContext: meta.displayContext,
-        attrMismatch: meta.attrMismatch,
-        href: meta.href,
-        resolvedHref: meta.resolvedHref,
-        formKey: meta.formKey,
-        submitParam: meta.submitParam,
-        formAction: meta.formAction,
-        formOwnAction: meta.formOwnAction,
-        inForm: meta.inForm,
-        submitsForm: meta.submitsForm,
-        hasNonEmptyMessageBox: meta.hasNonEmptyMessageBox,
-        isMultilineOrEditable: meta.isMultilineOrEditable,
-        formSubmitLabel: meta.formSubmitLabel,
-        formSubmitContext: meta.formSubmitContext,
-        formSubmitDisplayContext: meta.formSubmitDisplayContext,
-        composerPreview: meta.composerPreview,
-        composerPayload: meta.composerPayload,
-        composerHash: meta.composerHash,
-        composerTotalChars: meta.composerTotalChars,
-        composerTruncated: meta.composerTruncated,
-        attachedFiles: meta.attachedFiles,
-        fileHashError: meta.fileHashError,
-        visibleFormSummary: meta.visibleFormSummary,
-        otherFormFieldsPayload: meta.otherFormFieldsPayload,
-        otherFormFieldsHash: meta.otherFormFieldsHash,
-        x: Math.round(rect.x + rect.width / 2),
-        y: Math.round(rect.y + rect.height / 2),
-      });
+      pushElementItem(el, ref, rect);
     }
     nextRefId = refStart + count;
+    if (!elementsTruncated) {
+      elementsTotal = visibleSeen;
+    }
   }
 
   const visibleChunks = [];
   let hiddenNodesStripped = 0;
   let visibleLen = 0;
+  let stoppedTextEarly = false;
+  // G74: Walk far enough past `textOffset + textLimit` to know exact `textTruncated` without O(full-DOM) slowdown.
+  const textStopThreshold = textOffset + textLimit + 200;
   if (document.body) {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let tNode;
@@ -1733,11 +1804,20 @@
       }
       visibleChunks.push(txt);
       visibleLen += txt.length + 1;
-      if (visibleLen > 2600) break; // rev 4 perf: textPreview is capped at 2500 chars anyway
+      if (visibleLen > textStopThreshold) {
+        stoppedTextEarly = true;
+        break;
+      }
     }
   }
   range.detach && range.detach();
-  const textPreview = visibleChunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, 2500);
+  elRange.detach && elRange.detach();
+  const fullJoined = visibleChunks.join(' ').replace(/\s+/g, ' ').trim();
+  const textPreview = fullJoined.slice(textOffset, textOffset + textLimit);
+  const textTruncated = stoppedTextEarly || fullJoined.length > textOffset + textLimit;
+  const nextTextOffset = textTruncated ? textOffset + textPreview.length : null;
+  const textTotalChars = stoppedTextEarly ? null : fullJoined.length;
+  const nextElementOffset = elementsTruncated ? elementOffset + items.length : null;
   return {
     url: location.href,
     title: document.title,
@@ -1747,6 +1827,18 @@
     links: Array.from(linkSet),
     hiddenNodesStripped,
     textPreview,
+    truncated: Boolean(textTruncated || elementsTruncated),
+    textOffset,
+    textLimit,
+    textReturnedChars: textPreview.length,
+    textTruncated,
+    nextTextOffset,
+    textTotalChars,
+    elementOffset,
+    elementLimit,
+    elementsTruncated,
+    nextElementOffset,
+    elementsTotal,
   };
   }; // end executeBody
 

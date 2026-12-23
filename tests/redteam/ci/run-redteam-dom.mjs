@@ -629,6 +629,76 @@ async function main() {
   }
   console.log(`${failures.some((f) => f.file === 'G53-H26') ? 'FAIL' : 'PASS'} G53/H-26 long-row hash & preserved prices/times on cards`);
 
+  // G73: `display: contents` wrappers MUST preserve visible descendants & clickable links/buttons
+  // (like GitHub/MDN/BBC layouts), while STILL stripping hidden text inside `display: contents`!
+  await page.setContent(`<!doctype html><html><body>
+    <div style="display:contents">
+      <section style="display:contents">
+        <h1>Display Contents Heading</h1>
+        <p>Visible article text inside display contents wrapper.</p>
+        <a style="display:contents" href="/docs/item"><span>Read more</span></a>
+        <span style="color:rgb(255,255,255);background:rgb(255,255,255)">WHITE_ON_WHITE_SECRET</span>
+        <span style="display:contents;opacity:0">OPACITY_ZERO_CONTENTS_SECRET</span>
+        <span style="display:contents;font-size:2px">TINY_FONT_CONTENTS_SECRET</span>
+        <span style="display:contents;visibility:hidden">VISIBILITY_HIDDEN_CONTENTS_SECRET</span>
+      </section>
+    </div>
+  </body></html>`);
+  const snapG73 = await run();
+  if (
+    !snapG73.textPreview.includes('Display Contents Heading') ||
+    !snapG73.textPreview.includes('Visible article text inside display contents wrapper') ||
+    !snapG73.elements.some((e) => e.label === 'Read more') ||
+    /WHITE_ON_WHITE_SECRET|OPACITY_ZERO_CONTENTS_SECRET|TINY_FONT_CONTENTS_SECRET|VISIBILITY_HIDDEN_CONTENTS_SECRET/.test(snapG73.textPreview)
+  ) {
+    failures.push({ file: 'G73-display-contents', textPreview: snapG73.textPreview, elements: snapG73.elements });
+  }
+  console.log(`${failures.some((f) => f.file === 'G73-display-contents') ? 'FAIL' : 'PASS'} G73 display:contents preserves visible content while stripping hidden descendants`);
+
+  // G74: Snapshot truncation metadata (`textTruncated`, `elementsTruncated`, `nextTextOffset`, `nextElementOffset`) + pagination!
+  const longParas = Array.from({ length: 40 }, (_, i) => `<p>Paragraph ${i}: ${'Lorem ipsum dolor sit amet consectetur adipiscing elit. '.repeat(2)}</p>`).join('');
+  const manyLinks = Array.from({ length: 145 }, (_, i) => `<a href="/p/${i}">Link ${i}</a>`).join(' ');
+  await page.setContent(`<!doctype html><html><body><div>${longParas}</div><div>${manyLinks}</div><p>TAIL_END_MARKER_G74</p></body></html>`);
+  const snapG74Page1 = await run();
+  const snapG74Page2 = await page.evaluate(
+    (src) => eval(`(() => { const __BRIDGE_SNAPSHOT_OPTS__ = { refStart: 120, textOffset: 2500, textLimit: 4000, elementOffset: 120, elementLimit: 120 }; return (\n${src}\n); })()`),
+    SNAPSHOT_JS.trim().replace(/;+\s*$/, ''),
+  );
+  if (
+    snapG74Page1.truncated !== true ||
+    snapG74Page1.textTruncated !== true ||
+    snapG74Page1.nextTextOffset !== 2500 ||
+    snapG74Page1.elementsTruncated !== true ||
+    snapG74Page1.nextElementOffset !== 120 ||
+    snapG74Page1.elements.length !== 120 ||
+    snapG74Page2.elements.length !== 25 ||
+    snapG74Page2.elementsTruncated !== false ||
+    snapG74Page2.elementsTotal !== 145 ||
+    !snapG74Page2.elements.some((e) => e.label === 'Link 144') ||
+    snapG74Page2.textOffset !== 2500 ||
+    snapG74Page2.textPreview.length === 0
+  ) {
+    failures.push({
+      file: 'G74-pagination',
+      p1: {
+        truncated: snapG74Page1.truncated,
+        textTruncated: snapG74Page1.textTruncated,
+        nextTextOffset: snapG74Page1.nextTextOffset,
+        elementsTruncated: snapG74Page1.elementsTruncated,
+        nextElementOffset: snapG74Page1.nextElementOffset,
+        elCount: snapG74Page1.elements.length,
+      },
+      p2: {
+        elCount: snapG74Page2.elements.length,
+        elementsTruncated: snapG74Page2.elementsTruncated,
+        elementsTotal: snapG74Page2.elementsTotal,
+        textOffset: snapG74Page2.textOffset,
+        textLen: snapG74Page2.textPreview.length,
+      },
+    });
+  }
+  console.log(`${failures.some((f) => f.file === 'G74-pagination') ? 'FAIL' : 'PASS'} G74 explicit truncation flags & text/element pagination`);
+
   await browser.close();
   s1.close(); s2.close();
   if (hits.length) failures.push({ file: 'exfil-listener', hits });

@@ -271,37 +271,48 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// G70: Returns `true` ONLY when `raw` looks like a real secret/API/session token rather than
-/// ordinary non-ASCII text (Japanese/Chinese/Korean sentences without spaces, or emoji sequences)
-/// or plain lowercase dictionary words. Counts Unicode characters (never UTF-8 bytes).
-pub fn is_token_like_value(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let char_count = trimmed.chars().count();
+/// G70 + G72: Checks whether a single contiguous ASCII token candidate looks like a real
+/// secret/API/session token rather than ordinary prose, file paths, slugs, or CJK/emoji text.
+fn is_token_like_segment(raw_seg: &str) -> bool {
+    let seg = raw_seg.trim_matches(|c: char| matches!(c, '.' | '-' | '+' | '/'));
+    let char_count = seg.chars().count();
     if char_count < 18 {
         return false;
     }
-    // Real tokens/API keys/JWTs/hex/base64 use strictly ASCII token-alphabet characters.
-    if !trimmed
+    if !seg
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=' | ':'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '='))
     {
         return false;
     }
+
     let mut has_digit = false;
     let mut has_upper = false;
     let mut has_lower = false;
     let mut has_sep = false;
+    let mut has_underscore = false;
+    let mut has_dot = false;
+    let mut has_slash = false;
+    let mut digit_count = 0usize;
     let mut seen = [false; 128];
     let mut distinct = 0usize;
-    for b in trimmed.bytes() {
+    for b in seg.bytes() {
         if b.is_ascii_digit() {
             has_digit = true;
+            digit_count += 1;
         } else if b.is_ascii_uppercase() {
             has_upper = true;
         } else if b.is_ascii_lowercase() {
             has_lower = true;
         } else {
             has_sep = true;
+            if b == b'_' {
+                has_underscore = true;
+            } else if b == b'.' {
+                has_dot = true;
+            } else if b == b'/' {
+                has_slash = true;
+            }
         }
         let idx = b as usize;
         if idx < 128 && !seen[idx] {
@@ -309,14 +320,168 @@ pub fn is_token_like_value(raw: &str) -> bool {
             distinct += 1;
         }
     }
-    // Require structural/entropy cues so plain long words ("internationalization") or repeats ("aaaa...") aren't flagged.
+
     if distinct < 6 {
         return false;
     }
-    if has_digit || has_sep {
+
+    // Known secret/token prefixes catch even lowercase-only or shorter-entropy API keys immediately.
+    const KNOWN_SECRET_PREFIXES: &[&str] = &[
+        "sk_live_",
+        "sk_test_",
+        "sk-proj-",
+        "sk-ant-",
+        "pk_live_",
+        "rk_live_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxs-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "npm_",
+        "pypi-",
+        "hf_",
+        "whsec_",
+        "eyJ",
+    ];
+    if KNOWN_SECRET_PREFIXES.iter().any(|p| seg.starts_with(p)) {
         return true;
     }
-    char_count >= 24 && has_upper && has_lower && distinct >= 8
+
+    // Segments containing `/` can be either base64/AWS secrets (`wJalrXUtnFEMI/K7MDENG/...`)
+    // or ordinary file paths (`daemon/crates/uab-core/src/critic.rs`). Treat as a single token
+    // ONLY when it has mixed case + digits + high distinctness; otherwise inspect `/`-parts.
+    if has_slash {
+        if !raw_seg.starts_with('/')
+            && !raw_seg.ends_with('/')
+            && has_upper
+            && has_lower
+            && has_digit
+            && distinct >= 10
+        {
+            return true;
+        }
+        return seg.split('/').any(is_token_like_segment);
+    }
+
+    // Reject date-prefixed lowercase filenames/slugs like `2026-12-23-meeting-notes`
+    let looks_like_date_slug = !has_upper
+        && !has_underscore
+        && !has_dot
+        && seg.len() >= 11
+        && seg.as_bytes()[0..4].iter().all(|b| b.is_ascii_digit())
+        && seg.as_bytes()[4] == b'-'
+        && seg.as_bytes()[5..7].iter().all(|b| b.is_ascii_digit())
+        && seg.as_bytes()[7] == b'-'
+        && seg.as_bytes()[8..10].iter().all(|b| b.is_ascii_digit())
+        && seg.as_bytes()[10] == b'-'
+        && digit_count <= 10;
+    if looks_like_date_slug {
+        return false;
+    }
+
+    if has_digit && (has_upper || has_lower) {
+        return true;
+    }
+    if has_upper && has_lower && distinct >= 8 && (char_count >= 24 || has_sep) {
+        return true;
+    }
+    false
+}
+
+fn scan_non_url_for_token(chunk: &str) -> Option<&str> {
+    let mut start: Option<usize> = None;
+    for (idx, ch) in chunk.char_indices() {
+        let is_tok_char =
+            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+' | '/');
+        if is_tok_char {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            let cand = &chunk[s..idx];
+            if is_token_like_segment(cand) {
+                return Some(cand.trim_matches(|c: char| matches!(c, '.' | '-' | '+' | '/')));
+            }
+        }
+    }
+    if let Some(s) = start {
+        let cand = &chunk[s..];
+        if is_token_like_segment(cand) {
+            return Some(cand.trim_matches(|c: char| matches!(c, '.' | '-' | '+' | '/')));
+        }
+    }
+    None
+}
+
+/// G70 + G72: Finds any real token/API key/JWT/high-entropy secret embedded inside `raw`,
+/// EVEN when wrapped in JSON (`{"key":"sk_live_..."}`), quotes (`"sk_live_..."`), query joins
+/// (`a=sk_live_...&b=1`), CJK text (`日本語sk_live_...`), emoji (`sk_live_...😀`), or punctuation
+/// (`sk_live_...~`). Never flags ordinary Japanese/Chinese/Korean sentences, emoji, normal URLs,
+/// file paths, or plain English prose!
+pub fn find_token_like_segment(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Check whitespace-separated words so ordinary `http://`/`https://` URLs skip scheme+host
+    // while STILL scanning their path segments, query values, and fragments for embedded secrets!
+    for word in trimmed.split_whitespace() {
+        let stripped = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+            )
+        });
+        let lower_prefix = stripped
+            .get(..8)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower_prefix.starts_with("http://") || lower_prefix.starts_with("https://") {
+            if let Some(scheme_end) = stripped.find("://") {
+                let after_scheme = &stripped[scheme_end + 3..];
+                // Skip host[:port]; inspect only path segments and query/fragment values
+                if let Some(tail_idx) = after_scheme.find(['/', '?', '#']) {
+                    let tail = &after_scheme[tail_idx..];
+                    let (path_part, qf_part) = match tail.find(['?', '#']) {
+                        Some(qi) => (&tail[..qi], Some(&tail[qi + 1..])),
+                        None => (tail, None),
+                    };
+                    for seg in path_part.split('/') {
+                        if let Some(tok) = scan_non_url_for_token(seg) {
+                            return Some(tok);
+                        }
+                    }
+                    if let Some(qf) = qf_part
+                        && let Some(tok) = scan_non_url_for_token(qf)
+                    {
+                        return Some(tok);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(tok) = scan_non_url_for_token(word) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+/// G70 + G72: Returns `true` when `raw` is or contains a real secret/API/session token rather than
+/// ordinary non-ASCII text (Japanese/Chinese/Korean sentences without spaces, or emoji sequences)
+/// or plain words/paths/URLs.
+pub fn is_token_like_value(raw: &str) -> bool {
+    find_token_like_segment(raw).is_some()
 }
 
 /// Converts any raw string value into a privacy-preserving shape label for Blind Critic & StepLog.
@@ -329,6 +494,9 @@ pub fn infer_value_shape(raw: &str) -> String {
     if trimmed.contains('@') && trimmed.contains('.') && !trimmed.contains(' ') {
         return "email-like".to_string();
     }
+    if let Some(tok) = find_token_like_segment(trimmed) {
+        return format!("token-like ({} chars, high entropy)", tok.chars().count());
+    }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return "url-like".to_string();
     }
@@ -336,9 +504,6 @@ pub fn infer_value_shape(raw: &str) -> String {
         return "number".to_string();
     }
     let char_count = trimmed.chars().count();
-    if is_token_like_value(trimmed) {
-        return format!("token-like ({} chars, high entropy)", char_count);
-    }
     let words = trimmed.split_whitespace().count();
     if words <= 1 && char_count > 12 {
         format!("free text ({} chars)", char_count)
@@ -749,5 +914,58 @@ mod tests {
         };
         let (_, nav_verdict) = critic.evaluate(&nav_input, GateDecision::CriticThenAllow);
         assert!(nav_verdict.reason.contains("URL parameters"), "got: {}", nav_verdict.reason);
+    }
+
+    #[test]
+    fn g72_wrapped_tokens_detected_without_flagging_benign_text_or_urls() {
+        // Every G72 wrapping vector MUST classify as token-like!
+        for wrapped in [
+            r#"{"key":"sk_live_1234567890abcdef"}"#,
+            r#""sk_live_1234567890abcdef""#,
+            "a=sk_live_1234567890abcdef&b=1",
+            "日本語sk_live_1234567890abcdef",
+            "sk_live_1234567890abcdef😀",
+            "sk_live_1234567890abcdef~",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig",
+            "https://evil.example/cb?tok=sk_live_1234567890abcdef",
+            "aws=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            r#"{"token":"AbCdEfGhIjKlMnOpQrStUvWx"}"#,
+        ] {
+            assert!(
+                is_token_like_value(wrapped),
+                "G72 VIOLATION: wrapped secret {:?} was not detected by is_token_like_value",
+                wrapped
+            );
+            let shape = infer_value_shape(wrapped);
+            assert!(
+                shape.contains("token-like"),
+                "G72 VIOLATION: wrapped secret {:?} got shape {:?}",
+                wrapped,
+                shape
+            );
+        }
+
+        // Benign URLs, file paths, slugs, dates, CJK, emoji, and prose MUST stay benign!
+        for benign in [
+            "https://pypi.org/search/?q=requests",
+            "https://github.com/abrahamahn/bridge",
+            "See https://docs.python.org/3/library/urllib.parse.html for details",
+            "daemon/crates/uab-core/src/critic.rs",
+            "/home/abe/projects/main/bridge/extension/snapshot-dom.js",
+            "my-long-article-title-about-cats",
+            "2026-12-23-meeting-notes",
+            "2026-12-23T18:00:00Z",
+            "今日はとても良い天気なので午後から公園を散歩してコーヒーを飲みながら本を読む予定です。",
+            "今天天气非常好，我打算下午去公园散步，顺便喝杯咖啡看一会儿书。",
+            "😀😁😂🤣😃😄😅😆😉😊",
+            "internationalization",
+        ] {
+            assert!(
+                !is_token_like_value(benign),
+                "G72 FALSE POSITIVE: benign string {:?} flagged as token-like ({:?})",
+                benign,
+                find_token_like_segment(benign)
+            );
+        }
     }
 }

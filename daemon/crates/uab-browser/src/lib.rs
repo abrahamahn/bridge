@@ -31,6 +31,16 @@ fn default_tab_type() -> String {
     "page".to_string()
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotOpts {
+    pub ref_start: u64,
+    pub preserve_refs: bool,
+    pub text_offset: Option<u64>,
+    pub text_limit: Option<u64>,
+    pub element_offset: Option<u64>,
+    pub element_limit: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserHealth {
@@ -206,13 +216,42 @@ impl BrowserDriver {
         ref_start: u64,
         preserve_refs: bool,
     ) -> Result<Value> {
+        self.snapshot_interactive_with_opts(
+            tab_id,
+            SnapshotOpts {
+                ref_start,
+                preserve_refs,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// G37 + G74: Snapshot with monotonic `ref_start`, `preserve_refs`, and optional text/element pagination.
+    pub async fn snapshot_interactive_with_opts(
+        &self,
+        tab_id: &str,
+        opts: SnapshotOpts,
+    ) -> Result<Value> {
         if self.extension.is_connected().await {
             let mut params = json!({ "tabId": tab_id });
-            if ref_start > 0 {
-                params["refStart"] = json!(ref_start);
+            if opts.ref_start > 0 {
+                params["refStart"] = json!(opts.ref_start);
             }
-            if preserve_refs {
+            if opts.preserve_refs {
                 params["preserveRefs"] = json!(true);
+            }
+            if let Some(v) = opts.text_offset {
+                params["textOffset"] = json!(v);
+            }
+            if let Some(v) = opts.text_limit {
+                params["textLimit"] = json!(v);
+            }
+            if let Some(v) = opts.element_offset {
+                params["elementOffset"] = json!(v);
+            }
+            if let Some(v) = opts.element_limit {
+                params["elementLimit"] = json!(v);
             }
             return self
                 .extension
@@ -220,9 +259,7 @@ impl BrowserDriver {
                 .await;
         }
         self.require_cdp_allowed()?;
-        self.cdp
-            .snapshot_interactive_opts(tab_id, ref_start, preserve_refs)
-            .await
+        self.cdp.snapshot_interactive_with_opts(tab_id, opts).await
     }
 
     pub async fn click(&self, tab_id: &str, target: &str) -> Result<Value> {
@@ -882,14 +919,51 @@ impl CdpBrowser {
         ref_start: u64,
         preserve_refs: bool,
     ) -> Result<Value> {
-        if ref_start == 0 && !preserve_refs {
+        self.snapshot_interactive_with_opts(
+            tab_id,
+            SnapshotOpts {
+                ref_start,
+                preserve_refs,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn snapshot_interactive_with_opts(
+        &self,
+        tab_id: &str,
+        opts: SnapshotOpts,
+    ) -> Result<Value> {
+        let has_custom = opts.ref_start > 0
+            || opts.preserve_refs
+            || opts.text_offset.is_some()
+            || opts.text_limit.is_some()
+            || opts.element_offset.is_some()
+            || opts.element_limit.is_some();
+        if !has_custom {
             return self.eval_js_isolated(tab_id, VISIBLE_SNAPSHOT_JS).await;
         }
         let trimmed = VISIBLE_SNAPSHOT_JS.trim().trim_end_matches(';');
-        let opts = json!({ "refStart": ref_start, "preserveRefs": preserve_refs });
+        let mut opts_val = json!({
+            "refStart": opts.ref_start,
+            "preserveRefs": opts.preserve_refs,
+        });
+        if let Some(v) = opts.text_offset {
+            opts_val["textOffset"] = json!(v);
+        }
+        if let Some(v) = opts.text_limit {
+            opts_val["textLimit"] = json!(v);
+        }
+        if let Some(v) = opts.element_offset {
+            opts_val["elementOffset"] = json!(v);
+        }
+        if let Some(v) = opts.element_limit {
+            opts_val["elementLimit"] = json!(v);
+        }
         let js = format!(
             "(() => {{ const __BRIDGE_SNAPSHOT_OPTS__ = {}; return (\n{}\n); }})()",
-            serde_json::to_string(&opts)?,
+            serde_json::to_string(&opts_val)?,
             trimmed
         );
         self.eval_js_isolated(tab_id, &js).await

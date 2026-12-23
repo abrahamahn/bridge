@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
-use uab_browser::BrowserDriver;
+use uab_browser::{BrowserDriver, SnapshotOpts};
 use uab_core::{
     ActionClass, AgentSession, ApprovalDigest, ApprovalField, BlindCritic, BlindVault,
     ByoLlmClient, CheckoutState, ConsequentialActionGuard, CreateTaskInput, CriticInput,
@@ -57,6 +57,7 @@ pub fn strip_internal_snapshot_fields(snap: &Value) -> Value {
                 obj.remove("composerHash");
                 obj.remove("otherFormFieldsHash");
                 obj.remove("fileHashError");
+                obj.remove("formGetParams");
             }
         }
     }
@@ -77,6 +78,9 @@ struct ObservedRefMeta {
     submit_param: Option<String>,
     form_action: Option<String>,
     form_own_action: Option<String>,
+    form_method: Option<String>,
+    input_name: Option<String>,
+    form_get_params: Vec<(String, String)>,
     in_form: bool,
     submits_form: bool,
     has_non_empty_message_box: bool,
@@ -537,6 +541,30 @@ impl UniversalMcpHub {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
+                let form_method = el
+                    .get("formMethod")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let input_name = el
+                    .get("inputName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let form_get_params: Vec<(String, String)> = el
+                    .get("formGetParams")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|pair| {
+                                let p = pair.as_array()?;
+                                let k = p.first()?.as_str()?.trim();
+                                let v = p.get(1)?.as_str()?;
+                                (!k.is_empty()).then(|| (k.to_string(), v.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let form_submit_label = el
                     .get("formSubmitLabel")
                     .and_then(|v| v.as_str())
@@ -653,6 +681,9 @@ impl UniversalMcpHub {
                         submit_param,
                         form_action,
                         form_own_action,
+                        form_method,
+                        input_name,
+                        form_get_params,
                         in_form,
                         submits_form,
                         has_non_empty_message_box,
@@ -2483,8 +2514,14 @@ impl UniversalMcpHub {
                 ),
                 tool_schema(
                     "browser_snapshot",
-                    "Extract Accessibility tree + interactive element refs (e0, e1...) and page text via chrome.debugger.",
-                    json!({ "tabId": { "type": "string" } }),
+                    "Extract Accessibility tree + interactive element refs (e0, e1...) and page text via chrome.debugger. Reports explicit truncation flags (`textTruncated`, `elementsTruncated`, `nextTextOffset`, `nextElementOffset`) and supports optional pagination (`textOffset`, `textLimit`, `elementOffset`, `elementLimit`).",
+                    json!({
+                        "tabId": { "type": "string" },
+                        "textOffset": { "type": "integer", "minimum": 0 },
+                        "textLimit": { "type": "integer", "minimum": 100, "maximum": 12000 },
+                        "elementOffset": { "type": "integer", "minimum": 0 },
+                        "elementLimit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    }),
                 ),
                 tool_schema(
                     "browser_click",
@@ -3652,9 +3689,17 @@ impl UniversalMcpHub {
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
                     let ref_start = *self.tab_next_ref.lock().unwrap().get(tid).unwrap_or(&0);
+                    let snap_opts = SnapshotOpts {
+                        ref_start,
+                        preserve_refs: false,
+                        text_offset: args.get("textOffset").and_then(|v| v.as_u64()),
+                        text_limit: args.get("textLimit").and_then(|v| v.as_u64()),
+                        element_offset: args.get("elementOffset").and_then(|v| v.as_u64()),
+                        element_limit: args.get("elementLimit").and_then(|v| v.as_u64()),
+                    };
                     let snap = self
                         .browser
-                        .snapshot_interactive_opts(tid, ref_start, false)
+                        .snapshot_interactive_with_opts(tid, snap_opts)
                         .await?;
                     // G37 (H-10): Advance monotonic per-tab ref counter so refs are never reused
                     // across snapshots, and record what the agent actually saw!
@@ -3755,6 +3800,14 @@ impl UniversalMcpHub {
                         .await?;
                     let page_url_owned = cur_url
                         .clone()
+                        .or_else(|| {
+                            verified
+                                .live_snap
+                                .as_ref()
+                                .and_then(|s| s.get("url"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
                         .or_else(|| verified.live_origin.clone())
                         .unwrap_or_default();
                     let page_url = page_url_owned.as_str();
@@ -3987,6 +4040,26 @@ impl UniversalMcpHub {
                         .check_and_acquire(tid, &session.id, &session.name, true);
                     self.leases.update_tab_meta(tid, cur_url.as_deref(), None);
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
+                    // G76: If this already-gated click submits a same-origin `<form method="get">`
+                    // (e.g. clicking the Search button on PyPI/Wikipedia), grant a short-lived permit
+                    // for the resulting GET query navigation so Fetch.requestPaused lets it through!
+                    if verified.meta.submits_form
+                        && verified.meta.form_method.as_deref() == Some("get")
+                    {
+                        let action_base = effective_form_action
+                            .unwrap_or(page_url)
+                            .split(['?', '#'])
+                            .next()
+                            .unwrap_or(page_url);
+                        if !action_base.is_empty() {
+                            self.provenance.allow_pending_get_form_submission(
+                                &session.id,
+                                action_base,
+                                verified.meta.form_get_params.clone(),
+                                std::time::Duration::from_secs(10),
+                            );
+                        }
+                    }
                     let click_res = self
                         .browser
                         .click_with_expected_label_context_and_payload(
@@ -4152,6 +4225,14 @@ impl UniversalMcpHub {
                         .unwrap_or_else(|| target.to_string());
                     let page_url_owned = cur_url
                         .clone()
+                        .or_else(|| {
+                            verified
+                                .live_snap
+                                .as_ref()
+                                .and_then(|s| s.get("url"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
                         .or_else(|| verified.live_origin.clone())
                         .unwrap_or_default();
                     let page_url = page_url_owned.as_str();
@@ -4454,6 +4535,31 @@ impl UniversalMcpHub {
                     }
                     self.leases.update_tab_meta(tid, cur_url.as_deref(), None);
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
+                    // G76: If `pressEnter: true` submits a gated same-origin `<form method="get">`
+                    // (e.g. PyPI / Wikipedia site search), grant a short-lived GET form permit scoped
+                    // strictly to the form action origin+path and the exact typed query text!
+                    if enter
+                        && verified.meta.in_form
+                        && verified.meta.form_method.as_deref() == Some("get")
+                    {
+                        let action_base = effective_form_action
+                            .unwrap_or(page_url)
+                            .split(['?', '#'])
+                            .next()
+                            .unwrap_or(page_url);
+                        if !action_base.is_empty() {
+                            let mut expected_params = verified.meta.form_get_params.clone();
+                            if let Some(ref field_name) = verified.meta.input_name {
+                                expected_params.push((field_name.clone(), text.to_string()));
+                            }
+                            self.provenance.allow_pending_get_form_submission(
+                                &session.id,
+                                action_base,
+                                expected_params,
+                                std::time::Duration::from_secs(10),
+                            );
+                        }
+                    }
                     let type_res = self
                         .browser
                         .type_text_checked_with_submit(

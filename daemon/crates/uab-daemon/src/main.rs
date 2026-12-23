@@ -1229,6 +1229,18 @@ async fn handle_extension_ws(socket: WebSocket, state: AppState, transport: Stri
                             .to_string();
                             let _ = tx_gate.send(reply);
                         });
+                    } else if t == "tab_removed" {
+                        // G110: Immediately release any lease for a tab closed in Chrome so it
+                        // never lingers as "Agent driving" in Control Center or Mobile Approvals.
+                        let tab_id = val
+                            .get("tabId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !tab_id.is_empty() && state.hub.leases.release(&tab_id, None) {
+                            state.emit("leases:updated", json!({ "tabId": tab_id, "removed": true }));
+                        }
                     } else if t == "security_event" {
                         let ev_type = val
                             .get("eventType")
@@ -1598,7 +1610,22 @@ async fn agent_chat_api(
     }
 }
 
+/// G105: Registers Bridge Core's own port, upstream Relay port, and default Bridge control ports
+/// (`4890`, `4789`) on `IdeOriginGuard` so ALL browser agent tools, URL seeding, links, forms,
+/// redirects, popups, and subframes are hard-blocked from reaching Core or Relay in every mode.
+fn register_bridge_control_ports(state: &AppState) {
+    let mut ports = vec![state.port, 4890u16, 4789u16];
+    if let Some(ref upstream) = state.relay_upstream
+        && let Ok(u) = uab_core::parse_safe_http_url(upstream)
+        && let Some(p) = u.port_or_known_default()
+    {
+        ports.push(p);
+    }
+    state.hub.ide_guard.register_control_ports(&ports);
+}
+
 fn build_router(state: AppState) -> Router {
+    register_bridge_control_ports(&state);
     let ui_dir = state.ui_dir.clone();
     Router::new()
         .route("/", get(index_html_handler))
@@ -2564,8 +2591,32 @@ async fn browser_handback(
     (StatusCode::OK, Json(json!({ "ok": true, "lease": lease }))).into_response()
 }
 
+/// G110: Reconciles active tab leases against live Chrome tabs whenever the extension is connected,
+/// evicting any stale leases whose tabs have already been closed so they never linger as "Agent driving".
+async fn reconcile_live_leases(
+    hub: &UniversalMcpHub,
+) -> (Vec<uab_core::TabLease>, Vec<uab_browser::BrowserTab>) {
+    let ext_connected = hub.browser.extension.is_connected().await;
+    let live_tabs = if ext_connected {
+        hub.browser.list_tabs().await.ok()
+    } else {
+        None
+    };
+    if let Some(ref tabs) = live_tabs {
+        let live_ids: std::collections::HashSet<&str> =
+            tabs.iter().map(|t| t.id.as_str()).collect();
+        for lease in hub.leases.list() {
+            if !live_ids.contains(lease.tab_id.as_str()) {
+                hub.leases.release(&lease.tab_id, None);
+            }
+        }
+    }
+    (hub.leases.list(), live_tabs.unwrap_or_default())
+}
+
 async fn list_leases(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "ok": true, "leases": state.hub.leases.list() }))
+    let (leases, _) = reconcile_live_leases(&state.hub).await;
+    Json(json!({ "ok": true, "leases": leases }))
 }
 
 async fn seed_session_url(
@@ -2573,16 +2624,48 @@ async fn seed_session_url(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<UrlInput>,
 ) -> impl IntoResponse {
-    if let Err(reason) = state.hub.ide_guard.check_url(&body.url) {
+    let raw = body.url.trim();
+    // G106: Strictly require a valid http:// or https:// URL (rejects javascript:, file:, invalid strings)
+    let parsed = match uab_core::parse_safe_http_url(raw) {
+        Ok(u) => u,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "INVALID_START_URL: Start URL must be a valid http:// or https:// URL."
+                })),
+            );
+        }
+    };
+    if let Err(reason) = state.hub.ide_guard.check_url(parsed.as_str()) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "ok": false, "error": reason })),
         );
     }
-    state.hub.provenance.seed_session_operator_url(&id, &body.url);
+    match state.hub.store.get_session_by_id(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": format!("Session \"{}\" not found.", id) })),
+            );
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            );
+        }
+    }
+    state
+        .hub
+        .provenance
+        .seed_session_operator_url(&id, parsed.as_str());
     (
         StatusCode::OK,
-        Json(json!({ "ok": true, "sessionId": id, "url": body.url })),
+        Json(json!({ "ok": true, "sessionId": id, "url": parsed.as_str() })),
     )
 }
 
@@ -2607,7 +2690,10 @@ async fn browser_close_tab(
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
     match state.hub.browser.close_tab(&id).await {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(()) => {
+            state.hub.leases.release(&id, None);
+            (StatusCode::OK, Json(json!({ "ok": true })))
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -3593,16 +3679,13 @@ async fn mobile_list_leases(State(state): State<AppState>, headers: HeaderMap) -
     ) {
         return json_err(StatusCode::FORBIDDEN, &reason);
     }
-    // G12: Enrich leases with live tab site/origin and title so the phone operator knows which tab is which
-    let live_tabs = state.hub.browser.list_tabs().await.unwrap_or_default();
+    // G12 + G110: Reconcile stale leases for closed tabs and enrich live leases with site/title
+    let (live_leases, live_tabs) = reconcile_live_leases(&state.hub).await;
     let tab_map: std::collections::HashMap<String, (String, String)> = live_tabs
         .into_iter()
         .map(|t| (t.id, (t.url, t.title)))
         .collect();
-    let leases: Vec<Value> = state
-        .hub
-        .leases
-        .list()
+    let leases: Vec<Value> = live_leases
         .into_iter()
         .map(|mut l| {
             if let Some((u, t)) = tab_map.get(&l.tab_id) {
@@ -3899,6 +3982,30 @@ async fn create_task_api(
             );
         }
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+    // G106 + G105: Validate and seed optional Start URL BEFORE creating or starting the task!
+    let validated_start_url = if let Some(raw_url) = input.start_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = match uab_core::parse_safe_http_url(raw_url) {
+            Ok(u) => u,
+            Err(_) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_START_URL: Start URL must be a valid http:// or https:// URL.",
+                );
+            }
+        };
+        if let Err(reason) = state.hub.ide_guard.check_url(parsed.as_str()) {
+            return json_err(StatusCode::FORBIDDEN, &reason);
+        }
+        Some(parsed.to_string())
+    } else {
+        None
+    };
+    if let Some(ref url) = validated_start_url {
+        state
+            .hub
+            .provenance
+            .seed_session_operator_url(&input.session_id, url);
     }
     match state.hub.store.create_task(input) {
         Ok(task) => {
@@ -9046,5 +9153,243 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             "isOpenerNav": false
         }));
         assert_eq!(r_popup["allowed"], false, "G100: unprovenanced real popup was allowed!");
+    }
+
+    #[tokio::test]
+    async fn g105_g106_g110_control_origin_hard_block_start_url_validation_and_tab_removed_lease() {
+        use futures_util::{SinkExt, StreamExt};
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:19222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser, os, external, tx.clone());
+        let admin_token = "test_g105_admin_token_1234567890".to_string();
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let ide_policy = hub.policy.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            ide: ide_manager::IdeManager::new(
+                std::env::temp_dir().join("bridge-g105-ide-test"),
+                hub.ide_guard.clone(),
+            )
+            .with_kill_switch_check(move || ide_policy.kill_switch().snapshot().tripped),
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:19222".to_string(),
+            port,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: PathBuf::from("."),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: Some("http://127.0.0.1:4989".to_string()),
+            http_client: reqwest::Client::new(),
+        };
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let base = format!("http://127.0.0.1:{}", port);
+        let client = reqwest::Client::new();
+
+        // Create an AUTO session with wildcard allowed_sites and allowed_tabs
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "g105-auto".to_string(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".to_string()]),
+                allowed_sites: Some(vec!["*".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. G105: seed-url MUST return 403 CONTROL_ORIGIN_FORBIDDEN for Core, mobile.html, Relay,
+        //    localhost, [::1], and [::ffff:127.0.0.1]
+        for forbidden in [
+            format!("http://127.0.0.1:{}/", port),
+            format!("http://localhost:{}/mobile.html", port),
+            format!("http://[::1]:{}/", port),
+            format!("http://[::ffff:127.0.0.1]:{}/", port),
+            "http://127.0.0.1:4989/".to_string(),
+            "http://localhost:4789/".to_string(),
+            "http://127.0.0.1:4890/".to_string(),
+        ] {
+            let res = client
+                .post(format!("{}/api/sessions/{}/seed-url", base, ses.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({ "url": forbidden }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "G105 seed-url must 403 for {}", forbidden);
+            let body: Value = res.json().await.unwrap();
+            assert!(
+                body["error"].as_str().unwrap_or("").starts_with("CONTROL_ORIGIN_FORBIDDEN"),
+                "G105 error must name CONTROL_ORIGIN_FORBIDDEN: {}",
+                body
+            );
+        }
+
+        // 2. G105: browser_open_tab MCP call in Auto mode MUST fail closed for Core & Relay
+        for target in [
+            format!("http://127.0.0.1:{}/", port),
+            format!("http://localhost:{}/mobile.html", port),
+            format!("http://[::1]:{}/", port),
+            "http://127.0.0.1:4989/".to_string(),
+        ] {
+            let rpc = hub
+                .handle_jsonrpc(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "g105-open",
+                        "method": "tools/call",
+                        "params": { "name": "browser_open_tab", "arguments": { "url": target } }
+                    }),
+                    Some(&ses.token),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(rpc["result"]["isError"], true, "G105 must block browser_open_tab({})", target);
+            assert!(
+                rpc["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("CONTROL_ORIGIN_FORBIDDEN"),
+                "G105 error mismatch for {}: {}",
+                target,
+                rpc
+            );
+        }
+
+        // 3. G106: Start URL validation rejects javascript:, file:, and invalid URLs BEFORE task creation
+        let tasks_before = store.list_tasks(50).unwrap().len();
+        for bad_url in ["javascript:alert(1)", "file:///etc/passwd", "not a url"] {
+            let seed_res = client
+                .post(format!("{}/api/sessions/{}/seed-url", base, ses.id))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({ "url": bad_url }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(seed_res.status(), StatusCode::BAD_REQUEST, "G106 seed-url must 400 for {}", bad_url);
+
+            let task_res = client
+                .post(format!("{}/api/tasks", base))
+                .header("Authorization", format!("Bearer {}", admin_token))
+                .json(&json!({
+                    "sessionId": ses.id,
+                    "goal": "Bad start URL test",
+                    "startUrl": bad_url,
+                    "autonomyMode": "ask"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(task_res.status(), StatusCode::BAD_REQUEST, "G106 POST /api/tasks must 400 for {}", bad_url);
+        }
+        // Core URL as startUrl MUST also return 403 and create 0 tasks!
+        let core_task_res = client
+            .post(format!("{}/api/tasks", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .json(&json!({
+                "sessionId": ses.id,
+                "goal": "Self-approve attempt",
+                "startUrl": format!("http://127.0.0.1:{}/", port),
+                "autonomyMode": "auto"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(core_task_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            store.list_tasks(50).unwrap().len(),
+            tasks_before,
+            "G106 VIOLATION: invalid/forbidden startUrl still created a task!"
+        );
+
+        // 4. G105 gate_check (redirects/popups/subframes) + G110 tab_removed lease release over extension WS
+        hub.leases
+            .check_and_acquire("901", &ses.id, &ses.name, true)
+            .unwrap();
+        assert!(hub.leases.get("901").is_some());
+
+        let ticket_res: Value = client
+            .post(format!("{}/api/ws-ticket", base))
+            .header("Authorization", format!("Bearer {}", admin_token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_url = format!(
+            "ws://127.0.0.1:{}/ws/extension?ticket={}",
+            port,
+            ticket_res["ticket"].as_str().unwrap()
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        // Redirect / subframe / popup to Core or Relay MUST be denied by gate_check!
+        for (idx, is_subframe, is_popup, target_url) in [
+            ("1", false, false, format!("http://127.0.0.1:{}/api/approvals", port)),
+            ("2", true, false, format!("http://localhost:{}/mobile.html", port)),
+            ("3", false, true, "http://127.0.0.1:4989/".to_string()),
+        ] {
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "type": "gate_check",
+                    "id": format!("g105_{}", idx),
+                    "tabId": "901",
+                    "pageUrl": "https://public.example/",
+                    "targetUrl": target_url,
+                    "isForm": false,
+                    "isPopup": is_popup,
+                    "isSubframe": is_subframe,
+                    "isOpenerNav": false
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let reply: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(reply["allowed"], false, "G105 gate_check allowed {}: {}", target_url, reply);
+            assert!(
+                reply["reason"].as_str().unwrap_or("").contains("CONTROL_ORIGIN_FORBIDDEN"),
+                "G105 gate_check reason mismatch: {}",
+                reply
+            );
+        }
+
+        // G110: Send `tab_removed` event -> lease 901 MUST be evicted immediately!
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "tab_removed", "tabId": "901" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        for _ in 0..30 {
+            if hub.leases.get("901").is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            hub.leases.get("901").is_none(),
+            "G110 VIOLATION: tab_removed did not release lease 901!"
+        );
     }
 }

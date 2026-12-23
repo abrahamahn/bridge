@@ -164,13 +164,24 @@ fn saved_kind_to_llm(kind: &str) -> LlmProviderKind {
     }
 }
 
+fn is_loopback_endpoint(base_url: &str) -> bool {
+    let Ok(u) = uab_core::parse_safe_http_url(base_url) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost") || h == "::1" || h.starts_with("127.")
+}
+
 /// Resolves a real, runnable BYO or local LLM client for autonomous task execution.
 /// G1e: If the operator selected a specific default provider (`defaults.default_model.provider_id`),
 /// NEVER silently fall back to a different (especially paid cloud!) provider when it is unavailable.
 /// Returns `Err` if no configured provider is ready so tasks fail honestly instead of faking `running`.
 async fn resolve_runnable_task_llm(
     hub: &UniversalMcpHub,
-) -> Result<(ByoLlmClient, String, String)> {
+) -> Result<(ByoLlmClient, String, String, bool)> {
     let saved_providers = hub.store.list_model_providers().unwrap_or_default();
     let defaults = hub.store.get_model_defaults().unwrap_or_default();
     let default_pid = defaults.default_model.provider_id.trim();
@@ -201,6 +212,9 @@ async fn resolve_runnable_task_llm(
                     .unwrap_or_else(|| kind.default_chat_model().to_string())
             };
             let api_key = resolve_byo_api_key(hub, kind, &base_url, Some(&sp.id));
+            let is_local_free = kind == LlmProviderKind::Ollama
+                || sp.kind == "lmstudio"
+                || (api_key.is_none() && is_loopback_endpoint(&base_url));
             let ready = if kind == LlmProviderKind::Ollama || sp.kind == "lmstudio" {
                 probe_local_endpoint_reachable(kind, &base_url).await
             } else {
@@ -220,7 +234,7 @@ async fn resolve_runnable_task_llm(
                 base_url: Some(base_url.clone()),
                 timeout_ms: 60_000,
             })?;
-            return Ok((client, model, base_url));
+            return Ok((client, model, base_url, is_local_free));
         }
 
         // If the user explicitly chose a built-in API kind (e.g. "openai", "anthropic", "ollama")
@@ -233,6 +247,7 @@ async fn resolve_runnable_task_llm(
                 kind.default_chat_model().to_string()
             };
             let api_key = resolve_byo_api_key(hub, kind, &base_url, None);
+            let is_local_free = kind == LlmProviderKind::Ollama;
             let ready = if kind == LlmProviderKind::Ollama {
                 probe_local_endpoint_reachable(kind, &base_url).await
             } else {
@@ -251,14 +266,14 @@ async fn resolve_runnable_task_llm(
                 base_url: Some(base_url.clone()),
                 timeout_ms: 60_000,
             })?;
-            return Ok((client, model, base_url));
+            return Ok((client, model, base_url, is_local_free));
         }
     }
 
     // 2. No explicit runnable BYO/local default was configured (e.g. default is unset or a
     //    subscription CLI that cannot run headless task loops): use ONLY an explicitly saved &
     //    enabled local/API provider if EXACTLY ONE is ready, NEVER silently guessing across multiple!
-    let mut ready_saved: Vec<(String, LlmProviderKind, String, String, Option<String>)> =
+    let mut ready_saved: Vec<(String, LlmProviderKind, String, String, Option<String>, bool)> =
         Vec::new();
     for sp in saved_providers.iter().filter(|p| p.enabled) {
         let kind = saved_kind_to_llm(&sp.kind);
@@ -271,17 +286,20 @@ async fn resolve_runnable_task_llm(
             .clone()
             .unwrap_or_else(|| kind.default_chat_model().to_string());
         let api_key = resolve_byo_api_key(hub, kind, &base_url, Some(&sp.id));
+        let is_local_free = kind == LlmProviderKind::Ollama
+            || sp.kind == "lmstudio"
+            || (api_key.is_none() && is_loopback_endpoint(&base_url));
         let ready = if kind == LlmProviderKind::Ollama || sp.kind == "lmstudio" {
             probe_local_endpoint_reachable(kind, &base_url).await
         } else {
             api_key.is_some() || sp.kind == "openai_compatible"
         };
         if ready {
-            ready_saved.push((sp.name.clone(), kind, base_url, model, api_key));
+            ready_saved.push((sp.name.clone(), kind, base_url, model, api_key, is_local_free));
         }
     }
     if ready_saved.len() == 1 {
-        let (_name, kind, base_url, model, api_key) = ready_saved.remove(0);
+        let (_name, kind, base_url, model, api_key, is_local_free) = ready_saved.remove(0);
         let client = ByoLlmClient::new(LlmConfig {
             provider: kind,
             model: model.clone(),
@@ -289,7 +307,7 @@ async fn resolve_runnable_task_llm(
             base_url: Some(base_url.clone()),
             timeout_ms: 60_000,
         })?;
-        return Ok((client, model, base_url));
+        return Ok((client, model, base_url, is_local_free));
     }
     if ready_saved.len() > 1 {
         let names: Vec<String> = ready_saved.into_iter().map(|(n, ..)| n).collect();
@@ -310,7 +328,7 @@ async fn resolve_runnable_task_llm(
             base_url: Some(default_ollama.clone()),
             timeout_ms: 60_000,
         })?;
-        return Ok((client, model, default_ollama));
+        return Ok((client, model, default_ollama, true));
     }
 
     Err(anyhow!(
@@ -473,7 +491,15 @@ async fn execute_task_tool_call(
         }
     }
 
-    let safe_out = truncate_preserving_untrusted_fence(&hub.vault.redact_text(&raw_text), 4_000);
+    // G98 + Bench10: Give compact `browser_snapshot` outputs a 28,000-char budget (enough for dense
+    // Hacker News & percent-encoded CJK Wikipedia snapshots so `elements` JSON isn't sliced in half!),
+    // while keeping other tool outputs capped at 4,000 chars and always preserving the nonce fence.
+    let out_cap = if tool_name == "browser_snapshot" {
+        28_000
+    } else {
+        4_000
+    };
+    let safe_out = truncate_preserving_untrusted_fence(&hub.vault.redact_text(&raw_text), out_cap);
     TaskToolOutcome::Done {
         is_err,
         safe_out,
@@ -506,8 +532,8 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
     }
 
     // 2. Verify a real runnable LLM provider exists BEFORE marking the task `running`!
-    let (client, model, base_url) = match resolve_runnable_task_llm(hub).await {
-        Ok(triple) => triple,
+    let (client, model, base_url, is_local_free) = match resolve_runnable_task_llm(hub).await {
+        Ok(quad) => quad,
         Err(err) => {
             if let Ok(Some(failed)) =
                 hub.store
@@ -852,14 +878,27 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
             }
         };
 
-        // Record REAL planner token usage, USD cost, and latency directly to THIS task_id (G1a + G5)
+        // Record REAL planner token usage, USD cost, and latency directly to THIS task_id (G1a + G5 + G108 + G111)
         let tokens = step.usage.input_tokens + step.usage.output_tokens;
+        let had_any_tool_step = if step.tool_calls.is_empty() {
+            hub.store
+                .list_task_steps(task_id)
+                .unwrap_or_default()
+                .iter()
+                .any(|s| !s.tool.starts_with("plan:"))
+        } else {
+            true
+        };
         let result_code = if step.tool_calls.is_empty() {
-            "completed"
+            if had_any_tool_step {
+                "completed"
+            } else {
+                "no_action"
+            }
         } else {
             "planned"
         };
-        if !step.usage.usage_measured || !step.usage.price_known {
+        if !is_local_free && (!step.usage.usage_measured || !step.usage.price_known) {
             let _ = hub.store.mark_task_cost_unknown(task_id);
         }
         hub.record_live_step_with_cost_for_task(
@@ -872,7 +911,7 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
             result_code,
             step.usage.latency_ms,
             tokens,
-            step.usage.estimated_usd,
+            if is_local_free { 0.0 } else { step.usage.estimated_usd },
         );
 
         // Re-check task after charging real planner cost (did spend cap or operator pause it?)
@@ -886,14 +925,34 @@ async fn run_single_task(hub: &UniversalMcpHub, task_id: &str) {
                 .chars()
                 .take(240)
                 .collect::<String>();
+            // G108: Never mark an autonomous task "completed" when the model took zero tool actions!
+            let (next_status, note_text) = if had_any_tool_step {
+                (
+                    "completed",
+                    if final_note.is_empty() {
+                        "Completed".to_string()
+                    } else {
+                        final_note
+                    },
+                )
+            } else if final_note.is_empty() {
+                (
+                    "failed",
+                    "No actions taken: model replied without running any tools.".to_string(),
+                )
+            } else {
+                (
+                    "failed",
+                    format!(
+                        "No actions taken (model replied without running any tools): {}",
+                        final_note
+                    ),
+                )
+            };
             if let Ok(Some(u)) = hub.store.steer_task(
                 task_id,
-                Some("completed"),
-                Some(if final_note.is_empty() {
-                    "Completed"
-                } else {
-                    &final_note
-                }),
+                Some(next_status),
+                Some(&note_text),
             ) {
                 hub.emit("task:updated", serde_json::to_value(&u).unwrap());
             }
@@ -1660,5 +1719,87 @@ mod tests {
         assert_eq!(status_only.operator_note_seq, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn g108_and_g111_zero_tool_action_task_fails_honestly_and_local_model_cost_is_known() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let (tx, _rx) = broadcast::channel::<LiveEvent>(32);
+        let hub = UniversalMcpHub::new(
+            store.clone(),
+            policy.clone(),
+            BrowserDriver::new("http://127.0.0.1:19222"),
+            OsAgent::new(policy),
+            ExternalMcpPool::new(),
+            tx,
+        );
+
+        // Local loopback stand-in model returns plain text with NO tool calls
+        let (local_url, _) = spawn_scripted_llm(
+            vec![json!({
+                "choices": [{ "message": { "role": "assistant", "content": "Stand-in local model ready (QA)." } }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
+            })],
+            0,
+        )
+        .await;
+        store
+            .upsert_model_provider(UpsertModelProviderInput {
+                id: Some("mp_stand-in".into()),
+                name: "Stand-In Local (QA)".into(),
+                kind: "openai_compatible".into(),
+                base_url: Some(local_url),
+                default_model: Some("stand-in".into()),
+                account_label: None,
+                enabled: Some(true),
+            })
+            .unwrap();
+        let mut defaults = store.get_model_defaults().unwrap();
+        defaults.default_model.provider_id = "mp_stand-in".into();
+        defaults.default_model.model = "stand-in".into();
+        store.save_model_defaults(&defaults).unwrap();
+
+        let sess = store
+            .create_session(CreateSessionInput {
+                name: "g108-sess".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_browser: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let runner = TaskRunner::start(hub.clone());
+        let task = store
+            .create_task(CreateTaskInput {
+                session_id: sess.id.clone(),
+                goal: "Open example.com and read the headline".into(),
+                autonomy_mode: Some("auto".into()),
+                node_name: Some("local".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        runner.wake(&task.id);
+
+        let done = wait_for_task_status(&store, &task.id, &["failed", "completed"], 4000).await;
+        assert_eq!(
+            done.status, "failed",
+            "G108 VIOLATION: task with 0 tool actions must NOT mark Completed!"
+        );
+        assert!(
+            done.steer_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("No actions taken"),
+            "G108 must explain why task failed: {:?}",
+            done.steer_note
+        );
+        assert!(
+            !done.cost_unknown,
+            "G111: local loopback stand-in model with no API key should report known $0.00 cost, not unknown"
+        );
+        assert_eq!(done.spent_usd, 0.0);
+        let steps = store.list_task_steps(&task.id).unwrap();
+        assert!(steps.iter().any(|s| s.result_code == "no_action"));
     }
 }

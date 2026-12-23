@@ -3715,5 +3715,37 @@ for line in sys.stdin:
         // Empty-context identical "Delete item" twins get "1 of 2" vs "2 of 2"!
         assert_eq!(els[5]["context"], "1 of 2");
         assert_eq!(els[6]["context"], "2 of 2");
+
+        // G101 (shared long prefix): Two "Book" buttons sharing a 170-char opening MUST show the
+        // differing time ("10:30" vs "14:00") rather than cutting both identically at 72 chars!
+        let long_bio = "Dr Kim, Senior Orthopedic Specialist at Central Medical Center Outpatient Clinic Building B Room 402 consultation visit with full intake review and follow-up summary notes included for standard care";
+        let long_snap = json!({
+            "url": "http://127.0.0.1:4994/edge-contexts",
+            "title": "Edge Contexts",
+            "elementCount": 2,
+            "textPreview": "",
+            "elements": [
+                {
+                    "ref": "e10",
+                    "tag": "button",
+                    "label": "Book",
+                    "displayContext": format!("{} $50 10:30", long_bio),
+                    "context": format!("{} $50 10:30 ~112233445566", long_bio)
+                },
+                {
+                    "ref": "e11",
+                    "tag": "button",
+                    "label": "Book",
+                    "displayContext": format!("{} $50 14:00", long_bio),
+                    "context": format!("{} $50 14:00 ~aabbccddeeff", long_bio)
+                }
+            ]
+        });
+        let long_compact = hub::compact_snapshot_for_agent(&long_snap, false);
+        let c1 = long_compact["elements"][0]["context"].as_str().unwrap();
+        let c2 = long_compact["elements"][1]["context"].as_str().unwrap();
+        assert!(c1.contains("10:30") && c1.chars().count() <= 72, "G101 long Book #1={}", c1);
+        assert!(c2.contains("14:00") && c2.chars().count() <= 72, "G101 long Book #2={}", c2);
+        assert_ne!(c1, c2);
     }
 }

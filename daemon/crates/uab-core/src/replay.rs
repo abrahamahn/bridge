@@ -92,6 +92,9 @@ pub struct CreateTaskInput {
     /// G1: `true` (default for Mission Control / CLI) runs via Bridge's built-in `TaskRunner`;
     /// `false` tracks a live external MCP agent session without faking `running` or steps.
     pub autonomous: Option<bool>,
+    /// G106: Optional start URL validated (http/https only, non-privileged) and seeded BEFORE starting the task.
+    #[serde(default)]
+    pub start_url: Option<String>,
 }
 
 /// Append-only StepLog record (docs/specs/s3-agent-loop-and-critic.md §4).

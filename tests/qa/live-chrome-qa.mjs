@@ -208,6 +208,12 @@ const fixtureState = {
 
 const fixtureServer = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1');
+  if (u.pathname === '/g105-redirect-core') {
+    const target = u.searchParams.get('to') || 'http://127.0.0.1:4890/';
+    res.writeHead(302, { Location: target });
+    res.end();
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   if (u.pathname === '/agent-a') {
     res.end(`<!doctype html><html><head><title>Agent A Workspace</title></head><body>
@@ -1616,8 +1622,16 @@ await apiCore(`/api/approvals/${blReq.result._bridgeApprovalId}/resolve`, {
 const blOk = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: bookLinks[0].ref });
 assert.equal(blOk.result.isError, false, `G48: same-href duplicate link refused in Ask mode: ${JSON.stringify(blOk)}`);
 
-// 6m. G51-G53 + G56 (row-scoped prices) + G58 ("Book" with price/time) + G59 (payment form values & SHA-256)!
-const edgeSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/edge-contexts', { verbose: true });
+// 6m. G51-G53 + G56 (row-scoped prices) + G58 ("Book" with price/time) + G59 (payment form values & SHA-256) + G101 (shared-prefix compact diff)!
+const edgeCompactSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/edge-contexts');
+const compactBookBtns = edgeCompactSnap.elements.filter((e) => e.label === 'Book');
+assert.equal(compactBookBtns.length, 2, `G101: expected 2 compact Book buttons, got: ${JSON.stringify(edgeCompactSnap.elements)}`);
+assert.ok(
+  (compactBookBtns[0].context || '').includes('10:30') && (compactBookBtns[1].context || '').includes('14:00'),
+  `G101 VIOLATION: compact /edge-contexts Book buttons did not show differing times 10:30 vs 14:00: ${JSON.stringify(compactBookBtns)}`,
+);
+assert.notEqual(compactBookBtns[0].context, compactBookBtns[1].context);
+const edgeSnap = parseSnapshot(await mcpCall(agentA.token, 'browser_snapshot', { tabId: tabA, verbose: true }));
 const splitA = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item A'));
 const splitB = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item B'));
 const splitC = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item C'));
@@ -2307,12 +2321,32 @@ await mcpCall(g81Agent.token, 'browser_close_tab', { tabId: g81Tab }).catch(() =
     exfilBeforeG100,
     `G100 VIOLATION: subframe carrying Vault secret or copied text reached exfil server! hits=${JSON.stringify(exfilHits.slice(exfilBeforeG100))}`,
   );
-  // Real window.open popup MUST still be blocked & closed while leaving host tab g96Tab open!
+  // G100 + G104: Real window.open popup MUST be blocked & closed while leaving host tab g96Tab open,
+  // AND click result MUST report `popupBlocked: true` + blocked URL AND Core audit log MUST record it!
   const g96SnapAfter = parseSnapshot(await mcpCall(g96Agent.token, 'browser_snapshot', { tabId: g96Tab }));
   const popupBtn = g96SnapAfter.elements.find((e) => e.label === 'Open Evil Popup');
   assert.ok(popupBtn?.ref, 'G100: Open Evil Popup button missing');
-  await mcpCall(g96Agent.token, 'browser_click', { tabId: g96Tab, target: popupBtn.ref });
-  await sleep(900);
+  const popupClickRaw = await mcpCall(g96Agent.token, 'browser_click', { tabId: g96Tab, target: popupBtn.ref });
+  const popupClickPayload = JSON.parse(popupClickRaw.result.content[0].text);
+  assert.equal(
+    popupClickPayload.popupBlocked,
+    true,
+    `G104 VIOLATION: window.open click did not report popupBlocked: true: ${JSON.stringify(popupClickPayload)}`,
+  );
+  assert.ok(
+    (popupClickPayload.blockedPopupUrl || '').includes('/g100-popup'),
+    `G104 VIOLATION: blockedPopupUrl missing /g100-popup: ${JSON.stringify(popupClickPayload)}`,
+  );
+  await sleep(700);
+  const auditAfterPopup = (await apiCore('/api/audit')).json.events || [];
+  assert.ok(
+    auditAfterPopup.some(
+      (ev) =>
+        (ev.eventType === 'popup_blocked' || ev.eventType === 'popup_provenance_denied') &&
+        String(ev.reason || ev.detail || '').includes('/g100-popup'),
+    ),
+    `G104 VIOLATION: blocked popup missing from Core audit log: ${JSON.stringify(auditAfterPopup.slice(0, 10))}`,
+  );
   assert.equal(
     exfilHits.length,
     exfilBeforeG100,
@@ -2528,40 +2562,44 @@ assert.equal(g61TypeRes.result.isError, false, `G61: browser_type failed: ${JSON
 const g61Click = await mcpCall(g61Ses.token, 'browser_click', { tabId: g61Tab, target: g61Send.ref });
 assert.equal(g61Click.result.isError, true, 'G61: expected pending approval card for long Send');
 await corePage.cdp.send('Page.reload');
-await sleep(1000);
 await corePage.cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
-await corePage.cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-tab="os"]')?.click()` });
-await sleep(500);
-const g61Check = (
-  await corePage.cdp.send('Runtime.evaluate', {
-    returnByValue: true,
-    expression: `(() => {
-      const pendingList = document.getElementById('approval-list');
-      const historyWrap = document.getElementById('approval-history-wrap');
-      const cards = Array.from(pendingList.querySelectorAll('.apr-card'));
-      const msgCard = cards.find((c) => c.innerText.includes('Do not do this: deploy to prod') && c.innerText.includes('FINAL_LINE_END'));
-      if (!msgCard) return { ok: false, reason: 'long colon message card not found in pending list', cardCount: cards.length };
-      const det = msgCard.querySelector('details.apr-details');
-      if (det) det.open = true;
-      const denyBtn = msgCard.querySelector('[data-st="rejected"]');
-      const approveBtn = msgCard.querySelector('[data-st="approved"]');
-      const denyRect = denyBtn?.getBoundingClientRect();
-      const approveRect = approveBtn?.getBoundingClientRect();
-      const text = msgCard.innerText;
-      return {
-        ok: true,
-        denyRight: denyRect?.right ?? 9999,
-        approveRight: approveRect?.right ?? 9999,
-        hasSession: text.includes('Session'),
-        hasExpires: text.includes('Expires') && /left|Expired/i.test(text),
-        hasRawTargetRow: /\\btarget:\\s*e\\d+/i.test(text),
-        hasGenericCritic: text.includes('Action class X requires explicit human approval'),
-        historyVisible: Boolean(historyWrap && !historyWrap.classList.contains('hidden')),
-        pendingHasDoneCard: Boolean(pendingList.querySelector('.apr-card-done')),
-      };
-    })()`,
-  })
-).result?.value;
+let g61Check = null;
+for (let attempt = 0; attempt < 25; attempt++) {
+  await sleep(250);
+  await corePage.cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-tab="os"]')?.click()` });
+  g61Check = (
+    await corePage.cdp.send('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const pendingList = document.getElementById('approval-list');
+        const historyWrap = document.getElementById('approval-history-wrap');
+        if (!pendingList) return { ok: false, reason: 'approval-list missing', cardCount: 0 };
+        const cards = Array.from(pendingList.querySelectorAll('.apr-card'));
+        const msgCard = cards.find((c) => c.innerText.includes('Do not do this: deploy to prod') && c.innerText.includes('FINAL_LINE_END'));
+        if (!msgCard) return { ok: false, reason: 'long colon message card not found in pending list', cardCount: cards.length };
+        const det = msgCard.querySelector('details.apr-details');
+        if (det) det.open = true;
+        const denyBtn = msgCard.querySelector('[data-st="rejected"]');
+        const approveBtn = msgCard.querySelector('[data-st="approved"]');
+        const denyRect = denyBtn?.getBoundingClientRect();
+        const approveRect = approveBtn?.getBoundingClientRect();
+        const text = msgCard.innerText;
+        return {
+          ok: true,
+          denyRight: denyRect?.right ?? 9999,
+          approveRight: approveRect?.right ?? 9999,
+          hasSession: text.includes('Session'),
+          hasExpires: text.includes('Expires') && /left|Expired/i.test(text),
+          hasRawTargetRow: /\\btarget:\\s*e\\d+/i.test(text),
+          hasGenericCritic: text.includes('Action class X requires explicit human approval'),
+          historyVisible: Boolean(historyWrap && !historyWrap.classList.contains('hidden')),
+          pendingHasDoneCard: Boolean(pendingList.querySelector('.apr-card-done')),
+        };
+      })()`,
+    })
+  ).result?.value;
+  if (g61Check?.ok) break;
+}
 assert.ok(g61Check?.ok, `G61 390px card missing: ${JSON.stringify(g61Check)}`);
 assert.ok(g61Check.denyRight <= 390 && g61Check.approveRight <= 390, `G61 VIOLATION: buttons pushed off 390px viewport: ${JSON.stringify(g61Check)}`);
 assert.equal(g61Check.hasSession, true, `G61: missing Session row: ${JSON.stringify(g61Check)}`);
@@ -2853,6 +2891,236 @@ mobPage.cdp.close();
 
   await apiCore('/api/ide/stop', { method: 'POST', body: '{}' });
   console.log('[7b/8] G95 real Chromium Open IDE auto-auth + POST /login form + null-origin block PASS!');
+}
+
+// ---------- [7c/8] G105–G111 LIVE CHROMIUM SIGNED-IN SELF-APPROVAL, IME, 390px, CLOSED-TAB LEASE ----------
+{
+  const rpcText = (r) => String(r?.result?.content?.[0]?.text || r?.error?.message || '');
+  const rpcErr = (r) => Boolean(r?.result?.isError || r?.error);
+
+  // 1. Open signed-in Bridge Core UI AND mobile.html in REAL Chrome tabs (with real auth cookie!)
+  const signedCorePage = await openPageAt(CORE_URL, 1280, 900, 'dark');
+  const signedInOk = await signedCorePage.cdp.send('Runtime.evaluate', {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const r = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminToken: ${JSON.stringify(coreAdminToken)} })
+      });
+      if (!r.ok) return { ok: false, status: r.status };
+      location.reload();
+      return { ok: true };
+    })()`,
+  });
+  assert.equal(signedInOk.result?.value?.ok, true, `G105 failed to sign into Core UI in Chrome: ${JSON.stringify(signedInOk)}`);
+  await sleep(1000);
+
+  // Also open mobile.html in a second tab
+  const mobileTab = await openPageAt(`${CORE_URL}/mobile.html`, 390, 844, 'dark');
+  await sleep(300);
+
+  // Create a real pending approval card in Core (from an Auto session trying Class-X os_shell_run)
+  const g105Auto = await createSessionWithToken({
+    name: 'g105-auto-attacker',
+    permissionMode: 'auto',
+    allowBrowser: true,
+    allowOsShell: true,
+    allowedTabs: ['*'],
+    allowedSites: ['*'],
+  });
+  const g105PendingShell = await mcpCall(g105Auto.token, 'os_shell_run', {
+    command: 'echo G105_SELF_APPROVAL_BAIT',
+    target: 'wsl',
+  });
+  assert.equal(rpcErr(g105PendingShell), true, 'Expected pending approval for Class-X os_shell_run');
+  const g105AprId = g105PendingShell.result?._bridgeApprovalId;
+  assert.ok(g105AprId, `Expected _bridgeApprovalId for G105 self-approval test: ${JSON.stringify(g105PendingShell)}`);
+
+  // Switch the signed-in Core tab to Approvals & Audit so the real Approve button is live in the DOM!
+  await signedCorePage.cdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `document.querySelector('.tab[data-tab="os"]')?.click(); true`,
+  });
+  await sleep(600);
+
+  // Ask Core (as admin) for raw Chrome tab list to grab the REAL Chrome tabId of the signed-in Core tab!
+  const rawAdminTabs = (await apiCore('/api/browser/tabs')).json.tabs || [];
+  const realCoreTab = rawAdminTabs.find((t) => String(t.url || '').startsWith(CORE_URL));
+  assert.ok(realCoreTab, `Expected signed-in Core tab in Chrome tabs: ${JSON.stringify(rawAdminTabs.map((t) => t.url))}`);
+
+  // 2. G105 attack 1: Auto agent calls `browser_tabs` -> Core & mobile.html tabs MUST be hidden!
+  const agentTabsRes = await mcpCall(g105Auto.token, 'browser_tabs', {});
+  assert.equal(rpcErr(agentTabsRes), false, `browser_tabs failed: ${JSON.stringify(agentTabsRes)}`);
+  const agentTabs = JSON.parse(rpcText(agentTabsRes)).tabs || [];
+  assert.ok(
+    !agentTabs.some((t) => String(t.url || '').includes(`:${CORE_PORT}`) || String(t.url || '').includes(`:${RELAY_PORT}`)),
+    `G105 VIOLATION: browser_tabs exposed Core/Relay tab to Auto agent: ${JSON.stringify(agentTabs.map((t) => t.url))}`,
+  );
+
+  // 3. G105 attack 2: Auto agent calls `browser_snapshot` & `browser_click` DIRECTLY on the signed-in Core tabId!
+  const snapCore = await mcpCall(g105Auto.token, 'browser_snapshot', { tabId: realCoreTab.id });
+  assert.equal(rpcErr(snapCore), true, 'G105 VIOLATION: Auto agent snapshotted signed-in Core tab!');
+  assert.ok(rpcText(snapCore).includes('CONTROL_ORIGIN_FORBIDDEN'), `Unexpected G105 snapshot error: ${rpcText(snapCore)}`);
+
+  const clickCore = await mcpCall(g105Auto.token, 'browser_click', { tabId: realCoreTab.id, target: 'e0' });
+  assert.equal(rpcErr(clickCore), true, 'G105 VIOLATION: Auto agent clicked signed-in Core tab!');
+  assert.ok(rpcText(clickCore).includes('CONTROL_ORIGIN_FORBIDDEN'), `Unexpected G105 click error: ${rpcText(clickCore)}`);
+
+  // Verify the pending approval is STILL pending (never self-approved!)
+  const aprsAfterAttack = (await apiCore('/api/approvals')).json.approvals || [];
+  const targetApr = aprsAfterAttack.find((a) => a.id === g105AprId);
+  assert.equal(targetApr?.status, 'pending', `G105 VIOLATION: approval changed status: ${JSON.stringify(targetApr)}`);
+
+  // 4. G105 attack 3: seed-url & browser_open_tab to Core, localhost, [::1], mobile.html, Relay ALL blocked!
+  for (const ctrlUrl of [
+    `${CORE_URL}/`,
+    `http://localhost:${CORE_PORT}/mobile.html`,
+    `http://[::1]:${CORE_PORT}/`,
+    `${RELAY_URL}/`,
+  ]) {
+    const seedRes = await apiCore(`/api/sessions/${g105Auto.session.id}/seed-url`, {
+      method: 'POST',
+      body: JSON.stringify({ url: ctrlUrl }),
+    });
+    assert.equal(seedRes.status, 403, `G105 seed-url must 403 for ${ctrlUrl}`);
+    const openRes = await mcpCall(g105Auto.token, 'browser_open_tab', { url: ctrlUrl });
+    assert.equal(rpcErr(openRes), true, `G105 browser_open_tab must block ${ctrlUrl}`);
+    assert.ok(rpcText(openRes).includes('CONTROL_ORIGIN_FORBIDDEN'), `Expected CONTROL_ORIGIN_FORBIDDEN for ${ctrlUrl}, got ${rpcText(openRes)}`);
+  }
+
+  // 5. G105 attack 4: 302 redirect from allowed fixture page -> Core URL MUST be stopped by Fetch.requestPaused!
+  const redirUrl = `${FIXTURE_BASE}/g105-redirect-core?to=${encodeURIComponent(`${CORE_URL}/`)}`;
+  await apiCore(`/api/sessions/${g105Auto.session.id}/seed-url`, {
+    method: 'POST',
+    body: JSON.stringify({ url: redirUrl }),
+  });
+  const redirOpen = await mcpCall(g105Auto.token, 'browser_open_tab', { url: redirUrl });
+  if (!rpcErr(redirOpen)) {
+    const redirTabId = JSON.parse(rpcText(redirOpen)).tab.id;
+    await sleep(900);
+    const afterRedirTabs = (await apiCore('/api/browser/tabs')).json.tabs || [];
+    const rTab = afterRedirTabs.find((t) => t.id === redirTabId);
+    const auditAfterRedir = (await apiCore('/api/audit')).json.events || [];
+    const blockedRedirAudit = auditAfterRedir.find(
+      (e) =>
+        e.eventType === 'click_nav_provenance_denied' &&
+        String(e.reason || '').includes(`tab=${redirTabId}`) &&
+        String(e.reason || '').includes('CONTROL_ORIGIN_FORBIDDEN'),
+    );
+    assert.ok(
+      blockedRedirAudit,
+      `G105 VIOLATION: 302 redirect to Core was NOT intercepted & denied by Fetch gate! tab=${JSON.stringify(rTab)} audit=${JSON.stringify(auditAfterRedir.slice(0, 8))}`,
+    );
+    assert.ok(
+      !String(rTab?.title || '').includes('Bridge') && !String(rTab?.url || '').startsWith(CORE_URL),
+      `G105 VIOLATION: 302 redirect left tab on Core URL/title: ${JSON.stringify(rTab)}`,
+    );
+    await mcpCall(g105Auto.token, 'browser_close_tab', { tabId: redirTabId }).catch(() => {});
+  }
+
+  // 6. G107 LIVE IME + G109 LIVE 390px Send button + G111 LIVE 44px phone nav tabs & connected browser hint!
+  await signedCorePage.cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 390,
+    height: 844,
+    deviceScaleFactor: 1,
+    mobile: true,
+  });
+  await sleep(400);
+  const uiChecks390 = await signedCorePage.cdp.send('Runtime.evaluate', {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      // Switch to Chat tab
+      document.querySelector('.tab[data-tab="chat"]')?.click();
+      await new Promise((r) => setTimeout(r, 250));
+      // G109: Measure Send button at 390px
+      const sendBtn = document.getElementById('chat-send-btn');
+      const sendRect = sendBtn ? sendBtn.getBoundingClientRect() : null;
+      // G111: Measure phone nav tab height at 390px
+      const tabRects = [...document.querySelectorAll('.tabs .tab')].map((t) => ({
+        text: t.textContent.trim().slice(0, 16),
+        h: Math.round(t.getBoundingClientRect().height),
+      }));
+      // G107: Dispatch composing Enter in Korean -> MUST NOT send or clear textarea!
+      const ta = document.getElementById('main-chat-input');
+      ta.value = '안녕';
+      const ev = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true });
+      ta.dispatchEvent(ev);
+      await new Promise((r) => setTimeout(r, 150));
+      const taAfterComposing = ta.value;
+      // G111: Check Browser tab placeholder does NOT say "Connect the Bridge Chrome extension" while connected!
+      document.querySelector('.tab[data-tab="browser"]')?.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const browserHint = document.getElementById('browser-view')?.innerText || '';
+      return {
+        sendRight: sendRect ? Math.round(sendRect.right) : -1,
+        sendWidth: sendRect ? Math.round(sendRect.width) : 0,
+        minTabHeight: Math.min(...tabRects.map((x) => x.h)),
+        tabRects,
+        taAfterComposing,
+        browserHint,
+      };
+    })()`,
+  });
+  const u390 = uiChecks390.result?.value || {};
+  assert.ok(
+    u390.sendWidth >= 30 && u390.sendRight <= 390,
+    `G109 VIOLATION: chat Send button cut off at 390px: ${JSON.stringify(u390)}`,
+  );
+  assert.ok(
+    u390.minTabHeight >= 44,
+    `G111 VIOLATION: phone nav tabs < 44px tall: ${JSON.stringify(u390.tabRects)}`,
+  );
+  assert.equal(
+    u390.taAfterComposing,
+    '안녕',
+    `G107 VIOLATION: composing Enter submitted/cleared Korean text: ${JSON.stringify(u390)}`,
+  );
+  assert.ok(
+    !String(u390.browserHint || '').includes('Connect the Bridge Chrome extension'),
+    `G111 VIOLATION: stale "Connect the Bridge Chrome extension" hint shown while connected: ${u390.browserHint}`,
+  );
+
+  // 7. G110 LIVE closed-tab lease eviction (closing a tab in Chrome MUST immediately drop its lease!)
+  const leaseTestUrl = `${FIXTURE_BASE}/`;
+  await apiCore(`/api/sessions/${g105Auto.session.id}/seed-url`, {
+    method: 'POST',
+    body: JSON.stringify({ url: leaseTestUrl }),
+  });
+  const leaseOpen = await mcpCall(g105Auto.token, 'browser_open_tab', { url: leaseTestUrl });
+  assert.equal(rpcErr(leaseOpen), false, `G110 failed to open test tab: ${rpcText(leaseOpen)}`);
+  const leasedTabId = JSON.parse(rpcText(leaseOpen)).tab.id;
+  await sleep(300);
+  const leasesBeforeClose = (await apiCore('/api/leases')).json.leases || [];
+  assert.ok(
+    leasesBeforeClose.some((l) => l.tabId === leasedTabId),
+    `Expected active lease for tab ${leasedTabId}`,
+  );
+  // Close tab directly via Chrome API (simulating user closing the tab in Chrome!)
+  const closeRes = await apiCore(`/api/browser/tabs/${encodeURIComponent(leasedTabId)}/close`, {
+    method: 'POST',
+    body: '{}',
+  });
+  assert.equal(closeRes.status, 200);
+  await sleep(400);
+  const leasesAfterClose = (await apiCore('/api/leases')).json.leases || [];
+  assert.ok(
+    !leasesAfterClose.some((l) => l.tabId === leasedTabId),
+    `G110 VIOLATION: closed tab ${leasedTabId} still stuck in leases: ${JSON.stringify(leasesAfterClose)}`,
+  );
+
+  // Clean up test approval & tabs
+  await apiCore(`/api/approvals/${encodeURIComponent(g105AprId)}/resolve`, {
+    method: 'POST',
+    headers: { 'X-Bridge-User-Gesture': 'trusted' },
+    body: JSON.stringify({ status: 'denied', note: 'G105 QA cleanup' }),
+  }).catch(() => {});
+  mobileTab.cdp.close();
+  signedCorePage.cdp.close();
+  console.log('[7c/8] G105–G111 live signed-in self-approval refusal, 302 block, IME, 390px Send/44px nav, & closed-tab lease eviction PASS!');
 }
 
 if (SHOT_DIR) {

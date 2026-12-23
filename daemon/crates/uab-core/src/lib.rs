@@ -16,7 +16,10 @@ pub use critic::{
     CriticStepSummary, CriticVerdict, GateDecision, classify_action, infer_path_shape,
     infer_value_shape, mode_matrix_decision,
 };
-pub use ide::{IDE_ORIGIN_FORBIDDEN_MSG, IdeOriginGuard, is_ide_hostname, is_static_ide_url};
+pub use ide::{
+    CONTROL_ORIGIN_FORBIDDEN_MSG, IDE_ORIGIN_FORBIDDEN_MSG, IdeOriginGuard, is_ide_hostname,
+    is_static_ide_url,
+};
 pub use lexicon::{Kind as ConsequentialKind, consequential_kind};
 pub use mesh::{
     ApprovalDigest, Decision, DeviceKeyAlgo, DeviceMesh, MeshNode, MobileApprovalCard, MobileScope,

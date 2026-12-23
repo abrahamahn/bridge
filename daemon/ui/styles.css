@@ -626,12 +626,16 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .pill-toolbar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  min-width: 0; max-width: 100%;
 }
 .pill-toolbar-left, .pill-toolbar-right {
   display: flex; align-items: center; gap: 8px;
+  min-width: 0;
 }
+.pill-toolbar-left { flex-shrink: 0; }
+.pill-toolbar-right { flex: 1 1 auto; justify-content: flex-end; }
 .circle-icon-btn {
-  width: 30px; height: 30px; border-radius: 50%;
+  width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.05); color: var(--text-2);
   font-size: 14px; line-height: 1; cursor: pointer;
@@ -644,18 +648,31 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   display: inline-flex; align-items: center; gap: 6px;
   background: transparent; border: 1px solid transparent; color: var(--text-2);
   border-radius: 999px; padding: 5px 10px; font-size: 13px; font-weight: 500;
-  cursor: pointer; white-space: nowrap;
+  cursor: pointer; white-space: nowrap; max-width: 100%;
+}
+.model-pill-btn { min-width: 0; overflow: hidden; flex: 0 1 auto; }
+#chat-model-label {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
 .pill-select-btn:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
-.effort-tag { color: var(--muted); font-weight: 400; font-size: 12px; }
-.chev { color: var(--muted); font-size: 12px; margin-left: 1px; }
-.ctx-ring { display: inline-flex; align-items: center; justify-content: center; opacity: 0.85; }
+.effort-tag { color: var(--muted); font-weight: 400; font-size: 12px; flex-shrink: 0; }
+.chev { color: var(--muted); font-size: 12px; margin-left: 1px; flex-shrink: 0; }
+.ctx-ring { display: inline-flex; align-items: center; justify-content: center; opacity: 0.85; flex-shrink: 0; }
 
 .send-circle-btn {
-  width: 34px; height: 34px; border-radius: 50%; border: 0;
+  width: 34px; height: 34px; border-radius: 50%; border: 0; flex-shrink: 0;
   background: #e4e4e7; color: #09090b; font-size: 14px; font-weight: 700;
   cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
   transition: transform 100ms ease, background 120ms ease;
+}
+.form-error {
+  color: #fecaca;
+  background: rgba(127, 29, 29, 0.28);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  line-height: 1.4;
 }
 .send-circle-btn:hover { background: #ffffff; transform: scale(1.03); }
 .send-circle-btn.running { background: #f4f4f5; color: #09090b; }
@@ -847,13 +864,37 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     scrollbar-width: none;
     border-top: 1px solid var(--border);
     padding-top: 6px;
+    gap: 4px;
   }
   .tabs::-webkit-scrollbar { display: none; }
-  .tab { white-space: nowrap; flex-shrink: 0; }
+  /* G111: Minimum 44px touch targets for phone navigation tabs */
+  .tab {
+    white-space: nowrap;
+    flex-shrink: 0;
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 13px;
+  }
+  .topbar .btn {
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
   .chat-workspace { grid-template-columns: 1fr; }
   .chat-sidebar { display: none; }
   .settings-shell { grid-template-columns: 1fr; }
   .settings-rail { display: none; }
+}
+
+/* G109: Keep chat composer Send button and toolbar fully inside 390px phone viewports */
+@media (max-width: 520px) {
+  .composer-shell { padding: 8px 10px 14px; }
+  .pill-composer { padding: 10px 10px 8px; border-radius: 18px; }
+  .pill-toolbar { gap: 4px; }
+  .pill-toolbar-left, .pill-toolbar-right { gap: 4px; }
+  .pill-select-btn { padding: 5px 7px; font-size: 12px; gap: 4px; }
+  .effort-tag, .ctx-ring { display: none; }
+  .send-circle-btn { width: 36px; height: 36px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

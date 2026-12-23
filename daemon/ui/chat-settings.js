@@ -58,6 +58,30 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
     return cs.providers.find((p) => p.id === cs.selectedProviderId) || cs.providers[0] || null;
   }
 
+  function findProviderById(id) {
+    if (!id) return null;
+    return (
+      cs.providers.find((p) => p.id === id || p.savedId === id) ||
+      cs.savedProviders.find((p) => p.id === id) ||
+      null
+    );
+  }
+
+  function providerDisplayName(id) {
+    if (!id) return '';
+    const p = findProviderById(id);
+    if (p?.name) return p.name;
+    return String(id).replace(/^mp_/, '').replace(/^api:/, '');
+  }
+
+  function isLocalFreeProvider(id) {
+    const p = findProviderById(id);
+    if (!p) return false;
+    if (p.backendKind === 'local' || p.kind === 'ollama' || p.kind === 'lmstudio') return true;
+    const base = String(p.baseUrl || '');
+    return /^https?:\/\/(127\.|localhost(?::|\/|$)|\[::1\])/i.test(base);
+  }
+
   // ---------- Refresh Models, Agents Catalog & Threads ----------
 
   async function refreshChatAndSettings() {
@@ -101,6 +125,7 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
       renderComposerState();
       renderThreads();
       renderModelPickerList();
+      if (cs.messages.length) renderChatStream();
       if (cs.settingsOpen) renderSettingsContent();
     } catch {
       // Ignore while unauthenticated
@@ -257,6 +282,7 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
       input.addEventListener(evt, (ev) => ev.stopPropagation());
     }
     input.addEventListener('keydown', (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Enter') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -380,12 +406,15 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
             : '';
         const meta = m.meta || {};
         const footParts = [];
-        if (!isUser && m.model) footParts.push(`${m.providerId || ''} · ${m.model}`);
+        const displayProv = providerDisplayName(m.providerId);
+        if (!isUser && m.model) footParts.push(displayProv ? `${displayProv} · ${m.model}` : m.model);
         if (meta.effort) footParts.push(EFFORT_LABELS[meta.effort] || meta.effort);
         if (meta.mcpAttached) footParts.push('MCP');
         if (meta.latencyMs) footParts.push(`${(meta.latencyMs / 1000).toFixed(1)}s`);
         if (meta.usage?.estimatedUsd > 0) {
           footParts.push(`$${meta.usage.estimatedUsd.toFixed(4)}`);
+        } else if (meta.usageStatus === 'local' || isLocalFreeProvider(m.providerId)) {
+          footParts.push('Local · $0.00');
         } else if (meta.usageStatus === 'unknown') {
           footParts.push('cost: unknown');
         }
@@ -1122,6 +1151,8 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll }) {
     });
 
     ta?.addEventListener('keydown', (ev) => {
+      // G107: Never submit while an IME (Korean/Japanese/Chinese) composition is in progress!
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Enter' && !ev.shiftKey) {
         ev.preventDefault();
         void submitChat();

@@ -296,6 +296,18 @@ function renderStatus() {
     pill.innerHTML = '<i class="dot"></i><span>Offline</span>';
   }
 
+  // G111: Only show "Connect the extension" hint when no browser transport is connected
+  const emptyHint = $('browser-empty-hint');
+  if (emptyHint) {
+    if (mode === 'extension' || mode === 'cdp') {
+      emptyHint.textContent = state.tabs.length
+        ? 'Select a tab to snapshot or capture.'
+        : 'Open a tab to inspect it.';
+    } else {
+      emptyHint.textContent = 'Connect the Bridge Chrome extension to control tabs.';
+    }
+  }
+
   const killBtn = $('kill-btn');
   if (s.killSwitch?.tripped) {
     killBtn.classList.add('active-kill');
@@ -380,6 +392,7 @@ function startInlineRename(targetEl, currentValue, onSave, maxLen = 48) {
     input.addEventListener(evt, (ev) => ev.stopPropagation());
   }
   input.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === 'Enter') {
       ev.preventDefault();
       ev.stopPropagation();
@@ -1542,16 +1555,45 @@ function wireEvents() {
   $('launch-task-form')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (!ev.isTrusted) return;
+    const errEl = $('task-form-error');
+    const setTaskErr = (msg) => {
+      if (errEl) {
+        errEl.textContent = msg || '';
+        errEl.classList.toggle('hidden', !msg);
+      }
+      if (msg) toast(msg, true);
+    };
+    setTaskErr('');
     const goal = $('task-goal').value.trim();
-    if (!goal) return;
+    if (!goal) {
+      setTaskErr('Enter a task goal.');
+      $('task-goal')?.focus();
+      return;
+    }
     const mode = $('task-mode').value || 'ask';
     const nodeName = $('task-node').value || 'local';
     const costCapUsd = Number($('task-cap').value) || 2.0;
     const recordReplay = Boolean($('task-replay').checked);
     const seedUrl = $('task-seed-url').value.trim();
+    // G106: Validate Start URL BEFORE creating or starting the task (reject javascript:, file:, invalid URLs)
+    if (seedUrl) {
+      let parsedUrl = null;
+      try {
+        parsedUrl = new URL(seedUrl);
+      } catch {
+        setTaskErr('Start URL must be a valid http:// or https:// URL.');
+        $('task-seed-url')?.focus();
+        return;
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        setTaskErr('Start URL must use http:// or https://.');
+        $('task-seed-url')?.focus();
+        return;
+      }
+    }
     const sessionId = $('active-session-select')?.value || state.sessions[0]?.id || '';
     if (!sessionId) {
-      toast('Create or select an active session first.', true);
+      setTaskErr('Create or select an active session first.');
       return;
     }
     try {
@@ -1560,6 +1602,7 @@ function wireEvents() {
         body: JSON.stringify({
           sessionId,
           goal: seedUrl ? `${goal} (${seedUrl})` : goal,
+          startUrl: seedUrl || undefined,
           autonomyMode: mode,
           nodeName,
           costCapUsd,
@@ -1567,19 +1610,14 @@ function wireEvents() {
         }),
       });
       if (!res.ok) throw new Error(res.error || 'Failed to start task');
-      if (seedUrl && state.sessions.some((s) => s.id === sessionId)) {
-        await api(`/api/sessions/${encodeURIComponent(sessionId)}/seed-url`, {
-          method: 'POST',
-          body: JSON.stringify({ url: seedUrl }),
-        }).catch(() => {});
-      }
       $('task-goal').value = '';
       $('task-seed-url').value = '';
       $('task-replay').checked = false;
+      setTaskErr('');
       setDrawerOpen($('launch-task-form'), $('toggle-new-task-btn'), false);
       refreshAll();
     } catch (e) {
-      toast(e.message);
+      setTaskErr(e.message || 'Failed to start task');
     }
   });
 

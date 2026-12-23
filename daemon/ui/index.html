@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Bridge — Control Center</title>
-    <link rel="stylesheet" href="/styles.css?v=g67" />
+    <link rel="stylesheet" href="/styles.css?v=g111" />
   </head>
   <body>
     <div class="shell">
@@ -171,7 +171,7 @@
                 <button type="button" id="close-tab-btn" class="btn btn-danger btn-xs" aria-label="Close tab">×</button>
               </form>
               <div id="browser-view" class="viewport">
-                <div class="empty">Connect the Bridge Chrome extension to control tabs.</div>
+                <div id="browser-empty-hint" class="empty">Connect the Bridge Chrome extension to control tabs.</div>
               </div>
             </div>
 
@@ -234,7 +234,7 @@
                 <button type="button" id="toggle-new-task-btn" class="btn btn-primary btn-sm">New task</button>
               </div>
 
-              <form id="launch-task-form" class="clean-form hidden">
+              <form id="launch-task-form" class="clean-form hidden" novalidate>
                 <div class="field span-2">
                   <label for="task-goal">Goal</label>
                   <input id="task-goal" type="text" placeholder="Compare release notes on github.com" required />
@@ -243,6 +243,7 @@
                   <label for="task-seed-url">Start URL</label>
                   <input id="task-seed-url" type="url" placeholder="https://" />
                 </div>
+                <div id="task-form-error" class="form-error span-2 hidden" role="alert"></div>
                 <div class="field">
                   <label for="task-mode">Mode</label>
                   <select id="task-mode">

@@ -6,6 +6,9 @@ use url::Url;
 /// Canonical privilege-boundary error code for R-IDE-1 and R-IDE-2 (ADR-0003).
 pub const IDE_ORIGIN_FORBIDDEN_MSG: &str = "IDE_ORIGIN_FORBIDDEN: Embedded IDE origin is privileged (integrated terminal & workspace access) and hard-blocked from all browser agent tools, web links, forms, redirects, and popups (R-IDE-1/R-IDE-2). Use os_fs_* and os_shell_run instead.";
 
+/// Canonical privilege-boundary error code for G105 (Bridge Core & Relay control surfaces).
+pub const CONTROL_ORIGIN_FORBIDDEN_MSG: &str = "CONTROL_ORIGIN_FORBIDDEN: Bridge Core and Relay control surfaces are privileged (approvals, sessions, and relay management) and hard-blocked from all browser agent tools, web links, forms, redirects, popups, and URL seeding in every permission mode (G105).";
+
 /// Returns `true` if `host` is the dedicated IDE loopback hostname (`ide.localhost` or `*.ide.localhost`).
 pub fn is_ide_hostname(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -76,14 +79,18 @@ pub fn is_static_ide_url(raw_url: &str) -> bool {
 struct GuardState {
     /// Active loopback port(s) owned by the embedded IDE public security gateway (G89: backend is a Unix socket!).
     active_ports: Vec<u16>,
+    /// G105: Privileged Bridge Core & Relay control-surface loopback ports (persists across IDE start/stop!).
+    control_ports: Vec<u16>,
     /// Active per-launch IDE secrets (both plaintext launch secret & config hash; used strictly for leak prevention & redaction).
     active_secrets: Vec<String>,
 }
 
-/// Shared runtime guard enforcing ADR-0003 `R-IDE-1`, `R-IDE-2`, and `R-IDE-4`:
+/// Shared runtime guard enforcing ADR-0003 `R-IDE-1`, `R-IDE-2`, `R-IDE-4`, and G105:
 /// - Blocks ALL browser agent tools AND web-triggered navigations/forms/redirects/popups from ever
-///   reaching `ide.localhost` (any port) OR any loopback URL targeting any active IDE port!
-/// - Tracks the active per-launch secret solely to block/redact accidental exfil in snapshots,
+///   reaching `ide.localhost` (any port), any active IDE loopback port, OR any privileged Bridge Core
+///   / Relay control-surface port (`127.0.0.0/8`, `localhost`, `*.localhost`, `[::1]`, `[::ffff:127.x.x.x]`, etc.)
+///   in EVERY permission mode (`Guard`, `Ask`, `Auto`)!
+/// - Tracks the active per-launch IDE secret solely to block/redact accidental exfil in snapshots,
 ///   audit logs, approval cards, typed inputs, or relay messages.
 #[derive(Clone, Default)]
 pub struct IdeOriginGuard {
@@ -105,7 +112,23 @@ impl IdeOriginGuard {
         self.state.lock().unwrap().active_ports = ports.to_vec();
     }
 
+    /// G105: Registers privileged Bridge Core & Relay loopback ports (additive, deduplicated,
+    /// NEVER cleared by `clear_port()` when the embedded IDE stops).
+    pub fn register_control_ports(&self, ports: &[u16]) {
+        let mut st = self.state.lock().unwrap();
+        for &p in ports {
+            if p != 0 && !st.control_ports.contains(&p) {
+                st.control_ports.push(p);
+            }
+        }
+    }
+
+    pub fn control_ports(&self) -> Vec<u16> {
+        self.state.lock().unwrap().control_ports.clone()
+    }
+
     /// Clears all active IDE ports and wipes all tracked active secrets after teardown.
+    /// Does NOT clear `control_ports` (Bridge Core & Relay remain permanently protected!).
     pub fn clear_port(&self) {
         let mut st = self.state.lock().unwrap();
         st.active_ports.clear();
@@ -170,12 +193,9 @@ impl IdeOriginGuard {
         out
     }
 
-    /// Returns `true` if `raw_url` targets `ide.localhost` OR any active loopback IDE port.
-    pub fn is_ide_url(&self, raw_url: &str) -> bool {
-        if is_static_ide_url(raw_url) {
-            return true;
-        }
-        let ports = self.active_ports();
+    /// G105: Returns `true` if `raw_url` targets any registered Bridge Core / Relay loopback control port.
+    pub fn is_control_url(&self, raw_url: &str) -> bool {
+        let ports = self.control_ports();
         if ports.is_empty() {
             return false;
         }
@@ -188,10 +208,34 @@ impl IdeOriginGuard {
         false
     }
 
-    /// Fails closed with `IDE_ORIGIN_FORBIDDEN` whenever `raw_url` targets the embedded IDE.
+    /// Returns `true` if `raw_url` targets ANY privileged local Bridge origin:
+    /// `ide.localhost`, any active loopback IDE port, OR any registered Bridge Core / Relay control port (G105).
+    pub fn is_ide_url(&self, raw_url: &str) -> bool {
+        self.check_url(raw_url).is_err()
+    }
+
+    /// Fails closed with `IDE_ORIGIN_FORBIDDEN` or `CONTROL_ORIGIN_FORBIDDEN` whenever `raw_url`
+    /// targets the embedded IDE or Bridge Core / Relay control surfaces (R-IDE-1/2 + G105).
     pub fn check_url(&self, raw_url: &str) -> Result<(), String> {
-        if self.is_ide_url(raw_url) {
+        if is_static_ide_url(raw_url) {
             return Err(IDE_ORIGIN_FORBIDDEN_MSG.to_string());
+        }
+        let (ide_ports, ctrl_ports) = {
+            let st = self.state.lock().unwrap();
+            (st.active_ports.clone(), st.control_ports.clone())
+        };
+        if ide_ports.is_empty() && ctrl_ports.is_empty() {
+            return Ok(());
+        }
+        if let Some((host, Some(port))) = parse_host_and_port(raw_url)
+            && is_loopback_host(&host)
+        {
+            if ide_ports.contains(&port) {
+                return Err(IDE_ORIGIN_FORBIDDEN_MSG.to_string());
+            }
+            if ctrl_ports.contains(&port) {
+                return Err(CONTROL_ORIGIN_FORBIDDEN_MSG.to_string());
+            }
         }
         Ok(())
     }
@@ -265,5 +309,59 @@ mod tests {
         assert!(!guard.contains_secret("deadbeef1234567890abcdef12345678"));
         // ide.localhost stays blocked even after clear
         assert!(guard.is_ide_url("http://ide.localhost:51234/"));
+
+        // G105: Register Bridge Core (:4990, :4890) and Relay (:4989, :4789) control ports.
+        // ALL loopback spellings, paths (incl. /mobile.html, /api/*), and WS schemes MUST fail closed,
+        // and stopping the IDE (`clear_port()`) MUST NEVER clear control ports!
+        guard.register_control_ports(&[4990, 4989, 4890, 4789]);
+        for ctrl in [
+            "http://127.0.0.1:4990/",
+            "http://127.0.0.1:4990/mobile.html",
+            "http://127.0.0.1:4990/api/approvals",
+            "http://localhost:4990/",
+            "http://localhost:4990/mobile.html",
+            "http://[::1]:4990/",
+            "http://[::ffff:127.0.0.1]:4990/",
+            "http://127.1:4990/",
+            "http://0x7f000001:4990/",
+            "http://sub.localhost:4990/",
+            "http://0.0.0.0:4990/",
+            "ws://127.0.0.1:4990/ws/events",
+            "http://127.0.0.1:4989/",
+            "http://localhost:4989/api/bindings",
+            "http://[::1]:4989/",
+            "http://127.0.0.1:4890/",
+            "http://127.0.0.1:4789/",
+            "http://user@127.0.0.1:4990/",
+        ] {
+            assert!(guard.is_control_url(ctrl), "G105 must classify {} as control URL", ctrl);
+            assert!(guard.is_ide_url(ctrl), "G105 must hide/block {} via is_ide_url", ctrl);
+            assert!(
+                guard
+                    .check_url(ctrl)
+                    .unwrap_err()
+                    .starts_with("CONTROL_ORIGIN_FORBIDDEN"),
+                "G105 must return CONTROL_ORIGIN_FORBIDDEN for {}",
+                ctrl
+            );
+        }
+        // Unrelated loopback test fixture port (:4994) and public web stay allowed
+        assert!(!guard.is_ide_url("http://127.0.0.1:4994/"));
+        assert!(!guard.is_ide_url("https://example.com/"));
+
+        // IDE start + stop MUST NOT disturb control_ports!
+        guard.register_port(52222);
+        assert!(guard.check_url("http://127.0.0.1:52222/").unwrap_err().starts_with("IDE_ORIGIN_FORBIDDEN"));
+        assert!(guard.check_url("http://127.0.0.1:4990/").unwrap_err().starts_with("CONTROL_ORIGIN_FORBIDDEN"));
+        guard.clear_port();
+        assert!(!guard.is_ide_url("http://127.0.0.1:52222/"));
+        assert!(
+            guard.is_ide_url("http://127.0.0.1:4990/"),
+            "G105 VIOLATION: clear_port() cleared Bridge Core control port!"
+        );
+        assert!(
+            guard.is_ide_url("http://127.0.0.1:4989/"),
+            "G105 VIOLATION: clear_port() cleared Bridge Relay control port!"
+        );
     }
 }

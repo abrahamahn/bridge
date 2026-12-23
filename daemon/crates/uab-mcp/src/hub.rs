@@ -64,10 +64,9 @@ pub fn strip_internal_snapshot_fields(snap: &Value) -> Value {
     cleaned
 }
 
-/// G101: Formats a concise human-readable distinguishing context (<= 72 chars) for elements whose
-/// labels repeat in a compact snapshot (e.g. two `"Buy now"`, `"Place order"`, or `"Delete item"`
-/// buttons), preserving tail prices/times (G53) while stripping internal `~<hash>` / `action=` noise.
-fn format_compact_disambiguation_context(eo: &serde_json::Map<String, Value>) -> String {
+/// G101: Cleans readable distinguishing context from `displayContext` / `context` (without truncating
+/// yet), stripping internal `action=`/`href=`/`form=` segments and G53 `~<hex>` tail hashes.
+fn clean_disambiguation_context(eo: &serde_json::Map<String, Value>) -> String {
     let raw = eo
         .get("displayContext")
         .and_then(|v| v.as_str())
@@ -81,14 +80,12 @@ fn format_compact_disambiguation_context(eo: &serde_json::Map<String, Value>) ->
     if raw.is_empty() {
         return String::new();
     }
-    // Drop internal `action=...` / `href=...` segments when readable segments exist, and strip `~<hex>` tail hashes.
     let mut readable: Vec<String> = Vec::new();
     for seg in raw.split('|') {
         let s = seg.trim();
         if s.is_empty() {
             continue;
         }
-        // Strip trailing ` ~<8..16 hex>` dedup hash appended by G53
         let cleaned_seg = if let Some((head, tail)) = s.rsplit_once('~')
             && (8..=16).contains(&tail.len())
             && tail.chars().all(|c| c.is_ascii_hexdigit())
@@ -104,7 +101,6 @@ fn format_compact_disambiguation_context(eo: &serde_json::Map<String, Value>) ->
         if low.starts_with("action=") || low.starts_with("href=") || low.starts_with("form=") {
             continue;
         }
-        // Collapse internal whitespace
         let collapsed = cleaned_seg
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -113,13 +109,49 @@ fn format_compact_disambiguation_context(eo: &serde_json::Map<String, Value>) ->
             readable.push(collapsed);
         }
     }
-    let joined = readable.join(" | ");
-    let chars: Vec<char> = joined.chars().collect();
+    readable.join(" | ")
+}
+
+/// G101: Formats a cleaned context string to <= 72 chars. When peers sharing the same label share
+/// a long common opening (`peer_shared_prefix >= 20` chars), shows a short opening anchor plus
+/// the differing portion (e.g. `"Dr Kim, Senior… … standard care $50 10:30"` vs `"... $50 14:00"`)
+/// instead of cutting off before the difference!
+fn format_compact_disambiguation_context(cleaned: &str, peer_shared_prefix: usize) -> String {
+    let chars: Vec<char> = cleaned.chars().collect();
     if chars.len() <= 72 {
-        return joined;
+        return cleaned.to_string();
+    }
+    if peer_shared_prefix >= 20 && peer_shared_prefix < chars.len() {
+        // Step back up to 16 chars to the nearest word boundary so the diff keeps a couple anchor words
+        let min_back = peer_shared_prefix.saturating_sub(16);
+        let mut diff_start = peer_shared_prefix;
+        while diff_start > min_back && !chars[diff_start - 1].is_whitespace() {
+            diff_start -= 1;
+        }
+        while diff_start < chars.len() && chars[diff_start].is_whitespace() {
+            diff_start += 1;
+        }
+        let diff_slice: String = chars[diff_start..].iter().collect();
+        let diff_chars: Vec<char> = diff_slice.chars().collect();
+        // Keep a concise opening anchor (up to 22 chars at a word boundary)
+        let mut head_end = 22usize.min(diff_start);
+        while head_end > 8 && head_end < chars.len() && !chars[head_end].is_whitespace() {
+            head_end -= 1;
+        }
+        let head_anchor: String = chars[..head_end].iter().collect::<String>().trim_end().to_string();
+        let tail_budget = 72usize.saturating_sub(head_anchor.chars().count() + 3); // " … "
+        let tail_part = if diff_chars.len() <= tail_budget {
+            diff_slice
+        } else {
+            let cut: String = diff_chars.into_iter().take(tail_budget.saturating_sub(1)).collect();
+            format!("{}…", cut.trim_end())
+        };
+        if !head_anchor.is_empty() && !tail_part.is_empty() {
+            return format!("{} … {}", head_anchor, tail_part);
+        }
     }
     // Preserve tail price/time segment (e.g. `... | $50 10:30`) when truncating long rows!
-    if let Some((head, tail)) = joined.rsplit_once(" | ") {
+    if let Some((head, tail)) = cleaned.rsplit_once(" | ") {
         let tail_chars: Vec<char> = tail.chars().collect();
         if tail_chars.len() <= 28 {
             let head_budget = 72usize.saturating_sub(tail_chars.len() + 4);
@@ -129,6 +161,13 @@ fn format_compact_disambiguation_context(eo: &serde_json::Map<String, Value>) ->
     }
     let prefix: String = chars.into_iter().take(71).collect();
     format!("{}…", prefix.trim_end())
+}
+
+fn shared_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(ca, cb)| ca.eq_ignore_ascii_case(cb))
+        .count()
 }
 
 /// G98 + G101: Compacts a `browser_snapshot` JSON payload before returning it to agents.
@@ -194,14 +233,14 @@ pub fn compact_snapshot_for_agent(snap: &Value, verbose: bool) -> Value {
                     }
                 }
             }
-            // G101 pass 2: For repeated labels, compute short contexts and count identical `(label, ctx)`
-            // pairs so genuine twins (e.g. two identical "Delete item" or top/bottom "Place order"
-            // buttons) ALSO get an unambiguous `1 of 2` / `2 of 2` ordinal!
-            let mut short_ctxs: Vec<Option<String>> = Vec::with_capacity(arr.len());
-            let mut pair_totals: HashMap<(String, String), usize> = HashMap::new();
+            // G101 pass 2: For repeated labels, gather full cleaned contexts, detect long shared
+            // openings across distinct peers (so `/edge-contexts` 10:30 vs 14:00 "Book" rows show
+            // the differing tail!), and count identical `(label, ctx)` pairs for twin ordinals.
+            let mut raw_ctxs: Vec<Option<(String, String)>> = Vec::with_capacity(arr.len());
+            let mut group_ctxs: HashMap<String, Vec<String>> = HashMap::new();
             for el in arr {
                 let Some(eo) = el.as_object() else {
-                    short_ctxs.push(None);
+                    raw_ctxs.push(None);
                     continue;
                 };
                 let norm_lbl = eo
@@ -210,8 +249,35 @@ pub fn compact_snapshot_for_agent(snap: &Value, verbose: bool) -> Value {
                     .map(|s| s.trim().to_ascii_lowercase())
                     .unwrap_or_default();
                 if !norm_lbl.is_empty() && label_counts.get(&norm_lbl).copied().unwrap_or(0) >= 2 {
-                    let ctx = format_compact_disambiguation_context(eo);
-                    let key = (norm_lbl, ctx.to_ascii_lowercase());
+                    let cleaned = clean_disambiguation_context(eo);
+                    if !cleaned.is_empty() {
+                        group_ctxs
+                            .entry(norm_lbl.clone())
+                            .or_default()
+                            .push(cleaned.clone());
+                    }
+                    raw_ctxs.push(Some((norm_lbl, cleaned)));
+                } else {
+                    raw_ctxs.push(None);
+                }
+            }
+            let mut short_ctxs: Vec<Option<String>> = Vec::with_capacity(arr.len());
+            let mut pair_totals: HashMap<(String, String), usize> = HashMap::new();
+            for item in &raw_ctxs {
+                if let Some((norm_lbl, cleaned)) = item {
+                    let mut max_peer_lcp = 0usize;
+                    if let Some(peers) = group_ctxs.get(norm_lbl) {
+                        for peer in peers {
+                            if !peer.eq_ignore_ascii_case(cleaned) {
+                                let lcp = shared_prefix_chars(cleaned, peer);
+                                if lcp > max_peer_lcp {
+                                    max_peer_lcp = lcp;
+                                }
+                            }
+                        }
+                    }
+                    let ctx = format_compact_disambiguation_context(cleaned, max_peer_lcp);
+                    let key = (norm_lbl.clone(), ctx.to_ascii_lowercase());
                     *pair_totals.entry(key).or_insert(0) += 1;
                     short_ctxs.push(Some(ctx));
                 } else {
@@ -736,9 +802,10 @@ impl UniversalMcpHub {
         }
     }
 
-    /// R-IDE-1 (ADR-0003): Hard-blocks ALL browser agent tools from inspecting or acting on
-    /// any tab or URL belonging to the embedded IDE (`ide.localhost` or active `code-server` port),
-    /// across ALL permission modes (`Guard`, `Ask`, `Auto`) and even when `allowedSites` is `["*"]`.
+    /// R-IDE-1 (ADR-0003) + G105: Hard-blocks ALL browser agent tools from inspecting or acting on
+    /// any tab or URL belonging to the embedded IDE (`ide.localhost` / active `code-server` port)
+    /// OR Bridge Core & Relay control surfaces across ALL permission modes (`Guard`, `Ask`, `Auto`)
+    /// and even when `allowedSites` is `["*"]`.
     async fn ensure_tab_not_ide(
         &self,
         session: &AgentSession,
@@ -746,11 +813,18 @@ impl UniversalMcpHub {
         tab_id: &str,
         url_hint: Option<&str>,
     ) -> Result<()> {
+        let audit_kind = |reason: &str| {
+            if reason.starts_with("CONTROL_ORIGIN_FORBIDDEN") {
+                "control_origin_blocked"
+            } else {
+                "ide_origin_blocked"
+            }
+        };
         if let Some(u) = url_hint
             && let Err(reason) = self.ide_guard.check_url(u)
         {
             let _ = self.store.record_audit(
-                "ide_origin_blocked",
+                audit_kind(&reason),
                 Some(&session.id),
                 Some(tool_name),
                 false,
@@ -763,7 +837,7 @@ impl UniversalMcpHub {
             && let Err(reason) = self.ide_guard.check_url(u)
         {
             let _ = self.store.record_audit(
-                "ide_origin_blocked",
+                audit_kind(&reason),
                 Some(&session.id),
                 Some(tool_name),
                 false,
@@ -775,7 +849,7 @@ impl UniversalMcpHub {
             && let Err(reason) = self.ide_guard.check_url(&tab.url)
         {
             let _ = self.store.record_audit(
-                "ide_origin_blocked",
+                audit_kind(&reason),
                 Some(&session.id),
                 Some(tool_name),
                 false,
@@ -3556,8 +3630,13 @@ impl UniversalMcpHub {
                 "browser_open_tab" => {
                     let url = str_arg(&args, "url").unwrap_or("about:blank");
                     if let Err(reason) = self.ide_guard.check_url(url) {
+                        let ev_kind = if reason.starts_with("CONTROL_ORIGIN_FORBIDDEN") {
+                            "control_origin_blocked"
+                        } else {
+                            "ide_origin_blocked"
+                        };
                         let _ = self.store.record_audit(
-                            "ide_origin_blocked",
+                            ev_kind,
                             Some(&session.id),
                             Some(tool_name),
                             false,
@@ -3763,13 +3842,51 @@ impl UniversalMcpHub {
                         .authorize_browser(session, tool_name, None, Some(&canonical_url), true)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     self.consume_peeked_grants(&mut peeked_grants, &mut peeked_hard_stop)?;
-                    let tab = self.browser.open_tab(&canonical_url).await?;
-                    let _ = self
-                        .leases
-                        .check_and_acquire(&tab.id, &session.id, &session.name, true);
-                    self.leases
-                        .update_tab_meta(&tab.id, Some(&tab.url), Some(&tab.title));
-                    self.provenance.seed_session_url(&session.id, &tab.url);
+                    // G105 + E4: When MV3 extension is connected, open `about:blank` first, register
+                    // the lease & approved URL, and navigate via `browser.navigate` so `Fetch.enable`
+                    // is ALREADY attached before Request #1 — stopping `302` redirects to Core/Relay/IDE
+                    // with ZERO bytes sent!
+                    let tab = if self.browser.extension.is_connected().await
+                        && !canonical_url.eq_ignore_ascii_case("about:blank")
+                    {
+                        let mut blank_tab = self.browser.open_tab("about:blank").await?;
+                        let _ = self.leases.check_and_acquire(
+                            &blank_tab.id,
+                            &session.id,
+                            &session.name,
+                            true,
+                        );
+                        self.provenance.seed_session_url(&session.id, &canonical_url);
+                        let nav_val = self.browser.navigate(&blank_tab.id, &canonical_url).await?;
+                        if let Some(u) = nav_val.get("url").and_then(|v| v.as_str())
+                            && !u.is_empty()
+                        {
+                            blank_tab.url = u.to_string();
+                        } else {
+                            blank_tab.url = canonical_url.clone();
+                        }
+                        if let Some(t) = nav_val.get("title").and_then(|v| v.as_str())
+                            && !t.is_empty()
+                        {
+                            blank_tab.title = t.to_string();
+                        }
+                        self.leases.update_tab_meta(
+                            &blank_tab.id,
+                            Some(&blank_tab.url),
+                            Some(&blank_tab.title),
+                        );
+                        self.provenance.seed_session_url(&session.id, &blank_tab.url);
+                        blank_tab
+                    } else {
+                        let t = self.browser.open_tab(&canonical_url).await?;
+                        let _ = self
+                            .leases
+                            .check_and_acquire(&t.id, &session.id, &session.name, true);
+                        self.leases
+                            .update_tab_meta(&t.id, Some(&t.url), Some(&t.title));
+                        self.provenance.seed_session_url(&session.id, &t.url);
+                        t
+                    };
                     Ok(json!({ "tab": tab, "canonicalUrl": canonical_url }))
                 }
                 "browser_close_tab" => {
@@ -3802,8 +3919,13 @@ impl UniversalMcpHub {
                     let tid = req_str(&args, "tabId")?;
                     let url = req_str(&args, "url")?;
                     if let Err(reason) = self.ide_guard.check_url(url) {
+                        let ev_kind = if reason.starts_with("CONTROL_ORIGIN_FORBIDDEN") {
+                            "control_origin_blocked"
+                        } else {
+                            "ide_origin_blocked"
+                        };
                         let _ = self.store.record_audit(
-                            "ide_origin_blocked",
+                            ev_kind,
                             Some(&session.id),
                             Some(tool_name),
                             false,
@@ -4574,6 +4696,26 @@ impl UniversalMcpHub {
                             reason,
                         );
                         anyhow::bail!("{}", reason);
+                    }
+                    // G104: Log blocked popup explicitly on the click audit trail too (in addition to
+                    // `popup_provenance_denied` from the gate) so both the agent and audit log clearly
+                    // record the blocked popup URL!
+                    if click_res.get("popupBlocked").and_then(|v| v.as_bool()) == Some(true) {
+                        let blocked_url = click_res
+                            .get("blockedPopupUrl")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let reason = click_res
+                            .get("popupBlockReason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Popup blocked by Bridge provenance gate");
+                        let _ = self.store.record_audit(
+                            "popup_blocked",
+                            Some(&session.id),
+                            Some(tool_name),
+                            false,
+                            &format!("tab={}: url={} ({})", tid, blocked_url, reason),
+                        );
                     }
                     Ok(click_res)
                 }
@@ -6569,6 +6711,22 @@ impl UniversalMcpHub {
                         .get("autonomous")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let raw_seed_url = str_arg(&args, "seedUrl")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"));
+                    let validated_seed_url = if let Some(raw_u) = raw_seed_url {
+                        let parsed = uab_core::parse_safe_http_url(raw_u).map_err(|_| {
+                            anyhow::anyhow!(
+                                "INVALID_START_URL: seedUrl must be a valid http:// or https:// URL."
+                            )
+                        })?;
+                        if let Err(reason) = self.ide_guard.check_url(parsed.as_str()) {
+                            anyhow::bail!(reason);
+                        }
+                        Some(parsed.to_string())
+                    } else {
+                        None
+                    };
                     let task = self.store.create_task(CreateTaskInput {
                         session_id: session.id.clone(),
                         goal: goal.to_string(),
@@ -6578,10 +6736,11 @@ impl UniversalMcpHub {
                         max_steps,
                         record_replay,
                         autonomous: Some(autonomous),
+                        start_url: validated_seed_url.clone(),
                     })?;
-                    let seed_url = str_arg(&args, "seedUrl").unwrap_or("about:blank");
-                    if seed_url != "about:blank" {
-                        self.provenance.seed_session_operator_url(&session.id, seed_url);
+                    let seed_url = validated_seed_url.as_deref().unwrap_or("about:blank");
+                    if let Some(ref valid_u) = validated_seed_url {
+                        self.provenance.seed_session_operator_url(&session.id, valid_u);
                     }
                     let origin = extract_origin(seed_url).unwrap_or_else(|| "local".to_string());
                     let path_shape = infer_path_shape(seed_url);

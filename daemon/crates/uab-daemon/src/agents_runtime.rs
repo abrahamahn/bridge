@@ -1682,6 +1682,21 @@ async fn run_agent_chat_with_cli_dir(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(default_model);
             let api_key = resolve_byo_api_key(hub, kind, &base_url, saved_id);
+            let is_local_free = kind == LlmProviderKind::Ollama
+                || saved_provider.as_ref().is_some_and(|sp| {
+                    sp.kind == "lmstudio"
+                        || (api_key.is_none()
+                            && uab_core::parse_safe_http_url(&base_url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_string))
+                                .is_some_and(|h| {
+                                    let lh = h.trim_matches(['[', ']']).to_ascii_lowercase();
+                                    lh == "localhost"
+                                        || lh.ends_with(".localhost")
+                                        || lh == "::1"
+                                        || lh.starts_with("127.")
+                                }))
+                });
 
             let client = ByoLlmClient::new(LlmConfig {
                 provider: kind,
@@ -1896,7 +1911,9 @@ async fn run_agent_chat_with_cli_dir(
             }
 
             let reply = hub.vault.redact_text(&final_reply);
-            let usage_status = if all_usage_measured && all_price_known {
+            let usage_status = if is_local_free {
+                "local".to_string()
+            } else if all_usage_measured && all_price_known {
                 "measured".to_string()
             } else {
                 "unknown".to_string()
@@ -1904,10 +1921,14 @@ async fn run_agent_chat_with_cli_dir(
             let usage = LlmUsage {
                 input_tokens: total_in,
                 output_tokens: total_out,
-                estimated_usd: (total_usd * 1_000_000.0).round() / 1_000_000.0,
+                estimated_usd: if is_local_free {
+                    0.0
+                } else {
+                    (total_usd * 1_000_000.0).round() / 1_000_000.0
+                },
                 latency_ms: started.elapsed().as_millis() as u64,
                 usage_measured: all_usage_measured,
-                price_known: all_price_known,
+                price_known: is_local_free || all_price_known,
             };
             let _ = hub.store.record_audit(
                 "agent_chat",

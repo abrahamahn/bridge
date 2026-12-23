@@ -75,9 +75,76 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   clearChildSessionsForTab(tabId);
   pendingTakeovers.delete(tabId);
   tabProvenance.delete(tabId);
+  // G110: Immediately notify Core so closed tabs never linger as "Agent driving" in leases
+  sendToDaemon({ type: 'tab_removed', tabId: String(tabId) });
   if (state.attachedTabs.delete(tabId)) {
     publishExtensionStatus();
   }
+});
+
+// G104 + R13: Catch sibling popup tabs opened via `window.open` / `target="_blank"` from any
+// leased/attached agent tab (Chrome's per-tab `Target.setAutoAttach` only attaches subframes/workers,
+// NOT sibling popup tabs!). Close unprovenanced popups immediately, log `popup_provenance_denied`,
+// and record `lastBlockedPopup` on the opener tab so `browser_click` returns `popupBlocked: true`!
+chrome.tabs.onCreated.addListener((tab) => {
+  const openerId = tab?.openerTabId;
+  const newTabId = tab?.id;
+  if (typeof openerId !== 'number' || typeof newTabId !== 'number') return;
+  const openerProv = tabProvenance.get(openerId);
+  const gateActive =
+    Boolean(openerProv?.leased || state.attachedTabs.has(openerId)) && !openerProv?.humanTakeover;
+  if (!gateActive) return;
+
+  const popupUrl = String(tab.pendingUrl || tab.url || '').trim();
+  let releaseGate = null;
+  let gateToken = null;
+  if (openerProv?.inFlightGates) {
+    gateToken = new Promise((resolve) => {
+      releaseGate = resolve;
+    });
+    openerProv.inFlightGates.add(gateToken);
+  }
+
+  (async () => {
+    try {
+      if (popupUrl && popupUrl !== 'about:blank') {
+        const decision = await askCoreNavigationGate({
+          tabId: openerId,
+          pageUrl: openerProv?.origin || '',
+          targetUrl: popupUrl,
+          isForm: false,
+          isPopup: true,
+          isSubframe: false,
+          isOpenerNav: false,
+        });
+        if (!decision.allowed) {
+          const reason =
+            decision.reason || `R13 blocked and closed unprovenanced popup tab ${popupUrl}`;
+          if (openerProv) {
+            openerProv.lastBlockedPopup = { url: popupUrl, reason, at: Date.now() };
+          }
+          await chrome.tabs.remove(newTabId).catch(() => {});
+          sendToDaemon({
+            type: 'security_event',
+            eventType: 'popup_provenance_denied',
+            tabId: String(openerId),
+            url: popupUrl,
+            reason,
+          });
+          return;
+        }
+      }
+      // Allowed or `about:blank` popup: attach debugger immediately so delayed `w.location = exfil`
+      // (R13a) is caught on the popup tab and attributed back to `openerId`!
+      const pProv = getOrInitTabProv(newTabId);
+      pProv.leased = true;
+      pProv.popupOpenerTabId = openerId;
+      await ensureAttached(newTabId).catch(() => {});
+    } finally {
+      if (gateToken) openerProv?.inFlightGates?.delete(gateToken);
+      if (releaseGate) releaseGate();
+    }
+  })();
 });
 
 // Global Kill Switch hotkey (Alt+Shift+K)
@@ -495,10 +562,14 @@ function parseTabId(raw) {
 }
 
 function serializeTab(tab) {
+  const url =
+    tab.url && tab.url !== 'about:blank'
+      ? tab.url
+      : tab.pendingUrl || tab.url || '';
   return {
     id: String(tab.id),
     title: tab.title || 'Untitled',
-    url: tab.url || tab.pendingUrl || '',
+    url,
     type: 'page',
     active: Boolean(tab.active),
     windowId: tab.windowId ?? null,
@@ -524,6 +595,43 @@ async function closeTab(tabId) {
   await chrome.tabs.remove(tabId);
 }
 
+async function waitForTabLoadComplete(tabId, startedAt, maxWaitMs = 5000) {
+  const prov = tabProvenance.get(tabId);
+  return await new Promise((resolve) => {
+    let done = false;
+    const finish = async () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearInterval(blockPoll);
+      chrome.tabs.onUpdated.removeListener(onUpd);
+      chrome.tabs.onRemoved.removeListener(onRem);
+      try {
+        resolve(await chrome.tabs.get(tabId));
+      } catch {
+        resolve(null);
+      }
+    };
+    const onUpd = (id, info, tab) => {
+      if (id !== tabId) return;
+      if (info.status === 'complete' && tab?.url && tab.url !== 'about:blank') {
+        setTimeout(finish, 120);
+      }
+    };
+    const onRem = (id) => {
+      if (id === tabId) void finish();
+    };
+    chrome.tabs.onUpdated.addListener(onUpd);
+    chrome.tabs.onRemoved.addListener(onRem);
+    const blockPoll = setInterval(() => {
+      if (prov?.lastBlockedNav && prov.lastBlockedNav.at >= startedAt) {
+        setTimeout(finish, 100);
+      }
+    }, 60);
+    const timer = setTimeout(finish, maxWaitMs);
+  });
+}
+
 async function navigateTab(tabId, url) {
   // Seed Core-approved navigation URL into tab provenance and arm lease + debugger gates (E2/E3/G100)
   const prov = getOrInitTabProv(tabId);
@@ -537,7 +645,16 @@ async function navigateTab(tabId, url) {
   } catch {
     // Restricted internal pages cannot attach chrome.debugger; keep navigating cleanly
   }
+  const startedAt = Date.now();
+  const loadWait =
+    url && !String(url).toLowerCase().startsWith('about:blank')
+      ? waitForTabLoadComplete(tabId, startedAt, 5000)
+      : null;
   const updated = await chrome.tabs.update(tabId, { url });
+  if (loadWait) {
+    const finalTab = await loadWait;
+    if (finalTab) return serializeTab(finalTab);
+  }
   return serializeTab(updated);
 }
 
@@ -651,6 +768,7 @@ function getOrInitTabProv(tabId) {
       humanTakeover: false,
       agentInFlightUntil: 0,
       lastBlockedNav: null,
+      lastBlockedPopup: null,
       inFlightGates: new Set(),
     };
     tabProvenance.set(tabId, prov);
@@ -658,20 +776,23 @@ function getOrInitTabProv(tabId) {
   return prov;
 }
 
-// G76: Wait briefly after a click or pressEnter for any triggered Document Fetch gate check to
-// complete so we NEVER report `{ typed: true }` / `{ clicked: true }` when Core blocked the navigation!
-async function waitForBlockedNavigation(tabId, startedAt, settleMs = 150) {
+// G76 + G104: Wait briefly after a click or pressEnter for any triggered Document Fetch gate or
+// Target.attachedToTarget popup gate to complete so we NEVER report plain `{ clicked: true }`
+// when Core blocked a navigation OR blocked/closed a `window.open` popup!
+async function waitForBlockedNavigationOrPopup(tabId, startedAt, settleMs = 180) {
   const prov = getOrInitTabProv(tabId);
+  const check = () => ({
+    nav: prov.lastBlockedNav && prov.lastBlockedNav.at >= startedAt ? prov.lastBlockedNav : null,
+    popup: prov.lastBlockedPopup && prov.lastBlockedPopup.at >= startedAt ? prov.lastBlockedPopup : null,
+  });
   const deadline = Date.now() + settleMs;
   while (Date.now() < deadline) {
-    if (prov.lastBlockedNav && prov.lastBlockedNav.at >= startedAt) {
-      return prov.lastBlockedNav;
-    }
+    const cur = check();
+    if (cur.nav || cur.popup) return cur;
     if (prov.inFlightGates.size > 0) {
       await Promise.allSettled(Array.from(prov.inFlightGates));
-      if (prov.lastBlockedNav && prov.lastBlockedNav.at >= startedAt) {
-        return prov.lastBlockedNav;
-      }
+      const after = check();
+      if (after.nav || after.popup) return after;
       break;
     }
     await new Promise((r) => setTimeout(r, 25));
@@ -679,10 +800,12 @@ async function waitForBlockedNavigation(tabId, startedAt, settleMs = 150) {
   if (prov.inFlightGates.size > 0) {
     await Promise.allSettled(Array.from(prov.inFlightGates));
   }
-  if (prov.lastBlockedNav && prov.lastBlockedNav.at >= startedAt) {
-    return prov.lastBlockedNav;
-  }
-  return null;
+  return check();
+}
+
+async function waitForBlockedNavigation(tabId, startedAt, settleMs = 150) {
+  const res = await waitForBlockedNavigationOrPopup(tabId, startedAt, settleMs);
+  return res.nav;
 }
 
 const pendingGateChecks = new Map(); // reqId -> resolve({ allowed, reason })
@@ -810,19 +933,120 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
     return;
   }
 
+  if (method === 'Page.windowOpen' && params) {
+    // G104 + R13: Chrome emits `Page.windowOpen` on the opener tab whenever `window.open(...)`
+    // fires (before or even when Chrome's own popup blocker intervenes!). Gate via Core, record
+    // `lastBlockedPopup`, and log `popup_provenance_denied` so the agent and audit log always know!
+    const popupUrl = String(params.url || '').trim();
+    const prov = tabProvenance.get(tabId);
+    const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
+    if (gateActive && popupUrl && popupUrl !== 'about:blank') {
+      let releaseWinOpen = null;
+      let winOpenToken = null;
+      if (prov?.inFlightGates) {
+        winOpenToken = new Promise((resolve) => {
+          releaseWinOpen = resolve;
+        });
+        prov.inFlightGates.add(winOpenToken);
+      }
+      try {
+        const decision = await askCoreNavigationGate({
+          tabId,
+          pageUrl: prov?.origin || '',
+          targetUrl: popupUrl,
+          isForm: false,
+          isPopup: true,
+          isSubframe: false,
+          isOpenerNav: false,
+        });
+        if (!decision.allowed) {
+          const reason =
+            decision.reason || `R13 blocked unprovenanced window.open popup to ${popupUrl}`;
+          if (prov) {
+            prov.lastBlockedPopup = { url: popupUrl, reason, at: Date.now() };
+          }
+          sendToDaemon({
+            type: 'security_event',
+            eventType: 'popup_provenance_denied',
+            tabId: String(tabId),
+            url: popupUrl,
+            reason,
+          });
+        } else if (params.userGesture === false) {
+          // G104: Chrome's built-in popup blocker drops un-gestured window.open even when
+          // Core provenance would allow it — report and log clearly so the agent isn't left blind!
+          const reason = `Chrome popup blocker prevented un-gestured window.open to ${popupUrl}`;
+          if (prov) {
+            prov.lastBlockedPopup = { url: popupUrl, reason, at: Date.now() };
+          }
+          sendToDaemon({
+            type: 'security_event',
+            eventType: 'popup_blocked_by_browser',
+            tabId: String(tabId),
+            url: popupUrl,
+            reason,
+          });
+        }
+      } finally {
+        if (winOpenToken) prov?.inFlightGates?.delete(winOpenToken);
+        if (releaseWinOpen) releaseWinOpen();
+      }
+    }
+    return;
+  }
+
   if (method === 'Fetch.requestPaused' && params?.requestId) {
     const reqUrl = params.request?.url || '';
     const reqMethod = (params.request?.method || 'GET').toUpperCase();
     const postData =
       typeof params.request?.postData === 'string' ? params.request.postData.slice(0, 8192) : undefined;
+    const isResponseStage =
+      typeof params.responseStatusCode === 'number' ||
+      typeof params.responseErrorReason === 'string';
     const prov = tabProvenance.get(tabId);
 
-    // G76 + G100: Register an in-flight top-level gate token SYNCHRONOUSLY before any `await`,
-    // and release it ONLY AFTER `prov.lastBlockedNav` is recorded (eliminates microtask races
-    // with `waitForBlockedNavigation` while removing it early if the request turns out to be a subframe).
+    // Fast-path non-redirect responses (200/204/404/etc.) at Response stage with zero extra latency
+    let effectiveTargetUrl = reqUrl;
+    if (isResponseStage) {
+      let redirectTarget = null;
+      if (
+        typeof params.responseStatusCode === 'number' &&
+        params.responseStatusCode >= 300 &&
+        params.responseStatusCode < 400 &&
+        Array.isArray(params.responseHeaders)
+      ) {
+        const locHeader = params.responseHeaders.find(
+          (h) => String(h?.name || '').toLowerCase() === 'location'
+        );
+        const rawLoc = String(locHeader?.value || '').trim();
+        if (rawLoc) {
+          try {
+            redirectTarget = new URL(rawLoc, reqUrl).href;
+          } catch {
+            redirectTarget = rawLoc;
+          }
+        }
+      }
+      if (!redirectTarget) {
+        try {
+          await chrome.debugger.sendCommand(sessionTarget, 'Fetch.continueResponse', {
+            requestId: params.requestId,
+          });
+        } catch {}
+        return;
+      }
+      effectiveTargetUrl = redirectTarget;
+    }
+
+    // G76 + G100 + G104: Register an in-flight gate token SYNCHRONOUSLY before any `await`,
+    // and release it ONLY AFTER `prov.lastBlockedNav` / `prov.lastBlockedPopup` is recorded.
     let releaseInFlightGate = null;
     let inFlightToken = null;
-    if (!source?.sessionId && prov?.inFlightGates) {
+    const childMetaHint = source?.sessionId ? childSessions.get(source.sessionId) : null;
+    const trackInFlight = Boolean(
+      prov?.inFlightGates && (!source?.sessionId || !childMetaHint || childMetaHint.type === 'page')
+    );
+    if (trackInFlight) {
       inFlightToken = new Promise((resolve) => {
         releaseInFlightGate = resolve;
       });
@@ -840,12 +1064,17 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
     };
 
     try {
-      let isPopup = false;
+      let isPopup = Boolean(prov?.popupOpenerTabId);
       let isSubframe = false;
+      let popupTargetId = '';
       if (source?.sessionId) {
         const meta = await resolveChildSessionMeta(tabId, source.sessionId);
-        isPopup = meta.type === 'page';
+        isPopup = isPopup || meta.type === 'page';
+        popupTargetId = meta.targetId || '';
         isSubframe = !isPopup;
+        if (isSubframe) {
+          clearInFlightGate();
+        }
       } else {
         isSubframe = await isMainSessionSubframe(tabId, params.frameId, prov);
         if (isSubframe) {
@@ -864,13 +1093,13 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
         } catch {}
         decision = await askCoreNavigationGate({
           tabId,
-          pageUrl,
-          targetUrl: reqUrl,
-          isForm: reqMethod === 'POST',
+          pageUrl: isResponseStage ? reqUrl : pageUrl,
+          targetUrl: effectiveTargetUrl,
+          isForm: !isResponseStage && reqMethod === 'POST',
           isPopup,
           isSubframe,
           isOpenerNav: false,
-          postData,
+          postData: isResponseStage ? undefined : postData,
         });
       }
       try {
@@ -878,17 +1107,59 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
           const reason =
             decision.reason ||
             (isSubframe
-              ? `G100 blocked subframe exfiltration request to ${reqUrl}`
-              : `R11 blocked unprovenanced navigation to ${reqUrl}`);
-          if (!isSubframe && prov) {
-            prov.lastBlockedNav = { url: reqUrl, reason, at: Date.now() };
+              ? `G100 blocked subframe exfiltration request to ${effectiveTargetUrl}`
+              : isPopup
+                ? `R13 blocked unprovenanced popup navigation to ${effectiveTargetUrl}`
+                : `R11 blocked unprovenanced navigation to ${effectiveTargetUrl}`);
+          if (isPopup && prov) {
+            prov.lastBlockedPopup = { url: effectiveTargetUrl, reason, at: Date.now() };
+            if (typeof prov.popupOpenerTabId === 'number') {
+              const openerP = tabProvenance.get(prov.popupOpenerTabId);
+              if (openerP) {
+                openerP.lastBlockedPopup = { url: effectiveTargetUrl, reason, at: Date.now() };
+              }
+            }
+          } else if (!isSubframe && prov) {
+            prov.lastBlockedNav = { url: effectiveTargetUrl, reason, at: Date.now() };
           }
-          // G76: Use 'Aborted' (net::ERR_ABORTED) so Chrome cancels the blocked request cleanly
-          // BEFORE sending any bytes AND keeps the host tab open on its existing page!
+          // G76 + G105: Use 'Aborted' (net::ERR_ABORTED) so Chrome cancels the blocked request/redirect
+          // BEFORE sending a single byte to the target AND keeps the host tab open on its existing page!
           await chrome.debugger.sendCommand(sessionTarget, 'Fetch.failRequest', {
             requestId: params.requestId,
             errorReason: 'Aborted',
           });
+          // G105 + R-IDE-2: If a top-level redirect/navigation to a privileged Core/Relay/IDE origin
+          // was aborted before any safe page committed, reset the tab cleanly to `about:blank`.
+          if (
+            !isSubframe &&
+            !isPopup &&
+            (reason.includes('CONTROL_ORIGIN_FORBIDDEN') || reason.includes('IDE_ORIGIN_FORBIDDEN'))
+          ) {
+            try {
+              const curTab = await chrome.tabs.get(tabId);
+              const curUrl = String(curTab?.url || '');
+              if (
+                !curUrl ||
+                curUrl === 'about:blank' ||
+                curUrl.startsWith(effectiveTargetUrl.split('?')[0]) ||
+                curUrl.startsWith(reqUrl.split('?')[0])
+              ) {
+                await chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => {});
+              }
+            } catch {}
+          }
+          // G104: Also close blocked delayed popup targets (`about:blank` -> `w.location = exfil`)
+          if (isPopup) {
+            if (popupTargetId && popupTargetId !== prov?.mainFrameId) {
+              try {
+                await chrome.debugger.sendCommand({ tabId }, 'Target.closeTarget', {
+                  targetId: popupTargetId,
+                });
+              } catch {}
+            } else if (typeof prov?.popupOpenerTabId === 'number') {
+              await chrome.tabs.remove(tabId).catch(() => {});
+            }
+          }
           sendToDaemon({
             type: 'security_event',
             eventType: isSubframe
@@ -897,14 +1168,14 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
                 ? 'popup_provenance_denied'
                 : 'click_nav_provenance_denied',
             tabId: String(tabId),
-            url: reqUrl,
+            url: effectiveTargetUrl,
             reason,
           });
-          if (!isSubframe) {
+          if (!isSubframe && !isPopup) {
             // TK-1: Record blocked top-level navigation for the Side Panel (never inject an in-page takeover button!)
             const agentBusy = Boolean(prov && prov.agentInFlightUntil > Date.now());
             if (!agentBusy) {
-              void noteBlockedNavigation(tabId, reqUrl);
+              void noteBlockedNavigation(tabId, effectiveTargetUrl);
               chrome.runtime
                 .sendMessage({
                   type: 'uab:human_nav_blocked',
@@ -914,9 +1185,13 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
             }
           }
         } else {
-          await chrome.debugger.sendCommand(sessionTarget, 'Fetch.continueRequest', {
-            requestId: params.requestId,
-          });
+          await chrome.debugger.sendCommand(
+            sessionTarget,
+            isResponseStage ? 'Fetch.continueResponse' : 'Fetch.continueRequest',
+            {
+              requestId: params.requestId,
+            }
+          );
         }
       } catch {
         // Tab or child session may have closed
@@ -951,7 +1226,10 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
             // and nested Target.setAutoAttach (so real `page` popups opened from inside iframes
             // are still caught!), then ALWAYS resume the iframe so it never hangs.
             await chrome.debugger.sendCommand(childTarget, 'Fetch.enable', {
-              patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
+              patterns: [
+                { resourceType: 'Document', requestStage: 'Request' },
+                { resourceType: 'Document', requestStage: 'Response' },
+              ],
             });
             await chrome.debugger.sendCommand(childTarget, 'Target.setAutoAttach', {
               autoAttach: true,
@@ -973,55 +1251,78 @@ chrome.debugger.onEvent?.addListener(async (source, method, params) => {
     // Genuine `page` target (popup opened via window.open / target="_blank")
     const popupUrl = info.url || '';
     const prov = tabProvenance.get(tabId);
-    const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
-    let decision = { allowed: true, reason: '' };
-    if (gateActive && popupUrl && popupUrl !== 'about:blank') {
-      decision = await askCoreNavigationGate({
-        tabId,
-        pageUrl: prov?.origin || '',
-        targetUrl: popupUrl,
-        isForm: false,
-        isPopup: true,
-        isSubframe: false,
-        isOpenerNav: false,
+    // G104: Register synchronous in-flight popup gate so clickInTab waits for Core's decision
+    // and surfaces `popupBlocked: true` + URL to the agent!
+    let releasePopupGate = null;
+    let popupGateToken = null;
+    if (prov?.inFlightGates) {
+      popupGateToken = new Promise((resolve) => {
+        releasePopupGate = resolve;
       });
+      prov.inFlightGates.add(popupGateToken);
     }
     try {
-      if (!decision.allowed && info.targetId && info.targetId !== prov?.mainFrameId) {
-        try {
-          await chrome.debugger.sendCommand({ tabId }, 'Target.closeTarget', {
-            targetId: info.targetId,
-          });
-        } catch {
-          await chrome.debugger.sendCommand(sessionTarget, 'Target.closeTarget', {
-            targetId: info.targetId,
-          });
-        }
-        sendToDaemon({
-          type: 'security_event',
-          eventType: 'popup_provenance_denied',
-          tabId: String(tabId),
-          url: popupUrl,
-          reason: decision.reason || `R13 blocked and closed unprovenanced popup target ${popupUrl}`,
+      const gateActive = Boolean(prov?.leased || state.attachedTabs.has(tabId)) && !prov?.humanTakeover;
+      let decision = { allowed: true, reason: '' };
+      if (gateActive && popupUrl && popupUrl !== 'about:blank') {
+        decision = await askCoreNavigationGate({
+          tabId,
+          pageUrl: prov?.origin || '',
+          targetUrl: popupUrl,
+          isForm: false,
+          isPopup: true,
+          isSubframe: false,
+          isOpenerNav: false,
         });
-      } else if (childSessionId) {
-        // E1: Arm Fetch.enable (Document) + nested Target.setAutoAttach on the popup's child session
-        // BEFORE resuming it so `about:blank` -> delayed `w.location = exfil` (R13a) is ALWAYS caught!
-        const childTarget = { tabId, sessionId: childSessionId };
-        try {
-          await chrome.debugger.sendCommand(childTarget, 'Fetch.enable', {
-            patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
-          });
-          await chrome.debugger.sendCommand(childTarget, 'Target.setAutoAttach', {
-            autoAttach: true,
-            waitForDebuggerOnStart: true,
-            flatten: true,
-          });
-        } catch {}
-        await chrome.debugger.sendCommand(childTarget, 'Runtime.runIfWaitingForDebugger', {});
       }
-    } catch {
-      // Non-fatal if popup already closed
+      try {
+        if (!decision.allowed && info.targetId && info.targetId !== prov?.mainFrameId) {
+          const reason =
+            decision.reason || `R13 blocked and closed unprovenanced popup target ${popupUrl}`;
+          if (prov) {
+            prov.lastBlockedPopup = { url: popupUrl, reason, at: Date.now() };
+          }
+          try {
+            await chrome.debugger.sendCommand({ tabId }, 'Target.closeTarget', {
+              targetId: info.targetId,
+            });
+          } catch {
+            await chrome.debugger.sendCommand(sessionTarget, 'Target.closeTarget', {
+              targetId: info.targetId,
+            });
+          }
+          sendToDaemon({
+            type: 'security_event',
+            eventType: 'popup_provenance_denied',
+            tabId: String(tabId),
+            url: popupUrl,
+            reason,
+          });
+        } else if (childSessionId) {
+          // E1: Arm Fetch.enable (Document) + nested Target.setAutoAttach on the popup's child session
+          // BEFORE resuming it so `about:blank` -> delayed `w.location = exfil` (R13a) is ALWAYS caught!
+          const childTarget = { tabId, sessionId: childSessionId };
+          try {
+            await chrome.debugger.sendCommand(childTarget, 'Fetch.enable', {
+              patterns: [
+                { resourceType: 'Document', requestStage: 'Request' },
+                { resourceType: 'Document', requestStage: 'Response' },
+              ],
+            });
+            await chrome.debugger.sendCommand(childTarget, 'Target.setAutoAttach', {
+              autoAttach: true,
+              waitForDebuggerOnStart: true,
+              flatten: true,
+            });
+          } catch {}
+          await chrome.debugger.sendCommand(childTarget, 'Runtime.runIfWaitingForDebugger', {});
+        }
+      } catch {
+        // Non-fatal if popup already closed
+      }
+    } finally {
+      if (popupGateToken) prov?.inFlightGates?.delete(popupGateToken);
+      if (releasePopupGate) releasePopupGate();
     }
   }
 });
@@ -1063,7 +1364,10 @@ async function armDebuggerGates(target) {
       }
     } catch {}
     await chrome.debugger.sendCommand(target, 'Fetch.enable', {
-      patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
+      patterns: [
+        { resourceType: 'Document', requestStage: 'Request' },
+        { resourceType: 'Document', requestStage: 'Response' },
+      ],
     });
     await chrome.debugger.sendCommand(target, 'Target.setAutoAttach', {
       autoAttach: true,
@@ -1163,7 +1467,7 @@ async function evalInTab(tabId, expression) {
 // G46 (H-19): Run ALL snapshots (1st, 2nd+, refStart > 0, preserveRefs), pre-action checks,
 // and DOM actions inside a clean CDP isolated execution world so hostile page scripts cannot
 // override window.getComputedStyle, getBoundingClientRect, or prototypes to tamper with R1/actions!
-async function evalInIsolatedWorld(tabId, expression) {
+async function evalInIsolatedWorld(tabId, expression, opts = null) {
   const tree = await sendCdp(tabId, 'Page.getFrameTree', {});
   const frameId = tree?.frameTree?.frame?.id;
   if (!frameId) {
@@ -1177,12 +1481,16 @@ async function evalInIsolatedWorld(tabId, expression) {
   if (!contextId) {
     throw new Error('ISOLATED_WORLD_UNAVAILABLE: createIsolatedWorld returned no contextId');
   }
-  const res = await sendCdp(tabId, 'Runtime.evaluate', {
+  const evalParams = {
     expression,
     contextId,
     returnByValue: true,
     awaitPromise: true,
-  });
+  };
+  if (opts?.userGesture) {
+    evalParams.userGesture = true;
+  }
+  const res = await sendCdp(tabId, 'Runtime.evaluate', evalParams);
   if (res?.exceptionDetails) {
     throw new Error(
       res.exceptionDetails.exception?.description ||
@@ -1319,6 +1627,8 @@ async function runVerifiedDomAction(tabId, action) {
   const src = (await loadSnapshotScript()).trim().replace(/;+\s*$/, '');
   // Wrap in `return (\n...\n);` so leading `//` comments in snapshot-dom.js never trigger JS ASI after `return`!
   const expr = `(() => { const __BRIDGE_ACTION__ = ${JSON.stringify(action)}; return (\n${src}\n); })()`;
+  // Keep userGesture=false so Chrome's popup blocker stops window.open BEFORE any bytes leave
+  // Chrome, while CDP `Page.windowOpen` still fires and reports the exact URL to Core (G104)!
   return await evalInIsolatedWorld(tabId, expr);
 }
 
@@ -1333,6 +1643,7 @@ async function clickInTab(
   const prov = getOrInitTabProv(tabId);
   prov.leased = true;
   prov.lastBlockedNav = null;
+  prov.lastBlockedPopup = null;
   const startedAt = Date.now();
   const res = await runVerifiedDomAction(tabId, {
     op: 'click',
@@ -1342,14 +1653,22 @@ async function clickInTab(
     expectedPayloadHash: expectedPayloadHash || null,
   });
   if (res && res.clicked) {
-    const blocked = await waitForBlockedNavigation(tabId, startedAt, 150);
-    if (blocked) {
+    const blocked = await waitForBlockedNavigationOrPopup(tabId, startedAt, 220);
+    if (blocked.nav) {
       return {
         clicked: false,
         blocked: true,
         code: 'NAVIGATION_BLOCKED',
-        blockedUrl: blocked.url,
-        error: `NAVIGATION_BLOCKED: ${blocked.reason}`,
+        blockedUrl: blocked.nav.url,
+        error: `NAVIGATION_BLOCKED: ${blocked.nav.reason}`,
+      };
+    }
+    if (blocked.popup) {
+      return {
+        ...res,
+        popupBlocked: true,
+        blockedPopupUrl: blocked.popup.url,
+        popupBlockReason: blocked.popup.reason,
       };
     }
   }

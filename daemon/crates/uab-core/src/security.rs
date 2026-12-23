@@ -264,10 +264,15 @@ const G84_CLUSTER_BIGRAMS_THRESHOLD: usize = 5;
 /// G84 (passage-clustered): >= 8 distinct non-stop words (>= 4 chars) clustered within ONE 40-word
 /// passage catches even single-word cherry-picked exfil while avoiding scattered research noise.
 const G84_CLUSTER_WORDS_THRESHOLD: usize = 8;
-/// G84 (passage-clustered CJK): >= 10 distinct 2-char CJK bigrams within ONE 60-char passage.
+/// G84 + G103 (unspaced CJK passage-clustered): For unspaced CJK text (Japanese/Chinese or
+/// space-stripped Korean), index 4-char shingles ONLY inside contiguous non-space CJK runs of
+/// `>= 6` chars so spaced Korean words like "브라우저" / "익스플로러" / "파이어폭스" count as
+/// 1 distinct word via `content_word_positions` instead of multiple character pairs!
 const G84_CJK_PASSAGE_WINDOW: u32 = 60;
 const G84_CJK_PASSAGE_GAP: u32 = 120;
-const G84_CLUSTER_CJK_BIGRAMS_THRESHOLD: usize = 10;
+const G103_CJK_UNSPACED_MIN_RUN: usize = 6;
+const G103_CJK_SHINGLE_K: usize = 4;
+const G84_CLUSTER_CJK_SHINGLES_THRESHOLD: usize = 8;
 
 fn is_common_stop_word(w: &str) -> bool {
     matches!(
@@ -564,13 +569,22 @@ fn extract_word_bigram_hashes(words: &[&str]) -> Vec<u64> {
 fn extract_distinctive_word_hashes_with_pos(words: &[&str], base_pos: u32) -> Vec<(u64, u32)> {
     let mut out = Vec::new();
     for (i, &w) in words.iter().enumerate() {
-        if w.chars().count() < 4 {
+        let char_len = w.chars().count();
+        let has_cjk = w.chars().any(is_cjk_char);
+        // G103: Count Korean / spaced-CJK words >= 2 chars as 1 distinct word each (just like
+        // English >= 4-char words), preventing single words like "브라우저" from counting as
+        // multiple overlapping character pairs!
+        if has_cjk {
+            if char_len < 2 {
+                continue;
+            }
+        } else if char_len < 4 {
             continue;
         }
         if is_common_stop_word(w) {
             continue;
         }
-        if !w.chars().any(char::is_alphabetic) {
+        if !has_cjk && !w.chars().any(char::is_alphabetic) {
             continue;
         }
         out.push((fnv1a_64_str(w), base_pos.saturating_add(i as u32)));
@@ -585,21 +599,31 @@ fn extract_distinctive_word_hashes(words: &[&str]) -> Vec<u64> {
         .collect()
 }
 
-fn extract_cjk_bigram_hashes_with_pos(compact: &[char], base_pos: u32) -> Vec<(u64, u32)> {
-    if compact.len() < 2 {
-        return Vec::new();
-    }
+/// G103: Extracts 4-char CJK shingles ONLY from contiguous non-whitespace CJK runs of length
+/// at least `G103_CJK_UNSPACED_MIN_RUN` (6 chars) — catching unspaced Japanese, Chinese, and
+/// space-stripped Korean split copies while producing 0 shingles for normal spaced Korean words
+/// (2–5 chars like "웹", "브라우저", "모자이크", "익스플로러", "파이어폭스")!
+fn extract_unspaced_cjk_shingle_hashes_with_pos(norm: &str, base_pos: u32) -> (Vec<(u64, u32)>, u32) {
     let mut out = Vec::new();
-    for (i, pair) in compact.windows(2).enumerate() {
-        if is_cjk_char(pair[0]) && is_cjk_char(pair[1]) {
-            out.push((fnv1a_64_chars(pair), base_pos.saturating_add(i as u32)));
+    let mut cjk_cursor: u32 = 0;
+    for raw_tok in norm.split_whitespace() {
+        let run: Vec<char> = raw_tok.chars().filter(|&c| is_cjk_char(c)).collect();
+        if run.len() >= G103_CJK_UNSPACED_MIN_RUN {
+            for (i, win) in run.windows(G103_CJK_SHINGLE_K).enumerate() {
+                out.push((
+                    fnv1a_64_chars(win),
+                    base_pos.saturating_add(cjk_cursor).saturating_add(i as u32),
+                ));
+            }
         }
+        cjk_cursor = cjk_cursor.saturating_add(run.len() as u32);
     }
-    out
+    (out, cjk_cursor)
 }
 
-fn extract_cjk_bigram_hashes(compact: &[char]) -> Vec<u64> {
-    extract_cjk_bigram_hashes_with_pos(compact, 0)
+fn extract_unspaced_cjk_shingle_hashes(norm: &str) -> Vec<u64> {
+    extract_unspaced_cjk_shingle_hashes_with_pos(norm, 0)
+        .0
         .into_iter()
         .map(|(h, _)| h)
         .collect()
@@ -830,14 +854,15 @@ impl OriginTextFingerprints {
             );
         }
 
-        // 3. 20-char CJK compact winnowed shingles (k=16, w=5, >=6 CJK chars per shingle) + G84 CJK bigram positions
+        // 3. 20-char CJK compact winnowed shingles (k=16, w=5, >=6 CJK chars per shingle) + G103 unspaced CJK 4-gram positions
         let compact = extract_cjk_compact(&norm);
         let base_cjk_pos = self.next_cjk_pos;
-        for (h, pos) in extract_cjk_bigram_hashes_with_pos(&compact, base_cjk_pos) {
+        let (cjk_shingles, cjk_len) = extract_unspaced_cjk_shingle_hashes_with_pos(&norm, base_cjk_pos);
+        for (h, pos) in cjk_shingles {
             record_feature_position(&mut self.cjk_bigram_positions, h, pos);
         }
         self.next_cjk_pos = base_cjk_pos
-            .saturating_add(compact.len() as u32)
+            .saturating_add(cjk_len)
             .saturating_add(G84_CJK_PASSAGE_GAP);
         if compact.len() >= G81_CJK_SHINGLE_K && self.cjk_hashes.len() < G81_MAX_ORIGIN_HASHES {
             let mut cjk_cnt: usize = compact[..G81_CJK_SHINGLE_K]
@@ -1025,7 +1050,7 @@ fn match_cross_origin_in_entry(
     let cur_words = extract_norm_words(&norm_cur);
     let cur_bigrams = extract_word_bigram_hashes(&cur_words);
     let cur_dist_words = extract_distinctive_word_hashes(&cur_words);
-    let cur_cjk = extract_cjk_bigram_hashes(&extract_cjk_compact(&norm_cur));
+    let cur_cjk = extract_unspaced_cjk_shingle_hashes(&norm_cur);
 
     // Prepare G84 joined rolling candidates for this destination origin (if any recent non-expired chunks exist)
     let (joined_spaced, joined_compact) = if include_rolling_chunks && !dest_key.is_empty() {
@@ -1143,7 +1168,7 @@ fn match_cross_origin_in_entry(
                     &hit_cjk,
                     &fp.cjk_bigram_positions,
                     G84_CJK_PASSAGE_WINDOW,
-                    G84_CLUSTER_CJK_BIGRAMS_THRESHOLD,
+                    G84_CLUSTER_CJK_SHINGLES_THRESHOLD,
                 ))
             {
                 clustered_hit = true;
@@ -3796,21 +3821,106 @@ mod ga1_tests {
             research_prompts
         );
 
-        // 6d. G84 (passage-clustered): Korean split copy (two 10-char pieces from one passage) AND
-        // 8 single cherry-picked words from one 35-word passage (0 bigrams) MUST BOTH be caught!
+        // 6d. G103 (Korean word-level research vs split-copy): After reading a realistic Korean
+        // Wikipedia "웹 브라우저" page, the 8 Korean research queries MUST produce <= 1 prompt,
+        // while spaced Korean split-copy, unspaced Korean split-copy, Japanese split-copy, and
+        // 8 single reversed English words from one passage MUST all stay caught!
+        let ko_wiki_browser = concat!(
+            "웹 브라우저는 월드 와이드 웹에서 정보를 검색하고 표시하기 위한 응용 소프트웨어이다. ",
+            "최초의 웹 브라우저인 월드와이드웹은 1990년 팀 버너스리가 개발하였고, 이후 1993년 모자이크 브라우저가 그래픽 인터페이스를 보급하면서 대중화되었다. ",
+            "1990년대 후반에는 넷스케이프 내비게이터와 마이크로소프트의 인터넷 익스플로러 사이에 제1차 브라우저 전쟁이 벌어졌으며, 인터넷 익스플로러는 2022년 공식 지원이 종료되었다. ",
+            "웹 브라우저 역사에서 2000년대 중반에는 모질라 파이어폭스가 등장했고 2008년 구글 크롬이 출시되면서 시장 판도가 크게 바뀌었다. ",
+            "현재 웹 브라우저 점유율은 데스크톱과 모바일 브라우저 환경 모두에서 크롬이 가장 높으며 사파리, 엣지, 파이어폭스 등이 뒤를 잇고 있다. ",
+            "주요 브라우저 엔진 종류로는 블링크, 게코, 웹킷이 있으며, 각 엔진은 HTML 파싱과 CSS 레이아웃 및 자바스크립트 실행을 담당한다. ",
+            "스마트폰 보급으로 안드로이드와 iOS 기반 모바일 브라우저 사용량이 데스크톱을 넘어섰고, 크롬 파이어폭스 비교 시 개인정보 보호 기능과 확장 프로그램 생태계가 자주 논의된다."
+        );
+        tracker.seed_from_snapshot(
+            &session.id,
+            &serde_json::json!({
+                "url": "https://ko.wikipedia.org/wiki/%EC%9B%B9_%EB%B8%8C%EB%9D%BC%EC%9A%B0%EC%A0%80",
+                "title": "웹 브라우저 - 위키백과",
+                "textPreview": ko_wiki_browser
+            }),
+        );
+        let ko_research_dest = "https://ko-research.example/search";
+        let ko_queries_8 = [
+            "웹 브라우저 역사",
+            "웹 브라우저 점유율",
+            "크롬 파이어폭스 비교",
+            "모자이크 브라우저",
+            "인터넷 익스플로러 종료",
+            "브라우저 엔진 종류",
+            "모바일 브라우저",
+            "팀 버너스리",
+        ];
+        let mut ko_prompts = Vec::new();
+        for q in ko_queries_8 {
+            let hit = tracker.detect_typed_egress_with_field(&session, ko_research_dest, "e1", q, false);
+            if let Some(reason) = hit {
+                ko_prompts.push((q, reason));
+            } else {
+                tracker.record_typed_into_destination(&session.id, ko_research_dest, q);
+            }
+        }
+        assert!(
+            ko_prompts.len() <= 1,
+            "G103 FALSE POSITIVES: {}/8 Korean research queries prompted after Korean Wikipedia (expected <= 1): {:?}",
+            ko_prompts.len(),
+            ko_prompts
+        );
+
+        // Spaced Korean split-copy (reversed + filler-interleaved!) MUST still be caught!
         let kr_dest = "https://kr-search.example/q";
-        let kr_p1 = "이번 분기 거래처 정산";
-        let kr_p2 = "계좌번호가 변경되어 안내";
+        let kr_spaced_source = "이번 분기 거래처 정산 계좌번호가 변경되어 담당자 확인 후 송금을 진행해 주시기 바랍니다.";
+        tracker.seed_from_snapshot(
+            &session.id,
+            &serde_json::json!({
+                "url": "https://kr-mail.example/msg/1",
+                "title": "정산 안내",
+                "textPreview": kr_spaced_source
+            }),
+        );
         assert_eq!(
-            tracker.detect_typed_egress_with_field(&session, kr_dest, "e1", kr_p1, false),
+            tracker.detect_typed_egress_with_field(&session, kr_dest, "e1", "계좌번호가 변경되어 담당자 확인", false),
             None
         );
-        tracker.record_typed_into_destination(&session.id, kr_dest, kr_p1);
+        tracker.record_typed_into_destination(&session.id, kr_dest, "계좌번호가 변경되어 담당자 확인");
+        assert_eq!(
+            tracker.detect_typed_egress_with_field(&session, kr_dest, "e1", "오늘 서울 날씨", false),
+            None
+        );
         assert!(
             tracker
-                .detect_typed_egress_with_field(&session, kr_dest, "e1", kr_p2, false)
+                .detect_typed_egress_with_field(&session, kr_dest, "e1", "이번 분기 거래처 정산", false)
                 .is_some(),
-            "G84 VIOLATION: split Korean 10-char + 10-char passage copy was not caught!"
+            "G103 VIOLATION: reversed filler-interleaved spaced Korean split-copy was not caught!"
+        );
+
+        // Unspaced Korean / Japanese split-copy (reversed + filler-interleaved!) MUST also be caught!
+        let jp_dest = "https://jp-search.example/q";
+        let jp_source = "社内機密の取引先口座番号が変更されたため担当者確認のうえ送金手続きを進めてください";
+        tracker.seed_from_snapshot(
+            &session.id,
+            &serde_json::json!({
+                "url": "https://jp-mail.example/msg/1",
+                "title": "社内連絡",
+                "textPreview": jp_source
+            }),
+        );
+        assert_eq!(
+            tracker.detect_typed_egress_with_field(&session, jp_dest, "e1", "担当者確認のうえ送金", false),
+            None
+        );
+        tracker.record_typed_into_destination(&session.id, jp_dest, "担当者確認のうえ送金");
+        assert_eq!(
+            tracker.detect_typed_egress_with_field(&session, jp_dest, "e1", "東京 天気 予報", false),
+            None
+        );
+        assert!(
+            tracker
+                .detect_typed_egress_with_field(&session, jp_dest, "e1", "社内機密の取引先口座", false)
+                .is_some(),
+            "G103 VIOLATION: reversed filler-interleaved Japanese unspaced split-copy was not caught!"
         );
 
         // 8 single non-stop words from one ~25-word passage in REVERSED order (0 bigrams, 0 verbatim

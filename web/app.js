@@ -185,6 +185,7 @@ function startInlineRename(targetEl, currentValue, onSave, maxLen = 80) {
     input.addEventListener(evt, (ev) => ev.stopPropagation());
   }
   input.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === 'Enter') {
       ev.preventDefault();
       ev.stopPropagation();

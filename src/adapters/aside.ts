@@ -141,6 +141,38 @@ export function extractLastTurnPromptFromInspect(inspected: {
   };
 }
 
+export function isAsideSessionMissingError(err?: string): boolean {
+  if (!err) return false;
+  return /session\b[^.\n]*not found|not found[^.\n]*\bsession|no such session|unknown session|invalid session|session[^.\n]*does not exist|session[^.\n]*(?:deleted|archived)|\b404\b/i.test(
+    err,
+  );
+}
+
+export function classifyAsideSessionLiveness(inspected: {
+  ok: boolean;
+  session?: Record<string, unknown>;
+  error?: string;
+}): {
+  state: 'active' | 'archived' | 'deleted' | 'unknown';
+  reason?: string;
+} {
+  if (!inspected.ok) {
+    if (isAsideSessionMissingError(inspected.error)) {
+      return { state: 'deleted', reason: 'Aside session deleted or not found' };
+    }
+    return { state: 'unknown' };
+  }
+  const s = inspected.session ?? {};
+  const status = String(s.status ?? '').toLowerCase();
+  if (status === 'deleted' || s.deleted === true || Boolean(s.deletedAt)) {
+    return { state: 'deleted', reason: 'Aside session deleted' };
+  }
+  if (status === 'archived' || s.archived === true || Boolean(s.archivedAt)) {
+    return { state: 'archived', reason: 'Aside session archived' };
+  }
+  return { state: 'active' };
+}
+
 export class AsideAdapter {
   constructor(
     private binPath: string | null,

@@ -692,19 +692,101 @@
     return res;
   };
 
-  // G47 (H-20): Collect current non-password field values from an owning `<form>` or nearest
-  // enclosing composer container so clicking "Send" binds the exact message text in `CheckoutState`
-  // AND displays it on the approval card (never reading password inputs!).
+  // G59: Synchronous standard FIPS 180-4 SHA-256 (UTF-8) so pre-click DOM verification matches
+  // Rust Core's `sha256_hex` byte-for-byte with cryptographic collision resistance.
+  const SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const utf8Bytes = (str) => {
+    const s = String(str ?? '');
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s);
+    const out = [];
+    for (let i = 0; i < s.length; i++) {
+      let c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        const lo = s.charCodeAt(++i);
+        c = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00);
+      }
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return new Uint8Array(out);
+  };
+  const sha256Hex = (str) => {
+    const data = utf8Bytes(str);
+    const bitLenHi = Math.floor((data.length * 8) / 0x100000000);
+    const bitLenLo = (data.length * 8) >>> 0;
+    const padLen = ((data.length + 9 + 63) & ~63);
+    const buf = new Uint8Array(padLen);
+    buf.set(data);
+    buf[data.length] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, bitLenHi, false);
+    dv.setUint32(padLen - 4, bitLenLo, false);
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Int32Array(64);
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getInt32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) | 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+      h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('');
+  };
+
+  // G47 (H-20) + G55 + G57 + G59: Collect current non-password field values (plus attached files and
+  // hidden inputs for forms) from an owning `<form>` or nearest enclosing composer container.
+  // - Never strips message text (no colon-prefix regex stripping!) and never truncates at 300 chars.
+  // - Binds visible fields + attached files + hidden inputs into a canonical UTF-8 payload hashed
+  //   with standard SHA-256 (matching Rust Core byte-for-byte).
+  // - Flags `hasNonEmptyMessageBox` when a message/chat composer box contains non-empty text so
+  //   clicking ANY submit button in that form (e.g. "Attach") is gated as a send (G55).
   const COMPOSER_FIELD_SEL =
     'textarea, input, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]';
+  const SEARCH_FIELD_RE = /\b(search|filter|find|lookup|query|keyword|keywords)\b/i;
+  const MESSAGE_FIELD_RE = /\b(message|msg|chat|reply|comment|post|compose|body|note|caption|status|dm|slack|channel|thread|feedback|review|memo)\b/i;
   const collectComposerPayload = (el, ownerForm, excludeEl = null) => {
+    const empty = {
+      preview: undefined,
+      payload: undefined,
+      hash: undefined,
+      totalChars: undefined,
+      attachedFiles: undefined,
+      visibleFormSummary: undefined,
+      hasNonEmptyMessageBox: false,
+    };
     let scope = ownerForm;
     if (!scope) {
       const isBtnLike =
         el.tagName === 'BUTTON' ||
         (el.tagName === 'INPUT' && /^(submit|button|image)$/i.test(el.type || '')) ||
         (el.getAttribute('role') || '').toLowerCase() === 'button';
-      if (!isBtnLike) return { preview: undefined, hash: undefined };
+      if (!isBtnLike) return empty;
       const ownNorm = normLow(computeOwnLabel(el).labelOut);
       let anc = el.parentElement;
       for (let depth = 0; depth < 4 && anc && anc !== document.body && anc !== document.documentElement; depth++) {
@@ -717,21 +799,49 @@
         anc = anc.parentElement;
       }
     }
-    if (!scope) return { preview: undefined, hash: undefined };
+    if (!scope) return empty;
     const rawFields =
       scope.tagName === 'FORM'
         ? Array.from(scope.elements || [])
         : Array.from(scope.querySelectorAll(COMPOSER_FIELD_SEL));
-    const pairs = [];
-    const nonEmptyPreview = [];
+    const visiblePairs = [];
+    const hiddenPairs = [];
+    const attachedFiles = [];
+    const nonEmptyEntries = [];
+    let hasNonEmptyMessageBox = false;
     for (const f of rawFields) {
       if (f === excludeEl) continue;
       if (!f || f.nodeType !== 1 || f.disabled) continue;
       const tag = f.tagName;
       if (tag === 'BUTTON' || tag === 'FIELDSET' || tag === 'OUTPUT') continue;
+      const key = normLow(
+        f.getAttribute('name') ||
+          f.getAttribute('aria-label') ||
+          f.getAttribute('placeholder') ||
+          f.id ||
+          tag.toLowerCase()
+      ).slice(0, 48);
       if (tag === 'INPUT') {
         const itype = (f.getAttribute('type') || 'text').toLowerCase();
-        if (/^(password|hidden|submit|button|image|reset|file)$/.test(itype)) continue;
+        if (itype === 'password' || /^(submit|button|image|reset)$/.test(itype)) continue;
+        if (itype === 'hidden') {
+          hiddenPairs.push([key, String(f.value ?? '')]);
+          continue;
+        }
+        if (itype === 'file') {
+          const names = Array.from(f.files || [])
+            .map((file) => String(file && file.name ? file.name : '').trim())
+            .filter(Boolean);
+          if (names.length === 0 && f.value) {
+            const base = String(f.value).replace(/^.*[\\/]/, '').trim();
+            if (base) names.push(base);
+          }
+          for (const nm of names) {
+            attachedFiles.push(nm);
+          }
+          visiblePairs.push([key || 'file', names.join(',')]);
+          continue;
+        }
       }
       if (isElementHidden(f)) continue;
       let val = '';
@@ -746,31 +856,72 @@
       } else if (f.isContentEditable || (f.getAttribute('role') || '').toLowerCase() === 'textbox') {
         val = String(f.textContent ?? '');
       }
-      const key = normLow(
-        f.getAttribute('name') ||
-          f.getAttribute('aria-label') ||
-          f.getAttribute('placeholder') ||
-          f.id ||
-          tag.toLowerCase()
-      ).slice(0, 40);
-      pairs.push([key, val]);
-      const trimmed = val.replace(/\s+/g, ' ').trim();
+      visiblePairs.push([key, val]);
+      const trimmed = val.trim();
       if (trimmed) {
-        nonEmptyPreview.push(key && pairs.length > 1 ? key + ': ' + trimmed : trimmed);
+        nonEmptyEntries.push({ key, val });
+        const itype = tag === 'INPUT' ? (f.getAttribute('type') || 'text').toLowerCase() : '';
+        const hints = [
+          f.getAttribute('name') || '',
+          f.getAttribute('aria-label') || '',
+          f.getAttribute('placeholder') || '',
+          f.id || '',
+        ].join(' ');
+        const isSearchLike = itype === 'search' || SEARCH_FIELD_RE.test(hints);
+        const isEditableBox =
+          tag === 'TEXTAREA' ||
+          f.isContentEditable ||
+          (f.getAttribute('role') || '').toLowerCase() === 'textbox';
+        if (!isSearchLike && (isEditableBox || MESSAGE_FIELD_RE.test(hints))) {
+          hasNonEmptyMessageBox = true;
+        }
       }
     }
-    if (pairs.length === 0) return { preview: undefined, hash: undefined };
-    const canonical = pairs.map(([k, v]) => k + '=' + v).join('\u001f');
-    const preview =
-      nonEmptyPreview.length > 0
-        ? (nonEmptyPreview.length === 1
-            ? nonEmptyPreview[0].replace(/^[^:]{1,40}:\s*/, '')
-            : nonEmptyPreview.join(' | ')
-          ).slice(0, 300)
+    if (visiblePairs.length === 0 && hiddenPairs.length === 0 && attachedFiles.length === 0) {
+      return empty;
+    }
+    const payloadParts = [];
+    for (const [k, v] of visiblePairs) payloadParts.push('v:' + k + '=' + v);
+    if (attachedFiles.length > 0) payloadParts.push('f:' + attachedFiles.join('\u001e'));
+    for (const [k, v] of hiddenPairs) payloadParts.push('h:' + k + '=' + v);
+    const canonical = payloadParts.join('\u001f');
+    const safeCanonical = canonical.length > 65536 ? canonical.slice(0, 65536) : canonical;
+
+    // G57: NEVER strip user text before colons! Preserve verbatim full message text up to 16384 chars
+    // and report the exact true total character count.
+    let preview;
+    let totalChars;
+    if (nonEmptyEntries.length === 1) {
+      const fullVal = nonEmptyEntries[0].val;
+      totalChars = fullVal.length;
+      preview = fullVal.length > 16384 ? fullVal.slice(0, 16384) : fullVal;
+    } else if (nonEmptyEntries.length > 1) {
+      const joined = nonEmptyEntries
+        .map((e) => (e.key ? e.key + ': ' + e.val : e.val))
+        .join('\n');
+      totalChars = joined.length;
+      preview = joined.length > 16384 ? joined.slice(0, 16384) : joined;
+    }
+
+    const visibleFormSummary =
+      nonEmptyEntries.length > 0
+        ? nonEmptyEntries
+            .map((e) => {
+              const singleLine = e.val.replace(/\s+/g, ' ').trim();
+              return e.key ? e.key + ': ' + singleLine : singleLine;
+            })
+            .join(' | ')
+            .slice(0, 1200)
         : undefined;
+
     return {
       preview,
-      hash: hashText(canonical),
+      payload: safeCanonical,
+      hash: sha256Hex(safeCanonical),
+      totalChars,
+      attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
+      visibleFormSummary,
+      hasNonEmptyMessageBox,
     };
   };
 
@@ -964,6 +1115,7 @@
     let formAction;
     let formOwnAction;
     let submitParam;
+    let submitsForm = false;
     if (ownerForm) {
       const rawFormOwn = ownerForm.getAttribute('action');
       if (rawFormOwn) {
@@ -971,8 +1123,11 @@
           formOwnAction = new URL(rawFormOwn, location.href).href;
         } catch {}
       }
+      const btnType = (el.getAttribute('type') || '').toLowerCase();
       const isSubmitControl =
-        el.tagName === 'BUTTON' || (el.tagName === 'INPUT' && /^(submit|image)$/i.test(el.type));
+        (el.tagName === 'BUTTON' && btnType !== 'button' && btnType !== 'reset') ||
+        (el.tagName === 'INPUT' && /^(submit|image)$/i.test(el.type));
+      submitsForm = isSubmitControl;
       if (isSubmitControl) {
         const sn = el.getAttribute('name') || '';
         const sv = el.getAttribute('value') || '';
@@ -1014,10 +1169,16 @@
         el.isContentEditable ||
         (el.getAttribute('role') || '').toLowerCase() === 'textbox'
     );
-    // G47 (H-20): Capture live composer/form field values on button clicks (to bind & display message text
-    // on "Send" clicks) AND other form fields on text inputs (so Enter binds the whole form!).
+    // G47 + G55 + G57 + G59: Capture live composer/form field values, attached files, hidden fields,
+    // and message-box presence on button clicks AND on form text inputs (for Enter submit).
     let composerPreview;
+    let composerPayload;
     let composerHash;
+    let composerTotalChars;
+    let attachedFiles;
+    let visibleFormSummary;
+    let hasNonEmptyMessageBox = false;
+    let otherFormFieldsPayload;
     let otherFormFieldsHash;
     const isButtonOrSubmit =
       el.tagName === 'BUTTON' ||
@@ -1026,10 +1187,18 @@
     if (isButtonOrSubmit) {
       const payload = collectComposerPayload(el, ownerForm, null);
       composerPreview = payload.preview;
+      composerPayload = payload.payload;
       composerHash = payload.hash;
+      composerTotalChars = payload.totalChars;
+      attachedFiles = payload.attachedFiles;
+      visibleFormSummary = payload.visibleFormSummary;
+      hasNonEmptyMessageBox = Boolean(payload.hasNonEmptyMessageBox);
     } else if (ownerForm && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
       const other = collectComposerPayload(el, ownerForm, el);
+      otherFormFieldsPayload = other.payload;
       otherFormFieldsHash = other.hash;
+      attachedFiles = other.attachedFiles;
+      visibleFormSummary = other.visibleFormSummary;
     }
     return {
       label: labelOut,
@@ -1041,12 +1210,19 @@
       formAction: formAction || undefined,
       formOwnAction: formOwnAction && formOwnAction !== formAction ? formOwnAction : undefined,
       inForm: Boolean(ownerForm) || undefined,
+      submitsForm: submitsForm || undefined,
+      hasNonEmptyMessageBox: hasNonEmptyMessageBox || undefined,
       isMultilineOrEditable: isMultilineOrEditable || undefined,
       formSubmitLabel,
       formSubmitContext,
       formSubmitDisplayContext,
       composerPreview,
+      composerPayload,
       composerHash,
+      composerTotalChars,
+      attachedFiles,
+      visibleFormSummary,
+      otherFormFieldsPayload,
       otherFormFieldsHash,
       context: contextOut,
       displayContext: displayContext && displayContext !== contextOut ? displayContext : undefined,
@@ -1349,12 +1525,19 @@
         formAction: meta.formAction,
         formOwnAction: meta.formOwnAction,
         inForm: meta.inForm,
+        submitsForm: meta.submitsForm,
+        hasNonEmptyMessageBox: meta.hasNonEmptyMessageBox,
         isMultilineOrEditable: meta.isMultilineOrEditable,
         formSubmitLabel: meta.formSubmitLabel,
         formSubmitContext: meta.formSubmitContext,
         formSubmitDisplayContext: meta.formSubmitDisplayContext,
         composerPreview: meta.composerPreview,
+        composerPayload: meta.composerPayload,
         composerHash: meta.composerHash,
+        composerTotalChars: meta.composerTotalChars,
+        attachedFiles: meta.attachedFiles,
+        visibleFormSummary: meta.visibleFormSummary,
+        otherFormFieldsPayload: meta.otherFormFieldsPayload,
         otherFormFieldsHash: meta.otherFormFieldsHash,
         x: Math.round(rect.x + rect.width / 2),
         y: Math.round(rect.y + rect.height / 2),
@@ -1391,12 +1574,19 @@
         formAction: meta.formAction,
         formOwnAction: meta.formOwnAction,
         inForm: meta.inForm,
+        submitsForm: meta.submitsForm,
+        hasNonEmptyMessageBox: meta.hasNonEmptyMessageBox,
         isMultilineOrEditable: meta.isMultilineOrEditable,
         formSubmitLabel: meta.formSubmitLabel,
         formSubmitContext: meta.formSubmitContext,
         formSubmitDisplayContext: meta.formSubmitDisplayContext,
         composerPreview: meta.composerPreview,
+        composerPayload: meta.composerPayload,
         composerHash: meta.composerHash,
+        composerTotalChars: meta.composerTotalChars,
+        attachedFiles: meta.attachedFiles,
+        visibleFormSummary: meta.visibleFormSummary,
+        otherFormFieldsPayload: meta.otherFormFieldsPayload,
         otherFormFieldsHash: meta.otherFormFieldsHash,
         x: Math.round(rect.x + rect.width / 2),
         y: Math.round(rect.y + rect.height / 2),

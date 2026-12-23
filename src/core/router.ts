@@ -419,8 +419,11 @@ export class BridgeRouter extends EventEmitter {
     if (!previous) return null;
     let updated = this.store.updateBinding(id, patch);
     if (!updated) return null;
-    // Rotate channel token whenever a previously revoked binding is reconnected
-    if (previous.status === 'revoked' && updated.status === 'active') {
+    // Rotate channel token whenever a previously revoked or invalid binding is reconnected
+    if (
+      (previous.status === 'revoked' || previous.status === 'invalid') &&
+      updated.status === 'active'
+    ) {
       updated = this.store.rotateChannelToken(id) ?? updated;
     }
     const audit = this.store.recordAudit({
@@ -430,6 +433,57 @@ export class BridgeRouter extends EventEmitter {
       allowed: true,
       reason: `Updated binding "${updated.name}" (status=${updated.status}, direction=${updated.direction})`,
       details: patch as Record<string, unknown>,
+    });
+    this.emitEvent('binding:updated', updated);
+    this.emitEvent('audit:created', audit);
+    return updated;
+  }
+
+  /**
+   * Marks a binding invalid when one of its bound Aside or Antigravity sessions is
+   * archived or deleted: flips status to `invalid`, records `invalidReason`, rotates the
+   * channel token so stale tokens stop working, fails any pending queued deliveries, and
+   * broadcasts `binding:updated` to Control Center.
+   */
+  invalidateBinding(
+    id: string,
+    reason: string,
+    actor = 'system',
+  ): SessionBinding | null {
+    const previous = this.store.getBindingById(id);
+    if (!previous) return null;
+    if (previous.status === 'invalid' && previous.invalidReason === reason) {
+      return previous;
+    }
+    let updated = this.store.updateBinding(id, {
+      status: 'invalid',
+      invalidReason: reason,
+    });
+    if (!updated) return null;
+    updated = this.store.rotateChannelToken(id) ?? updated;
+    this.resetAutoHops(updated.id);
+
+    // Fail any pending queued/handed_off deliveries for this dead channel so DeliveryWorker stops retrying
+    const pending = this.store
+      .listPendingDeliveries()
+      .filter((m) => m.bindingId === updated!.id);
+    for (const m of pending) {
+      const failed = this.store.updateDelivery(m.id, {
+        deliveryState: 'failed',
+        deliveryStatus: 'failed',
+        nextAttemptAt: null,
+        deliveryDetail: `Binding invalidated: ${reason}`,
+      });
+      if (failed) this.emitEvent('message:updated', failed);
+    }
+
+    const audit = this.store.recordAudit({
+      eventType: 'binding_invalidated',
+      actor,
+      bindingId: updated.id,
+      allowed: true,
+      reason: `Marked binding "${updated.name}" invalid: ${reason}`,
+      details: { previousStatus: previous.status, invalidReason: reason },
     });
     this.emitEvent('binding:updated', updated);
     this.emitEvent('audit:created', audit);
@@ -588,8 +642,10 @@ export class BridgeRouter extends EventEmitter {
   }
 
   /**
-   * Reconnects a paused/revoked binding with a fresh channel token and queues
+   * Reconnects a paused/revoked/invalid binding with a fresh channel token and queues
    * a token-free reconnect notice for the bound Aside session.
+   * For previously invalid bindings, re-checks endpoint liveness first so deleted/still-archived
+   * sessions fail with a clear error instead of reviving a dead channel.
    */
   async reconnectBinding(
     id: string,
@@ -601,7 +657,20 @@ export class BridgeRouter extends EventEmitter {
     handshakeDetail?: string;
     error?: string;
   }> {
-    const updated = this.updateBinding(id, { status: 'active' }, actor);
+    const existing = this.store.getBindingById(id);
+    if (!existing) {
+      return { ok: false, error: `Binding "${id}" not found.` };
+    }
+    if (existing.status === 'invalid') {
+      const deadReason = await this.checkBindingDeadReason(existing);
+      if (deadReason) {
+        return {
+          ok: false,
+          error: `Cannot reconnect "${existing.name}": ${deadReason}.`,
+        };
+      }
+    }
+    const updated = this.updateBinding(id, { status: 'active', invalidReason: null }, actor);
     if (!updated) {
       return { ok: false, error: `Binding "${id}" not found.` };
     }
@@ -655,6 +724,32 @@ export class BridgeRouter extends EventEmitter {
       binding: updated,
       handshakeDetail: 'Queued reconnect notice for Aside delivery.',
     };
+  }
+
+  async checkBindingDeadReason(binding: SessionBinding): Promise<string | null> {
+    const { classifyAsideSessionLiveness } = await import('../adapters/aside.js');
+    for (const ep of getEndpointsForApp(binding, 'aside')) {
+      if (!this.aside.getBinaryPath()) continue;
+      const inspected = await this.aside.inspectSession(ep.sessionId);
+      const live = classifyAsideSessionLiveness(inspected);
+      if (live.state === 'archived' || live.state === 'deleted') {
+        return live.reason ?? `Aside session ${live.state}`;
+      }
+    }
+    const agyEndpoints = getEndpointsForApp(binding, 'antigravity');
+    if (agyEndpoints.length > 0) {
+      const activeIds = await this.antigravity.listActiveConversationIds(200);
+      for (const ep of agyEndpoints) {
+        const live = await this.antigravity.checkConversationLiveness(
+          ep.sessionId,
+          activeIds,
+        );
+        if (live.state === 'archived' || live.state === 'deleted') {
+          return live.reason ?? `Antigravity conversation ${live.state}`;
+        }
+      }
+    }
+    return null;
   }
 
   deleteBinding(id: string, actor = 'operator'): boolean {

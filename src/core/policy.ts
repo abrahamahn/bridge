@@ -25,6 +25,7 @@ export interface PolicyDecision {
     | 'UNBOUND_SESSION'
     | 'BINDING_PAUSED'
     | 'BINDING_REVOKED'
+    | 'BINDING_INVALID'
     | 'BINDING_EXPIRED'
     | 'DIRECTION_FORBIDDEN'
     | 'AMBIGUOUS_BINDING';
@@ -50,6 +51,15 @@ export class SessionPolicyEngine {
     sessionId: string,
     action: PolicyAction,
   ): PolicyDecision {
+    if (binding.status === 'invalid') {
+      return this.deny(
+        actor,
+        sessionId,
+        binding.id,
+        'BINDING_INVALID',
+        `Binding "${binding.name}" is invalid (${binding.invalidReason || 'a bound session was archived or deleted'}).`,
+      );
+    }
     if (binding.status === 'revoked') {
       return this.deny(
         actor,
@@ -130,7 +140,7 @@ export class SessionPolicyEngine {
     if (!conversationId.trim()) return [];
     return this.store
       .listBindings({ antigravityConversationId: conversationId.trim() })
-      .filter((b) => b.status !== 'revoked');
+      .filter((b) => b.status !== 'revoked' && b.status !== 'invalid');
   }
 
   /**
@@ -145,7 +155,7 @@ export class SessionPolicyEngine {
       const byToken = this.store.getBindingByChannelToken(
         identity.channelToken.trim(),
       );
-      if (!byToken || byToken.status === 'revoked') return [];
+      if (!byToken || byToken.status === 'revoked' || byToken.status === 'invalid') return [];
       const asideEndpoints = getEndpointsForApp(byToken, 'aside');
       if (asideEndpoints.length === 0) return [];
       if (
@@ -159,7 +169,7 @@ export class SessionPolicyEngine {
     if (identity.asideSessionId?.trim()) {
       return this.store
         .listBindings({ asideSessionId: identity.asideSessionId.trim() })
-        .filter((b) => b.status !== 'revoked');
+        .filter((b) => b.status !== 'revoked' && b.status !== 'invalid');
     }
     return [];
   }
@@ -182,7 +192,7 @@ export class SessionPolicyEngine {
 
     const owned = this.store
       .listBindings({ antigravityConversationId: convId })
-      .filter((b) => b.status !== 'revoked');
+      .filter((b) => b.status !== 'revoked' && b.status !== 'invalid');
 
     let target: SessionBinding | null = null;
     if (bindingRef?.trim()) {

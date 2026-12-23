@@ -17,6 +17,50 @@ export interface AntigravityPushResult {
   detail: string;
 }
 
+export function isAntigravityConversationNotFoundError(err?: string): boolean {
+  if (!err) return false;
+  return /\b404\b|\bnot[_\s-]?found\b|no such conversation|conversation[^.\n]*(?:does not exist|deleted)/i.test(
+    err,
+  );
+}
+
+function detectAntigravityArchivedOrDeleted(
+  data: Record<string, unknown>,
+): { state: 'archived' | 'deleted'; reason: string } | null {
+  const metadata = (data.metadata ?? {}) as Record<string, unknown>;
+  const annotations = (data.annotations ?? {}) as Record<string, unknown>;
+  const st = (data.state ?? {}) as Record<string, unknown>;
+  const statusStr = String(st.status ?? data.status ?? '').toLowerCase();
+  if (
+    statusStr.includes('deleted') ||
+    data.deleted === true ||
+    metadata.deleted === true ||
+    st.deleted === true ||
+    Boolean(data.deletedAt ?? data.deleteTime ?? st.deleteTime ?? metadata.deleteTime)
+  ) {
+    return { state: 'deleted', reason: 'Antigravity conversation deleted' };
+  }
+  if (
+    statusStr.includes('archived') ||
+    data.archived === true ||
+    data.isArchived === true ||
+    metadata.archived === true ||
+    annotations.archived === true ||
+    st.archived === true ||
+    Boolean(
+      data.archivedAt ??
+        data.archiveTime ??
+        st.archivedTime ??
+        st.archiveTime ??
+        metadata.archivedTime ??
+        metadata.archiveTime,
+    )
+  ) {
+    return { state: 'archived', reason: 'Antigravity conversation archived' };
+  }
+  return null;
+}
+
 export class AntigravityAdapter {
   private agentApiBin: string | null;
 
@@ -325,6 +369,87 @@ export class AntigravityAdapter {
       .listObservedAntigravitySessions(50)
       .find((s) => s.id === conversationId);
     return fallback ?? null;
+  }
+
+  /**
+   * Lists non-archived (and optionally archived) live conversation IDs directly from ConversationService.
+   * Returns `null` when Antigravity is offline/unreachable so callers never falsely invalidate.
+   */
+  async listActiveConversationIds(
+    pageSize = 200,
+  ): Promise<{ complete: boolean; ids: Set<string>; archivedIds: Set<string> } | null> {
+    const activeRes = await this.callConversationService<{
+      conversations?: Array<{ id?: string }>;
+    }>('ListConversations', { pageSize, includeArchived: false });
+    if (!activeRes.ok || !Array.isArray(activeRes.data?.conversations)) {
+      return null;
+    }
+    const ids = new Set<string>();
+    for (const c of activeRes.data.conversations) {
+      if (typeof c.id === 'string' && c.id) ids.add(c.id);
+    }
+
+    const archivedIds = new Set<string>();
+    const allRes = await this.callConversationService<{
+      conversations?: Array<{ id?: string }>;
+    }>('ListConversations', { pageSize, includeArchived: true });
+    if (allRes.ok && Array.isArray(allRes.data?.conversations)) {
+      for (const c of allRes.data.conversations) {
+        if (typeof c.id === 'string' && c.id && !ids.has(c.id)) {
+          archivedIds.add(c.id);
+        }
+      }
+    }
+
+    return {
+      complete: activeRes.data.conversations.length < pageSize,
+      ids,
+      archivedIds,
+    };
+  }
+
+  /**
+   * Checks whether an Antigravity conversation is still active or has been archived/deleted.
+   * Returns `'unknown'` whenever ConversationService is unreachable so offline states never
+   * invalidate live bindings.
+   */
+  async checkConversationLiveness(
+    conversationId: string,
+    nonArchivedLive?: { complete: boolean; ids: Set<string>; archivedIds?: Set<string> } | null,
+  ): Promise<{
+    state: 'active' | 'archived' | 'deleted' | 'unknown';
+    reason?: string;
+  }> {
+    if (nonArchivedLive?.archivedIds?.has(conversationId)) {
+      return { state: 'archived', reason: 'Antigravity conversation archived' };
+    }
+    const res = await this.callConversationService<Record<string, unknown>>(
+      'GetConversation',
+      { conversationId },
+    );
+    if (!res.ok) {
+      if (isAntigravityConversationNotFoundError(res.error)) {
+        return { state: 'deleted', reason: 'Antigravity conversation deleted' };
+      }
+      return { state: 'unknown' };
+    }
+    if (!res.data || typeof res.data !== 'object') {
+      return { state: 'unknown' };
+    }
+    const explicit = detectAntigravityArchivedOrDeleted(res.data);
+    if (explicit) {
+      return explicit;
+    }
+    // If we have a complete non-archived list (fewer items than pageSize) and no archivedIds set
+    // was supplied (e.g., direct caller), absence from the complete non-archived list proves archived.
+    if (
+      nonArchivedLive?.complete &&
+      !nonArchivedLive.archivedIds &&
+      !nonArchivedLive.ids.has(conversationId)
+    ) {
+      return { state: 'archived', reason: 'Antigravity conversation archived' };
+    }
+    return { state: 'active' };
   }
 
   private execAgentApi(args: string[]): Promise<{

@@ -811,6 +811,7 @@ mod tests {
                 recipient: Some("Abe, Seoul".into()),
                 payload_hash: None,
                 pin_target_ref: false,
+                twin_position: None,
             },
         );
         *live_checkout_text.lock().unwrap() =
@@ -858,6 +859,7 @@ mod tests {
                 recipient: Some("Abe, Seoul".into()),
                 payload_hash: None,
                 pin_target_ref: false,
+                twin_position: None,
             },
         );
         let r8_ok = hub
@@ -1462,6 +1464,7 @@ mod tests {
                 recipient: Some("Abe, Seoul".into()),
                 payload_hash: None,
                 pin_target_ref: false,
+                twin_position: None,
             },
         );
         let r8b_res = hub

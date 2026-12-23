@@ -396,6 +396,13 @@ body {
   opacity: 1;
 }
 
+@media (hover: none) {
+  .rail-item .icon-rename-btn,
+  .pick-btn .icon-rename-btn {
+    opacity: 0.72;
+  }
+}
+
 .icon-rename-btn:hover {
   color: var(--text);
   background: rgba(255, 255, 255, 0.09);
@@ -419,10 +426,15 @@ body {
   font-weight: 500;
   font-family: inherit;
   outline: none;
+  user-select: text;
 }
 
 .renameable-text {
   cursor: text;
+}
+
+.pick-btn .renameable-text {
+  cursor: inherit;
 }
 
 .rail-item-sub {
@@ -1440,6 +1452,36 @@ summary:focus-visible,
   color: var(--text-2);
 }
 
+.picker-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.picker-hidden-toggle {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-family: inherit;
+  color: var(--muted);
+  cursor: pointer;
+  line-height: 1.3;
+}
+
+.picker-hidden-toggle:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.picker-hidden-toggle.active {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
 .picker-app-select {
   width: auto;
   padding: 3px 8px;
@@ -1460,11 +1502,13 @@ summary:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 210px;
+  max-height: 280px;
   overflow-y: auto;
+  padding: 3px 1px;
 }
 
 .pick-btn {
+  position: relative;
   width: 100%;
   text-align: left;
   background: var(--bg);
@@ -1477,6 +1521,7 @@ summary:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  user-select: none;
 }
 
 .pick-btn:hover {
@@ -1488,6 +1533,95 @@ summary:focus-visible,
   background: var(--surface-2);
   border-color: rgba(255, 255, 255, 0.35);
   color: var(--text);
+}
+
+.pick-btn.is-dragging {
+  opacity: 0.32;
+}
+
+.pick-btn.drop-before::before,
+.pick-btn.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 2px;
+  background: #93c5fd;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.pick-btn.drop-before::before {
+  top: -3px;
+}
+
+.pick-btn.drop-after::after {
+  bottom: -3px;
+}
+
+.drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  opacity: 0.28;
+  cursor: grab;
+  flex-shrink: 0;
+  margin-left: -2px;
+  transition: opacity 0.12s ease;
+}
+
+.pick-btn:hover .drag-grip,
+.pick-btn:focus-within .drag-grip {
+  opacity: 0.85;
+}
+
+.pick-btn:active .drag-grip {
+  cursor: grabbing;
+}
+
+.icon-hide-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4px;
+}
+
+.picker-empty-hidden {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px dashed var(--border);
+  border-radius: 7px;
+}
+
+.picker-hidden-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.picker-hidden-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 2px;
+  font-size: 11.5px;
+}
+
+.pick-btn.is-hidden-row {
+  opacity: 0.62;
+  cursor: default;
+}
+
+.pick-btn.is-hidden-row:hover {
+  opacity: 0.88;
 }
 
 .pick-title {
@@ -1512,14 +1646,7 @@ summary:focus-visible,
 .pick-right {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-.pick-id {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--muted);
+  gap: 4px;
   flex-shrink: 0;
 }
 

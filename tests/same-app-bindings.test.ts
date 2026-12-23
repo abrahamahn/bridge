@@ -28,6 +28,9 @@ function createHarness(opts?: { autoAttachWorker?: boolean }) {
     path.join(dir, 'runtime-state.json'),
     store,
   );
+  // Isolate unit tests from any live developer Antigravity LS env vars
+  antigravity.listActiveConversationIds = async () => null;
+  antigravity.checkConversationLiveness = async () => ({ state: 'unknown' });
   const router = new BridgeRouter(store, aside, antigravity);
   const worker = new DeliveryWorker(router, 60_000);
   if (opts?.autoAttachWorker !== false) {
@@ -743,6 +746,8 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     const store1 = new BridgeStore(dbPath);
     const aside1 = new AsideAdapter('/fake/aside.exe', 5000);
     const agy1 = new AntigravityAdapter(path.join(dir, 'rt1.json'), store1);
+    agy1.listActiveConversationIds = async () => null;
+    agy1.checkConversationLiveness = async () => ({ state: 'unknown' });
     const router1 = new BridgeRouter(store1, aside1, agy1);
     const worker1 = new DeliveryWorker(router1, 60_000);
     const watcher1 = new VerificationAutoWatcher(router1, 60_000);
@@ -956,6 +961,8 @@ describe('Same-app session bindings (Antigravity <-> Antigravity & Aside <-> Asi
     const store2 = new BridgeStore(dbPath);
     const aside2 = new AsideAdapter('/fake/aside.exe', 5000);
     const agy2 = new AntigravityAdapter(path.join(dir, 'rt2.json'), store2);
+    agy2.listActiveConversationIds = async () => null;
+    agy2.checkConversationLiveness = async () => ({ state: 'unknown' });
     const router2 = new BridgeRouter(store2, aside2, agy2);
     const watcher2 = new VerificationAutoWatcher(router2, 60_000);
     cleanups.push(() => store2.close());

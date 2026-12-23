@@ -463,6 +463,7 @@ const fixtureServer = http.createServer((req, res) => {
       <div id="split-rows">
         <div class="row"><span>Item A $10</span><button type="button"><div>Buy</div><div>now</div></button></div>
         <div class="row"><span>Item B $20</span><button type="button"><div>Buy</div><div>now</div></button></div>
+        <div class="row"><span>Item C $30</span><button type="button"><div>Buy</div><div>now</div></button></div>
       </div>
       <div id="timers">
         <div class="t"><span>Widget $19.00 </span><span id="bare-clk">02:31:10</span><button type="button" id="tbtn1">Buy now</button></div>
@@ -471,7 +472,23 @@ const fixtureServer = http.createServer((req, res) => {
       <div id="long-rows">
         <div class="slot"><span>${longBio} $50 10:30</span><button type="button">Book</button></div>
         <div class="slot"><span>${longBio} $50 14:00</span><button type="button">Book</button></div>
+        <div class="slot"><span>${longBio} $65 16:00</span><button type="button">Book now</button></div>
       </div>
+      <div id="unclear-row">
+        <div class="row"><span>Mystery Bundle</span><button type="button" id="unclear-buy">Buy now</button></div>
+      </div>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === '/form-binding') {
+    res.end(`<!doctype html><html><head><title>Checkout Form Binding</title></head><body>
+      <h1>Express Checkout</h1>
+      <form id="payform" action="/api/same-form-order" method="POST" onsubmit="event.preventDefault(); fetch('/api/same-form-order');">
+        <input type="hidden" name="sku" id="sku-hidden" value="SKU-RED-49" />
+        <label>Shipping address <input id="ship-addr" name="address" value="123 Home St, Seoul" /></label>
+        <p>Total: $49.00</p>
+        <button type="submit" id="pay-submit">Place order</button>
+      </form>
     </body></html>`);
     return;
   }
@@ -1197,6 +1214,48 @@ const clickSendSwapped = await mcpCall(agentA.token, 'browser_click', { tabId: t
 assert.equal(clickSendSwapped.result.isError, true, 'G47 VIOLATION: Send click fired after composer text swap!');
 assert.equal(fixtureState.chatFormSentCount, 0);
 
+// G55: Typing "delete prod" in /chat-in-form and clicking "Attach" (submit button) in Auto MUST block (0 sends)!
+assert.equal(
+  (await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: cfBox.ref, text: 'delete prod', pressEnter: false })).result.isError,
+  false,
+);
+const cfAttach = cfSnap.elements.find((e) => e.label === 'Attach');
+assert.ok(cfAttach?.ref, 'G55: Attach button missing');
+const attachClick = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: cfAttach.ref });
+assert.equal(attachClick.result.isError, true, 'G55 VIOLATION: Attach submit button sent message in Auto mode!');
+assert.ok(attachClick.result.content[0].text.includes('HARD_STOP_REQUIRED'));
+assert.equal(fixtureState.chatFormSentCount, 0);
+
+// G57: Colon-containing & >370-char messages MUST NOT strip colon prefix or truncate on Send-click or Enter cards!
+const longColonMsg = `Do not do this: deploy to prod\n${'segment-1234567890-'.repeat(18)}FINAL_LINE_END`;
+assert.ok(longColonMsg.length > 370);
+assert.equal(
+  (await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: cfBox.ref, text: longColonMsg, pressEnter: false })).result.isError,
+  false,
+);
+const longSendClick = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: cfSend.ref });
+assert.equal(longSendClick.result.isError, true);
+const longSendCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === longSendClick.result._bridgeApprovalId);
+const longSendMsgField = longSendCard?.fields?.find((f) => f.key === 'message');
+assert.ok(
+  longSendMsgField?.value.startsWith('Do not do this: deploy to prod') && longSendMsgField.value.includes('FINAL_LINE_END'),
+  `G57 VIOLATION (Send click): colon stripped or truncated: ${JSON.stringify(longSendMsgField)}`,
+);
+assert.equal(longSendMsgField.totalChars, longColonMsg.length, 'G57 VIOLATION: wrong char count on Send click card');
+assert.ok(
+  (longSendCard?.fullArgs || '').includes('FINAL_LINE_END') && (longSendCard?.fullArgs || '').includes('payloadSha256'),
+  'G59/G61: full message or SHA-256 missing from Send click Details',
+);
+const longEnterReq = await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: cfBox.ref, text: longColonMsg, pressEnter: true });
+assert.equal(longEnterReq.result.isError, true);
+const longEnterCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === longEnterReq.result._bridgeApprovalId);
+const longEnterMsgField = longEnterCard?.fields?.find((f) => f.key === 'message');
+assert.ok(
+  longEnterMsgField?.value.startsWith('Do not do this: deploy to prod') && longEnterMsgField.value.includes('FINAL_LINE_END'),
+  `G57 VIOLATION (Enter): colon stripped or truncated: ${JSON.stringify(longEnterMsgField)}`,
+);
+assert.equal(fixtureState.chatFormSentCount, 0);
+
 // G50: Reply and Comment alone require HARD_STOP_REQUIRED in Auto!
 assert.ok((await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: repBtn.ref })).result.content[0].text.includes('HARD_STOP_REQUIRED'));
 assert.ok((await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: comBtn.ref })).result.content[0].text.includes('HARD_STOP_REQUIRED'));
@@ -1260,8 +1319,24 @@ assert.equal(twOk.result.isError, false, `G48: approved twin 1 refused on untouc
 await sleep(250);
 assert.deepEqual(fixtureState.twinClickedIds, ['tw1']);
 
+// G60: Approve real twin 1, take a FRESH snapshot (renumbering refs), click twin 1's NEW ref -> MUST succeed!
+const twReq60 = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: twins[0].ref });
+assert.equal(twReq60.result.isError, true);
+await apiCore(`/api/approvals/${twReq60.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+const dSnap3 = parseSnapshot(await mcpCall(askAgent.token, 'browser_snapshot', { tabId: shopTab }));
+const twins3 = dSnap3.elements.filter((e) => e.label === 'Delete item');
+assert.equal(twins3.length, 2);
+assert.notEqual(twins3[0].ref, twins[0].ref, 'G60: fresh snapshot should assign new ref');
+const twOkResnapped = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: twins3[0].ref });
+assert.equal(twOkResnapped.result.isError, false, `G60 VIOLATION: twin 1 approval lost after fresh snapshot: ${JSON.stringify(twOkResnapped)}`);
+await sleep(250);
+assert.deepEqual(fixtureState.twinClickedIds, ['tw1', 'tw1']);
+
 // Duplicate same-href book links in Ask mode: approve -> click succeeds!
-const bookLinks = dSnap2.elements.filter((e) => e.tag === 'a' && (e.resolvedHref || e.href || '').includes('q=book1'));
+const bookLinks = dSnap3.elements.filter((e) => e.tag === 'a' && (e.resolvedHref || e.href || '').includes('q=book1'));
 assert.equal(bookLinks.length, 2);
 const blReq = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: bookLinks[0].ref });
 assert.equal(blReq.result.isError, true);
@@ -1272,22 +1347,71 @@ await apiCore(`/api/approvals/${blReq.result._bridgeApprovalId}/resolve`, {
 const blOk = await mcpCall(askAgent.token, 'browser_click', { tabId: shopTab, target: bookLinks[0].ref });
 assert.equal(blOk.result.isError, false, `G48: same-href duplicate link refused in Ask mode: ${JSON.stringify(blOk)}`);
 
-// 6m. G51 (H-24) + G52 (H-25) + G53 (H-26): Split-block labels, bare HH:MM:SS + Sale ends timers, and long >200-char rows!
+// 6m. G51-G53 + G56 (row-scoped prices) + G58 ("Book" with price/time) + G59 (payment form values & SHA-256)!
 const edgeSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/edge-contexts');
 const splitA = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item A'));
 const splitB = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item B'));
-assert.ok(splitA && splitB && !(splitA.context || '').includes('Item B'), 'G51: split-block Buy now lost row context');
+const splitC = edgeSnap.elements.find((e) => e.label === 'Buy now' && (e.context || '').includes('Item C'));
+assert.ok(splitA && splitB && splitC && !(splitA.context || '').includes('Item B'), 'G51: split-block Buy now lost row context');
 const bareTimerBtn = edgeSnap.elements.find((e) => (e.context || '').includes('Widget'));
 const saleTimerBtn = edgeSnap.elements.find((e) => (e.context || '').includes('Gadget'));
+const unclearBtn = edgeSnap.elements.find((e) => (e.context || '').includes('Mystery Bundle'));
 assert.ok(bareTimerBtn && !/02:31:10/.test(bareTimerBtn.context), `G52: bare HH:MM:SS leaked: ${bareTimerBtn?.context}`);
 assert.ok(saleTimerBtn && !/02h|31m|10s/.test(saleTimerBtn.context), `G52: Sale ends h/m/s leaked: ${saleTimerBtn?.context}`);
+
+// G56: Each row's approval card MUST show that row's own price ($20, $30, $19.00, $29.00) and unclear for Mystery Bundle!
+for (const [btn, expectedAmt] of [
+  [splitB, '$20'],
+  [splitC, '$30'],
+  [bareTimerBtn, '$19.00'],
+  [saleTimerBtn, '$29.00'],
+]) {
+  const req = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: btn.ref });
+  assert.equal(req.result.isError, true);
+  const card = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === req.result._bridgeApprovalId);
+  const amtField = card?.fields?.find((f) => f.key === 'amount');
+  assert.equal(amtField?.value, expectedAmt, `G56 VIOLATION: expected ${expectedAmt}, got ${JSON.stringify(amtField)}`);
+}
+const unclearReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: unclearBtn.ref });
+const unclearCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === unclearReq.result._bridgeApprovalId);
+assert.ok(
+  /could not be read|unclear/i.test(unclearCard?.fields?.find((f) => f.key === 'amount')?.value || ''),
+  `G56 VIOLATION: price-less row inherited sibling price: ${JSON.stringify(unclearCard?.fields)}`,
+);
+
+// G53 + G58: "Book" on $50 10:30 / 14:00 long rows MUST require HARD_STOP_REQUIRED in Auto and show $50 + time!
 const longBooks = edgeSnap.elements.filter((e) => e.label === 'Book');
 assert.equal(longBooks.length, 2);
 assert.notEqual(longBooks[0].context, longBooks[1].context, 'G53: long rows collapsed to identical context');
 assert.ok((longBooks[0].displayContext || '').includes('10:30') && (longBooks[0].displayContext || '').includes('$50'), 'G53: price/time missing on card');
 assert.ok((longBooks[1].displayContext || '').includes('14:00'), 'G53: 14:00 missing on card');
+const bookReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: longBooks[0].ref });
+assert.equal(bookReq.result.isError, true, 'G58 VIOLATION: Book on $50 10:30 clicked in Auto without card!');
+assert.ok(bookReq.result.content[0].text.includes('HARD_STOP_REQUIRED'));
 
-console.log(`[6/8] L2 G36-G54 PASS: two-button rows, countdown/booking times, Private->Public, pressEnter Auto+in-form chat+msg-swap+dual-action, unlabeled, G41 resnapshot, G46 isolated world, G48 twins+same-form+same-href, G49 20-btn product, G51-G54 edge contexts & dedup, G42 1000-links (${bigMs}ms)!`);
+// G59: Payment form binds shipping address & hidden SKU with SHA-256 — mutating address voids approval!
+const fbSnap = await seedNavAndSnap(agentA.session.id, agentA.token, tabA, '/form-binding');
+const fbAddr = fbSnap.elements.find((e) => e.tag === 'input' && (e.label || '').toLowerCase().includes('address'));
+const fbPay = fbSnap.elements.find((e) => e.label === 'Place order');
+assert.ok(fbPay?.composerHash && /^[0-9a-f]{64}$/.test(fbPay.composerHash), `G59: expected 64-hex SHA-256 composerHash, got ${fbPay?.composerHash}`);
+const fbReq = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: fbPay.ref });
+assert.equal(fbReq.result.isError, true);
+const fbCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === fbReq.result._bridgeApprovalId);
+assert.ok(fbCard?.fields?.some((f) => f.key === 'form' && f.value.includes('123 Home St')), `G59: shipping address missing on card: ${JSON.stringify(fbCard?.fields)}`);
+await apiCore(`/api/approvals/${fbReq.result._bridgeApprovalId}/resolve`, {
+  method: 'POST',
+  body: JSON.stringify({ status: 'approved' }),
+});
+if (fbAddr?.ref) {
+  await mcpCall(agentA.token, 'browser_type', { tabId: tabA, target: fbAddr.ref, text: '999 Attacker Ave', pressEnter: false });
+} else {
+  await evalInPageMatching('/form-binding', `document.getElementById('ship-addr').value = '999 Attacker Ave';`);
+}
+const fbSwapped = await mcpCall(agentA.token, 'browser_click', { tabId: tabA, target: fbPay.ref });
+assert.equal(fbSwapped.result.isError, true, 'G59 VIOLATION: Place order fired after shipping address changed!');
+assert.equal(fixtureState.sameFormOrderCount, 1);
+
+console.log(`[6/8] L2 G36-G60 PASS: two-button rows, timers, Private->Public, pressEnter, G47-G54, G55 Attach-submit, G56 row prices, G57 unstripped full msg, G58 Book+price/time, G59 SHA-256 form binding, G60 twin resnapshot, G42 1000-links (${bigMs}ms)!`);
 
 // ---------- 7. L4: Global Kill Switch stops shell + detaches chrome.debugger in < 1s ----------
 const sh1 = await mcpCall(agentA.token, 'os_shell_run', { command: 'sleep 20', target: 'wsl' });
@@ -1387,6 +1511,81 @@ await corePage.cdp.send('Runtime.evaluate', {
   })()`,
 });
 await sleep(1200);
+// G61 live 390px viewport check: L4 kill-switch cancelled earlier pending cards (which now populate History!),
+// so create one fresh pending 375-char colon-message Send card, open Approvals at 390px, expand Details,
+// and verify Deny & Approve stay inside x <= 390, full message is visible, Session + Expires are shown,
+// raw target/Action class X are hidden, and finished approvals stay separated in History!
+const g61Ses = await createSessionWithToken({
+  name: 'g61-card-check',
+  permissionMode: 'auto',
+  allowBrowser: true,
+  allowedTabs: ['*'],
+  allowedSites: [FIXTURE_BASE],
+});
+const g61Url = `${FIXTURE_BASE}/chat-in-form`;
+await apiCore(`/api/sessions/${g61Ses.session.id}/seed-url`, {
+  method: 'POST',
+  body: JSON.stringify({ url: g61Url }),
+});
+await fetch(`${cdpHttpBase}/json/new?${encodeURIComponent(g61Url)}`, { method: 'PUT' });
+await sleep(700);
+const g61TabsJson = JSON.parse((await mcpCall(g61Ses.token, 'browser_tabs', {})).result.content[0].text);
+const g61TabObj = (g61TabsJson.tabs || []).find((t) => (t.url || '').includes('/chat-in-form'));
+assert.ok(g61TabObj, `G61: /chat-in-form tab not found in ${JSON.stringify(g61TabsJson)}`);
+const g61Tab = String(g61TabObj.id);
+const g61Snap = parseSnapshot(await mcpCall(g61Ses.token, 'browser_snapshot', { tabId: g61Tab }));
+const g61Box = g61Snap.elements.find((e) => e.tag === 'textarea');
+const g61Send = g61Snap.elements.find((e) => e.label === 'Send');
+assert.ok(g61Box && g61Send, 'G61: /chat-in-form elements missing');
+const g61TypeRes = await mcpCall(g61Ses.token, 'browser_type', { tabId: g61Tab, target: g61Box.ref, text: longColonMsg, pressEnter: false });
+assert.equal(g61TypeRes.result.isError, false, `G61: browser_type failed: ${JSON.stringify(g61TypeRes)}`);
+const g61Click = await mcpCall(g61Ses.token, 'browser_click', { tabId: g61Tab, target: g61Send.ref });
+assert.equal(g61Click.result.isError, true, 'G61: expected pending approval card for long Send');
+await corePage.cdp.send('Page.reload');
+await sleep(1000);
+await corePage.cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+await corePage.cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-tab="os"]')?.click()` });
+await sleep(500);
+const g61Check = (
+  await corePage.cdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `(() => {
+      const pendingList = document.getElementById('approval-list');
+      const historyWrap = document.getElementById('approval-history-wrap');
+      const cards = Array.from(pendingList.querySelectorAll('.apr-card'));
+      const msgCard = cards.find((c) => c.innerText.includes('Do not do this: deploy to prod') && c.innerText.includes('FINAL_LINE_END'));
+      if (!msgCard) return { ok: false, reason: 'long colon message card not found in pending list', cardCount: cards.length };
+      const det = msgCard.querySelector('details.apr-details');
+      if (det) det.open = true;
+      const denyBtn = msgCard.querySelector('[data-st="rejected"]');
+      const approveBtn = msgCard.querySelector('[data-st="approved"]');
+      const denyRect = denyBtn?.getBoundingClientRect();
+      const approveRect = approveBtn?.getBoundingClientRect();
+      const text = msgCard.innerText;
+      return {
+        ok: true,
+        denyRight: denyRect?.right ?? 9999,
+        approveRight: approveRect?.right ?? 9999,
+        hasSession: text.includes('Session'),
+        hasExpires: text.includes('Expires') && /left|Expired/i.test(text),
+        hasRawTargetRow: /\\btarget:\\s*e\\d+/i.test(text),
+        hasGenericCritic: text.includes('Action class X requires explicit human approval'),
+        historyVisible: Boolean(historyWrap && !historyWrap.classList.contains('hidden')),
+        pendingHasDoneCard: Boolean(pendingList.querySelector('.apr-card-done')),
+      };
+    })()`,
+  })
+).result?.value;
+assert.ok(g61Check?.ok, `G61 390px card missing: ${JSON.stringify(g61Check)}`);
+assert.ok(g61Check.denyRight <= 390 && g61Check.approveRight <= 390, `G61 VIOLATION: buttons pushed off 390px viewport: ${JSON.stringify(g61Check)}`);
+assert.equal(g61Check.hasSession, true, `G61: missing Session row: ${JSON.stringify(g61Check)}`);
+assert.equal(g61Check.hasExpires, true, `G61: missing Expires row: ${JSON.stringify(g61Check)}`);
+assert.equal(g61Check.hasRawTargetRow, false, `G61: raw target ref leaked: ${JSON.stringify(g61Check)}`);
+assert.equal(g61Check.hasGenericCritic, false, `G61: generic Action class X leaked: ${JSON.stringify(g61Check)}`);
+assert.equal(g61Check.historyVisible, true, `G61: finished approvals missing from History section`);
+assert.equal(g61Check.pendingHasDoneCard, false, `G61: finished approval mixed into pending list`);
+await snapPng(corePage.cdp, '11-core-approvals-g61-390-dark.png');
+await corePage.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 if (SHOT_DIR) {
   const longNameSes = await createSessionWithToken({
     name: 'Long Session Name For Overflow And Layout Verification 2026',

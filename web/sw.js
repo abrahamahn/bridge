@@ -1,5 +1,13 @@
-const CACHE_NAME = 'darii-shell-v1';
-const SHELL_ASSETS = ['/', '/styles.css', '/app.js', '/manifest.webmanifest', '/icon.svg'];
+const CACHE_NAME = 'darii-shell-v2';
+const SHELL_ASSETS = [
+  '/',
+  '/styles.css',
+  '/app.js',
+  '/markdown.js',
+  '/session-list-prefs.js',
+  '/manifest.webmanifest',
+  '/icon.svg',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

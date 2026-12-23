@@ -59,6 +59,10 @@ function makeTestHarness() {
     mechanism: 'agentapi',
     detail: 'Delivered immediately via Sidecar agentapi.',
   });
+  vi.spyOn(antigravity, 'listActiveConversationIds').mockResolvedValue(null);
+  vi.spyOn(antigravity, 'checkConversationLiveness').mockResolvedValue({
+    state: 'unknown',
+  });
   vi.spyOn(antigravity, 'listConversations').mockResolvedValue({
     conversations: [
       {

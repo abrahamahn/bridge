@@ -780,23 +780,89 @@ pub fn extract_observed_checkout_from_snapshot(snap: &Value) -> (Option<String>,
     (amount, recipient)
 }
 
-fn extract_currency_amount(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let search_slice = if let Some(idx) = lower
-        .find("total:")
-        .or_else(|| lower.find("total "))
-        .or_else(|| lower.find("합계:"))
-        .or_else(|| lower.find("결제금액"))
-    {
-        &text[idx..]
+/// G56: Row/form-scoped checkout `(amount, recipient)` extraction.
+/// Reads the button's own label, row (`display_context` / `snapshot_context`), and owning form
+/// summary FIRST so sibling rows on a multi-item page never bleed their prices (e.g. `$10` onto
+/// a `$20` row). Only falls back to page-level `textPreview` when the button has no local price
+/// AND the page has a single unambiguous total or single currency amount; otherwise returns `None`
+/// so Core explicitly warns that the amount could not be confirmed from the button's context!
+pub fn extract_observed_checkout_for_target(
+    action_label: &str,
+    display_context: Option<&str>,
+    snapshot_context: Option<&str>,
+    form_summary: Option<&str>,
+    live_snap: Option<&Value>,
+) -> (Option<String>, Option<String>) {
+    let row_text = display_context
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| snapshot_context.filter(|s| !s.trim().is_empty()))
+        .unwrap_or("");
+    let form_text = form_summary.unwrap_or("");
+
+    // 1. Local-first amount resolution (button label -> button's own row/form -> unambiguous page fallback)
+    let mut local_sources = Vec::new();
+    if !row_text.is_empty() {
+        local_sources.push(row_text);
+    }
+    if !form_text.is_empty() {
+        local_sources.push(form_text);
+    }
+    let local_joined = local_sources.join(" ");
+
+    let amount = if let Some(explicit_total) = extract_explicit_total_amount(&local_joined) {
+        Some(explicit_total)
     } else {
-        text
+        let label_amounts = extract_all_currency_amounts(action_label);
+        if label_amounts.len() == 1 {
+            Some(label_amounts[0].clone())
+        } else {
+            let local_amounts = extract_all_currency_amounts(&local_joined);
+            if local_amounts.len() == 1 {
+                Some(local_amounts[0].clone())
+            } else if local_amounts.len() > 1 {
+                // Multiple conflicting amounts in the same row/form with no explicit Total -> unclear!
+                None
+            } else if let Some(page_text) = live_snap
+                .and_then(|s| s.get("textPreview"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                // Page-level fallback ONLY when the page itself has an explicit single Total
+                // or a single unambiguous currency amount across the whole page.
+                if let Some(page_total) = extract_explicit_total_amount(page_text) {
+                    Some(page_total)
+                } else {
+                    let page_amounts = extract_all_currency_amounts(page_text);
+                    if page_amounts.len() == 1 {
+                        Some(page_amounts[0].clone())
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
     };
 
-    let bytes = search_slice.as_bytes();
-    for (i, ch) in search_slice.char_indices() {
+    // 2. Local-first recipient resolution (button's own row/form -> page fallback)
+    let recipient = extract_recipient_line(row_text)
+        .or_else(|| extract_recipient_line(form_text))
+        .or_else(|| {
+            live_snap
+                .and_then(|s| s.get("textPreview"))
+                .and_then(|v| v.as_str())
+                .and_then(extract_recipient_line)
+        });
+
+    (amount, recipient)
+}
+
+fn extract_all_currency_amounts(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, ch) in text.char_indices() {
         if matches!(ch, '$' | '₩' | '€' | '£' | '¥') {
-            let after = &search_slice[i + ch.len_utf8()..];
+            let after = &text[i + ch.len_utf8()..];
             let trimmed = after.trim_start();
             let num_len = trimmed
                 .bytes()
@@ -805,13 +871,65 @@ fn extract_currency_amount(text: &str) -> Option<String> {
             if num_len > 0 {
                 let num = trimmed[..num_len].trim_end_matches('.');
                 if !num.is_empty() && num.bytes().any(|b| b.is_ascii_digit()) {
-                    return Some(format!("{}{}", ch, num));
+                    let formatted = format!("{}{}", ch, num);
+                    if !out.contains(&formatted) {
+                        out.push(formatted);
+                    }
                 }
             }
         }
     }
-    let _ = bytes;
-    None
+    out
+}
+
+fn extract_explicit_total_amount(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower
+        .find("total:")
+        .or_else(|| lower.find("total "))
+        .or_else(|| lower.find("합계:"))
+        .or_else(|| lower.find("결제금액"))?;
+    extract_all_currency_amounts(&text[idx..]).into_iter().next()
+}
+
+fn extract_currency_amount(text: &str) -> Option<String> {
+    extract_explicit_total_amount(text)
+        .or_else(|| extract_all_currency_amounts(text).into_iter().next())
+}
+
+fn contains_clock_time(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' && i > 0 && i + 2 < bytes.len() {
+            let prev_digit = bytes[i - 1].is_ascii_digit();
+            let next_two = bytes[i + 1].is_ascii_digit() && bytes[i + 2].is_ascii_digit();
+            if prev_digit && next_two {
+                return true;
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for marker in ["am", "pm"] {
+        for (idx, _) in lower.match_indices(marker) {
+            let before = lower[..idx].trim_end();
+            let after = &lower[idx + marker.len()..];
+            let boundary_after = after
+                .chars()
+                .next()
+                .map(|c| !c.is_ascii_alphanumeric())
+                .unwrap_or(true);
+            if boundary_after
+                && before
+                    .chars()
+                    .last()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn extract_recipient_line(text: &str) -> Option<String> {
@@ -859,10 +977,15 @@ pub struct CheckoutState {
     #[serde(default)]
     pub payload_hash: Option<String>,
     /// G48 (H-21): True ONLY when non-equivalent real twin controls share identical semantic
-    /// identity — pins the grant strictly to the live `target` ref (`button 1 of 2`) while unique
-    /// targets and equivalent same-href/same-form controls survive fresh snapshots!
+    /// identity — pins the grant strictly to the twin's structural slot (`twin_position`, e.g.
+    /// `"button 1 of 2"`) while unique targets and equivalent same-href/same-form controls survive
+    /// fresh snapshots!
     #[serde(default)]
     pub pin_target_ref: bool,
+    /// G60: Structural twin slot (`"button 1 of 2"`) so a real twin's approval survives fresh
+    /// snapshots (`e5` -> `e11`) while still blocking Twin 2 (`"button 2 of 2"`) or new twins!
+    #[serde(default)]
+    pub twin_position: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -929,6 +1052,46 @@ pub fn classify_consequential_action(label_or_target: &str, page_url: &str) -> O
         Some(crate::lexicon::Kind::Confirm) | None => None,
         Some(kind) => Some(kind.as_str()),
     }
+}
+
+/// G58: Context-aware consequential action classifier.
+/// Extends `classify_consequential_action` so a standalone `"Book"` button (or `"Book slot"` /
+/// `"Book visit"` / `"Book session"` / `"Book time"` / `"Book call"` / `"Book consult"`) on a row
+/// that contains a currency price or clock time (`10:30`, `2pm`, `$50`) is gated as `"payment"`,
+/// while benign labels like `"Book reviews"` stay unclassified.
+pub fn classify_consequential_action_with_context(
+    label_or_target: &str,
+    context: Option<&str>,
+    page_url: &str,
+) -> Option<&'static str> {
+    if let Some(kind) = classify_consequential_action(label_or_target, page_url) {
+        return Some(kind);
+    }
+    let lower = label_or_target.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_book_action = tokens == ["book"]
+        || (tokens.first() == Some(&"book")
+            && tokens.len() <= 3
+            && tokens.iter().skip(1).any(|t| {
+                matches!(
+                    *t,
+                    "slot" | "time" | "visit" | "session" | "call" | "class" | "consult" | "consultation" | "seat" | "spot"
+                )
+            }));
+    if is_book_action {
+        let ctx = context.unwrap_or("");
+        if !extract_all_currency_amounts(ctx).is_empty()
+            || !extract_all_currency_amounts(label_or_target).is_empty()
+            || contains_clock_time(ctx)
+            || contains_clock_time(label_or_target)
+        {
+            return Some("payment");
+        }
+    }
+    None
 }
 
 /// H-4: Single-use consequential hard-stop grants expire after 120 seconds (same TTL as shell/MCP grants).
@@ -1023,11 +1186,19 @@ impl ConsequentialActionGuard {
         let same_recipient = prev.recipient == current.recipient;
         let same_payload = prev.payload_hash == current.payload_hash;
         let same_pin_mode = prev.pin_target_ref == current.pin_target_ref;
-        let same_target_if_pinned = !prev.pin_target_ref
-            || prev
-                .target
+        let same_target_if_pinned = if !prev.pin_target_ref {
+            true
+        } else if prev.twin_position.is_some() || current.twin_position.is_some() {
+            prev.twin_position
+                .as_deref()
+                .unwrap_or("")
                 .trim()
-                .eq_ignore_ascii_case(current.target.trim());
+                .eq_ignore_ascii_case(current.twin_position.as_deref().unwrap_or("").trim())
+        } else {
+            prev.target
+                .trim()
+                .eq_ignore_ascii_case(current.target.trim())
+        };
         same_origin
             && same_kind
             && same_label
@@ -1459,5 +1630,102 @@ mod ga1_tests {
                 .len(),
             512
         );
+    }
+
+    #[test]
+    fn g56_g58_g60_row_scoped_price_book_context_and_twin_resnapshot() {
+        // G56: Row-scoped price extraction MUST pick the button's own row price, NOT the first price on the page!
+        let multi_page = json!({
+            "textPreview": "Item A $10 Buy now Item B $20 Buy now Item C $30 Buy now Widget $19.00 Buy now Gadget $29.00 Buy now"
+        });
+        let (amt_b, _) = extract_observed_checkout_for_target(
+            "Buy now",
+            Some("Item B $20"),
+            Some("Item B $20"),
+            None,
+            Some(&multi_page),
+        );
+        assert_eq!(amt_b.as_deref(), Some("$20"));
+        let (amt_w, _) = extract_observed_checkout_for_target(
+            "Buy now",
+            Some("Widget $19.00"),
+            Some("Widget $19.00"),
+            None,
+            Some(&multi_page),
+        );
+        assert_eq!(amt_w.as_deref(), Some("$19.00"));
+        // Button with NO price in its own row on a multi-price page -> None (unclear!), NEVER $10!
+        let (amt_unclear, _) = extract_observed_checkout_for_target(
+            "Buy now",
+            Some("Mystery Box"),
+            Some("Mystery Box"),
+            None,
+            Some(&multi_page),
+        );
+        assert_eq!(amt_unclear, None);
+        // Dedicated single-total checkout page still resolves its explicit Total
+        let single_checkout = json!({
+            "textPreview": "Review order Ship to: Abe, Seoul Total: $49.00 Pay now"
+        });
+        let (amt_single, rec_single) = extract_observed_checkout_for_target(
+            "Pay now",
+            None,
+            None,
+            None,
+            Some(&single_checkout),
+        );
+        assert_eq!(amt_single.as_deref(), Some("$49.00"));
+        assert_eq!(rec_single.as_deref(), Some("Abe, Seoul"));
+
+        // G58: "Book" with a price or time in row context -> payment; "Book reviews" stays None!
+        assert_eq!(
+            classify_consequential_action_with_context("Book", Some("Dr Kim $50 10:30"), "https://clinic.example"),
+            Some("payment")
+        );
+        assert_eq!(
+            classify_consequential_action_with_context("Book", Some("Haircut 2:30pm"), "https://salon.example"),
+            Some("payment")
+        );
+        assert_eq!(
+            classify_consequential_action_with_context("Book reviews", Some("$50 10:30"), "https://books.example"),
+            None
+        );
+        assert_eq!(
+            classify_consequential_action_with_context("Book", Some("Reading list"), "https://books.example"),
+            None
+        );
+
+        // G60: Approved real twin 1 ("button 1 of 2") survives fresh snapshot ref renumbering (e5 -> e11),
+        // while Twin 2 ("button 2 of 2") and a newly appearing 3rd twin ("button 1 of 3") stay blocked!
+        let twin1_old = CheckoutState {
+            origin: "http://127.0.0.1:4994".into(),
+            action_kind: "delete".into(),
+            action_label: "Delete item".into(),
+            target: "e5".into(),
+            context: None,
+            form_action: None,
+            amount: None,
+            recipient: None,
+            payload_hash: None,
+            pin_target_ref: true,
+            twin_position: Some("button 1 of 2".into()),
+        };
+        let twin1_resnapped = CheckoutState {
+            target: "e11".into(),
+            ..twin1_old.clone()
+        };
+        let twin2_resnapped = CheckoutState {
+            target: "e12".into(),
+            twin_position: Some("button 2 of 2".into()),
+            ..twin1_old.clone()
+        };
+        let twin1_of_3 = CheckoutState {
+            target: "e11".into(),
+            twin_position: Some("button 1 of 3".into()),
+            ..twin1_old.clone()
+        };
+        assert!(ConsequentialActionGuard::states_match(&twin1_old, &twin1_resnapped));
+        assert!(!ConsequentialActionGuard::states_match(&twin1_old, &twin2_resnapped));
+        assert!(!ConsequentialActionGuard::states_match(&twin1_old, &twin1_of_3));
     }
 }

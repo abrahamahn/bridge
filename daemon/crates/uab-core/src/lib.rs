@@ -26,7 +26,8 @@ pub use policy::{KillSwitch, PolicyEngine, PolicyError, url_matches_allowed_site
 pub use replay::{AgentTask, CreateTaskInput, LadderRung, ReplayFrame, TaskStepRecord, redact_for_replay};
 pub use security::{
     CheckoutState, ConsequentialActionGuard, HardStopOutcome, ProvenanceTracker, TabLease,
-    TabLeaseManager, classify_consequential_action, compute_tool_schema_hash,
+    TabLeaseManager, classify_consequential_action, classify_consequential_action_with_context,
+    compute_tool_schema_hash, extract_observed_checkout_for_target,
     extract_observed_checkout_from_snapshot, extract_origin, fence_untrusted_data,
     guard_attribute_value, has_query_or_fragment, is_snapshot_ref, make_untrusted_mcp_wrapper,
     normalize_url, parse_and_fence_ics, parse_safe_http_url, sha256_hex,

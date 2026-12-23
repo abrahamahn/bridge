@@ -1,4 +1,15 @@
 import { renderSafeMarkdown } from '/markdown.js';
+import {
+  addHiddenSessionId,
+  loadHiddenSessions,
+  loadSessionOrder,
+  nudgeSessionId,
+  partitionAndOrderSessions,
+  removeHiddenSessionId,
+  reorderSessionIds,
+  saveHiddenSessions,
+  saveSessionOrder,
+} from '/session-list-prefs.js';
 
 const TOKEN_KEY = 'agaside_auth_token';
 const VIEW_MODE_PREFIX = 'bridge_view_mode_';
@@ -37,6 +48,8 @@ const state = {
   selectedLeftTitle: '',
   selectedRightId: '',
   selectedRightTitle: '',
+  showHiddenLeft: false,
+  showHiddenRight: false,
   activeRelayBindingId: '',
   relayMessages: [],
   activeDigest: null,
@@ -281,13 +294,13 @@ function bindingEndpoints(b) {
     b.antigravityTitle ||
     b.leftLive?.title ||
     (leftApp === 'antigravity' ? b.antigravityLive?.title : b.asideLive?.title) ||
-    leftSessionId.slice(0, 8);
+    'Untitled';
   const rightTitle =
     b.rightTitle ||
     b.asideTitle ||
     b.rightLive?.title ||
     (rightApp === 'aside' ? b.asideLive?.title : b.antigravityLive?.title) ||
-    rightSessionId.slice(0, 8);
+    'Untitled';
   return {
     leftApp,
     leftSessionId,
@@ -354,11 +367,16 @@ function renderMonitor() {
           ? 'green'
           : b.status === 'paused'
             ? 'amber'
-            : '';
+            : b.status === 'invalid'
+              ? 'red'
+              : '';
       const ep = bindingEndpoints(b);
-      const subLine = ep.sameApp
-        ? `${appShortLabel(ep.leftApp)}: ${ep.leftTitle} ⇄ ${ep.rightTitle}`
-        : `${ep.leftTitle} ⇄ ${ep.rightTitle}`;
+      const subLine =
+        b.status === 'invalid'
+          ? `Invalid · ${b.invalidReason || 'Session archived or deleted'}`
+          : ep.sameApp
+            ? `${appShortLabel(ep.leftApp)}: ${ep.leftTitle} ⇄ ${ep.rightTitle}`
+            : `${ep.leftTitle} ⇄ ${ep.rightTitle}`;
 
       return `
         <div role="button" tabindex="0" class="rail-item ${selected ? 'selected' : ''}" data-select-bridge="${escapeHtml(b.id)}">
@@ -472,17 +490,20 @@ function renderCanvasHeader() {
   const rightTitle = ctx?.right?.title || ep.rightTitle;
 
   $('canvas-title').textContent = bridge.name;
-  $('canvas-meta').textContent = ep.sameApp
-    ? `${appShortLabel(ep.leftApp)}: ${leftTitle} ⇄ ${rightTitle}`
-    : `${leftTitle} ⇄ ${rightTitle}`;
+  $('canvas-meta').textContent =
+    bridge.status === 'invalid'
+      ? `Invalid · ${bridge.invalidReason || 'Session archived or deleted'}`
+      : ep.sameApp
+        ? `${appShortLabel(ep.leftApp)}: ${leftTitle} ⇄ ${rightTitle}`
+        : `${leftTitle} ⇄ ${rightTitle}`;
   actionsEl.classList.remove('hidden');
 
   $('ctx-hops-pill').textContent = `${hops.used}/${hops.max}`;
-  $('ctx-stop-btn')?.classList.toggle('hidden', !ep.hasAside);
+  $('ctx-stop-btn')?.classList.toggle('hidden', !ep.hasAside || bridge.status === 'invalid');
   $('ctx-pause-btn').textContent =
     bridge.status === 'active'
       ? 'Pause'
-      : bridge.status === 'revoked'
+      : bridge.status === 'revoked' || bridge.status === 'invalid'
         ? 'Reconnect'
         : 'Resume';
 
@@ -523,7 +544,6 @@ function renderCanvasHeader() {
     const renderCell = (side, dotId, titleId, stateId, bodyId) => {
       const sideCtx = side === 'left' ? ctx?.left : ctx?.right;
       const sideApp = side === 'left' ? ep.leftApp : ep.rightApp;
-      const sideId = side === 'left' ? ep.leftSessionId : ep.rightSessionId;
       const sideLive = side === 'left' ? bridge.leftLive : bridge.rightLive;
       const rawState =
         sideApp === 'antigravity'
@@ -534,8 +554,8 @@ function renderCanvasHeader() {
       const summary =
         sideCtx?.summary ||
         (sideApp === 'antigravity'
-          ? sideLive?.summary || sideId
-          : sideId);
+          ? sideLive?.summary || 'No summary'
+          : 'No summary');
       $(dotId).className = `dot ${normState === 'running' ? 'green' : ''}`;
       $(titleId).textContent = `${appShortLabel(sideApp)} · ${label}`;
       $(stateId).textContent = normState;
@@ -1318,6 +1338,78 @@ function renderHandoffs() {
 
 // ---------- Bindings ----------
 
+let sessionDragCtx = null;
+
+function buildLiveSessionItems(app) {
+  return app === 'antigravity'
+    ? state.liveAgy.map((c) => {
+        const realTitle = (c.title || '').trim();
+        const fallbackSummary = (c.summary || '').trim().slice(0, 40);
+        const displayTitle = realTitle || fallbackSummary || 'Untitled';
+        return {
+          id: c.id,
+          running: c.runState === 'RUN_STATE_RUNNING',
+          displayTitle,
+          persistTitle: realTitle || fallbackSummary || '',
+          tooltip: c.summary || displayTitle,
+        };
+      })
+    : state.liveAside.map((s) => {
+        const title = (s.title || '').trim() || 'Untitled';
+        return {
+          id: s.id,
+          running: s.status === 'running',
+          displayTitle: title,
+          persistTitle: s.title || '',
+          tooltip: title,
+        };
+      });
+}
+
+function getPartitionedSessions(app) {
+  const rawItems = buildLiveSessionItems(app);
+  const savedOrder = loadSessionOrder(app);
+  const hiddenIds = loadHiddenSessions(app);
+  return {
+    rawItems,
+    savedOrder,
+    hiddenIds,
+    ...partitionAndOrderSessions(rawItems, savedOrder, hiddenIds),
+  };
+}
+
+function hideSessionForApp(app, sessionId) {
+  const nextHidden = addHiddenSessionId(loadHiddenSessions(app), sessionId);
+  saveHiddenSessions(app, nextHidden);
+  if (state.leftApp === app && state.selectedLeftId === sessionId) {
+    state.selectedLeftId = '';
+    state.selectedLeftTitle = '';
+  }
+  if (state.rightApp === app && state.selectedRightId === sessionId) {
+    state.selectedRightId = '';
+    state.selectedRightTitle = '';
+  }
+  renderLiveSessions();
+}
+
+function unhideSessionForApp(app, sessionId) {
+  const nextHidden = removeHiddenSessionId(loadHiddenSessions(app), sessionId);
+  saveHiddenSessions(app, nextHidden);
+  const { hidden } = getPartitionedSessions(app);
+  if (hidden.length === 0) {
+    if (state.leftApp === app) state.showHiddenLeft = false;
+    if (state.rightApp === app) state.showHiddenRight = false;
+  }
+  renderLiveSessions();
+}
+
+function unhideAllSessionsForApp(app) {
+  saveHiddenSessions(app, []);
+  if (state.leftApp === app) state.showHiddenLeft = false;
+  if (state.rightApp === app) state.showHiddenRight = false;
+  renderLiveSessions();
+}
+
 function syncBindFormMetadata() {
   const leftIsAgy = state.leftApp === 'antigravity';
   const rightIsAgy = state.rightApp === 'antigravity';
@@ -1325,21 +1417,29 @@ function syncBindFormMetadata() {
 
   if ($('pick-left-app')) $('pick-left-app').value = state.leftApp;
   if ($('pick-right-app')) $('pick-right-app').value = state.rightApp;
-  if ($('bind-left-label')) {
-    $('bind-left-label').textContent = leftIsAgy ? 'Conversation ID' : 'Session ID';
-  }
-  if ($('bind-right-label')) {
-    $('bind-right-label').textContent = rightIsAgy ? 'Conversation ID' : 'Session ID';
-  }
 
-  const leftStatus = $('left-live-status');
-  const rightStatus = $('right-live-status');
-  const agyCountText = state.liveAgyCached
-    ? `${state.liveAgy.length} · cached`
-    : String(state.liveAgy.length);
-  const asideCountText = String(state.liveAside.length);
-  if (leftStatus) leftStatus.textContent = leftIsAgy ? agyCountText : asideCountText;
-  if (rightStatus) rightStatus.textContent = rightIsAgy ? agyCountText : asideCountText;
+  const updateColumnHead = (side, app) => {
+    const { visible, hidden } = getPartitionedSessions(app);
+    const statusEl = $(side === 'left' ? 'left-live-status' : 'right-live-status');
+    const toggleBtn = $(side === 'left' ? 'left-hidden-toggle' : 'right-hidden-toggle');
+    const isExpanded = side === 'left' ? state.showHiddenLeft : state.showHiddenRight;
+    if (statusEl) {
+      statusEl.textContent =
+        app === 'antigravity' && state.liveAgyCached
+          ? `${visible.length} · cached`
+          : String(visible.length);
+    }
+    if (toggleBtn) {
+      const hasHidden = hidden.length > 0;
+      toggleBtn.classList.toggle('hidden', !hasHidden);
+      toggleBtn.classList.toggle('active', hasHidden && isExpanded);
+      toggleBtn.setAttribute('aria-expanded', String(hasHidden && isExpanded));
+      toggleBtn.textContent = `${hidden.length} hidden`;
+    }
+  };
+
+  updateColumnHead('left', state.leftApp);
+  updateColumnHead('right', state.rightApp);
 
   const dirSel = $('bind-direction');
   if (dirSel) {
@@ -1362,61 +1462,83 @@ function syncBindFormMetadata() {
   $('bind-aside-mode-field')?.classList.toggle('hidden', leftIsAgy && rightIsAgy);
 }
 
+const GRIP_ICON_SVG = `<svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1.15"/><circle cx="7" cy="3" r="1.15"/><circle cx="3" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="3" cy="11" r="1.15"/><circle cx="7" cy="11" r="1.15"/></svg>`;
+const HIDE_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
+
 function renderPickerColumn(side) {
   const isLeft = side === 'left';
   const app = isLeft ? state.leftApp : state.rightApp;
   const listEl = $(isLeft ? 'left-session-list' : 'right-session-list');
-  const manualInput = $(isLeft ? 'bind-left-manual' : 'bind-right-manual');
   if (!listEl) return;
 
   const selectedId = isLeft ? state.selectedLeftId : state.selectedRightId;
   const oppositeApp = isLeft ? state.rightApp : state.leftApp;
   const oppositeSelectedId = isLeft ? state.selectedRightId : state.selectedLeftId;
   const sameApp = app === oppositeApp;
+  const showHidden = isLeft ? state.showHiddenLeft : state.showHiddenRight;
 
-  const items =
-    app === 'antigravity'
-      ? state.liveAgy.map((c) => {
-          const realTitle = (c.title || '').trim();
-          const fallbackSummary = (c.summary || '').trim().slice(0, 40);
-          return {
-            id: c.id,
-            running: c.runState === 'RUN_STATE_RUNNING',
-            displayTitle: realTitle || fallbackSummary || `Conversation ${c.id.slice(0, 8)}`,
-            persistTitle: realTitle || fallbackSummary || '',
-            tooltip: c.summary || c.id,
-          };
-        })
-      : state.liveAside.map((s) => {
-          const title = s.title || 'untitled';
-          return {
-            id: s.id,
-            running: s.status === 'running',
-            displayTitle: title,
-            persistTitle: title,
-            tooltip: s.id,
-          };
-        });
+  const { rawItems, savedOrder, visible, hidden } = getPartitionedSessions(app);
+  const allLiveIds = rawItems.map((it) => it.id);
+  const visibleIds = visible.map((it) => it.id);
 
-  if (items.length === 0) {
+  if (rawItems.length === 0) {
     listEl.innerHTML = '<div class="muted">None</div>';
     return;
   }
 
-  listEl.innerHTML = items
-    .map((it) => {
-      const blockedSelf = sameApp && oppositeSelectedId === it.id;
-      const isSelected = selectedId === it.id;
-      return `
-        <div role="button" tabindex="${blockedSelf ? '-1' : '0'}" class="pick-btn ${isSelected ? 'selected' : ''} ${blockedSelf ? 'disabled' : ''}" data-pick-side="${side}" data-pick-id="${escapeHtml(it.id)}" data-pick-title="${escapeHtml(it.persistTitle)}" data-pick-blocked="${blockedSelf ? '1' : '0'}" title="${escapeHtml(blockedSelf ? 'Already picked on the other side' : it.tooltip)}">
-          <span class="pick-title"><i class="dot ${it.running ? 'green' : ''}" style="flex-shrink:0"></i><span class="pick-title-text renameable-text" data-pick-name="${escapeHtml(it.id)}" title="Double-click to rename">${escapeHtml(it.displayTitle)}</span></span>
-          <span class="pick-right">
-            <button type="button" class="icon-rename-btn" data-rename-pick="${escapeHtml(it.id)}" title="Rename session" aria-label="Rename ${escapeHtml(it.displayTitle)}">✎</button>
-            <span class="pick-id">${escapeHtml(it.id.slice(0, 8))}</span>
-          </span>
-        </div>`;
-    })
-    .join('');
+  const visibleHtml =
+    visible.length > 0
+      ? visible
+          .map((it) => {
+            const blockedSelf = sameApp && oppositeSelectedId === it.id;
+            const isSelected = selectedId === it.id;
+            return `
+              <div role="button" tabindex="${blockedSelf ? '-1' : '0'}" draggable="true" class="pick-btn ${isSelected ? 'selected' : ''} ${blockedSelf ? 'disabled' : ''}" data-pick-side="${side}" data-pick-app="${app}" data-pick-id="${escapeHtml(it.id)}" data-pick-title="${escapeHtml(it.persistTitle)}" data-pick-blocked="${blockedSelf ? '1' : '0'}" title="${escapeHtml(blockedSelf ? 'Already picked on the other side' : it.tooltip)}">
+                <span class="pick-title">
+                  <span class="drag-grip" aria-hidden="true">${GRIP_ICON_SVG}</span>
+                  <i class="dot ${it.running ? 'green' : ''}" style="flex-shrink:0"></i>
+                  <span class="pick-title-text renameable-text" data-pick-name="${escapeHtml(it.id)}" title="Double-click to rename">${escapeHtml(it.displayTitle)}</span>
+                </span>
+                <span class="pick-right">
+                  <button type="button" class="icon-rename-btn" data-rename-pick="${escapeHtml(it.id)}" title="Rename" aria-label="Rename ${escapeHtml(it.displayTitle)}">✎</button>
+                  <button type="button" class="icon-rename-btn icon-hide-btn" data-hide-pick="${escapeHtml(it.id)}" title="Hide" aria-label="Hide ${escapeHtml(it.displayTitle)}">${HIDE_ICON_SVG}</button>
+                </span>
+              </div>`;
+          })
+          .join('')
+      : !showHidden
+        ? `<div class="picker-empty-hidden">
+             <span class="muted">All sessions hidden</span>
+             <button type="button" class="btn btn-xs" data-unhide-all="${app}">Show all</button>
+           </div>`
+        : '';
+
+  const hiddenHtml =
+    showHidden && hidden.length > 0
+      ? `
+        <div class="picker-hidden-section">
+          <div class="picker-hidden-bar">
+            <span class="muted">Hidden</span>
+            <button type="button" class="link-btn" data-unhide-all="${app}">Show all</button>
+          </div>
+          ${hidden
+            .map(
+              (it) => `
+              <div class="pick-btn is-hidden-row" data-hidden-id="${escapeHtml(it.id)}">
+                <span class="pick-title">
+                  <i class="dot ${it.running ? 'green' : ''}" style="flex-shrink:0"></i>
+                  <span class="pick-title-text">${escapeHtml(it.displayTitle)}</span>
+                </span>
+                <span class="pick-right">
+                  <button type="button" class="btn btn-xs" data-unhide-pick="${escapeHtml(it.id)}" aria-label="Show ${escapeHtml(it.displayTitle)}">Show</button>
+                </span>
+              </div>`,
+            )
+            .join('')}
+        </div>`
+      : '';
+
+  listEl.innerHTML = visibleHtml + hiddenHtml;
 
   const selectItem = (row) => {
     if (row.dataset.pickBlocked === '1') {
@@ -1430,35 +1552,166 @@ function renderPickerColumn(side) {
       state.selectedRightId = row.dataset.pickId;
       state.selectedRightTitle = row.dataset.pickTitle;
     }
-    if (manualInput) manualInput.value = row.dataset.pickId;
     renderLiveSessions();
   };
 
   const triggerRename = (id) => {
-    const it = items.find((x) => x.id === id);
+    const it = rawItems.find((x) => x.id === id);
     const labelEl = listEl.querySelector(`[data-pick-name="${CSS.escape(id)}"]`);
     if (!it || !labelEl) return;
+    const rowEl = labelEl.closest('[data-pick-id]');
+    if (rowEl) rowEl.draggable = false;
     startInlineRename(labelEl, it.persistTitle, (next) => renameLiveSession(app, id, next), 80);
+    const inputEl = labelEl.querySelector('.inline-rename-input');
+    if (inputEl && rowEl) {
+      inputEl.addEventListener('blur', () => {
+        rowEl.draggable = true;
+      });
+    }
+  };
+
+  const clearDropMarks = () => {
+    listEl.querySelectorAll('.drop-before, .drop-after').forEach((el) => {
+      el.classList.remove('drop-before', 'drop-after');
+    });
+  };
+
+  const commitReorder = (draggedId, targetId, position) => {
+    const nextOrder = reorderSessionIds(allLiveIds, savedOrder, draggedId, targetId, position);
+    saveSessionOrder(app, nextOrder);
+    renderLiveSessions();
+  };
+
+  const findDropTarget = (clientY) => {
+    const rows = Array.from(listEl.querySelectorAll('[data-pick-id]')).filter(
+      (r) => r.dataset.pickId !== sessionDragCtx?.id,
+    );
+    if (rows.length === 0) return null;
+    for (const r of rows) {
+      const rect = r.getBoundingClientRect();
+      if (clientY < rect.top + rect.height / 2) {
+        return { row: r, id: r.dataset.pickId, pos: 'before' };
+      }
+    }
+    const last = rows[rows.length - 1];
+    return { row: last, id: last.dataset.pickId, pos: 'after' };
   };
 
   listEl.querySelectorAll('[data-pick-id]').forEach((row) => {
+    const rowId = row.dataset.pickId;
+
     row.addEventListener('click', (ev) => {
-      if (ev.target.closest('[data-rename-pick]') || ev.target.closest('.inline-rename-input')) return;
+      if (
+        ev.target.closest('[data-rename-pick]') ||
+        ev.target.closest('[data-hide-pick]') ||
+        ev.target.closest('.inline-rename-input')
+      ) {
+        return;
+      }
       selectItem(row);
     });
+
     row.addEventListener('keydown', (ev) => {
-      if (ev.target.closest('.inline-rename-input')) return;
+      if (ev.target.closest('.inline-rename-input') || ev.target.closest('button')) return;
+      if (ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+        ev.preventDefault();
+        const nextOrder = nudgeSessionId(
+          visibleIds,
+          allLiveIds,
+          savedOrder,
+          rowId,
+          ev.key === 'ArrowUp' ? -1 : 1,
+        );
+        saveSessionOrder(app, nextOrder);
+        renderLiveSessions();
+        listEl.querySelector(`[data-pick-id="${CSS.escape(rowId)}"]`)?.focus();
+        return;
+      }
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         selectItem(row);
       }
     });
+
+    row.addEventListener('dragstart', (ev) => {
+      if (
+        row.querySelector('.inline-rename-input') ||
+        ev.target.closest('button, input')
+      ) {
+        ev.preventDefault();
+        return;
+      }
+      sessionDragCtx = { app, id: rowId };
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', rowId);
+      }
+      requestAnimationFrame(() => row.classList.add('is-dragging'));
+    });
+
+    row.addEventListener('dragend', () => {
+      sessionDragCtx = null;
+      document.querySelectorAll('.drop-before, .drop-after, .is-dragging').forEach((el) => {
+        el.classList.remove('drop-before', 'drop-after', 'is-dragging');
+      });
+    });
   });
+
+  listEl.ondragover = (ev) => {
+    if (!sessionDragCtx || sessionDragCtx.app !== app) return;
+    if (ev.target.closest('.picker-hidden-section')) return;
+    const target = findDropTarget(ev.clientY);
+    if (!target) return;
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+    clearDropMarks();
+    target.row.classList.add(target.pos === 'before' ? 'drop-before' : 'drop-after');
+  };
+
+  listEl.ondragleave = (ev) => {
+    if (!ev.relatedTarget || !listEl.contains(ev.relatedTarget)) {
+      clearDropMarks();
+    }
+  };
+
+  listEl.ondrop = (ev) => {
+    if (!sessionDragCtx || sessionDragCtx.app !== app) return;
+    if (ev.target.closest('.picker-hidden-section')) return;
+    const target = findDropTarget(ev.clientY);
+    ev.preventDefault();
+    const draggedId = sessionDragCtx.id;
+    sessionDragCtx = null;
+    clearDropMarks();
+    if (draggedId && target && draggedId !== target.id) {
+      commitReorder(draggedId, target.id, target.pos);
+    }
+  };
 
   listEl.querySelectorAll('[data-rename-pick]').forEach((btn) => {
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       triggerRename(btn.dataset.renamePick);
+    });
+  });
+
+  listEl.querySelectorAll('[data-hide-pick]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      hideSessionForApp(app, btn.dataset.hidePick);
+    });
+  });
+
+  listEl.querySelectorAll('[data-unhide-pick]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      unhideSessionForApp(app, btn.dataset.unhidePick);
+    });
+  });
+
+  listEl.querySelectorAll('[data-unhide-all]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      unhideAllSessionsForApp(btn.dataset.unhideAll);
     });
   });
 
@@ -1520,28 +1773,38 @@ function renderBindings() {
           ? 'green'
           : b.status === 'paused'
             ? 'amber'
-            : '';
+            : b.status === 'invalid'
+              ? 'red'
+              : '';
       const ep = bindingEndpoints(b);
       const pairMeta = ep.sameApp
         ? `${appShortLabel(ep.leftApp)}: ${ep.leftTitle} ⇄ ${ep.rightTitle}`
         : `${ep.leftTitle} ⇄ ${ep.rightTitle}`;
+      const subMeta =
+        b.status === 'invalid' && b.invalidReason
+          ? `${pairMeta} · ${b.invalidReason}`
+          : pairMeta;
       return `
         <div class="row-item">
           <div class="row-main">
             <i class="dot ${dot}"></i>
             <div>
               <div class="row-title"><span class="renameable-text" data-binding-name="${escapeHtml(b.id)}" title="Double-click to rename">${escapeHtml(b.name)}</span> <span class="muted">· ${escapeHtml(b.status)}</span></div>
-              <div class="row-sub">${escapeHtml(pairMeta)}</div>
+              <div class="row-sub">${escapeHtml(subMeta)}</div>
             </div>
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-xs" data-open-relay="${escapeHtml(b.id)}">Open</button>
             <button type="button" class="btn btn-xs" data-rename-binding="${escapeHtml(b.id)}">Rename</button>
-            <button type="button" class="btn btn-xs" data-copy-token="${escapeHtml(b.id)}">Token</button>
+            ${
+              b.status === 'invalid'
+                ? ''
+                : `<button type="button" class="btn btn-xs" data-copy-token="${escapeHtml(b.id)}">Token</button>`
+            }
             ${
               b.status === 'active'
                 ? `<button type="button" class="btn btn-xs" data-set-status="${escapeHtml(b.id)}" data-status="paused">Pause</button>`
-                : b.status === 'revoked'
+                : b.status === 'revoked' || b.status === 'invalid'
                   ? `<button type="button" class="btn btn-xs" data-reconnect-binding="${escapeHtml(b.id)}">Reconnect</button>`
                   : `<button type="button" class="btn btn-xs" data-set-status="${escapeHtml(b.id)}" data-status="active">Resume</button>`
             }
@@ -2186,13 +2449,17 @@ function wireEvents() {
       let action = btn.dataset.quickCmd;
       if (action === 'toggle_pause') {
         const b = state.bindings.find((x) => x.id === state.activeRelayBindingId);
-        if (b?.status === 'revoked') {
-          await api(`/api/bindings/${encodeURIComponent(b.id)}/reconnect`, {
-            method: 'POST',
-            body: { notifyAside: true },
-          });
-          showToast('Reconnected & sent fresh token to Aside');
-          await Promise.all([refreshAll(), loadDashboard()]);
+        if (b?.status === 'revoked' || b?.status === 'invalid') {
+          try {
+            await api(`/api/bindings/${encodeURIComponent(b.id)}/reconnect`, {
+              method: 'POST',
+              body: { notifyAside: true },
+            });
+            showToast('Reconnected & sent fresh token to Aside');
+            await Promise.all([refreshAll(), loadDashboard()]);
+          } catch (err) {
+            showToast(err.message);
+          }
           return;
         }
         action = b?.status === 'active' ? 'pause' : 'resume';
@@ -2236,7 +2503,7 @@ function wireEvents() {
     state.leftApp = ev.target.value === 'aside' ? 'aside' : 'antigravity';
     state.selectedLeftId = '';
     state.selectedLeftTitle = '';
-    if ($('bind-left-manual')) $('bind-left-manual').value = '';
+    state.showHiddenLeft = false;
     renderLiveSessions();
   });
 
@@ -2244,15 +2511,25 @@ function wireEvents() {
     state.rightApp = ev.target.value === 'antigravity' ? 'antigravity' : 'aside';
     state.selectedRightId = '';
     state.selectedRightTitle = '';
-    if ($('bind-right-manual')) $('bind-right-manual').value = '';
+    state.showHiddenRight = false;
+    renderLiveSessions();
+  });
+
+  $('left-hidden-toggle')?.addEventListener('click', () => {
+    state.showHiddenLeft = !state.showHiddenLeft;
+    renderLiveSessions();
+  });
+
+  $('right-hidden-toggle')?.addEventListener('click', () => {
+    state.showHiddenRight = !state.showHiddenRight;
     renderLiveSessions();
   });
 
   $('create-binding-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const submitBtn = $('create-binding-form').querySelector('button[type="submit"]');
-    const leftId = $('bind-left-manual').value.trim() || state.selectedLeftId;
-    const rightId = $('bind-right-manual').value.trim() || state.selectedRightId;
+    const leftId = state.selectedLeftId;
+    const rightId = state.selectedRightId;
     if (!leftId || !rightId) {
       showToast('Pick both sessions');
       return;

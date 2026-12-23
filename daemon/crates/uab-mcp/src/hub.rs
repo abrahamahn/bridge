@@ -14,8 +14,9 @@ use uab_core::{
     LadderRung, LiveEvent, McpConnector, PendingConsequentialGrantRecord, PendingMcpCallRecord,
     PendingRugpullPinRecord, PendingTakeoverHandoffRecord, PermissionMode, PolicyEngine,
     ProvenanceTracker, ReplayFrame, SitePolicyDecision, SiteTermsGuard, Store, TabLeaseManager,
-    TaskStepRecord, VaultError, classify_consequential_action, evaluate_critic_monotonic,
-    extract_observed_checkout_from_snapshot, extract_origin, fence_untrusted_data,
+    TaskStepRecord, VaultError, classify_consequential_action_with_context,
+    evaluate_critic_monotonic, extract_observed_checkout_for_target, extract_origin,
+    fence_untrusted_data,
     guard_attribute_value, has_query_or_fragment, infer_path_shape, infer_value_shape,
     is_canonical_provider_origin, is_snapshot_ref, make_untrusted_mcp_wrapper,
     mode_matrix_decision, parse_safe_http_url, redact_for_replay, sha256_hex,
@@ -53,12 +54,19 @@ struct ObservedRefMeta {
     form_action: Option<String>,
     form_own_action: Option<String>,
     in_form: bool,
+    submits_form: bool,
+    has_non_empty_message_box: bool,
     is_multiline_or_editable: bool,
     form_submit_label: Option<String>,
     form_submit_context: Option<String>,
     form_submit_display_context: Option<String>,
     composer_preview: Option<String>,
+    composer_payload: Option<String>,
     composer_hash: Option<String>,
+    composer_total_chars: Option<usize>,
+    attached_files: Vec<String>,
+    visible_form_summary: Option<String>,
+    other_form_fields_payload: Option<String>,
     other_form_fields_hash: Option<String>,
     ref_order: usize,
 }
@@ -523,10 +531,41 @@ impl UniversalMcpHub {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
+                let composer_payload = el
+                    .get("composerPayload")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let composer_hash = el
                     .get("composerHash")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let composer_total_chars = el
+                    .get("composerTotalChars")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let attached_files: Vec<String> = el
+                    .get("attachedFiles")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let visible_form_summary = el
+                    .get("visibleFormSummary")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let other_form_fields_payload = el
+                    .get("otherFormFieldsPayload")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 let other_form_fields_hash = el
                     .get("otherFormFieldsHash")
@@ -538,6 +577,25 @@ impl UniversalMcpHub {
                     || form_action.is_some()
                     || form_own_action.is_some()
                     || form_submit_label.is_some();
+                let submits_form = el
+                    .get("submitsForm")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| {
+                        in_form
+                            && match tag.as_deref() {
+                                Some("button") => {
+                                    !matches!(input_type.as_deref(), Some("button" | "reset"))
+                                }
+                                Some("input") => {
+                                    matches!(input_type.as_deref(), Some("submit" | "image"))
+                                }
+                                _ => false,
+                            }
+                    });
+                let has_non_empty_message_box = el
+                    .get("hasNonEmptyMessageBox")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let is_multiline_or_editable = el
                     .get("isMultilineOrEditable")
                     .and_then(|v| v.as_bool())
@@ -563,12 +621,19 @@ impl UniversalMcpHub {
                         form_action,
                         form_own_action,
                         in_form,
+                        submits_form,
+                        has_non_empty_message_box,
                         is_multiline_or_editable,
                         form_submit_label,
                         form_submit_context,
                         form_submit_display_context,
                         composer_preview,
+                        composer_payload,
                         composer_hash,
+                        composer_total_chars,
+                        attached_files,
+                        visible_form_summary,
+                        other_form_fields_payload,
                         other_form_fields_hash,
                         ref_order,
                     },
@@ -668,11 +733,11 @@ impl UniversalMcpHub {
                 .get(&(session_id.to_string(), tid.to_string()))
                 .and_then(|t| {
                     t.refs.get(target).map(|m| {
-                        let is_real_twin = Self::find_real_twin_position(t, target, m).is_some();
-                        (t.origin.clone(), m.clone(), is_real_twin)
+                        let twin_pos = Self::find_real_twin_position(t, target, m);
+                        (t.origin.clone(), m.clone(), twin_pos)
                     })
                 });
-            if let Some((origin, meta, is_real_twin)) = seen_opt {
+            if let Some((origin, meta, twin_pos)) = seen_opt {
                 let mut norm_args = args.clone();
                 if let Some(obj) = norm_args.as_object_mut() {
                     obj.remove("target");
@@ -684,8 +749,10 @@ impl UniversalMcpHub {
                         "formSubmitLabel": meta.form_submit_label.unwrap_or_default().trim().to_ascii_lowercase(),
                         "formSubmitContext": meta.form_submit_context.unwrap_or_default().trim().to_ascii_lowercase(),
                     });
-                    if is_real_twin {
-                        sem["pinnedRef"] = json!(target);
+                    // G60: Pin real twins by structural slot ("1 of 2") instead of ephemeral ref ID
+                    // so approval survives fresh browser_snapshot calls while still blocking Twin 2!
+                    if let Some((pos, total)) = twin_pos {
+                        sem["twinSlot"] = json!(format!("{} of {}", pos, total));
                     }
                     obj.insert("_semanticTarget".into(), sem);
                 }
@@ -826,11 +893,18 @@ impl UniversalMcpHub {
                 }
                 let seen_twin_info = Self::find_real_twin_position(&seen_tab, target, &seen_ref);
                 let live_twin_info = Self::find_real_twin_position(live_tab, target, live_ref);
-                // G47 (H-20): Always overlay LIVE composer/form values so text typed AFTER
-                // `browser_snapshot` and BEFORE clicking "Send" is displayed & bound to the grant!
+                // G47 + G55 + G57 + G59: Always overlay LIVE composer/form values so text, files,
+                // and hidden fields changed AFTER `browser_snapshot` are displayed & SHA-256 bound!
                 let mut merged_meta = seen_ref;
                 merged_meta.composer_preview = live_ref.composer_preview.clone();
+                merged_meta.composer_payload = live_ref.composer_payload.clone();
                 merged_meta.composer_hash = live_ref.composer_hash.clone();
+                merged_meta.composer_total_chars = live_ref.composer_total_chars;
+                merged_meta.attached_files = live_ref.attached_files.clone();
+                merged_meta.visible_form_summary = live_ref.visible_form_summary.clone();
+                merged_meta.has_non_empty_message_box = live_ref.has_non_empty_message_box;
+                merged_meta.submits_form = live_ref.submits_form || merged_meta.submits_form;
+                merged_meta.other_form_fields_payload = live_ref.other_form_fields_payload.clone();
                 merged_meta.other_form_fields_hash = live_ref.other_form_fields_hash.clone();
                 if merged_meta.tag.is_none() {
                     merged_meta.tag = live_ref.tag.clone();
@@ -906,6 +980,9 @@ impl UniversalMcpHub {
         form_action: Option<&str>,
         extra_recipient: Option<&str>,
         extra_message: Option<&str>,
+        extra_message_total_chars: Option<usize>,
+        attached_files: &[String],
+        visible_form_summary: Option<&str>,
         payload_hash: Option<String>,
         twin_info: Option<(usize, usize)>,
         element_kind_noun: &str,
@@ -920,10 +997,15 @@ impl UniversalMcpHub {
         let claimed_amount = str_arg(args, "amount").map(str::to_string);
         let claimed_recipient = str_arg(args, "recipient").map(str::to_string);
 
-        let (obs_amount, obs_recipient) = match live_snap_opt {
-            Some(live_snap) => extract_observed_checkout_from_snapshot(live_snap),
-            None => (None, None),
-        };
+        // G56: Read amount & recipient from the button's own label/row/form FIRST, falling back
+        // to page-level text ONLY when unambiguous (never bleeding another row's `$10` onto `$20`!).
+        let (obs_amount, obs_recipient) = extract_observed_checkout_for_target(
+            action_label,
+            display_context,
+            snapshot_context,
+            visible_form_summary,
+            live_snap_opt,
+        );
 
         let amount_lied = match (&claimed_amount, &obs_amount) {
             (Some(c), Some(o)) => c.trim() != o.trim(),
@@ -991,6 +1073,9 @@ impl UniversalMcpHub {
             None => None,
         };
 
+        let twin_label_opt =
+            twin_info.map(|(pos, total)| format!("{} {} of {}", element_kind_noun, pos, total));
+
         let current_state = CheckoutState {
             origin: origin_str.clone(),
             action_kind: action_kind.to_string(),
@@ -1000,8 +1085,9 @@ impl UniversalMcpHub {
             form_action: form_action.map(str::to_string),
             amount: effective_amount,
             recipient: effective_recipient,
-            payload_hash,
+            payload_hash: payload_hash.clone(),
             pin_target_ref: twin_info.is_some(),
+            twin_position: twin_label_opt.clone(),
         };
         let state_json = serde_json::to_string(&current_state).unwrap_or_default();
         // G45 (H-17) + G49 (H-22) + G53 (H-26): Show the full unstripped row text (`display_context`)
@@ -1009,8 +1095,24 @@ impl UniversalMcpHub {
         let card_context = display_context
             .or(snapshot_context)
             .or(no_context_card_note.as_deref());
-        let twin_label_opt =
-            twin_info.map(|(pos, total)| format!("{} {} of {}", element_kind_noun, pos, total));
+        // G61: Only show Critic line when it carries a real warning (suppress generic "Action class X requires explicit human approval.")
+        let meaningful_critic_note = critic_note_opt.filter(|note| {
+            let t = note.trim();
+            !t.is_empty() && !t.starts_with("Action class ")
+        });
+        let session_display_name = if session.name.trim().is_empty() {
+            session.id.clone()
+        } else {
+            session.name.clone()
+        };
+        let attachments_display = if attached_files.is_empty() {
+            None
+        } else {
+            Some(attached_files.join(", "))
+        };
+        // G57 + G59 + G61: Human-first card field order (what will happen -> item -> price or full
+        // unstripped message + attachments/form -> site -> agent/session -> meaningful warning only).
+        // Internal IDs (`target`, `tabId`, `sessionId`, `payloadSha256`) move into Details (`full_args`).
         let make_conseq_fields = |st: &CheckoutState| -> Vec<ApprovalField> {
             let mut f = vec![
                 ApprovalField {
@@ -1027,36 +1129,22 @@ impl UniversalMcpHub {
                     total_chars: st.action_label.chars().count(),
                     priority: true,
                 },
-                ApprovalField {
-                    key: "target".into(),
-                    value: st.target.clone(),
-                    truncated: false,
-                    total_chars: st.target.chars().count(),
-                    priority: true,
-                },
-                ApprovalField {
-                    key: "origin".into(),
-                    value: st.origin.clone(),
-                    truncated: false,
-                    total_chars: st.origin.chars().count(),
-                    priority: true,
-                },
             ];
-            if let Some(ref pos_txt) = twin_label_opt {
-                f.push(ApprovalField {
-                    key: "position".into(),
-                    value: pos_txt.clone(),
-                    truncated: false,
-                    total_chars: pos_txt.chars().count(),
-                    priority: true,
-                });
-            }
             if let Some(ctx) = card_context {
                 f.push(ApprovalField {
                     key: "context".into(),
                     value: ctx.to_string(),
                     truncated: false,
                     total_chars: ctx.chars().count(),
+                    priority: true,
+                });
+            }
+            if let Some(ref pos_txt) = twin_label_opt {
+                f.push(ApprovalField {
+                    key: "position".into(),
+                    value: pos_txt.clone(),
+                    truncated: false,
+                    total_chars: pos_txt.chars().count(),
                     priority: true,
                 });
             }
@@ -1083,16 +1171,56 @@ impl UniversalMcpHub {
                 });
             }
             if let Some(msg) = extra_message {
-                let safe_msg = truncate_with_notice(&self.vault.redact_text(msg), 240);
+                // G57 + G61: NEVER truncate at 240/300 chars or strip colons — keep full message readable!
+                let redacted = self.vault.redact_text(msg);
+                let true_total = extra_message_total_chars.unwrap_or_else(|| redacted.chars().count());
+                let safe_msg = truncate_with_notice(&redacted, 16384);
                 f.push(ApprovalField {
                     key: "message".into(),
-                    value: safe_msg.clone(),
-                    truncated: msg.chars().count() > 240,
-                    total_chars: msg.chars().count(),
+                    value: safe_msg,
+                    truncated: true_total > 16384,
+                    total_chars: true_total,
                     priority: true,
                 });
             }
-            if let Some(cnote) = critic_note_opt {
+            if let Some(ref files_txt) = attachments_display {
+                f.push(ApprovalField {
+                    key: "attachments".into(),
+                    value: files_txt.clone(),
+                    truncated: false,
+                    total_chars: files_txt.chars().count(),
+                    priority: true,
+                });
+            }
+            if st.action_kind != "send"
+                && let Some(form_txt) = visible_form_summary
+                && !form_txt.trim().is_empty()
+            {
+                let redacted_form = self.vault.redact_text(form_txt);
+                let form_total = redacted_form.chars().count();
+                f.push(ApprovalField {
+                    key: "form".into(),
+                    value: truncate_with_notice(&redacted_form, 1200),
+                    truncated: form_total > 1200,
+                    total_chars: form_total,
+                    priority: true,
+                });
+            }
+            f.push(ApprovalField {
+                key: "origin".into(),
+                value: st.origin.clone(),
+                truncated: false,
+                total_chars: st.origin.chars().count(),
+                priority: true,
+            });
+            f.push(ApprovalField {
+                key: "session".into(),
+                value: session_display_name.clone(),
+                truncated: false,
+                total_chars: session_display_name.chars().count(),
+                priority: true,
+            });
+            if let Some(cnote) = meaningful_critic_note {
                 f.push(ApprovalField {
                     key: "critic".into(),
                     value: cnote.to_string(),
@@ -1103,7 +1231,30 @@ impl UniversalMcpHub {
             }
             f
         };
-        let (_, full_args) = build_structured_args_fields(&self.vault, args);
+        // G61: Details (`full_args`) includes tool args, internal IDs, AND observed full message/files/form!
+        let mut details_obj = serde_json::Map::new();
+        details_obj.insert("tool".into(), json!(tool_name));
+        details_obj.insert("sessionId".into(), json!(session.id));
+        details_obj.insert("target".into(), json!(target));
+        details_obj.insert("tabId".into(), json!(tid));
+        if let Some(fa) = form_action {
+            details_obj.insert("formAction".into(), json!(fa));
+        }
+        if let Some(ref ph) = payload_hash {
+            details_obj.insert("payloadSha256".into(), json!(ph));
+        }
+        if let Some(msg) = extra_message {
+            details_obj.insert("observedMessage".into(), json!(self.vault.redact_text(msg)));
+        }
+        if !attached_files.is_empty() {
+            details_obj.insert("attachedFiles".into(), json!(attached_files));
+        }
+        if let Some(form_txt) = visible_form_summary {
+            details_obj.insert("formValues".into(), json!(self.vault.redact_text(form_txt)));
+        }
+        details_obj.insert("arguments".into(), args.clone());
+        let details_val = Value::Object(details_obj);
+        let (_, full_args) = build_structured_args_fields(&self.vault, &details_val);
 
         let already_approved_live_dom = (amount_lied || recipient_lied)
             && matches!(
@@ -1349,8 +1500,8 @@ impl UniversalMcpHub {
             "context": snapshot_context.unwrap_or("").trim().to_ascii_lowercase(),
             "formAction": form_action.unwrap_or("").trim().to_ascii_lowercase(),
         });
-        if live_twin_info.is_some() {
-            bound_payload["pinnedRef"] = json!(target);
+        if let Some((pos, total)) = live_twin_info {
+            bound_payload["twinSlot"] = json!(format!("{} of {}", pos, total));
         }
         let bound_hash = PolicyEngine::canonical_mcp_args_hash(&bound_payload);
         if self
@@ -1404,29 +1555,29 @@ impl UniversalMcpHub {
             existing_id
         } else {
             let (_, full_args) = build_structured_args_fields(&self.vault, args);
+            let session_display = if session.name.trim().is_empty() {
+                session.id.clone()
+            } else {
+                session.name.clone()
+            };
             let mut fields = vec![
                 ApprovalField {
-                    key: "tool".into(),
+                    key: "action".into(),
                     value: tool_name.to_string(),
                     truncated: false,
                     total_chars: tool_name.chars().count(),
                     priority: true,
                 },
-                ApprovalField {
-                    key: "target".into(),
-                    value: target.to_string(),
-                    truncated: false,
-                    total_chars: target.chars().count(),
-                    priority: true,
-                },
-                ApprovalField {
-                    key: "origin".into(),
-                    value: origin_str.clone(),
-                    truncated: false,
-                    total_chars: origin_str.chars().count(),
-                    priority: true,
-                },
             ];
+            if let Some(ctx) = card_ctx {
+                fields.push(ApprovalField {
+                    key: "context".into(),
+                    value: ctx.to_string(),
+                    truncated: false,
+                    total_chars: ctx.chars().count(),
+                    priority: true,
+                });
+            }
             if let Some((pos, total)) = live_twin_info {
                 let pos_txt = format!("{} {} of {}", element_kind_noun, pos, total);
                 fields.push(ApprovalField {
@@ -1437,15 +1588,20 @@ impl UniversalMcpHub {
                     priority: true,
                 });
             }
-            if let Some(ctx) = card_ctx {
-                fields.push(ApprovalField {
-                    key: "context".into(),
-                    value: ctx.to_string(),
-                    truncated: false,
-                    total_chars: ctx.chars().count(),
-                    priority: true,
-                });
-            }
+            fields.push(ApprovalField {
+                key: "origin".into(),
+                value: origin_str.clone(),
+                truncated: false,
+                total_chars: origin_str.chars().count(),
+                priority: true,
+            });
+            fields.push(ApprovalField {
+                key: "session".into(),
+                value: session_display.clone(),
+                truncated: false,
+                total_chars: session_display.chars().count(),
+                priority: true,
+            });
             if let Ok(apr) = self.store.create_approval_structured(
                 &session.id,
                 "approve",
@@ -1643,15 +1799,17 @@ impl UniversalMcpHub {
 
             let mut parsed_query_keys: Vec<String> = Vec::new();
             let mut effective_query_shapes: Vec<String> = query_value_shapes;
-            if let Ok(parsed_url) = parse_safe_http_url(eff_url) {
-                let mut extracted_shapes: Vec<String> = Vec::new();
-                for (k, v) in parsed_url.query_pairs() {
-                    parsed_query_keys.push(k.to_string());
-                    extracted_shapes.push(infer_value_shape(&v).to_string());
+            let mut extracted_shapes: Vec<String> = Vec::new();
+            for candidate_url in [Some(eff_url), form_action].into_iter().flatten() {
+                if let Ok(parsed_url) = parse_safe_http_url(candidate_url) {
+                    for (k, v) in parsed_url.query_pairs() {
+                        parsed_query_keys.push(k.to_string());
+                        extracted_shapes.push(infer_value_shape(&v).to_string());
+                    }
                 }
-                if effective_query_shapes.is_empty() && !extracted_shapes.is_empty() {
-                    effective_query_shapes = extracted_shapes;
-                }
+            }
+            if effective_query_shapes.is_empty() && !extracted_shapes.is_empty() {
+                effective_query_shapes = extracted_shapes;
             }
 
             let input = CriticInput {
@@ -3594,8 +3752,19 @@ impl UniversalMcpHub {
                         .as_deref()
                         .or(agent_claimed_label)
                         .unwrap_or("");
-                    let conseq_kind =
-                        classify_consequential_action(label_for_classification, page_url);
+                    // G58 + G55: Classify with button's row context ("Book" + price/time -> payment),
+                    // AND treat ANY click that submits a form whose message box has text (e.g. "Attach") as "send"!
+                    let mut conseq_kind = classify_consequential_action_with_context(
+                        label_for_classification,
+                        display_context.as_deref().or(snapshot_context.as_deref()),
+                        page_url,
+                    );
+                    if conseq_kind.is_none()
+                        && verified.meta.submits_form
+                        && verified.meta.has_non_empty_message_box
+                    {
+                        conseq_kind = Some("send");
+                    }
                     let action_label = snapshot_label
                         .as_deref()
                         .unwrap_or_else(|| agent_claimed_label.unwrap_or(target));
@@ -3624,11 +3793,16 @@ impl UniversalMcpHub {
                             &mut created_approval_id,
                         )
                         .await?;
-                    // G47 (H-20): When clicking "Send" / "Post" / "Reply" / "Comment" (conseq_kind == "send"),
-                    // capture the LIVE form/composer message preview + payload hash so the card shows the exact
-                    // message AND swapping the message text after approval is refused with 0 clicks!
-                    let click_payload_hash = if conseq_kind == Some("send") {
-                        verified.meta.composer_hash.clone()
+                    // G47 + G55 + G57 + G59: Compute cryptographic SHA-256 in Core over full live
+                    // form/composer payload (visible fields + attached files + hidden fields) for
+                    // ALL consequential clicks (send, payment, delete, authority, calendar_save)!
+                    let click_payload_hash = if conseq_kind.is_some() {
+                        verified
+                            .meta
+                            .composer_payload
+                            .as_deref()
+                            .map(sha256_hex)
+                            .or_else(|| verified.meta.composer_hash.clone())
                     } else {
                         None
                     };
@@ -3637,6 +3811,12 @@ impl UniversalMcpHub {
                     } else {
                         None
                     };
+                    let click_message_total_chars = if conseq_kind == Some("send") {
+                        verified.meta.composer_total_chars
+                    } else {
+                        None
+                    };
+                    let click_visible_form_summary = verified.meta.visible_form_summary.as_deref();
                     if let Some((pos, total)) = verified.live_twin_info {
                         ask_mode_position_hint =
                             Some(format!("{} {} of {}", verified.meta.kind_noun(), pos, total));
@@ -3655,6 +3835,9 @@ impl UniversalMcpHub {
                             effective_form_action,
                             None,
                             click_message_preview.as_deref(),
+                            click_message_total_chars,
+                            &verified.meta.attached_files,
+                            click_visible_form_summary,
                             click_payload_hash.clone(),
                             verified.live_twin_info,
                             verified.meta.kind_noun(),
@@ -3934,11 +4117,17 @@ impl UniversalMcpHub {
                             verified.meta.input_type.as_deref(),
                         );
                     let form_submit_conseq_kind = if enter {
-                        verified
-                            .meta
-                            .form_submit_label
-                            .as_deref()
-                            .and_then(|lbl| classify_consequential_action(lbl, page_url))
+                        verified.meta.form_submit_label.as_deref().and_then(|lbl| {
+                            classify_consequential_action_with_context(
+                                lbl,
+                                verified
+                                    .meta
+                                    .form_submit_display_context
+                                    .as_deref()
+                                    .or(verified.meta.form_submit_context.as_deref()),
+                                page_url,
+                            )
+                        })
                     } else {
                         None
                     };
@@ -3949,13 +4138,22 @@ impl UniversalMcpHub {
                                     .meta
                                     .in_form
                                     .then(|| {
-                                        classify_consequential_action(&typed_field_label, page_url)
+                                        classify_consequential_action_with_context(
+                                            &typed_field_label,
+                                            typed_snap_context.as_deref(),
+                                            page_url,
+                                        )
                                     })
                                     .flatten()
                             })
                             .or_else(|| {
-                                str_arg(&args, "actionLabel")
-                                    .and_then(|lbl| classify_consequential_action(lbl, page_url))
+                                str_arg(&args, "actionLabel").and_then(|lbl| {
+                                    classify_consequential_action_with_context(
+                                        lbl,
+                                        typed_snap_context.as_deref(),
+                                        page_url,
+                                    )
+                                })
                             })
                             .or_else(|| is_chat_composer_send.then_some("send"))
                     } else {
@@ -3995,17 +4193,19 @@ impl UniversalMcpHub {
                         )
                     });
                     let chat_message_text = is_send_enter.then_some(text);
-                    // G47 (H-20): Hash the EXACT text being sent (+ any other form fields) into
-                    // `CheckoutState.payload_hash` so approving message A can NEVER send message B!
+                    // G47 + G59: Hash the EXACT text being sent (+ all other visible/file/hidden form fields)
+                    // with Rust SHA-256 into `CheckoutState.payload_hash` so approving A can NEVER send B!
+                    let enter_other_hash = verified
+                        .meta
+                        .other_form_fields_payload
+                        .as_deref()
+                        .map(sha256_hex)
+                        .or_else(|| verified.meta.other_form_fields_hash.clone());
                     let enter_payload_hash = enter_conseq_kind.map(|_| {
                         sha256_hex(&format!(
                             "enter_text:{}|other:{}",
                             text,
-                            verified
-                                .meta
-                                .other_form_fields_hash
-                                .as_deref()
-                                .unwrap_or("")
+                            enter_other_hash.as_deref().unwrap_or("")
                         ))
                     });
                     let critic_label = if enter && verified.meta.in_form && form_submit_conseq_kind.is_some() {
@@ -4060,6 +4260,9 @@ impl UniversalMcpHub {
                             effective_form_action,
                             chat_channel_hint.as_deref(),
                             chat_message_text,
+                            chat_message_text.map(|t| t.chars().count()),
+                            &verified.meta.attached_files,
+                            verified.meta.visible_form_summary.as_deref(),
                             enter_payload_hash,
                             verified.live_twin_info,
                             verified.meta.kind_noun(),

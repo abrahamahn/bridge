@@ -946,47 +946,155 @@ function renderMobileDevices() {
   });
 }
 
+const APPROVAL_TTL_MS = 900 * 1000;
+
+function formatApprovalTimeLeft(createdAt) {
+  if (!createdAt) return '';
+  const createdMs = Date.parse(createdAt);
+  if (!Number.isFinite(createdMs)) return '';
+  const remSec = Math.max(0, Math.floor((createdMs + APPROVAL_TTL_MS - Date.now()) / 1000));
+  if (remSec <= 0) return 'Expired';
+  const m = Math.floor(remSec / 60);
+  const s = remSec % 60;
+  return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s left` : `${s}s left`;
+}
+
+function sessionNameById(sessionId) {
+  if (!sessionId) return '';
+  const found = (state.sessions || []).find((s) => s.id === sessionId);
+  return found?.name || sessionId;
+}
+
+function renderApprovalCardHtml(a, isPending) {
+  const rawFields = Array.isArray(a.fields) ? a.fields : [];
+  const fieldMap = new Map();
+  const extraFields = [];
+  const hiddenDetailKeys = new Set(['target', 'tabId', 'argsHash', 'pin']);
+
+  for (const f of rawFields) {
+    if (!f || !f.key) continue;
+    if (f.key === 'critic' && /^Action class\s+/i.test(String(f.value || '').trim())) {
+      continue;
+    }
+    if (hiddenDetailKeys.has(f.key)) continue;
+    if (
+      ['action', 'label', 'context', 'position', 'amount', 'channel', 'recipient', 'message', 'attachments', 'form', 'origin', 'session', 'critic'].includes(f.key) &&
+      !fieldMap.has(f.key)
+    ) {
+      fieldMap.set(f.key, f);
+    } else {
+      extraFields.push(f);
+    }
+  }
+
+  // G61 human-first card order:
+  // 1. What will happen  2. Item  3. Price / Recipient / Full message / Attachments / Form
+  // 4. Site  5. Agent / session  6. Time left  7. Real critic warning (only if present)
+  const rows = [];
+  const actionF = fieldMap.get('action');
+  const labelF = fieldMap.get('label');
+  if (actionF || labelF) {
+    const kindWord = actionF?.value
+      ? actionF.value.charAt(0).toUpperCase() + actionF.value.slice(1).replace(/_/g, ' ')
+      : '';
+    const whatVal =
+      kindWord && labelF?.value && !kindWord.toLowerCase().includes(labelF.value.toLowerCase())
+        ? `${kindWord} · ${labelF.value}`
+        : labelF?.value || kindWord;
+    rows.push({ label: 'Action', value: whatVal });
+  }
+  const ctxF = fieldMap.get('context');
+  const posF = fieldMap.get('position');
+  if (ctxF || posF) {
+    const itemVal = [ctxF?.value, posF?.value].filter(Boolean).join(' · ');
+    rows.push({ label: 'Item', value: itemVal });
+  }
+  if (fieldMap.has('amount')) {
+    rows.push({ label: 'Price', value: fieldMap.get('amount').value, strong: true });
+  }
+  if (fieldMap.has('channel')) {
+    rows.push({ label: 'Channel', value: fieldMap.get('channel').value });
+  }
+  if (fieldMap.has('recipient')) {
+    rows.push({ label: 'Recipient', value: fieldMap.get('recipient').value });
+  }
+  if (fieldMap.has('message')) {
+    const mf = fieldMap.get('message');
+    const lenNote = mf.totalChars ? ` (${mf.totalChars} chars)` : '';
+    rows.push({ label: `Message${lenNote}`, value: mf.value, isMessage: true });
+  }
+  if (fieldMap.has('attachments')) {
+    rows.push({ label: 'Attachments', value: fieldMap.get('attachments').value });
+  }
+  if (fieldMap.has('form')) {
+    rows.push({ label: 'Form', value: fieldMap.get('form').value });
+  }
+  for (const ef of extraFields) {
+    rows.push({ label: ef.key, value: ef.value });
+  }
+  if (fieldMap.has('origin')) {
+    rows.push({ label: 'Site', value: fieldMap.get('origin').value });
+  }
+  const sessVal = fieldMap.get('session')?.value || sessionNameById(a.sessionId);
+  if (sessVal) {
+    rows.push({ label: 'Session', value: sessVal });
+  }
+  if (isPending) {
+    const left = formatApprovalTimeLeft(a.createdAt);
+    if (left) rows.push({ label: 'Expires', value: left });
+  }
+  if (fieldMap.has('critic')) {
+    rows.push({ label: 'Warning', value: fieldMap.get('critic').value, isWarn: true });
+  }
+
+  const fieldsHtml = rows.length
+    ? `<div class="apr-fields">${rows
+        .map((r) =>
+          r.isMessage
+            ? `<div class="apr-field apr-field-block"><span class="apr-field-key">${esc(r.label)}</span><div class="apr-message-box">${esc(r.value)}</div></div>`
+            : `<div class="apr-field ${r.isWarn ? 'apr-field-warn' : ''}"><span class="apr-field-key">${esc(r.label)}</span><span class="apr-field-val ${r.strong ? 'apr-field-strong' : ''}">${esc(r.value)}</span></div>`,
+        )
+        .join('')}</div>`
+    : `<div class="row-sub">${esc(a.detail || '')}</div>`;
+
+  const fullArgsText = typeof a.fullArgs === 'string' && a.fullArgs.length ? a.fullArgs : '';
+  const statusTag = isPending ? '' : `<span class="subtle">${esc(a.status)}</span>`;
+
+  return `
+    <div class="row-item apr-card ${isPending ? 'apr-card-pending' : 'apr-card-done'}">
+      <div class="apr-card-body">
+        <div class="row-title-line"><strong>${esc(a.title)}</strong>${statusTag}</div>
+        ${fieldsHtml}
+        ${
+          fullArgsText
+            ? `<details class="apr-details"><summary class="subtle">Details</summary><pre class="apr-details-pre">${esc(fullArgsText)}</pre></details>`
+            : ''
+        }
+      </div>
+      ${
+        isPending
+          ? `<div class="row-actions apr-actions">
+              <button type="button" class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Deny</button>
+              <button type="button" class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" disabled>Approve (1s)</button>
+            </div>`
+          : ''
+      }
+    </div>`;
+}
+
 function renderApprovalsAndAudit() {
   const aprEl = $('approval-list');
-  if (!state.approvals.length) {
-    aprEl.innerHTML = '<div class="empty-row"><span>Pending write, shell, and checkout approvals appear here.</span></div>';
+  const histWrap = $('approval-history-wrap');
+  const histList = $('approval-history-list');
+  const histCount = $('approval-history-count');
+
+  const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
+  const finishedApprovals = state.approvals.filter((a) => a.status !== 'pending');
+
+  if (!pendingApprovals.length) {
+    aprEl.innerHTML = '<div class="empty-row"><span>No pending approvals.</span></div>';
   } else {
-    aprEl.innerHTML = state.approvals
-      .map((a) => {
-        // G18: Render Core's structured `fields` array (one escaped row per field) and dedicated
-        // `fullArgs` payload — NEVER split untrusted agent values on ` | FullArgs:\n` or commas!
-        const fields = Array.isArray(a.fields) ? a.fields : [];
-        const fieldsHtml = fields.length
-          ? `<div class="apr-fields" style="margin-top:4px;display:flex;flex-direction:column;gap:2px">${fields
-              .map(
-                (f) =>
-                  `<div class="row-sub" style="margin:0"><strong style="color:var(--text,#f4f4f5)">${esc(f.key)}:</strong> ${esc(f.value)}</div>`,
-              )
-              .join('')}</div>`
-          : `<div class="row-sub">${esc(a.detail || '')}</div>`;
-        const fullArgsText = typeof a.fullArgs === 'string' && a.fullArgs.length ? a.fullArgs : '';
-        return `
-        <div class="row-item">
-          <div style="min-width:0;flex:1">
-            <div class="row-title-line"><strong>${esc(a.title)}</strong><span class="subtle">${esc(a.category)} · ${esc(a.status)}</span></div>
-            ${fieldsHtml}
-            ${
-              fullArgsText
-                ? `<details style="margin-top:4px"><summary class="subtle" style="cursor:pointer">Full arguments</summary><pre style="margin:6px 0 0;padding:8px;background:var(--surface-2,#18181c);border-radius:6px;overflow:auto;max-height:220px;font-size:11px">${esc(fullArgsText)}</pre></details>`
-                : ''
-            }
-          </div>
-          ${
-            a.status === 'pending'
-              ? `<div class="row-actions">
-                  <button type="button" class="btn btn-danger btn-xs" data-apr="${esc(a.id)}" data-st="rejected">Deny</button>
-                  <button type="button" class="btn btn-primary btn-xs" data-apr="${esc(a.id)}" data-st="approved" data-arm-delay="1" disabled>Approve (1s)</button>
-                </div>`
-              : ''
-          }
-        </div>`;
-      })
-      .join('');
+    aprEl.innerHTML = pendingApprovals.map((a) => renderApprovalCardHtml(a, true)).join('');
 
     // 7 Card Rules: 1-second Approve arming delay + ev.isTrusted verification
     aprEl.querySelectorAll('[data-arm-delay]').forEach((btn) => {
@@ -1010,8 +1118,8 @@ function renderApprovalsAndAudit() {
     });
 
     // 7 Card Rules: focus Deny by default when a new consequential approval appears on the active Approvals tab.
-    const CONSEQUENTIAL_CATS = new Set(['payment', 'send', 'delete', 'calendar_save', 'price_change', 'shell_command']);
-    const firstConseq = state.approvals.find((a) => a.status === 'pending' && CONSEQUENTIAL_CATS.has(a.category));
+    const CONSEQUENTIAL_CATS = new Set(['payment', 'send', 'delete', 'calendar_save', 'price_change', 'shell_command', 'authority']);
+    const firstConseq = pendingApprovals.find((a) => CONSEQUENTIAL_CATS.has(a.category));
     const osTabActive = document.getElementById('tab-os')?.classList.contains('active');
     const activeTag = document.activeElement?.tagName;
     const userTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
@@ -1023,6 +1131,20 @@ function renderApprovalsAndAudit() {
         state.lastFocusedConsequentialApprovalId = firstConseq.id;
         denyBtn.focus({ preventScroll: true });
       }
+    }
+  }
+
+  if (histWrap && histList) {
+    if (!finishedApprovals.length) {
+      histWrap.classList.add('hidden');
+      histList.innerHTML = '';
+    } else {
+      histWrap.classList.remove('hidden');
+      if (histCount) histCount.textContent = String(finishedApprovals.length);
+      histList.innerHTML = finishedApprovals
+        .slice(0, 30)
+        .map((a) => renderApprovalCardHtml(a, false))
+        .join('');
     }
   }
 

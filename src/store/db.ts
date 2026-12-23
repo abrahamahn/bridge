@@ -273,6 +273,9 @@ export class BridgeStore {
         "ALTER TABLE bindings ADD COLUMN right_app TEXT NOT NULL DEFAULT 'aside'",
       );
     }
+    if (!existing.has('invalid_reason')) {
+      this.db.exec('ALTER TABLE bindings ADD COLUMN invalid_reason TEXT');
+    }
   }
 
   /**
@@ -496,6 +499,7 @@ export class BridgeStore {
       agyDeliveryMode: row.agy_delivery_mode as SessionBinding['agyDeliveryMode'],
       asideDeliveryMode: row.aside_delivery_mode as SessionBinding['asideDeliveryMode'],
       status: row.status as SessionBinding['status'],
+      invalidReason: row.invalid_reason ? String(row.invalid_reason) : null,
       channelToken: String(row.channel_token),
       expiresAt: row.expires_at ? String(row.expires_at) : null,
       createdAt: String(row.created_at),
@@ -659,7 +663,7 @@ export class BridgeStore {
       }
 
       const nextToken =
-        existing.status === 'revoked'
+        existing.status === 'revoked' || existing.status === 'invalid'
           ? `ch_${crypto.randomBytes(20).toString('hex')}`
           : existing.channelToken;
 
@@ -673,6 +677,7 @@ export class BridgeStore {
             agy_delivery_mode = ?,
             aside_delivery_mode = ?,
             status = ?,
+            invalid_reason = NULL,
             channel_token = ?,
             expires_at = ?,
             updated_at = ?
@@ -826,6 +831,14 @@ export class BridgeStore {
       }
     }
 
+    const nextStatus = patch.status ?? current.status;
+    const nextInvalidReason =
+      patch.invalidReason !== undefined
+        ? patch.invalidReason
+        : nextStatus === 'active'
+          ? null
+          : current.invalidReason;
+
     const updatedAt = nowIso();
     this.db
       .prepare(
@@ -837,6 +850,7 @@ export class BridgeStore {
           agy_delivery_mode = ?,
           aside_delivery_mode = ?,
           status = ?,
+          invalid_reason = ?,
           expires_at = ?,
           updated_at = ?
         WHERE id = ?`,
@@ -852,7 +866,8 @@ export class BridgeStore {
         patch.direction ?? current.direction,
         patch.agyDeliveryMode ?? current.agyDeliveryMode,
         patch.asideDeliveryMode ?? current.asideDeliveryMode,
-        patch.status ?? current.status,
+        nextStatus,
+        nextInvalidReason,
         patch.expiresAt !== undefined ? patch.expiresAt : current.expiresAt,
         updatedAt,
         id,

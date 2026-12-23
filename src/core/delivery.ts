@@ -575,7 +575,7 @@ export class DeliveryWorker {
 
     const offlineErr = listError ?? `Aside session status is ${status ?? 'unknown'}`;
     // G23a: A nonexistent / deleted / archived Aside session MUST fail immediately with a clear
-    // error instead of showing "Aside offline" and retrying forever!
+    // error instead of showing "Aside offline" and retrying forever, AND mark the binding invalid!
     const isDeletedOrArchived = status === 'archived' || status === 'deleted';
     if (
       isDeletedOrArchived ||
@@ -586,6 +586,13 @@ export class DeliveryWorker {
         [head.msg],
         `Aside session not found (${sessionId}): ${offlineErr}`,
       );
+      const invalidReason =
+        status === 'archived'
+          ? 'Aside session archived'
+          : status === 'deleted'
+            ? 'Aside session deleted'
+            : 'Aside session deleted or not found';
+      this.router.invalidateBinding(head.binding.id, invalidReason, 'delivery_worker');
       return;
     }
     this.scheduleRetry([head.msg], offlineErr, now, {

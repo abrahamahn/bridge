@@ -1,4 +1,7 @@
-import { extractLastTurnPromptFromInspect } from '../adapters/aside.js';
+import {
+  classifyAsideSessionLiveness,
+  extractLastTurnPromptFromInspect,
+} from '../adapters/aside.js';
 import {
   hasTrailingBridgeDoneMarker,
   type BridgeRouter,
@@ -194,46 +197,88 @@ export class VerificationAutoWatcher {
     }
   }
 
-  async pollOnce(): Promise<{ verificationsCreated: number; repliesRelayed: number }> {
-    if (this.running) return { verificationsCreated: 0, repliesRelayed: 0 };
-    if (!this.router.aside.getBinaryPath()) {
-      return { verificationsCreated: 0, repliesRelayed: 0 };
+  async pollOnce(): Promise<{
+    verificationsCreated: number;
+    repliesRelayed: number;
+    bindingsInvalidated: number;
+  }> {
+    if (this.running) {
+      return { verificationsCreated: 0, repliesRelayed: 0, bindingsInvalidated: 0 };
     }
 
-    const activeBindings = this.router.store
-      .listBindings({ status: 'active' })
-      .filter((b) => !this.router.policy.isExpired(b));
-    if (activeBindings.length === 0) {
-      return { verificationsCreated: 0, repliesRelayed: 0 };
+    const trackedBindings = this.router.store
+      .listBindings()
+      .filter(
+        (b) =>
+          (b.status === 'active' || b.status === 'paused') &&
+          !this.router.policy.isExpired(b),
+      );
+    if (trackedBindings.length === 0) {
+      return { verificationsCreated: 0, repliesRelayed: 0, bindingsInvalidated: 0 };
     }
 
     this.running = true;
     let verificationsCreated = 0;
     let repliesRelayed = 0;
+    let bindingsInvalidated = 0;
     try {
-      // Group active bindings by every Aside endpoint so we inspect each session once per tick
-      // (supports both cross-app Antigravity <-> Aside and same-app Aside <-> Aside channels)
-      const byAside = new Map<
-        string,
-        Array<{ binding: SessionBinding; side: BindingSide; title: string }>
-      >();
-      for (const b of activeBindings) {
-        for (const ep of getEndpointsForApp(b, 'aside')) {
-          const list = byAside.get(ep.sessionId) ?? [];
-          list.push({ binding: b, side: ep.side, title: ep.title });
-          byAside.set(ep.sessionId, list);
+      // 1. Aside liveness + verification + auto-relay (inspect each bound Aside session once)
+      if (this.router.aside.getBinaryPath()) {
+        const byAside = new Map<
+          string,
+          Array<{ binding: SessionBinding; side: BindingSide; title: string }>
+        >();
+        for (const b of trackedBindings) {
+          for (const ep of getEndpointsForApp(b, 'aside')) {
+            const list = byAside.get(ep.sessionId) ?? [];
+            list.push({ binding: b, side: ep.side, title: ep.title });
+            byAside.set(ep.sessionId, list);
+          }
+        }
+
+        for (const [asideSessionId, entries] of byAside.entries()) {
+          const res = await this.inspectAsideSession(asideSessionId, entries);
+          verificationsCreated += res.verificationsCreated;
+          repliesRelayed += res.repliesRelayed;
+          bindingsInvalidated += res.bindingsInvalidated;
         }
       }
 
-      for (const [asideSessionId, entries] of byAside.entries()) {
-        const res = await this.inspectAsideSession(asideSessionId, entries);
-        verificationsCreated += res.verificationsCreated;
-        repliesRelayed += res.repliesRelayed;
+      // 2. Antigravity liveness check (invalidate bindings whose conversation was archived/deleted)
+      const byAgy = new Map<string, SessionBinding[]>();
+      for (const b of trackedBindings) {
+        // Re-check current status in case Aside check above already invalidated this binding
+        const latest = this.router.store.getBindingById(b.id);
+        if (!latest || (latest.status !== 'active' && latest.status !== 'paused')) {
+          continue;
+        }
+        for (const ep of getEndpointsForApp(latest, 'antigravity')) {
+          const list = byAgy.get(ep.sessionId) ?? [];
+          list.push(latest);
+          byAgy.set(ep.sessionId, list);
+        }
+      }
+
+      if (byAgy.size > 0) {
+        const activeIds = await this.router.antigravity.listActiveConversationIds(200);
+        for (const [convId, bindings] of byAgy.entries()) {
+          const live = await this.router.antigravity.checkConversationLiveness(
+            convId,
+            activeIds,
+          );
+          if (live.state === 'archived' || live.state === 'deleted') {
+            const reason = live.reason ?? `Antigravity conversation ${live.state}`;
+            for (const b of bindings) {
+              const updated = this.router.invalidateBinding(b.id, reason, 'watcher');
+              if (updated) bindingsInvalidated += 1;
+            }
+          }
+        }
       }
     } finally {
       this.running = false;
     }
-    return { verificationsCreated, repliesRelayed };
+    return { verificationsCreated, repliesRelayed, bindingsInvalidated };
   }
 
   /**
@@ -265,18 +310,43 @@ export class VerificationAutoWatcher {
 
   private async inspectAsideSession(
     asideSessionId: string,
-    entries: Array<{ binding: SessionBinding; side: BindingSide; title: string }>,
-  ): Promise<{ verificationsCreated: number; repliesRelayed: number }> {
+    allEntries: Array<{ binding: SessionBinding; side: BindingSide; title: string }>,
+  ): Promise<{
+    verificationsCreated: number;
+    repliesRelayed: number;
+    bindingsInvalidated: number;
+  }> {
     const inspected = await this.router.aside.inspectSession(asideSessionId);
+    const liveness = classifyAsideSessionLiveness(inspected);
+    if (liveness.state === 'archived' || liveness.state === 'deleted') {
+      let bindingsInvalidated = 0;
+      const reason = liveness.reason ?? `Aside session ${liveness.state}`;
+      const seenBindingIds = new Set<string>();
+      for (const entry of allEntries) {
+        if (seenBindingIds.has(entry.binding.id)) continue;
+        seenBindingIds.add(entry.binding.id);
+        const updated = this.router.invalidateBinding(
+          entry.binding.id,
+          reason,
+          'watcher',
+        );
+        if (updated) bindingsInvalidated += 1;
+      }
+      return { verificationsCreated: 0, repliesRelayed: 0, bindingsInvalidated };
+    }
+
     if (!inspected.ok) {
-      return { verificationsCreated: 0, repliesRelayed: 0 };
+      return { verificationsCreated: 0, repliesRelayed: 0, bindingsInvalidated: 0 };
+    }
+
+    // Only active bindings participate in verification handoffs and reply auto-relay
+    const entries = allEntries.filter((e) => e.binding.status === 'active');
+    if (entries.length === 0) {
+      return { verificationsCreated: 0, repliesRelayed: 0, bindingsInvalidated: 0 };
     }
 
     const sessionObj = inspected.session ?? {};
     const status = String(sessionObj.status ?? '').toLowerCase();
-    if (status === 'archived' || status === 'deleted') {
-      return { verificationsCreated: 0, repliesRelayed: 0 };
-    }
 
     const revision =
       typeof sessionObj.transcriptRevision === 'number'
@@ -527,7 +597,7 @@ export class VerificationAutoWatcher {
         const verified = resolveVerifiedDbMessage(replyTag.messageId);
         if (verified.status === 'valid') {
           await relayVerifiedAnswer(verified.dbMsg, verified.match, replyTag.body);
-          return { verificationsCreated, repliesRelayed };
+          return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
         }
         if (verified.status === 'invalid') {
           const rejKey = `${asideSessionId}|${replyTag.messageId}`;
@@ -545,7 +615,7 @@ export class VerificationAutoWatcher {
         }
         this.baselines.set(asideSessionId, { revision, answer });
         this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
-        return { verificationsCreated, repliesRelayed };
+        return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
       }
 
       // Transcript-present fallback (for any Aside build that includes user prompt transcript):
@@ -559,7 +629,7 @@ export class VerificationAutoWatcher {
           (revision !== null && prev.revision !== null && revision !== prev.revision);
         if (verified.status === 'valid' && answerChanged) {
           await relayVerifiedAnswer(verified.dbMsg, verified.match, answer);
-          return { verificationsCreated, repliesRelayed };
+          return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
         }
         if (
           persistedOwner &&
@@ -569,7 +639,7 @@ export class VerificationAutoWatcher {
         }
         this.baselines.set(asideSessionId, { revision, answer });
         this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
-        return { verificationsCreated, repliesRelayed };
+        return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
       }
 
       // G17 Fail-Closed: No `[re <msgId>]` tag and no transcript match -> NEVER relay!
@@ -629,7 +699,7 @@ export class VerificationAutoWatcher {
       }
       this.baselines.set(asideSessionId, { revision, answer });
       this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
-      return { verificationsCreated, repliesRelayed };
+      return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
     }
 
     if (status === 'running') {
@@ -641,6 +711,6 @@ export class VerificationAutoWatcher {
       this.router.recordAsideSessionBaseline(asideSessionId, revision, answer || null);
     }
 
-    return { verificationsCreated, repliesRelayed };
+    return { verificationsCreated, repliesRelayed, bindingsInvalidated: 0 };
   }
 }

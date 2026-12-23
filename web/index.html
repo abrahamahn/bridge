@@ -12,7 +12,7 @@
     <title>Bridge</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/styles.css?v=2" />
   </head>
   <body>
     <div id="pair-gate" class="modal-backdrop hidden">
@@ -272,13 +272,17 @@
                       <option value="antigravity" selected>Antigravity</option>
                       <option value="aside">Aside</option>
                     </select>
-                    <span id="left-live-status" class="muted"></span>
+                    <div class="picker-head-right">
+                      <button
+                        type="button"
+                        id="left-hidden-toggle"
+                        class="picker-hidden-toggle hidden"
+                        aria-expanded="false"
+                      ></button>
+                      <span id="left-live-status" class="muted"></span>
+                    </div>
                   </div>
                   <div id="left-session-list" class="picker-list"></div>
-                  <label class="field">
-                    <span id="bind-left-label">Conversation ID</span>
-                    <input id="bind-left-manual" type="text" placeholder="Paste or pick above" />
-                  </label>
                 </div>
                 <div class="picker-col">
                   <div class="picker-head">
@@ -286,13 +290,17 @@
                       <option value="aside" selected>Aside</option>
                       <option value="antigravity">Antigravity</option>
                     </select>
-                    <span id="right-live-status" class="muted"></span>
+                    <div class="picker-head-right">
+                      <button
+                        type="button"
+                        id="right-hidden-toggle"
+                        class="picker-hidden-toggle hidden"
+                        aria-expanded="false"
+                      ></button>
+                      <span id="right-live-status" class="muted"></span>
+                    </div>
                   </div>
                   <div id="right-session-list" class="picker-list"></div>
-                  <label class="field">
-                    <span id="bind-right-label">Session ID</span>
-                    <input id="bind-right-manual" type="text" placeholder="Paste or pick above" />
-                  </label>
                 </div>
               </div>
 
@@ -398,6 +406,6 @@
     <div id="toast" class="toast hidden"></div>
     <script src="/vendor/markdown-it.min.js" defer></script>
     <script src="/vendor/purify.min.js" defer></script>
-    <script type="module" src="/app.js"></script>
+    <script type="module" src="/app.js?v=2"></script>
   </body>
 </html>

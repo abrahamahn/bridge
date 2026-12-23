@@ -5483,6 +5483,7 @@ mod tests {
                 recipient: Some("Abe".into()),
                 payload_hash: None,
                 pin_target_ref: false,
+                twin_position: None,
             },
             std::time::Duration::from_millis(1),
         );
@@ -5837,15 +5838,26 @@ mod tests {
         assert_eq!(pay_aprs.len(), 1, "G26 VIOLATION: expected exactly 1 unified payment card, got {}", pay_aprs.len());
         let pay_card = pay_aprs[0];
         let card_fields = pay_card.fields.as_ref().expect("structured fields");
-        // Verify G36 surrounding context is displayed on the card AND G26 critic warning sits on the same single card!
+        // Verify G36 surrounding context is displayed on the card AND G61 suppresses generic
+        // "Action class X" boilerplate & raw `target` ref while exposing `session`!
         assert!(
             card_fields.iter().any(|f| f.key == "context" && f.value.contains("Item A") && f.value.contains("/buy/a")),
             "G36 VIOLATION: payment card missing Item A row context: {:?}",
             card_fields
         );
         assert!(
-            card_fields.iter().any(|f| f.key == "critic" && !f.value.is_empty()),
-            "G26 VIOLATION: critic warning missing from unified payment card: {:?}",
+            !card_fields.iter().any(|f| f.key == "critic" && f.value.starts_with("Action class ")),
+            "G61 VIOLATION: generic Action class boilerplate leaked onto card: {:?}",
+            card_fields
+        );
+        assert!(
+            !card_fields.iter().any(|f| f.key == "target"),
+            "G61 VIOLATION: internal target ref leaked onto primary card fields: {:?}",
+            card_fields
+        );
+        assert!(
+            card_fields.iter().any(|f| f.key == "session" && f.value == "qa-g35-auto"),
+            "G61 VIOLATION: session name missing on card: {:?}",
             card_fields
         );
         // Approve Item A's card via real HTTP
@@ -7169,5 +7181,259 @@ mod tests {
         assert_eq!(nc_swapped["result"]["isError"], true, "G49 VIOLATION: no-context grant fired after product page changed!");
         assert!(nc_swapped["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"));
         assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn g55_g56_g57_g58_g59_g60_g61_hardening() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks);
+        let browser = BrowserDriver::new("http://127.0.0.1:1");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (ev_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let hub = UniversalMcpHub::new(store.clone(), policy, browser.clone(), os, external, ev_tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let admin_token = "adm_g55_g61_test_0123456789abcdef".to_string();
+        let state = AppState {
+            hub: hub.clone(),
+            task_runner,
+            events: ev_tx,
+            cdp_endpoint: "http://127.0.0.1:1".into(),
+            port: 0,
+            admin_token: admin_token.clone(),
+            allowed_extension_ids: vec![],
+            ui_dir: resolve_ui_dir(),
+            data_dir: std::env::temp_dir(),
+            auth: AuthRuntime::default(),
+            relay_upstream: None,
+            http_client: reqwest::Client::new(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+        let app = build_router(state);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let client = reqwest::Client::new();
+
+        struct MockPage {
+            url: String,
+            title: String,
+            text_preview: String,
+            templates: Vec<Value>,
+            assigned: Vec<Value>,
+        }
+        let long_colon_msg = format!(
+            "Do not do this: deploy to prod\n{}",
+            "tail-segment-".repeat(28)
+        );
+        assert!(long_colon_msg.len() > 370);
+        let payload_msg = format!("v:cfbox={}\u{001f}f:report.pdf\u{001f}h:csrf=tok1", long_colon_msg);
+        let payload_pay_a = "v:address=123 Home St\u{001f}h:sku=SKU-49".to_string();
+        let payload_pay_b = "v:address=999 Evil St\u{001f}h:sku=SKU-49".to_string();
+
+        let page = std::sync::Arc::new(std::sync::Mutex::new(MockPage {
+            url: "https://chat.example/room".into(),
+            title: "Team Chat".into(),
+            text_preview: "Item A $10 Buy now Item B $20 Buy now".into(),
+            templates: vec![
+                json!({
+                    "tag": "button",
+                    "type": "submit",
+                    "label": "Attach",
+                    "context": "Channel #general",
+                    "inForm": true,
+                    "submitsForm": true,
+                    "hasNonEmptyMessageBox": true,
+                    "formKey": "f0",
+                    "formAction": "https://chat.example/send",
+                    "composerPreview": long_colon_msg,
+                    "composerPayload": payload_msg,
+                    "composerTotalChars": long_colon_msg.len(),
+                    "attachedFiles": ["report.pdf"]
+                }),
+                json!({
+                    "tag": "button",
+                    "label": "Buy now",
+                    "context": "Item B $20",
+                    "displayContext": "Item B $20",
+                    "inForm": true,
+                    "submitsForm": true,
+                    "formKey": "f1",
+                    "formAction": "https://chat.example/pay?email=abe@example.com",
+                    "composerPayload": payload_pay_a,
+                    "visibleFormSummary": "address: 123 Home St"
+                }),
+                json!({
+                    "tag": "button",
+                    "label": "Book",
+                    "context": "Dr Kim $50 10:30",
+                    "displayContext": "Dr Kim $50 10:30"
+                }),
+                json!({ "tag": "button", "label": "Delete item" }),
+                json!({ "tag": "button", "label": "Delete item" }),
+            ],
+            assigned: vec![],
+        }));
+        let clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ext_tx, mut ext_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _cid = browser.extension.register(ext_tx, "ws").await;
+        let bridge_clone = browser.extension.clone();
+        let page_bg = page.clone();
+        let clicks_bg = clicks.clone();
+        tokio::spawn(async move {
+            while let Some(raw) = ext_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                if let Some(id) = req.get("id").and_then(|v| v.as_str()) {
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let params = req.get("params").cloned().unwrap_or(json!({}));
+                    let result = match method {
+                        "browser_tabs" => {
+                            let st = page_bg.lock().unwrap();
+                            json!({ "tabs": [{ "id": "42", "title": st.title, "url": st.url }] })
+                        }
+                        "browser_snapshot" => {
+                            let preserve = params.get("preserveRefs").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let ref_start = params.get("refStart").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let mut st = page_bg.lock().unwrap();
+                            if !preserve {
+                                let mut next = ref_start;
+                                let mut built = Vec::new();
+                                for tmpl in &st.templates {
+                                    let mut obj = tmpl.clone();
+                                    obj["ref"] = json!(format!("e{}", next));
+                                    next += 1;
+                                    built.push(obj);
+                                }
+                                st.assigned = built;
+                                json!({ "url": st.url, "title": st.title, "nextRefId": next, "elements": st.assigned, "textPreview": st.text_preview })
+                            } else {
+                                let mut live = Vec::new();
+                                for (i, existing) in st.assigned.iter().enumerate() {
+                                    let mut obj = existing.clone();
+                                    if let Some(tmpl) = st.templates.get(i) {
+                                        for k in ["composerPreview", "composerPayload", "composerTotalChars", "attachedFiles", "visibleFormSummary", "hasNonEmptyMessageBox"] {
+                                            if let Some(v) = tmpl.get(k) {
+                                                obj[k] = v.clone();
+                                            }
+                                        }
+                                    }
+                                    live.push(obj);
+                                }
+                                json!({ "url": st.url, "title": st.title, "nextRefId": 0, "elements": live, "textPreview": st.text_preview })
+                            }
+                        }
+                        "browser_click" => {
+                            clicks_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "clicked": true })
+                        }
+                        _ => json!({ "ok": true }),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    bridge_clone.handle_incoming(&resp).await;
+                }
+            }
+        });
+
+        let ses = store
+            .create_session(uab_core::CreateSessionInput {
+                name: "qa-g55-auto".into(),
+                permission_mode: Some(uab_core::PermissionMode::Auto),
+                allow_browser: Some(true),
+                allowed_tabs: Some(vec!["*".into()]),
+                allowed_sites: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let mcp_call = |name: &'static str, args: Value| {
+            let hub = hub.clone();
+            let tok = ses.token.clone();
+            async move {
+                hub.handle_jsonrpc(
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+                    Some(&tok),
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let approve = |apr_id: String| {
+            let client = client.clone();
+            let base = base.clone();
+            let admin_token = admin_token.clone();
+            async move {
+                assert_eq!(
+                    client
+                        .post(format!("{}/api/approvals/{}/resolve", base, apr_id))
+                        .header("Authorization", format!("Bearer {}", admin_token))
+                        .header("X-Bridge-User-Gesture", "trusted")
+                        .json(&json!({ "status": "approved" }))
+                        .send().await.unwrap().status(),
+                    StatusCode::OK
+                );
+            }
+        };
+
+        let _ = mcp_call("browser_snapshot", json!({ "tabId": "42" })).await; // e0..e4
+
+        // 1. G55 + G57 + G59 + G61: Clicking "Attach" on form with non-empty message box MUST require approval,
+        //    keep "Do not do this: deploy to prod" + full >370-char tail, list report.pdf, hash with SHA-256,
+        //    include session name, omit raw target ref, and embed observedMessage & payloadSha256 in Details!
+        let attach_req = mcp_call("browser_click", json!({ "tabId": "42", "target": "e0" })).await;
+        assert_eq!(attach_req["result"]["isError"], true, "G55 VIOLATION: Attach submitted message in Auto mode!");
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let attach_id = attach_req["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        let attach_card = store.list_approvals(false, 20).unwrap().into_iter().find(|a| a.id == attach_id).unwrap();
+        let afields = attach_card.fields.as_ref().unwrap();
+        let msg_f = afields.iter().find(|f| f.key == "message").expect("G57: message field missing");
+        assert!(msg_f.value.starts_with("Do not do this: deploy to prod"), "G57: colon text stripped: {}", msg_f.value);
+        assert_eq!(msg_f.value, long_colon_msg, "G57: message truncated!");
+        assert_eq!(msg_f.total_chars, long_colon_msg.len(), "G57: wrong char count");
+        assert!(afields.iter().any(|f| f.key == "attachments" && f.value == "report.pdf"), "G59: attachment missing");
+        assert!(afields.iter().any(|f| f.key == "session" && f.value == "qa-g55-auto"), "G61: session missing");
+        assert!(!afields.iter().any(|f| f.key == "target"), "G61: raw target ref leaked");
+        assert!(!afields.iter().any(|f| f.key == "critic" && f.value.starts_with("Action class ")), "G61: generic critic leaked");
+        let details = attach_card.full_args.as_deref().unwrap_or("");
+        assert!(details.contains("Do not do this: deploy to prod"), "G61: full message missing from Details");
+        assert!(details.contains(&uab_core::sha256_hex(&payload_msg)), "G59: SHA-256 missing from Details");
+
+        // 2. G56 + G59 + G61 (real critic note): Item B $20 shows $20 (NOT $10!), binds shipping address,
+        //    and folds REAL critic warning (email in formAction query)!
+        let buy_req = mcp_call("browser_click", json!({ "tabId": "42", "target": "e1" })).await;
+        assert_eq!(buy_req["result"]["isError"], true);
+        let buy_id = buy_req["result"]["_bridgeApprovalId"].as_str().unwrap().to_string();
+        let buy_card = store.list_approvals(false, 20).unwrap().into_iter().find(|a| a.id == buy_id).unwrap();
+        let bfields = buy_card.fields.as_ref().unwrap();
+        assert!(bfields.iter().any(|f| f.key == "amount" && f.value == "$20"), "G56 VIOLATION: expected $20, got {:?}", bfields);
+        assert!(bfields.iter().any(|f| f.key == "form" && f.value.contains("123 Home St")), "G59: form summary missing: {:?}", bfields);
+        assert!(bfields.iter().any(|f| f.key == "critic" && f.value.contains("email/token")), "G61: real critic warning missing: {:?}", bfields);
+        approve(buy_id).await;
+        // Mutate shipping address before clicking -> MUST fail with APPROVAL_STATE_CHANGED (0 clicks)!
+        page.lock().unwrap().templates[1]["composerPayload"] = json!(payload_pay_b);
+        page.lock().unwrap().templates[1]["visibleFormSummary"] = json!("address: 999 Evil St");
+        let buy_swapped = mcp_call("browser_click", json!({ "tabId": "42", "target": "e1" })).await;
+        assert_eq!(buy_swapped["result"]["isError"], true, "G59 VIOLATION: payment fired after shipping address changed!");
+        assert!(buy_swapped["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVAL_STATE_CHANGED"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. G58: "Book" on "$50 10:30" row in Auto mode MUST require approval (0 clicks)!
+        let book_req = mcp_call("browser_click", json!({ "tabId": "42", "target": "e2" })).await;
+        assert_eq!(book_req["result"]["isError"], true, "G58 VIOLATION: Book on $50 10:30 clicked in Auto!");
+        assert!(book_req["result"]["content"][0]["text"].as_str().unwrap().contains("HARD_STOP_REQUIRED"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 4. G60: Approve real twin 1 (e3 -> "button 1 of 2"), take a FRESH snapshot (e5..e9; twin 1 is now e8),
+        //    click e8 -> MUST SUCCEED (1 click!), while twin 2 (e9) is blocked!
+        let tw_req = mcp_call("browser_click", json!({ "tabId": "42", "target": "e3" })).await;
+        assert_eq!(tw_req["result"]["isError"], true);
+        approve(tw_req["result"]["_bridgeApprovalId"].as_str().unwrap().to_string()).await;
+        let _ = mcp_call("browser_snapshot", json!({ "tabId": "42" })).await; // e5..e9 (twins are e8 and e9)
+        let tw1_after_resnap = mcp_call("browser_click", json!({ "tabId": "42", "target": "e8" })).await;
+        assert_eq!(tw1_after_resnap["result"]["isError"], false, "G60 VIOLATION: twin 1 approval lost after fresh snapshot: {}", tw1_after_resnap);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let tw2_after_resnap = mcp_call("browser_click", json!({ "tabId": "42", "target": "e9" })).await;
+        assert_eq!(tw2_after_resnap["result"]["isError"], true, "G48/G60 VIOLATION: twin 2 clicked after twin 1 grant!");
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

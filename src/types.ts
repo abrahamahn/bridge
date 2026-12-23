@@ -9,7 +9,7 @@ export type BindingDirection =
   | 'left_to_right'
   | 'right_to_left';
 
-export type BindingStatus = 'active' | 'paused' | 'revoked';
+export type BindingStatus = 'active' | 'paused' | 'revoked' | 'invalid';
 
 export type AntigravityDeliveryMode = 'hybrid' | 'push' | 'inbox';
 
@@ -91,6 +91,7 @@ export interface SessionBinding {
   agyDeliveryMode: AntigravityDeliveryMode;
   asideDeliveryMode: AsideDeliveryMode;
   status: BindingStatus;
+  invalidReason: string | null;
   channelToken: string;
   expiresAt: string | null;
   createdAt: string;
@@ -125,6 +126,7 @@ export interface UpdateBindingInput {
   agyDeliveryMode?: AntigravityDeliveryMode;
   asideDeliveryMode?: AsideDeliveryMode;
   status?: BindingStatus;
+  invalidReason?: string | null;
   expiresAt?: string | null;
 }
 

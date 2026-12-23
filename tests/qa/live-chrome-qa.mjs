@@ -1589,7 +1589,10 @@ const realTokType = await mcpCall(agentA.token, 'browser_type', {
 });
 assert.equal(realTokType.result.isError, true, 'G70: real API token should still trigger critic Ask');
 const realTokCard = (await apiCore('/api/approvals')).json.approvals.find((a) => a.id === realTokType.result._bridgeApprovalId);
-const realTokCritic = realTokCard?.fields?.find((f) => f.key === 'critic')?.value || realTokCard?.summary || '';
+const realTokCritic =
+  realTokCard?.fields?.find((f) => f.key === 'reason' || f.key === 'critic')?.value ||
+  realTokCard?.detail ||
+  '';
 assert.ok(
   /typed input/i.test(realTokCritic) && !/url parameters|navigation/i.test(realTokCritic),
   `G70 VIOLATION: typing card blamed navigation/URL parameters: ${JSON.stringify(realTokCard)}`,

@@ -6,7 +6,6 @@ members = [
     "crates/uab-os",
     "crates/uab-mcp",
     "crates/uab-daemon",
-    "crates/bridge-cef-core",
 ]
 
 [workspace.package]

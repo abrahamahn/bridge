@@ -1,10 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Bridge Agent",
+  "name": "Bridge Agent Runtime",
   "version": "0.1.0",
-  "description": "Bridge — Local-first universal agent browser companion, session isolation, approvals & live audit side panel.",
+  "description": "Bridge internal headless MV3 browser automation runtime bundled inside the Bridge Chromium fork (chrome.debugger, DOM snapshot & navigation gates).",
   "permissions": [
-    "sidePanel",
     "debugger",
     "tabs",
     "tabGroups",
@@ -18,7 +17,7 @@
     "<all_urls>"
   ],
   "action": {
-    "default_title": "Bridge Agent",
+    "default_title": "Open Bridge",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
@@ -29,13 +28,6 @@
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
-  },
-  "side_panel": {
-    "default_path": "sidepanel.html"
-  },
-  "options_ui": {
-    "page": "options.html",
-    "open_in_tab": true
   },
   "background": {
     "service_worker": "background.js",

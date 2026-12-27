@@ -1,6 +1,6 @@
 # Bridge — Universal Agent Browser
 
-> Local-first Universal Agent Browser platform: Thin Chromium desktop fork (`chromium/`), 6-crate Rust Core daemon (`:4890`), Chrome/Edge/Brave MV3 Companion Extension (`extension/`), cryptographic mobile approvals (Tauri 2 Mobile target), and the session-scoped Antigravity ⇄ Aside Relay (`:4789`).
+> Local-first Universal Agent Browser platform: Thin Chromium desktop fork (`chromium/`), 5-crate Rust Core daemon (`:4890`), internal headless MV3 browser runtime (`extension/`), Mobile PWA approvals (`daemon/ui/mobile.html`), and the session-scoped Antigravity ⇄ Aside Relay (`:4789`).
 >
 > Architecture & Specs: [`docs/adr/0002-full-chromium-fork.md`](docs/adr/0002-full-chromium-fork.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MASTER_PROMPT.md`](docs/MASTER_PROMPT.md) · [`docs/security-ledger.md`](docs/security-ledger.md)
 
@@ -10,18 +10,16 @@
 
 ```text
 bridge/
-  daemon/                # 6-crate Rust Core workspace (:4890):
+  daemon/                # 5-crate Rust Core workspace (:4890):
                          #   uab-core        — SQLite store, PolicyEngine, WHATWG URL provenance, Blind Vault,
                          #                     Blind Critic & Action Classes, Site Terms, DeviceMesh (B1–B5)
-                         #   uab-browser     — MV3 Extension WS/Native bridge (+ --dev-insecure-cdp gated fallback)
-                         #   uab-os          — Scoped FS (hard denylist), Class-X Shell (process-group kill), OS Windows
+                         #   uab-browser     — Headless MV3 runtime WS/Native bridge (+ --dev-insecure-cdp gated fallback)
+                         #   uab-os          — Scoped FS (hard denylist), Class-X Shell (subreaper kill), OS Windows
                          #   uab-mcp         — Universal MCP hub, R9 SHA-256 tool pinning, Tasks/StepLog/Replay
-                         #   uab-daemon      — HTTP/WS/MCP/Relay-proxy server, Native Host, `connect`, `doctor`
-                         #   bridge-cef-core — Per-session CEF DevToolsRouter, `bridge://ui` isolation, sandbox gate
-  extension/             # Chrome/Edge/Brave MV3 companion: Side Panel, `snapshot-dom.js` rev 3, R11/R13 Fetch/Target gate
+                         #   uab-daemon      — HTTP/WS/MCP/Relay-proxy server, Native Host, Control Center & Mobile PWA (`daemon/ui/`)
+  extension/             # Headless internal MV3 runtime bundled in Chromium fork: `background.js`, `snapshot-dom.js`, R11/R13 Fetch/Target gates
   chromium/              # Thin Brave-style Chromium fork (M159/Extended Stable): branding, GN targets,
                          #   bridgePrivate C++ IDL, chromium_src overrides, patches/series, Windows build scripts
-  apps/shell/            # Shared internal UI & Tauri 2 shell (mobile iOS/Android target; CEF desktop superseded by ADR-0002)
   src/ & web/            # TypeScript Antigravity ⇄ Aside relay daemon + Control Center & Mobile PWA (:4789)
   integrations/          # Antigravity hooks, skills & sidecar config
   tests/redteam/         # Red-team security regression suite (R1–R16, A1 DOM runner, A3 adversarial agent)

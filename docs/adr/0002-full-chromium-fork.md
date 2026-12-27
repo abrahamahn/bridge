@@ -45,9 +45,9 @@ During earlier evaluation (`ADR-0001`), Tauri 2 + CEF (`cef-rs`) was prototyped 
 - **Honest identity & hard auth blocks:** Standard Chrome-compatible User-Agent with `Bridge/<version>` token, `navigator.webdriver === false`, and policy-enforced `ask_human: takeover` on `accounts.google.com`, banking, PASS, KakaoPay, and Toss.
 - **Memory efficiency:** Inherits Chromium's native Memory Saver tab discarding, V8 pointer compression, GPU process sharing, and Windows/macOS OS renderer sandboxing without a duplicate WebView layer.
 
-### 4. Disposition of Existing CEF & Tauri Shell Code
-- `apps/shell/ui/` stays active as the shared internal UI reference and Tauri 2 Mobile shell UI candidate.
-- `daemon/crates/bridge-cef-core` and `apps/shell/src-tauri/` remain compiling and tested in CI for now so no security tests regress; they will be retired cleanly once **M1** boots and passes the desktop smoke suite.
+### 4. Disposition of Legacy CEF & Tauri Shell Code (Retired 2026-12-27)
+- `apps/shell/` (legacy Tauri/CEF desktop shell and duplicate UI copy) and `daemon/crates/bridge-cef-core` have been removed to eliminate duplicate maintenance overhead.
+- `extension/` is stripped to its headless internal runtime (`manifest.json`, `background.js`, `snapshot-dom.js`, icons) bundled inside `chromium/`, with all user-facing UI consolidated in `daemon/ui/` (web + mobile PWA) and `web/` (Relay).
 
 ---
 

@@ -93,9 +93,8 @@ bridge/                      # unified product repo (git)
     components/              # shared C++ constants & Mojo interfaces
     build/                   # preflight.ps1, bootstrap.ps1, build.ps1, apply-patches.mjs, args.*.gn
     installer/               # Windows/macOS installer & auto-updater config
-  extension/                 # MV3 agent extension (runs in stock Chrome & bundled in Bridge)
-  daemon/                    # 6-crate Rust Core workspace (:4890)
-  apps/shell/                # shared internal UI & Tauri 2 Mobile (iOS/Android) target
+  extension/                 # Headless internal MV3 runtime bundled inside Bridge Chromium fork (zero duplicate UI)
+  daemon/                    # 5-crate Rust Core workspace (:4890) + Control Center & Mobile PWA (`daemon/ui/`)
   docs/                      # architecture, ADRs (ADR-0001, ADR-0002) and security ledger
   src/ & web/                # Node/TS Antigravity ⇄ Aside session relay + Mobile Verification PWA (:4789)
 ```

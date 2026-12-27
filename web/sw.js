@@ -1,8 +1,10 @@
-const CACHE_NAME = 'darii-shell-v2';
+const CACHE_NAME = 'bridge-shell-v3';
 const SHELL_ASSETS = [
   '/',
   '/styles.css',
+  '/styles.css?v=2',
   '/app.js',
+  '/app.js?v=2',
   '/markdown.js',
   '/session-list-prefs.js',
   '/manifest.webmanifest',
@@ -31,7 +33,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request)),
+    fetch(event.request).catch(() => caches.match(event.request, { ignoreSearch: true })),
   );
 });
 

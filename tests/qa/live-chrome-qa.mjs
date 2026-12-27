@@ -130,11 +130,13 @@ class CdpClient {
       }
     });
   }
-  send(method, params = {}) {
+  send(method, params = {}, sessionId = undefined) {
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const payload = { id, method, params };
+      if (sessionId) payload.sessionId = sessionId;
+      this.ws.send(JSON.stringify(payload));
     });
   }
   close() {
@@ -911,41 +913,57 @@ const relayLoginCode = (relayLog.match(/UI Code\s*:\s*([A-Za-z0-9_-]+)/) || [])[
 assert.ok(coreAdminToken.length >= 24 && coreLoginCode.length >= 8);
 assert.ok(relayAdminToken.length >= 24 && relayLoginCode.length >= 8);
 
-const optCreated = await fetch(`${cdpHttpBase}/json/new?about:blank`, { method: 'PUT' }).then((r) =>
-  r.json(),
-);
-const optCdp = new CdpClient(optCreated.webSocketDebuggerUrl);
-await optCdp.connect();
-await optCdp.send('Page.enable');
-await optCdp.send('Page.navigate', { url: `chrome-extension://${extId}/options.html` });
+// Configure the headless MV3 Service Worker directly via CDP chrome.storage.local (no extension UI pages needed).
+const ver2 = await fetch(`${cdpHttpBase}/json/version`).then((r) => r.json());
+const swBrowserCdp = new CdpClient(ver2.webSocketDebuggerUrl);
+await swBrowserCdp.connect();
 let cfgRes = null;
-for (let i = 0; i < 20; i++) {
-  await sleep(300);
-  try {
-    cfgRes = await optCdp.send('Runtime.evaluate', {
-      awaitPromise: true,
-      returnByValue: true,
-      expression: `new Promise((resolve) => {
-        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
-          return resolve({ notReady: true, href: location.href });
-        }
-        chrome.runtime.sendMessage({
-          type: 'uab:setConfig',
-          daemonUrl: ${JSON.stringify(CORE_URL)},
-          adminToken: ${JSON.stringify(coreAdminToken)},
-          transportMode: 'websocket'
-        }, (resp) => resolve({ resp, lastErr: chrome.runtime.lastError?.message || null, href: location.href }));
-      })`,
-    });
-    if (cfgRes.result?.value?.resp?.ok) break;
-  } catch (err) {
-    cfgRes = { error: err.message };
+try {
+  let swTarget = null;
+  for (let i = 0; i < 30; i++) {
+    const { targetInfos } = await swBrowserCdp.send('Target.getTargets');
+    swTarget = (targetInfos || []).find(
+      (t) => t.type === 'service_worker' && String(t.url || '').startsWith(`chrome-extension://${extId}/`),
+    );
+    if (swTarget) break;
+    await sleep(250);
   }
+  assert.ok(swTarget, `MV3 service worker target not found for extension ${extId}`);
+  const { sessionId: swSid } = await swBrowserCdp.send('Target.attachToTarget', {
+    targetId: swTarget.targetId,
+    flatten: true,
+  });
+  for (let i = 0; i < 15; i++) {
+    try {
+      cfgRes = await swBrowserCdp.send(
+        'Runtime.evaluate',
+        {
+          awaitPromise: true,
+          returnByValue: true,
+          expression: `(async () => {
+            await chrome.storage.local.set({
+              daemonUrl: ${JSON.stringify(CORE_URL)},
+              adminToken: ${JSON.stringify(coreAdminToken)},
+              transportMode: 'websocket'
+            });
+            return { ok: true };
+          })()`,
+        },
+        swSid,
+      );
+      if (cfgRes?.result?.value?.ok) break;
+    } catch (err) {
+      cfgRes = { error: err.message };
+    }
+    await sleep(250);
+  }
+} finally {
+  swBrowserCdp.close();
 }
 assert.equal(
-  Boolean(cfgRes?.result?.value?.resp?.ok),
+  Boolean(cfgRes?.result?.value?.ok),
   true,
-  `Extension setConfig failed: ${JSON.stringify(cfgRes)}`,
+  `Extension storage config failed: ${JSON.stringify(cfgRes)}`,
 );
 
 let extConnected = false;
@@ -959,7 +977,6 @@ for (let i = 0; i < 40; i++) {
   }
   await sleep(200);
 }
-optCdp.close();
 assert.ok(extConnected, 'Real Chrome MV3 extension failed to connect to uab-daemon over WebSocket');
 console.log(`[3/8] Real Chrome MV3 extension connected live to isolated Core (:${CORE_PORT})!`);
 

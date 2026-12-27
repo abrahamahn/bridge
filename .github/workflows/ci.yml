@@ -1,4 +1,4 @@
-name: Bridge CI (TS, Rust 6-Crate Workspace, Red-Team R1-R17 & Hygiene)
+name: Bridge CI (TS, Rust 5-Crate Workspace, Red-Team R1-R17 & Hygiene)
 
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
         run: pnpm typecheck && pnpm build && pnpm chromium:validate && pnpm test
 
   rust-core-and-cef-gates:
-    name: Rust Core, MCP Gates (A2/S3/R1-R17), CEF Router & OS Kill Switch
+    name: Rust Core, MCP Gates (A2/S3/R1-R17) & OS Kill Switch
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -44,7 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: daemon -> target
-      - name: Run clippy (-D warnings), build IDE supervisor, and run full 6-crate Cargo test suite
+      - name: Run clippy (-D warnings), build supervisors, and run full 5-crate Cargo test suite
         run: |
           cargo clippy --manifest-path daemon/Cargo.toml --workspace --all-targets -- -D warnings
           cargo build --manifest-path daemon/Cargo.toml -p uab-daemon --bin uab-ide-supervisor

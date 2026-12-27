@@ -46,14 +46,14 @@ describe('Bridge Thin Chromium Fork (ADR-0002)', () => {
     expect(branding.get('MAC_BUNDLE_ID')).toBe('dev.bridgebrowser.Bridge');
   });
 
-  it('includes extension/snapshot-dom.js and all runtime extension files in chromium/BUILD.gn', () => {
+  it('includes extension/snapshot-dom.js and headless component runtime files in chromium/BUILD.gn without duplicate UI pages', () => {
     const gn = fs.readFileSync(path.join(CHROMIUM_DIR, 'BUILD.gn'), 'utf8');
     const sources = extractGnCopySources(gn, 'bridge_component_extension_resources');
     expect(sources).toContain('extension/manifest.json');
     expect(sources).toContain('extension/background.js');
     expect(sources).toContain('extension/snapshot-dom.js');
-    expect(sources).toContain('extension/sidepanel.html');
-    expect(sources).toContain('extension/sidepanel.js');
+    expect(sources).not.toContain('extension/sidepanel.html');
+    expect(sources).not.toContain('extension/options.html');
   });
 
   it('rejects patches missing Bridge-Intent header or containing GPL license text', () => {

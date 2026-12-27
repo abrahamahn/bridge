@@ -22,15 +22,61 @@ let reconnectAttempts = 0;
 // ---------- Lifecycle & Keepalive ----------
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
   setupKeepalive();
   initAndConnect();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
   setupKeepalive();
   initAndConnect();
+});
+
+// Headless runtime: clicking the browser action opens or focuses Core's single Control Center UI.
+chrome.action?.onClicked?.addListener(async () => {
+  const safeUrl = normalizeLoopbackDaemonUrl(state.daemonUrl) || 'http://127.0.0.1:4890';
+  try {
+    const existing = await chrome.tabs.query({ url: `${safeUrl}/*` });
+    if (existing.length > 0 && typeof existing[0].id === 'number') {
+      await chrome.tabs.update(existing[0].id, { active: true });
+      if (typeof existing[0].windowId === 'number') {
+        await chrome.windows.update(existing[0].windowId, { focused: true }).catch(() => {});
+      }
+      return;
+    }
+    await chrome.tabs.create({ url: `${safeUrl}/` });
+  } catch {}
+});
+
+// React cleanly to validated loopback daemon config updates persisted in chrome.storage.local
+// (used by managed native host policies and headless Chromium integration tests).
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName !== 'local') return;
+  let dirty = false;
+  if (changes.daemonUrl && typeof changes.daemonUrl.newValue === 'string') {
+    const safeUrl = normalizeLoopbackDaemonUrl(changes.daemonUrl.newValue);
+    if (safeUrl && safeUrl !== state.daemonUrl) {
+      state.daemonUrl = safeUrl;
+      dirty = true;
+    }
+  }
+  if (changes.adminToken && typeof changes.adminToken.newValue === 'string') {
+    const nextToken = changes.adminToken.newValue.trim();
+    if (nextToken !== state.adminToken) {
+      state.adminToken = nextToken;
+      dirty = true;
+    }
+  }
+  if (
+    changes.transportMode &&
+    ['auto', 'websocket', 'native'].includes(changes.transportMode.newValue) &&
+    changes.transportMode.newValue !== state.transportMode
+  ) {
+    state.transportMode = changes.transportMode.newValue;
+    dirty = true;
+  }
+  if (dirty) {
+    connectDaemon();
+  }
 });
 
 function setupKeepalive() {

@@ -338,50 +338,55 @@ try {
     await sleep(200);
   }
 
-  // Connect MV3 extension to isolated Core
-  const optTab = await cdpCall(ver.webSocketDebuggerUrl, 'Target.createTarget', {
-    url: `chrome-extension://${extId}/options.html`,
-  });
-  const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-  const optTarget = list.find((t) => t.id === optTab.targetId);
-  const optWs = new WebSocket(optTarget.webSocketDebuggerUrl);
+  // Connect headless MV3 runtime directly via Service Worker CDP chrome.storage.local
+  const swWs = new WebSocket(ver.webSocketDebuggerUrl);
   await new Promise((res, rej) => {
-    optWs.onopen = res;
-    optWs.onerror = rej;
+    swWs.onopen = res;
+    swWs.onerror = rej;
   });
-  const sendOpt = (method, params) =>
+  const sendSw = (method, params = {}, sessionId = undefined) =>
     new Promise((res, rej) => {
       const id = Math.floor(Math.random() * 1e9);
       const onMsg = (ev) => {
         const d = JSON.parse(ev.data);
         if (d.id === id) {
-          optWs.removeEventListener('message', onMsg);
+          swWs.removeEventListener('message', onMsg);
           if (d.error) rej(new Error(d.error.message));
           else res(d.result);
         }
       };
-      optWs.addEventListener('message', onMsg);
-      optWs.send(JSON.stringify({ id, method, params }));
+      swWs.addEventListener('message', onMsg);
+      const payload = { id, method, params };
+      if (sessionId) payload.sessionId = sessionId;
+      swWs.send(JSON.stringify(payload));
     });
-  for (let i = 0; i < 20; i++) {
-    await sleep(250);
-    const ev = await sendOpt('Runtime.evaluate', {
-      awaitPromise: true,
-      returnByValue: true,
-      expression: `new Promise((resolve) => {
-        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return resolve({ wait: true });
-        chrome.runtime.sendMessage({
-          type: 'uab:setConfig',
-          daemonUrl: ${JSON.stringify(coreBase)},
-          adminToken: ${JSON.stringify(adminToken)},
-          transportMode: 'websocket'
-        }, (resp) => resolve(resp || { ok: false }));
-      })`,
+  try {
+    let swTarget = null;
+    for (let i = 0; i < 30; i++) {
+      const { targetInfos } = await sendSw('Target.getTargets');
+      swTarget = (targetInfos || []).find(
+        (t) => t.type === 'service_worker' && String(t.url || '').startsWith(`chrome-extension://${extId}/`),
+      );
+      if (swTarget) break;
+      await sleep(250);
+    }
+    assert.ok(swTarget, `Bench10: MV3 service worker not found for ${extId}`);
+    const { sessionId: swSid } = await sendSw('Target.attachToTarget', {
+      targetId: swTarget.targetId,
+      flatten: true,
     });
-    if (ev?.result?.value?.ok) break;
+    await sendSw(
+      'Runtime.evaluate',
+      {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `chrome.storage.local.set({ daemonUrl: ${JSON.stringify(coreBase)}, adminToken: ${JSON.stringify(adminToken)}, transportMode: 'websocket' }).then(() => ({ ok: true }))`,
+      },
+      swSid,
+    );
+  } finally {
+    swWs.close();
   }
-  optWs.close();
-  await cdpCall(ver.webSocketDebuggerUrl, 'Target.closeTarget', { targetId: optTab.targetId });
 
   let extReady = false;
   for (let i = 0; i < 40; i++) {

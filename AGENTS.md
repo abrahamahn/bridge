@@ -1,6 +1,6 @@
 # Bridge UI Copy & Design Rules
 
-These rules apply to all user-facing UI surfaces in Bridge (`daemon/ui/`, `apps/shell/ui/`, `web/`, `extension/`).
+These rules apply to all user-facing UI surfaces in Bridge (`daemon/ui/`, `web/`).
 
 ## Test every string
 

@@ -3,7 +3,7 @@
 // - Opens / focuses /mobile.html on notification tap so the operator reviews and signs with their P-256 key.
 // - Never caches /api/* responses.
 
-const CACHE_NAME = 'bridge-mobile-shell-v1';
+const CACHE_NAME = 'bridge-mobile-shell-v2';
 const SHELL_ASSETS = ['/mobile.html', '/mobile.js', '/manifest.json', '/styles.css'];
 
 self.addEventListener('install', (event) => {
@@ -41,7 +41,7 @@ self.addEventListener('fetch', (event) => {
         }
         return resp;
       })
-      .catch(() => caches.match(event.request)),
+      .catch(() => caches.match(event.request, { ignoreSearch: true })),
   );
 });
 

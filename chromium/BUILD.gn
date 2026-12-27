@@ -23,8 +23,8 @@ copy("bridge_branding_assets") {
   outputs = [ "$root_out_dir/resources/bridge_branding/{{source_file_part}}" ]
 }
 
-# Packages the MV3 agent extension so Chromium loads it as a bundled,
-# non-removable component extension in M1 (chrome/browser/extensions/component_loader.cc).
+# Packages the headless MV3 agent runtime so Chromium loads it as a bundled,
+# non-removable internal component extension in M1 (chrome/browser/extensions/component_loader.cc).
 # Keep this list in exact sync with ../extension/ (enforced by `pnpm chromium:validate`).
 copy("bridge_component_extension_resources") {
   sources = [
@@ -33,12 +33,6 @@ copy("bridge_component_extension_resources") {
     "extension/icons/icon16.png",
     "extension/icons/icon48.png",
     "extension/manifest.json",
-    "extension/options.css",
-    "extension/options.html",
-    "extension/options.js",
-    "extension/sidepanel.css",
-    "extension/sidepanel.html",
-    "extension/sidepanel.js",
     "extension/snapshot-dom.js",
   ]
   outputs = [ "$root_out_dir/resources/bridge_agent_extension/{{source_target_relative}}" ]

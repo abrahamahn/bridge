@@ -1,6 +1,12 @@
 import { initChatAndSettings } from '/chat-settings.js';
+import { initRelayPanel } from '/relay-panel.js';
 
 const $ = (id) => document.getElementById(id);
+
+const savedTheme = localStorage.getItem('bridge_theme');
+if (savedTheme === 'light' || savedTheme === 'dark') {
+  document.documentElement.dataset.theme = savedTheme;
+}
 
 // M1: Operator auth uses HttpOnly SameSite=Strict cookie (never embedded in HTML meta tags).
 const state = {
@@ -190,14 +196,21 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function switchMainTab(tabName) {
+  document.querySelectorAll('.tab').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === tabName);
+  });
+  document.querySelectorAll('.panel').forEach((p) => {
+    p.classList.toggle('active', p.id === `tab-${tabName}`);
+  });
+  if (tabName === 'relay') {
+    void relayCtrl?.refreshRelay();
+  }
+}
+
 function setupTabs() {
   document.querySelectorAll('.tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
-      document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
-      btn.classList.add('active');
-      $(`tab-${btn.dataset.tab}`).classList.add('active');
-    });
+    btn.addEventListener('click', () => switchMainTab(btn.dataset.tab));
   });
 }
 
@@ -256,6 +269,7 @@ async function refreshAll() {
     renderApprovalsAndAudit();
     await refreshTools();
     chatSettingsCtrl?.refreshChatAndSettings();
+    void relayCtrl?.refreshRelay();
   } catch (err) {
     toast(err.message);
   }
@@ -314,7 +328,7 @@ function renderStatus() {
     killBtn.textContent = 'Resume';
   } else {
     killBtn.classList.remove('active-kill');
-    killBtn.textContent = 'Kill Switch';
+    killBtn.textContent = 'Kill switch';
   }
 
   const pending = s.counts.pendingApprovals || 0;
@@ -2225,14 +2239,44 @@ async function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const query = ticket ? `?ticket=${encodeURIComponent(ticket)}` : '';
   const ws = new WebSocket(`${proto}//${location.host}/ws${query}`);
-  ws.onmessage = () => refreshAll();
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      const evType = msg?.eventType || msg?.event_type || '';
+      if (typeof evType === 'string' && evType.startsWith('relay:')) {
+        relayCtrl?.onRelayEvent(evType, msg.payload);
+        return;
+      }
+    } catch {
+      // fall through to full refresh
+    }
+    refreshAll();
+  };
   ws.onclose = () => setTimeout(() => void connectWs(), 2500);
 }
 
 let chatSettingsCtrl = null;
+let relayCtrl = null;
 
 setupTabs();
 wireEvents();
-chatSettingsCtrl = initChatAndSettings({ $, api, esc, toast, state, refreshAll, confirmAction });
+relayCtrl = initRelayPanel({
+  $,
+  api,
+  esc,
+  toast,
+  confirmAction,
+  onSwitchToRelayTab: () => switchMainTab('relay'),
+});
+chatSettingsCtrl = initChatAndSettings({
+  $,
+  api,
+  esc,
+  toast,
+  state,
+  refreshAll,
+  confirmAction,
+  openRelayTab: () => switchMainTab('relay'),
+});
 connectWs();
 refreshAll().then(() => chatSettingsCtrl?.refreshChatAndSettings());

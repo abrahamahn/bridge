@@ -1494,7 +1494,7 @@ function renderPickerColumn(side) {
             const blockedSelf = sameApp && oppositeSelectedId === it.id;
             const isSelected = selectedId === it.id;
             return `
-              <div role="button" tabindex="${blockedSelf ? '-1' : '0'}" draggable="true" class="pick-btn ${isSelected ? 'selected' : ''} ${blockedSelf ? 'disabled' : ''}" data-pick-side="${side}" data-pick-app="${app}" data-pick-id="${escapeHtml(it.id)}" data-pick-title="${escapeHtml(it.persistTitle)}" data-pick-blocked="${blockedSelf ? '1' : '0'}" title="${escapeHtml(blockedSelf ? 'Already picked on the other side' : it.tooltip)}">
+              <div role="button" tabindex="${blockedSelf ? '-1' : '0'}" class="pick-btn ${isSelected ? 'selected' : ''} ${blockedSelf ? 'disabled' : ''}" data-pick-side="${side}" data-pick-app="${app}" data-pick-id="${escapeHtml(it.id)}" data-pick-title="${escapeHtml(it.persistTitle)}" data-pick-blocked="${blockedSelf ? '1' : '0'}" title="${escapeHtml(blockedSelf ? 'Already picked on the other side' : it.tooltip)}">
                 <span class="pick-title">
                   <span class="drag-grip" aria-hidden="true">${GRIP_ICON_SVG}</span>
                   <i class="dot ${it.running ? 'green' : ''}" style="flex-shrink:0"></i>
@@ -1572,8 +1572,8 @@ function renderPickerColumn(side) {
   };
 
   const clearDropMarks = () => {
-    listEl.querySelectorAll('.drop-before, .drop-after').forEach((el) => {
-      el.classList.remove('drop-before', 'drop-after');
+    listEl.querySelectorAll('.drop-before, .drop-after, .is-dragging').forEach((el) => {
+      el.classList.remove('drop-before', 'drop-after', 'is-dragging');
     });
   };
 
@@ -1583,9 +1583,9 @@ function renderPickerColumn(side) {
     renderLiveSessions();
   };
 
-  const findDropTarget = (clientY) => {
+  const findDropTarget = (clientY, draggedId) => {
     const rows = Array.from(listEl.querySelectorAll('[data-pick-id]')).filter(
-      (r) => r.dataset.pickId !== sessionDragCtx?.id,
+      (r) => r.dataset.pickId !== draggedId,
     );
     if (rows.length === 0) return null;
     for (const r of rows) {
@@ -1598,10 +1598,13 @@ function renderPickerColumn(side) {
     return { row: last, id: last.dataset.pickId, pos: 'after' };
   };
 
+  let justDraggedUntil = 0;
+
   listEl.querySelectorAll('[data-pick-id]').forEach((row) => {
     const rowId = row.dataset.pickId;
 
     row.addEventListener('click', (ev) => {
+      if (Date.now() < justDraggedUntil) return;
       if (
         ev.target.closest('[data-rename-pick]') ||
         ev.target.closest('[data-hide-pick]') ||
@@ -1634,59 +1637,64 @@ function renderPickerColumn(side) {
       }
     });
 
-    row.addEventListener('dragstart', (ev) => {
-      if (
-        row.querySelector('.inline-rename-input') ||
-        ev.target.closest('button, input')
-      ) {
-        ev.preventDefault();
+    // Unified Pointer Events drag-to-reorder (desktop mouse, touch, and headless Chromium)
+    row.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      if (row.querySelector('.inline-rename-input') || ev.target.closest('button, input')) {
         return;
       }
-      sessionDragCtx = { app, id: rowId };
-      if (ev.dataTransfer) {
-        ev.dataTransfer.effectAllowed = 'move';
-        ev.dataTransfer.setData('text/plain', rowId);
-      }
-      requestAnimationFrame(() => row.classList.add('is-dragging'));
-    });
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      let dragging = false;
+      let lastTarget = null;
 
-    row.addEventListener('dragend', () => {
-      sessionDragCtx = null;
-      document.querySelectorAll('.drop-before, .drop-after, .is-dragging').forEach((el) => {
-        el.classList.remove('drop-before', 'drop-after', 'is-dragging');
-      });
+      const onMove = (mv) => {
+        const dist = Math.hypot(mv.clientX - startX, mv.clientY - startY);
+        if (!dragging && dist >= 5) {
+          dragging = true;
+          sessionDragCtx = { app, id: rowId };
+          row.classList.add('is-dragging');
+          document.body.classList.add('is-reordering');
+          try {
+            row.setPointerCapture(ev.pointerId);
+          } catch {}
+        }
+        if (!dragging) return;
+        mv.preventDefault();
+        clearDropMarks();
+        row.classList.add('is-dragging');
+        const target = findDropTarget(mv.clientY, rowId);
+        lastTarget = target;
+        if (target) {
+          target.row.classList.add(target.pos === 'before' ? 'drop-before' : 'drop-after');
+        }
+      };
+
+      const onEnd = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onEnd);
+        window.removeEventListener('pointercancel', onEnd);
+        document.body.classList.remove('is-reordering');
+        try {
+          if (row.hasPointerCapture?.(ev.pointerId)) {
+            row.releasePointerCapture(ev.pointerId);
+          }
+        } catch {}
+        clearDropMarks();
+        sessionDragCtx = null;
+        if (dragging) {
+          justDraggedUntil = Date.now() + 180;
+          if (lastTarget && lastTarget.id !== rowId) {
+            commitReorder(rowId, lastTarget.id, lastTarget.pos);
+          }
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onEnd);
+      window.addEventListener('pointercancel', onEnd);
     });
   });
-
-  listEl.ondragover = (ev) => {
-    if (!sessionDragCtx || sessionDragCtx.app !== app) return;
-    if (ev.target.closest('.picker-hidden-section')) return;
-    const target = findDropTarget(ev.clientY);
-    if (!target) return;
-    ev.preventDefault();
-    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-    clearDropMarks();
-    target.row.classList.add(target.pos === 'before' ? 'drop-before' : 'drop-after');
-  };
-
-  listEl.ondragleave = (ev) => {
-    if (!ev.relatedTarget || !listEl.contains(ev.relatedTarget)) {
-      clearDropMarks();
-    }
-  };
-
-  listEl.ondrop = (ev) => {
-    if (!sessionDragCtx || sessionDragCtx.app !== app) return;
-    if (ev.target.closest('.picker-hidden-section')) return;
-    const target = findDropTarget(ev.clientY);
-    ev.preventDefault();
-    const draggedId = sessionDragCtx.id;
-    sessionDragCtx = null;
-    clearDropMarks();
-    if (draggedId && target && draggedId !== target.id) {
-      commitReorder(draggedId, target.id, target.pos);
-    }
-  };
 
   listEl.querySelectorAll('[data-rename-pick]').forEach((btn) => {
     btn.addEventListener('click', (ev) => {

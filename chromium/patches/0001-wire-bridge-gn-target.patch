@@ -1,0 +1,15 @@
+Bridge-Intent: Wire //bridge:bridge data_deps into chrome_initial so Bridge branding and the headless MV3 agent runtime stage alongside chrome.exe.
+
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index 1111111..2222222 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -177,7 +177,7 @@ if (!is_android && !is_mac) {
+       "//printing/buildflags",
+     ]
+     data = [ "$root_out_dir/resources.pak" ]
+-    data_deps = []
++    data_deps = [ "//bridge:bridge" ]
+ 
+     if (is_win || is_linux || is_chromeos) {
+       deps += [ "//components/webapps/isolated_web_apps:scheme" ]

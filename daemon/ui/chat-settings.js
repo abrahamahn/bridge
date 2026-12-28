@@ -1,6 +1,7 @@
 // Antigravity / Aside-style Chat Workspace & Settings (Models, Ollama/Local, MCP, 15 Agents)
+import { renderSafeMarkdown } from '/markdown.js';
 
-export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, confirmAction }) {
+export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, confirmAction, openRelayTab }) {
   const cs = {
     overview: null,
     providers: [],
@@ -384,13 +385,12 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
       stream.innerHTML = `
         <div class="chat-empty">
           <h2>Ask anything</h2>
-          <p class="subtle">Use connected subscriptions, local Ollama, or MCP tools.</p>
         </div>`;
       return;
     }
 
     stream.innerHTML = cs.messages
-      .map((m) => {
+      .map((m, idx) => {
         const isUser = m.role === 'user';
         const trace = Array.isArray(m.toolTrace) ? m.toolTrace : [];
         const traceHtml =
@@ -398,7 +398,7 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
             ? `<div class="chat-trace-line">${trace
                 .map(
                   (t) =>
-                    `<span class="trace-chip">${t.ok ? '✓' : '✕'} used ${esc(t.tool)}${t.latencyMs ? ` · ${t.latencyMs}ms` : ''}</span>`,
+                    `<span class="trace-chip">${t.ok ? '✓' : '✕'} ${esc(t.tool)}${t.latencyMs ? ` · ${t.latencyMs}ms` : ''}</span>`,
                 )
                 .join('')}</div>`
             : '';
@@ -418,16 +418,41 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
         }
         const footHtml =
           !isUser && footParts.length
-            ? `<div class="chat-turn-foot">${esc(footParts.join(' · '))}</div>`
+            ? `<div class="chat-turn-foot"><span>${esc(footParts.join(' · '))}</span><button type="button" class="link-btn chat-copy-btn" data-copy-msg-idx="${idx}">Copy</button></div>`
             : '';
+        const bodyHtml = isUser
+          ? `<div class="chat-msg-box">${esc(m.content)}</div>`
+          : `<div class="chat-msg-box md-body">${renderSafeMarkdown(m.content)}</div>`;
         return `
           <div class="chat-turn ${isUser ? 'user' : 'assistant'}">
             ${traceHtml}
-            <div class="chat-msg-box">${esc(m.content)}</div>
+            ${bodyHtml}
             ${footHtml}
           </div>`;
       })
       .join('');
+    stream.querySelectorAll('[data-copy-msg-idx]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const msg = cs.messages[Number(btn.dataset.copyMsgIdx)];
+        if (msg?.content) {
+          await navigator.clipboard.writeText(msg.content).catch(() => {});
+          toast('Copied');
+        }
+      });
+    });
+    stream.querySelectorAll('.md-copy-code').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const code = btn.closest('.md-code-box')?.querySelector('pre code')?.textContent || '';
+        await navigator.clipboard.writeText(code).catch(() => {});
+        toast('Code copied');
+      });
+    });
+    stream.querySelectorAll('[data-copy-path]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await navigator.clipboard.writeText(btn.dataset.copyPath || '').catch(() => {});
+        toast('Path copied');
+      });
+    });
     stream.scrollTop = stream.scrollHeight;
   }
 
@@ -1171,7 +1196,28 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
     });
     $('chat-open-models-btn')?.addEventListener('click', () => openSettingsModal('models'));
     $('chat-open-caps-btn')?.addEventListener('click', () => openSettingsModal('capabilities'));
-    $('chat-open-channels-btn')?.addEventListener('click', () => openSettingsModal('channels'));
+    $('chat-open-channels-btn')?.addEventListener('click', () => {
+      if (typeof openRelayTab === 'function') openRelayTab();
+      else openSettingsModal('channels');
+    });
+    $('settings-open-relay-btn')?.addEventListener('click', () => {
+      closeSettingsModal();
+      if (typeof openRelayTab === 'function') openRelayTab();
+    });
+    const themeSel = $('set-theme-select');
+    if (themeSel) {
+      themeSel.value = localStorage.getItem('bridge_theme') || 'system';
+      themeSel.addEventListener('change', () => {
+        const val = themeSel.value;
+        if (val === 'light' || val === 'dark') {
+          localStorage.setItem('bridge_theme', val);
+          document.documentElement.dataset.theme = val;
+        } else {
+          localStorage.removeItem('bridge_theme');
+          delete document.documentElement.dataset.theme;
+        }
+      });
+    }
     $('refresh-relay-channels-btn')?.addEventListener('click', () => void refreshRelayChannels());
     $('relay-quick-send-form')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();

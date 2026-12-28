@@ -55,7 +55,9 @@ pnpm up           # Starts (or reuses) Relay (:4789) + Bridge Core (:4890) toget
 pnpm up:lan
 ```
 
-- **Unified Control Center (Web + Desktop):** `http://127.0.0.1:4890` (one sign-in covers Chat, Browser, IDE, Mission Control, Relay Channels, MCP Hub, Vault, Approvals, and Settings)
+- **Unified Control Center (Web + Desktop):** `http://127.0.0.1:4890` (one sign-in covers Chat, Browser, IDE, full Relay workspace [Monitor · Bindings with drag-to-reorder & hide/unhide · 6 Mobile Verification presets], Tasks, MCP, Sessions & Vault, Approvals, and Settings with Dark/Light/System themes)
+- **Native Windows Core & Launcher:** `daemon/target/x86_64-pc-windows-msvc/release/uab-daemon.exe` (with Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` containment) + `.\chromium\build\launch-bridge.ps1`
+- **Built-in Relay Supervision & Live WS Bridge:** `uab-daemon --spawn-relay` supervises Relay natively and forwards live Relay events over Core's single authenticated `/ws` stream.
 - **Mobile Signed Approvals PWA:** `http://127.0.0.1:4890/mobile.html` (shared CSS with desktop; non-extractable WebCrypto ECDSA P-256 keypair in IndexedDB; 128-bit B1 pairing + 6-digit SAS confirmation)
 - **Universal MCP (Streamable HTTP):** `http://127.0.0.1:4890/mcp` (requires `X-UAB-Session-Token` header)
 - **Health & Security Check:** `./daemon/target/debug/uab-daemon doctor`

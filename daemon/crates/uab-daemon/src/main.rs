@@ -764,6 +764,11 @@ async fn async_main() -> Result<()> {
     let dev_insecure_cdp = args.iter().any(|a| a == "--dev-insecure-cdp");
     let dev_eval_js = args.iter().any(|a| a == "--dev-eval-js");
     let no_relay = args.iter().any(|a| a == "--no-relay");
+    let spawn_relay = !no_relay
+        && (args.iter().any(|a| a == "--spawn-relay")
+            || std::env::var("BRIDGE_SPAWN_RELAY")
+                .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+                .unwrap_or(false));
     let relay_upstream = if no_relay {
         None
     } else {
@@ -984,6 +989,13 @@ async fn async_main() -> Result<()> {
 
     let app = build_router(state.clone());
 
+    let mut supervised_relay_child = if spawn_relay {
+        maybe_spawn_supervised_relay(&state).await
+    } else {
+        None
+    };
+    let relay_ws_bridge_handle = spawn_relay_ws_bridge(state.clone());
+
     let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
@@ -1003,6 +1015,12 @@ async fn async_main() -> Result<()> {
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             eprintln!("\nShutting down Bridge Core Daemon...");
+            if let Some(handle) = relay_ws_bridge_handle {
+                handle.abort();
+            }
+            if let Some(ref mut child) = supervised_relay_child {
+                let _ = child.kill().await;
+            }
             shutdown_os.cancel_all_shells();
             let _ = shutdown_ide.stop().await;
             let _ = shutdown_browser.detach_all("daemon shutdown").await;
@@ -4432,17 +4450,155 @@ fn resolve_relay_admin_token(explicit_dir: Option<&Path>) -> Option<String> {
     if let Some(dir) = explicit_dir {
         return read_tok(dir);
     }
+    if let Ok(env_tok) = std::env::var("BRIDGE_RELAY_ADMIN_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
     // Match `src/config.ts` resolution order: ~/.bridge -> ~/.darii -> ~/.agaside-bridge
+    // Continue searching if an earlier directory exists without an admin.token file.
     for rel in [".bridge", ".darii", ".agaside-bridge"] {
         let dir = home.join(rel);
-        if dir.exists() {
-            return read_tok(&dir);
+        if let Some(tok) = read_tok(&dir) {
+            return Some(tok);
         }
     }
     None
+}
+
+fn find_relay_cli_script() -> Option<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        let direct = cwd.join("dist").join("cli.js");
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(6) {
+            let candidate = anc.join("dist").join("cli.js");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+async fn maybe_spawn_supervised_relay(state: &AppState) -> Option<tokio::process::Child> {
+    let upstream = state.relay_upstream.as_deref()?;
+    if !is_loopback_relay_url(upstream) {
+        return None;
+    }
+    let health_url = format!("{}/api/health", upstream);
+    if let Ok(r) = state.http_client.get(&health_url).send().await
+        && r.status().is_success()
+    {
+        return None;
+    }
+    let cli_js = find_relay_cli_script()?;
+    let parsed = uab_core::parse_safe_http_url(upstream).ok()?;
+    let relay_port = parsed.port_or_known_default().unwrap_or(4789);
+    let mut cmd = tokio::process::Command::new("node");
+    cmd.arg(&cli_js)
+        .arg("serve")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(relay_port.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(ref dir) = state.relay_data_dir {
+        cmd.env("BRIDGE_DATA_DIR", dir);
+    }
+    let mut child = cmd.spawn().ok()?;
+    for _ in 0..32 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Ok(Some(_)) = child.try_wait() {
+            return None;
+        }
+        if let Ok(r) = state.http_client.get(&health_url).send().await
+            && r.status().is_success()
+        {
+            eprintln!("  Supervised Relay  : {} (managed child)", upstream);
+            return Some(child);
+        }
+    }
+    Some(child)
+}
+
+/// Bridges live Relay WebSocket events into Core's authenticated `/ws` event stream
+/// so Core's unified Relay tab updates in real time without exposing Relay's token to browsers.
+fn spawn_relay_ws_bridge(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
+    let upstream = state.relay_upstream.clone()?;
+    if !is_loopback_relay_url(&upstream) {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let mut backoff_secs = 2u64;
+        loop {
+            let connected = run_relay_ws_bridge_once(&state, &upstream).await;
+            if connected {
+                backoff_secs = 2;
+            } else {
+                backoff_secs = (backoff_secs * 2).min(10);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+        }
+    }))
+}
+
+async fn run_relay_ws_bridge_once(state: &AppState, upstream: &str) -> bool {
+    let ticket_url = format!("{}/api/ws-ticket", upstream);
+    let mut req = state.http_client.post(&ticket_url).body("{}");
+    req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
+    if let Some(tok) = resolve_relay_admin_token(state.relay_data_dir.as_deref()) {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", tok));
+    }
+    let Ok(resp) = req.send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(json_body) = resp.json::<Value>().await else {
+        return false;
+    };
+    let Some(ticket) = json_body.get("ticket").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let ws_base = if let Some(rest) = upstream.strip_prefix("https://") {
+        format!("wss://{}", rest)
+    } else if let Some(rest) = upstream.strip_prefix("http://") {
+        format!("ws://{}", rest)
+    } else {
+        return false;
+    };
+    let ws_url = format!("{}/ws?ticket={}", ws_base, ticket);
+    let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
+        return false;
+    };
+    let (_write, mut read) = ws_stream.split();
+    while let Some(msg_res) = read.next().await {
+        match msg_res {
+            Ok(tokio_tungstenite::tungstenite::Message::Text(txt)) => {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&txt)
+                    && let Some(ev_type) = parsed.get("type").and_then(|v| v.as_str())
+                {
+                    let payload = parsed.get("payload").cloned().unwrap_or(Value::Null);
+                    state.emit(&format!("relay:{}", ev_type), payload);
+                }
+            }
+            Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
+            _ => {}
+        }
+    }
+    true
 }
 
 async fn relay_proxy_handler(
@@ -10655,6 +10811,92 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
         assert!(!is_loopback_relay_url("https://example.com"));
         assert!(!is_loopback_relay_url("http://169.254.169.254"));
         assert!(is_loopback_relay_url("http://127.0.0.1:4789"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn relay_ws_bridge_forwards_live_events_to_core_broadcast() {
+        let tmp = std::env::temp_dir().join(format!("uab-relay-ws-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let relay_tok = "test_relay_ws_bearer_token_only";
+        std::fs::write(tmp.join("admin.token"), relay_tok).unwrap();
+
+        let stub_app = Router::new()
+            .route(
+                "/api/ws-ticket",
+                post(move |headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == format!("Bearer {}", relay_tok) {
+                        (StatusCode::OK, Json(json!({ "ok": true, "ticket": "stub_ticket_1" })))
+                            .into_response()
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false }))).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/ws",
+                get(|ws: WebSocketUpgrade, Query(q): Query<HashMap<String, String>>| async move {
+                    let ok = q.get("ticket").map(|s| s.as_str()) == Some("stub_ticket_1");
+                    ws.on_upgrade(move |mut socket| async move {
+                        if ok {
+                            let ev = json!({
+                                "type": "message:created",
+                                "payload": { "bindingId": "bnd_live_1", "id": "msg_1" }
+                            });
+                            let _ = socket.send(WsMsg::Text(ev.to_string().into())).await;
+                            let _ = socket.send(WsMsg::Close(None)).await;
+                        }
+                    })
+                }),
+            );
+        let stub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stub_port = stub_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(stub_listener, stub_app).await;
+        });
+
+        let store = Store::open_in_memory().unwrap();
+        let policy = PolicyEngine::new(store.clone(), KillSwitch::default());
+        let browser = BrowserDriver::new("http://127.0.0.1:9222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, mut rx) = broadcast::channel(16);
+        let hub = UniversalMcpHub::new(store, policy, browser, os, external, tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let ide = ide_manager::IdeManager::new(tmp.clone(), hub.ide_guard.clone());
+        let upstream = format!("http://127.0.0.1:{}", stub_port);
+        let state = AppState {
+            hub,
+            task_runner,
+            ide,
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:9222".into(),
+            port: 0,
+            admin_token: "adm_ws_bridge_test_not_live".into(),
+            allowed_extension_ids: vec![],
+            ui_dir: tmp.clone(),
+            data_dir: tmp.clone(),
+            auth: AuthRuntime::default(),
+            relay_upstream: Some(upstream.clone()),
+            relay_data_dir: Some(tmp.clone()),
+            http_client: reqwest::Client::new(),
+        };
+
+        let ok = run_relay_ws_bridge_once(&state, &upstream).await;
+        assert!(ok, "relay WS bridge must connect with server-side Bearer ticket");
+        let forwarded = rx.recv().await.unwrap();
+        assert_eq!(forwarded.event_type, "relay:message:created");
+        assert_eq!(forwarded.payload["bindingId"], "bnd_live_1");
+
+        // Non-loopback relay upstream must never spawn a WS bridge
+        let mut bad_state = state.clone();
+        bad_state.relay_upstream = Some("https://evil.example".into());
+        assert!(spawn_relay_ws_bridge(bad_state).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

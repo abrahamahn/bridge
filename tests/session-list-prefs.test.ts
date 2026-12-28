@@ -110,12 +110,24 @@ describe('session-list-prefs', () => {
     expect(appJs).not.toContain('class="pick-id"');
     expect(stylesCss).not.toContain('.pick-id');
 
-    // Drag reorder + hide/unhide UI hooks present
+    // Drag reorder (pointer events + keyboard) + hide/unhide UI hooks present in web/ and Core daemon/ui/
     expect(indexHtml).toContain('id="left-hidden-toggle"');
     expect(indexHtml).toContain('id="right-hidden-toggle"');
-    expect(appJs).toContain('draggable="true"');
+    expect(appJs).toContain('pointerdown');
+    expect(appJs).toContain('commitReorder');
     expect(appJs).toContain('data-hide-pick=');
     expect(appJs).toContain('data-unhide-pick=');
     expect(appJs).toContain('data-unhide-all=');
+
+    const coreHtml = fs.readFileSync(path.resolve(process.cwd(), 'daemon/ui/index.html'), 'utf8');
+    const relayPanelJs = fs.readFileSync(path.resolve(process.cwd(), 'daemon/ui/relay-panel.js'), 'utf8');
+    expect(coreHtml).not.toContain('Conversation ID');
+    expect(coreHtml).not.toContain('Session ID');
+    expect(coreHtml).toContain('id="r-left-hidden-toggle"');
+    expect(coreHtml).toContain('id="r-right-hidden-toggle"');
+    expect(relayPanelJs).toContain('pointerdown');
+    expect(relayPanelJs).toContain('reorderSessionIds');
+    expect(relayPanelJs).toContain('data-r-hide-pick=');
+    expect(relayPanelJs).toContain('data-r-unhide-pick=');
   });
 });

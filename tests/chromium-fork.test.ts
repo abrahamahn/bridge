@@ -31,11 +31,11 @@ afterEach(() => {
 });
 
 describe('Bridge Thin Chromium Fork (ADR-0002)', () => {
-  it('validates the live chromium/ fork tree cleanly (VERSION, BRANDING, BUILD.gn extension sync, BSD-3/MIT hygiene)', () => {
+  it('validates the live chromium/ fork tree cleanly (VERSION, BRANDING, M1 patches, BUILD.gn extension sync, BSD-3/MIT hygiene)', () => {
     const res = validateForkTree({ chromiumDir: CHROMIUM_DIR, repoRoot: REPO_ROOT });
     expect(res.errors).toEqual([]);
     expect(res.ok).toBe(true);
-    expect(res.patchCount).toBe(0);
+    expect(res.patchCount).toBe(3);
   });
 
   it('defines non-colliding Bridge BRANDING metadata', () => {

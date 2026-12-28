@@ -3615,7 +3615,9 @@ time.sleep(30)
         assert!(!u.usage_measured);
         assert!(!u.price_known);
 
-        // 3. G2 Grok fail-closed: Grok binary whose `--help` fails (exit 1) MUST be refused!
+        // 3. G2 Grok fail-closed & 4. G6a stdout drain (Unix shebang scripts)
+        #[cfg(unix)]
+        {
         let tmp = std::env::temp_dir().join(format!("uab-g6a-g2-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
         write_executable_script(
@@ -3696,6 +3698,8 @@ time.sleep(30)
             "expected preserved reply text 'parent exited', got: {}",
             drain_out.reply
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+        }
 
         // 5. G6c: KillSwitch trips while a slow Bridge tool call (`os_shell_run` sleeping 20s) is running
         //    inside BYO chat -> chat aborts in < 1s with KILL_SWITCH_ACTIVE & outcome unknown!
@@ -3770,7 +3774,5 @@ time.sleep(30)
         );
         assert!(tool_kill_err.to_string().contains("KILL_SWITCH_ACTIVE"));
         assert!(tool_kill_err.to_string().contains("outcome unknown"));
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

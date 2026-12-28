@@ -48,6 +48,13 @@ body {
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
   font-size: 13.5px;
+}
+
+body.is-reordering,
+body.is-reordering * {
+  user-select: none !important;
+  cursor: grabbing !important;
+}
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   height: 100%;

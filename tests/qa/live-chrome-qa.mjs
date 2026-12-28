@@ -876,6 +876,8 @@ const coreProc = spawn(
     String(CORE_PORT),
     '--relay-upstream',
     RELAY_URL,
+    '--relay-data-dir',
+    RELAY_DATA,
     '--extension-id',
     extId,
   ],
@@ -2742,6 +2744,12 @@ await apiCore(`/api/sessions/${mobAgent.session.id}/seed-url`, {
   method: 'POST',
   body: JSON.stringify({ url: `${FIXTURE_BASE}/checkout` }),
 });
+// Ensure MV3 extension WebSocket is reconnected before L5 (guards against Chrome SW sleep under high host load)
+for (let i = 0; i < 30; i++) {
+  const st = (await apiCore('/api/status')).json;
+  if (st?.browser?.mode === 'extension') break;
+  await sleep(250);
+}
 const mobTabOpen = await mcpCall(mobAgent.token, 'browser_open_tab', { url: `${FIXTURE_BASE}/checkout` });
 const mobTabId = JSON.parse(mobTabOpen.result.content[0].text).tab.id;
 await sleep(500);
@@ -3533,6 +3541,341 @@ mobPage.cdp.close();
   mobileTab.cdp.close();
   signedCorePage.cdp.close();
   console.log('[7c/8] G105–G111, G118 (Vault password + screenshot mask), G120 (Light theme), G128 (390px Settings), & G129c (Email label) PASS!');
+}
+
+// ---------- 7d. Unified Core Relay Workspace, 6 Verify Presets, Real-Mouse Drag-to-Reorder Persistence & Visual Polish Audit ----------
+{
+  const relayAuthHeaders = {
+    Authorization: `Bearer ${relayAdminToken}`,
+    'Content-Type': 'application/json',
+  };
+  const bndRes = await fetch(`${RELAY_URL}/api/bindings`, {
+    method: 'POST',
+    headers: relayAuthHeaders,
+    body: JSON.stringify({
+      name: 'qa-unified-channel',
+      leftApp: 'antigravity',
+      leftSessionId: 'conv-qa-alpha',
+      leftTitle: 'Alpha Workspace',
+      rightApp: 'aside',
+      rightSessionId: 'ses-qa-beta',
+      rightTitle: 'Beta Browser',
+    }),
+  });
+  const bndData = await bndRes.json();
+  assert.ok(bndRes.ok && bndData?.binding?.id, `Failed creating QA Relay binding: ${JSON.stringify(bndData)}`);
+
+  // Seed one structured message so Monitor Summary/Brief/Full has rich content
+  await fetch(`${RELAY_URL}/api/bindings/${encodeURIComponent(bndData.binding.id)}/send`, {
+    method: 'POST',
+    headers: relayAuthHeaders,
+    body: JSON.stringify({
+      recipient: 'aside',
+      body: '**Summary:** Unified Relay workspace live check.\n\n**Decision:** Confirmed single sign-in via Core Control Center.',
+    }),
+  });
+
+  // Open signed-in Core Control Center (1440x900 dark)
+  const uxPage = await openPageAt(CORE_URL, 1440, 900, 'dark');
+  await uxPage.cdp.send('Page.enable');
+  await uxPage.cdp.send('Runtime.evaluate', {
+    awaitPromise: true,
+    expression: `(async () => {
+      await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminToken: ${JSON.stringify(coreAdminToken)} })
+      });
+      location.reload();
+    })()`,
+  });
+  const waitForDom = async (expr, timeoutMs = 12000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const r = await uxPage.cdp.send('Runtime.evaluate', {
+        returnByValue: true,
+        expression: expr,
+      });
+      if (r.result?.value) return r.result.value;
+      await sleep(120);
+    }
+    throw new Error(`Timeout waiting for DOM condition: ${expr}`);
+  };
+
+  await sleep(600);
+  await waitForDom(`Boolean(document.getElementById('open-settings-btn'))`);
+
+  // Inject a deterministic 3-session live-sessions fixture ONLY for /relay/api/sessions/live
+  // so real-mouse drag-to-reorder + hide/unhide runs deterministically even on headless CI runners!
+  const mockLiveScript = `(() => {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      if (url.includes('/relay/api/sessions/live')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          antigravity: {
+            conversations: [
+              { id: 'qa-agy-1', title: 'Alpha Sprint', runState: 'RUN_STATE_RUNNING' },
+              { id: 'qa-agy-2', title: 'Beta Review', runState: 'RUN_STATE_IDLE' },
+              { id: 'qa-agy-3', title: 'Gamma Release', runState: 'RUN_STATE_IDLE' }
+            ]
+          },
+          aside: {
+            sessions: [
+              { id: 'qa-aside-1', title: 'Bridge QA', running: true },
+              { id: 'qa-aside-2', title: 'Docs Audit', running: false },
+              { id: 'qa-aside-3', title: 'Design Spec', running: false }
+            ]
+          }
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(input, init);
+    };
+  })();`;
+  await uxPage.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: mockLiveScript });
+
+  if (SHOT_DIR) {
+    await snapPng(uxPage.cdp, '11-core-chat-1440-dark.png');
+    await uxPage.cdp.send('Runtime.evaluate', {
+      expression: `document.getElementById('open-settings-btn')?.click()`,
+    });
+    await waitForDom(`!document.getElementById('settings-modal-backdrop')?.classList.contains('hidden')`);
+    await sleep(250);
+    await snapPng(uxPage.cdp, '12-core-settings-models-1440-dark.png');
+    await uxPage.cdp.send('Runtime.evaluate', {
+      expression: `document.getElementById('close-settings-modal-btn')?.click()`,
+    });
+    await sleep(200);
+  }
+
+  // Open Core's unified Relay tab (zero separate :4789 sign-in!)
+  await uxPage.cdp.send('Runtime.evaluate', {
+    expression: `document.querySelector('.tab[data-tab="relay"]')?.click()`,
+  });
+  await waitForDom(`document.querySelectorAll('#r-monitor-channels .rail-title').length > 0 && document.querySelectorAll('#r-messages .r-msg').length > 0`);
+
+  const monitorCheck = await uxPage.cdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `(() => {
+      const online = !document.getElementById('relay-online-shell')?.classList.contains('hidden');
+      const offline = !document.getElementById('relay-offline-state')?.classList.contains('hidden');
+      const channels = [...document.querySelectorAll('#r-monitor-channels .rail-title')].map(e => e.textContent.trim());
+      const msgs = [...document.querySelectorAll('#r-messages .r-msg')].length;
+      const bodyText = document.getElementById('tab-relay')?.innerText || '';
+      return { online, offline, channels, msgs, hasRawIdLabel: /Conversation ID|Session ID/.test(bodyText) };
+    })()`,
+  });
+  const mc = monitorCheck.result?.value || {};
+  assert.equal(mc.online, true, `Core unified Relay tab stayed offline: ${JSON.stringify(mc)}`);
+  assert.equal(mc.offline, false);
+  assert.ok(mc.channels.includes('qa-unified-channel'), `Expected qa-unified-channel in Core Relay rail: ${JSON.stringify(mc)}`);
+  assert.ok(mc.msgs >= 1, `Expected seeded message in Core Relay Monitor: ${JSON.stringify(mc)}`);
+  assert.equal(mc.hasRawIdLabel, false, 'Relay UI must NOT show raw Conversation ID or Session ID labels');
+  if (SHOT_DIR) await snapPng(uxPage.cdp, '13-core-relay-monitor-1440-dark.png');
+
+  // Verify sub-view: assert all 6 mobile verification presets are present
+  await uxPage.cdp.send('Runtime.evaluate', {
+    expression: `(() => {
+      document.querySelector('[data-relay-subview="verify"]')?.click();
+      const det = document.querySelector('#relay-sub-verify details');
+      if (det) det.open = true;
+    })()`,
+  });
+  const presets = await waitForDom(`(() => {
+    const arr = [...document.querySelectorAll('#r-provider-chips [data-r-preset]')].map(b => b.dataset.rPreset);
+    return arr.length >= 6 ? arr : null;
+  })()`);
+  for (const expected of [
+    'github_mobile',
+    'google_prompt',
+    'apple_verify',
+    'google_authenticator',
+    'facebook_verify',
+    'instagram_verify',
+  ]) {
+    assert.ok(presets.includes(expected), `Missing mobile verification preset "${expected}" in Core Relay Verify: ${JSON.stringify(presets)}`);
+  }
+  if (SHOT_DIR) await snapPng(uxPage.cdp, '14-core-relay-verify-1440-dark.png');
+
+  // Bindings sub-view: reload so mockLiveScript applies cleanly, then test REAL MOUSE DRAG-TO-REORDER + RELOAD PERSISTENCE!
+  await uxPage.cdp.send('Page.reload');
+  await sleep(600);
+  await waitForDom(`Boolean(document.querySelector('.tab[data-tab="relay"]'))`);
+  await uxPage.cdp.send('Runtime.evaluate', {
+    expression: `(() => {
+      localStorage.removeItem('bridge_session_order_antigravity');
+      localStorage.removeItem('bridge_session_hidden_antigravity');
+      document.querySelector('.tab[data-tab="relay"]')?.click();
+      document.querySelector('[data-relay-subview="bindings"]')?.click();
+    })()`,
+  });
+  const rowsBefore = await waitForDom(`(() => {
+    const rows = [...document.querySelectorAll('#r-left-session-list [data-r-pick-id]')];
+    if (rows.length < 3) return null;
+    return rows.map(r => {
+      const b = r.getBoundingClientRect();
+      return { id: r.dataset.rPickId, name: r.querySelector('.r-pick-name')?.textContent?.trim(), x: b.left + b.width / 2, y: b.top + b.height / 2, bottom: b.bottom };
+    });
+  })()`);
+  assert.deepEqual(
+    rowsBefore.map((r) => r.id),
+    ['qa-agy-1', 'qa-agy-2', 'qa-agy-3'],
+    `Expected 3 live picker rows before drag: ${JSON.stringify(rowsBefore)}`,
+  );
+
+  // Dispatch REAL mouse press -> smooth moves -> release via CDP Input.dispatchMouseEvent!
+  const srcRow = rowsBefore[0];
+  const dstRow = rowsBefore[2];
+  const dstY = dstRow.bottom - 3;
+  await uxPage.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: srcRow.x,
+    y: srcRow.y,
+    buttons: 0,
+  });
+  await uxPage.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: srcRow.x,
+    y: srcRow.y,
+    button: 'left',
+    buttons: 1,
+    clickCount: 1,
+  });
+  for (let step = 1; step <= 8; step++) {
+    const curY = srcRow.y + ((dstY - srcRow.y) * step) / 8;
+    await uxPage.cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: srcRow.x,
+      y: curY,
+      button: 'left',
+      buttons: 1,
+    });
+    await sleep(20);
+  }
+  await uxPage.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: srcRow.x,
+    y: dstY,
+    button: 'left',
+    buttons: 0,
+    clickCount: 1,
+  });
+  await sleep(300);
+
+  const afterDrag = await uxPage.cdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `({
+      domOrder: [...document.querySelectorAll('#r-left-session-list [data-r-pick-id]')].map(r => r.dataset.rPickId),
+      savedOrder: JSON.parse(localStorage.getItem('bridge_session_order_antigravity') || '[]')
+    })`,
+  });
+  assert.deepEqual(
+    afterDrag.result?.value?.domOrder,
+    ['qa-agy-2', 'qa-agy-3', 'qa-agy-1'],
+    `Real-mouse drag-to-reorder failed to update DOM order: ${JSON.stringify(afterDrag.result?.value)}`,
+  );
+  assert.deepEqual(
+    afterDrag.result?.value?.savedOrder,
+    ['qa-agy-2', 'qa-agy-3', 'qa-agy-1'],
+    `Real-mouse drag-to-reorder failed to save to localStorage: ${JSON.stringify(afterDrag.result?.value)}`,
+  );
+
+  // Full page reload persistence check for drag order + Hide/Unhide!
+  await uxPage.cdp.send('Page.reload');
+  await sleep(600);
+  await waitForDom(`Boolean(document.querySelector('.tab[data-tab="relay"]'))`);
+  await uxPage.cdp.send('Runtime.evaluate', {
+    expression: `(() => {
+      document.querySelector('.tab[data-tab="relay"]')?.click();
+      document.querySelector('[data-relay-subview="bindings"]')?.click();
+    })()`,
+  });
+  const persistedOrder = await waitForDom(`(() => {
+    const a = [...document.querySelectorAll('#r-left-session-list [data-r-pick-id]')].map(r => r.dataset.rPickId);
+    return a.length === 3 ? a : null;
+  })()`);
+  assert.deepEqual(
+    persistedOrder,
+    ['qa-agy-2', 'qa-agy-3', 'qa-agy-1'],
+    `Dragged session order did NOT persist after full page reload: ${JSON.stringify(persistedOrder)}`,
+  );
+
+  // Hide one session -> verify hidden count toggle -> unhide -> verify restored
+  await uxPage.cdp.send('Runtime.evaluate', {
+    expression: `document.querySelector('#r-left-session-list [data-r-hide-pick="qa-agy-3"]')?.click()`,
+  });
+  await sleep(200);
+  const afterHide = await uxPage.cdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `({
+      visibleIds: [...document.querySelectorAll('#r-left-session-list [data-r-pick-id]')].map(r => r.dataset.rPickId),
+      hiddenToggleText: document.getElementById('r-left-hidden-toggle')?.textContent?.trim() || ''
+    })`,
+  });
+  assert.deepEqual(afterHide.result?.value?.visibleIds, ['qa-agy-2', 'qa-agy-1']);
+  assert.ok(afterHide.result?.value?.hiddenToggleText.includes('1'));
+  await uxPage.cdp.send('Runtime.evaluate', {
+    expression: `(() => {
+      document.getElementById('r-left-hidden-toggle')?.click();
+      document.querySelector('#r-left-session-list [data-r-unhide-pick="qa-agy-3"]')?.click();
+    })()`,
+  });
+  await sleep(200);
+  if (SHOT_DIR) await snapPng(uxPage.cdp, '15-core-relay-bindings-1440-dark.png');
+
+  // Capture Light theme + 390px phone visual verification screenshots & check zero overflow
+  if (SHOT_DIR) {
+    await uxPage.cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-color-scheme', value: 'light' }],
+    });
+    await sleep(250);
+    await snapPng(uxPage.cdp, '16-core-relay-bindings-1440-light.png');
+    await uxPage.cdp.send('Runtime.evaluate', {
+      expression: `document.querySelector('.tab[data-tab="chat"]')?.click()`,
+    });
+    await sleep(250);
+    await snapPng(uxPage.cdp, '17-core-chat-1440-light.png');
+    await uxPage.cdp.send('Runtime.evaluate', {
+      expression: `document.getElementById('open-settings-btn')?.click()`,
+    });
+    await sleep(300);
+    await snapPng(uxPage.cdp, '18-core-settings-1440-light.png');
+    await uxPage.cdp.send('Runtime.evaluate', {
+      expression: `document.getElementById('close-settings-modal-btn')?.click()`,
+    });
+    await uxPage.cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-color-scheme', value: 'dark' }],
+    });
+    await uxPage.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await sleep(250);
+    await snapPng(uxPage.cdp, '19-core-chat-390-dark.png');
+    await uxPage.cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        document.querySelector('.tab[data-tab="relay"]')?.click();
+        document.querySelector('[data-relay-subview="monitor"]')?.click();
+      })()`,
+    });
+    await sleep(350);
+    const mobOverflow = await uxPage.cdp.send('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `document.documentElement.scrollWidth - window.innerWidth`,
+    });
+    assert.ok(
+      Number(mobOverflow.result?.value || 0) <= 2,
+      `Core Relay 390px horizontal overflow: ${mobOverflow.result?.value}px`,
+    );
+    await snapPng(uxPage.cdp, '20-core-relay-monitor-390-dark.png');
+  }
+
+  uxPage.cdp.close();
+  console.log('[7d/8] Unified Core Relay tab, 6 Verify presets, real-mouse drag-to-reorder persistence, and Hide/Unhide PASS!');
 }
 
 if (SHOT_DIR) {

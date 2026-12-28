@@ -10,7 +10,10 @@
 //! - normal shell exit (no leftover detached background jobs outlive the command!)
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(all(unix, not(target_os = "linux")))]
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -323,8 +326,8 @@ pub fn run_shell_supervisor_from_args(args: &[String]) -> ! {
         }
     };
 
-    let direct_pid = child.id();
-    let my_pid = std::process::id();
+    let _direct_pid = child.id();
+    let _my_pid = std::process::id();
     let mut exit_code: Option<i32> = None;
     let mut killed_by_supervisor = false;
 
@@ -344,7 +347,7 @@ pub fn run_shell_supervisor_from_args(args: &[String]) -> ! {
     }
 
     #[cfg(unix)]
-    let (remaining_pids, leftover_killed) = teardown_descendants_verified(my_pid, direct_pid);
+    let (remaining_pids, leftover_killed) = teardown_descendants_verified(_my_pid, _direct_pid);
     #[cfg(not(unix))]
     let (remaining_pids, leftover_killed) = {
         let _ = child.kill();

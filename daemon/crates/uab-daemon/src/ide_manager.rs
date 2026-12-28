@@ -72,6 +72,7 @@ pub struct IdeStatus {
 /// Handle tracked IMMEDIATELY after spawning the supervisor so `stop()` / Kill Switch can
 /// cancel and kill an in-flight startup even before the Unix socket becomes ready (G86).
 struct StartingIde {
+    #[cfg_attr(not(unix), allow(dead_code))]
     supervisor_pid: Option<u32>,
     death_pipe: Option<ChildStdin>,
     config_path: PathBuf,
@@ -101,6 +102,7 @@ impl StartingIde {
 
 struct RunningIde {
     child: Child,
+    #[cfg_attr(not(unix), allow(dead_code))]
     supervisor_pid: Option<u32>,
     death_pipe: Option<ChildStdin>,
     public_port: u16,
@@ -634,6 +636,7 @@ impl IdeManager {
 
         // Wait up to 12 seconds for `code-server` Unix socket readiness, checking cancellation EVERY 50ms!
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        #[allow(unused_mut)]
         let mut ready = false;
         let mut cancel_reason: Option<String> = None;
 
@@ -1273,7 +1276,14 @@ async fn handle_gateway_connection(
     }
 
     // 7. Connect to internal `code-server` backend over its `0600` Unix domain socket (G89)!
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, req_line, forwarded_headers, is_ws_upgrade, head_end, &buf);
+        write_gateway_error(&mut client, "501 Not Implemented", "Unix socket IDE backend unavailable on this OS").await;
+        Ok(())
+    }
     #[cfg(unix)]
+    {
     let mut backend = match tokio::net::UnixStream::connect(socket_path).await {
         Ok(s) => s,
         Err(_) => {
@@ -1281,12 +1291,6 @@ async fn handle_gateway_connection(
             return Ok(());
         }
     };
-    #[cfg(not(unix))]
-    {
-        let _ = socket_path;
-        write_gateway_error(&mut client, "501 Not Implemented", "Unix socket IDE backend unavailable on this OS").await;
-        return Ok(());
-    }
 
     // Rebuild request head (rewrite Connection: close on non-WS HTTP so every response head is hardened)
     let mut req_out = String::with_capacity(head_end + 64);
@@ -1409,10 +1413,12 @@ async fn handle_gateway_connection(
     let _ = tokio::io::copy(&mut backend, &mut client).await;
     let _ = client.shutdown().await;
     Ok(())
+    }
 }
 
 /// G90: Ensures IDE cookies stay host-only on `ide.localhost` (strips any `Domain=` attribute),
 /// forces `HttpOnly`, and upgrades/forces `SameSite=Strict` (never sent on cross-site navigations!).
+#[cfg_attr(not(unix), allow(dead_code))]
 fn harden_ide_cookie(raw: &str) -> String {
     let mut parts: Vec<String> = raw
         .split(';')
@@ -1519,6 +1525,7 @@ fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::AtomicBool;
 
     #[test]

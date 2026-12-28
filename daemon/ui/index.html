@@ -3,35 +3,39 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Bridge — Control Center</title>
-    <link rel="stylesheet" href="/styles.css?v=g135" />
+    <title>Bridge</title>
+    <link rel="stylesheet" href="/styles.css?v=20261228" />
   </head>
   <body>
     <div class="shell">
       <header class="topbar">
         <div class="topbar-left">
           <div class="brand">
-            <span class="brand-mark">◈</span>
+            <span class="brand-mark" aria-hidden="true">◈</span>
             <span>Bridge</span>
           </div>
-          <nav class="tabs">
+          <nav class="tabs" aria-label="Workspace">
             <button class="tab active" data-tab="chat">Chat</button>
             <button class="tab" data-tab="browser">Browser</button>
             <button class="tab" data-tab="ide">IDE</button>
+            <button class="tab" data-tab="relay">
+              <span>Relay</span>
+              <span id="relay-badge" class="badge hidden">0</span>
+            </button>
             <button class="tab" data-tab="mission">
-              <span>Mission Control</span>
+              <span>Tasks</span>
               <span id="task-count" class="subtle">0</span>
             </button>
             <button class="tab" data-tab="mcp">
-              <span>MCP Hub</span>
+              <span>MCP</span>
               <span id="mcp-count" class="subtle">0</span>
             </button>
             <button class="tab" data-tab="sessions">
-              <span>Sessions &amp; Vault</span>
+              <span>Sessions</span>
               <span id="ses-count" class="subtle">0</span>
             </button>
             <button class="tab" data-tab="os">
-              <span>Approvals &amp; Audit</span>
+              <span>Approvals</span>
               <span id="apr-badge" class="badge hidden">0</span>
             </button>
           </nav>
@@ -42,7 +46,7 @@
           <button id="open-settings-btn" class="btn btn-xs">Settings</button>
           <button id="detach-btn" class="btn btn-xs">Detach</button>
           <button id="kill-btn" class="btn btn-danger btn-xs">Kill switch</button>
-          <button id="refresh-btn" class="btn btn-xs">Refresh</button>
+          <button id="refresh-btn" class="btn btn-xs" aria-label="Refresh">Refresh</button>
         </div>
       </header>
 
@@ -52,7 +56,7 @@
           <div class="chat-workspace">
             <aside class="chat-sidebar">
               <div class="chat-side-head">
-                <button id="new-chat-btn" class="btn btn-primary btn-sm" style="width:100%">New chat</button>
+                <button id="new-chat-btn" class="btn btn-sm" style="width:100%">+ New chat</button>
               </div>
               <div class="rail-head" style="padding:4px 6px">
                 <span class="label">Threads</span>
@@ -69,7 +73,6 @@
               <div id="chat-stream" class="chat-stream">
                 <div class="chat-empty">
                   <h2>Ask anything</h2>
-                  <p class="subtle">Use connected subscriptions, local Ollama, or MCP tools.</p>
                 </div>
               </div>
 
@@ -106,7 +109,7 @@
                     id="main-chat-input"
                     class="pill-textarea"
                     rows="1"
-                    placeholder="Ask anything"
+                    placeholder="Message, @ for context, / for actions"
                     autocomplete="off"
                   ></textarea>
                   <div class="pill-toolbar">
@@ -222,6 +225,282 @@
               </form>
 
               <div id="ide-meta" class="list-rows"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 1R: UNIFIED RELAY WORKSPACE -->
+        <section id="tab-relay" class="panel">
+          <div id="relay-offline-state" class="page clean-page hidden">
+            <div class="surface">
+              <div class="empty-row">
+                <span>Relay is offline. Start Bridge with <code>pnpm up</code> to pair agent sessions.</span>
+                <button type="button" id="relay-retry-btn" class="btn btn-primary btn-sm">Retry</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="relay-online-shell" class="relay-shell">
+            <div class="relay-subbar">
+              <div class="segmented relay-subnav" role="tablist" aria-label="Relay views">
+                <button type="button" class="seg active" data-relay-subview="monitor">Monitor</button>
+                <button type="button" class="seg" data-relay-subview="bindings">
+                  <span>Bindings</span>
+                  <span id="r-bindings-count" class="subtle">0</span>
+                </button>
+                <button type="button" class="seg" data-relay-subview="verify">
+                  <span>Verify</span>
+                  <span id="r-verify-badge" class="badge hidden">0</span>
+                </button>
+              </div>
+              <label class="sr-only" for="r-mobile-channel-select">Channel</label>
+              <select id="r-mobile-channel-select" class="select-xs r-mobile-only"></select>
+            </div>
+
+            <!-- RELAY SUBVIEW: MONITOR -->
+            <div id="relay-sub-monitor" class="relay-subpanel active">
+              <div class="relay-monitor-grid">
+                <aside class="rail relay-rail">
+                  <div class="rail-head">
+                    <span class="label">Channels</span>
+                    <button type="button" id="r-rail-new-btn" class="link-btn">+ New</button>
+                  </div>
+                  <button type="button" id="r-feed-scope-all" class="rail-item">
+                    <span class="rail-title">All activity</span>
+                  </button>
+                  <div id="r-monitor-channels" class="rail-list"></div>
+                </aside>
+
+                <div class="relay-canvas">
+                  <div class="relay-canvas-head">
+                    <div class="relay-canvas-title-wrap">
+                      <h2 id="r-canvas-title" class="sec-title">Relay</h2>
+                      <div id="r-canvas-meta" class="subtle"></div>
+                    </div>
+                    <div id="r-canvas-actions" class="row-actions hidden">
+                      <span id="r-hops-pill" class="chip">0/6</span>
+                      <button type="button" id="r-rename-btn" class="btn btn-xs">Rename</button>
+                      <button type="button" id="r-inspect-btn" class="btn btn-xs">Inspect</button>
+                      <button type="button" id="r-stop-btn" class="btn btn-xs">Stop</button>
+                      <button type="button" id="r-pause-btn" class="btn btn-xs">Pause</button>
+                      <button type="button" id="r-delete-btn" class="btn btn-danger btn-xs">Delete</button>
+                    </div>
+                  </div>
+
+                  <div id="r-context-strip" class="r-context-strip hidden">
+                    <div class="r-context-cell">
+                      <div class="r-context-head">
+                        <strong id="r-ctx-left-title">Antigravity</strong>
+                        <span id="r-ctx-left-state" class="subtle"></span>
+                      </div>
+                      <div id="r-ctx-left-text" class="subtle"></div>
+                    </div>
+                    <div class="r-context-cell">
+                      <div class="r-context-head">
+                        <strong id="r-ctx-right-title">Aside</strong>
+                        <span id="r-ctx-right-state" class="subtle"></span>
+                      </div>
+                      <div id="r-ctx-right-text" class="subtle"></div>
+                    </div>
+                  </div>
+
+                  <div id="r-stream-toolbar" class="r-toolbar hidden">
+                    <div class="r-pill-group" role="group" aria-label="Filter messages">
+                      <button type="button" class="r-pill active" data-r-msg-filter="all">All</button>
+                      <button type="button" class="r-pill" data-r-msg-filter="decisions">Decisions</button>
+                      <button type="button" class="r-pill" data-r-msg-filter="blockers">Blockers</button>
+                      <button type="button" class="r-pill" data-r-msg-filter="operator">Operator</button>
+                    </div>
+                    <div class="r-pill-group" role="group" aria-label="Detail level">
+                      <button type="button" class="r-pill" data-r-view-mode="summary">Summary</button>
+                      <button type="button" class="r-pill active" data-r-view-mode="brief">Brief</button>
+                      <button type="button" class="r-pill" data-r-view-mode="full">Full</button>
+                    </div>
+                  </div>
+
+                  <div id="r-failed-banner" class="r-banner hidden"></div>
+
+                  <div id="r-messages" class="r-stream"></div>
+
+                  <div id="r-composer-wrap" class="r-composer-wrap hidden">
+                    <form id="r-send-form" class="r-composer">
+                      <label class="sr-only" for="r-recipient">Target</label>
+                      <select id="r-recipient" class="r-recipient-select">
+                        <option value="send_aside">Aside</option>
+                        <option value="send_agy">Antigravity</option>
+                        <option value="send_both">Both</option>
+                        <option value="steer">Steer</option>
+                        <option value="queue">Queue</option>
+                      </select>
+                      <label class="sr-only" for="r-input">Message</label>
+                      <input id="r-input" type="text" placeholder="Message or /steer, /queue, /inspect, /verify" autocomplete="off" />
+                      <button type="submit" class="btn btn-primary btn-sm">Send</button>
+                    </form>
+                    <div class="quick-row r-cmd-row">
+                      <button type="button" class="chip" data-r-fill-cmd="/steer ">/steer</button>
+                      <button type="button" class="chip" data-r-fill-cmd="/queue ">/queue</button>
+                      <button type="button" class="chip" data-r-fill-cmd="/both ">/both</button>
+                      <button type="button" class="chip" data-r-quick-cmd="inspect">/inspect</button>
+                      <button type="button" class="chip" data-r-quick-cmd="reset_hops">/reset-hops</button>
+                      <button type="button" class="chip" data-r-fill-cmd="/verify github ">/verify</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- RELAY SUBVIEW: BINDINGS -->
+            <div id="relay-sub-bindings" class="relay-subpanel">
+              <div class="page clean-page relay-wide-page">
+                <div class="surface">
+                  <div class="surface-head clean-head">
+                    <h2 class="sec-title">New binding</h2>
+                    <button type="button" id="r-reload-live-btn" class="btn btn-xs">Reload</button>
+                  </div>
+
+                  <div class="r-picker-grid">
+                    <div class="r-picker-col">
+                      <div class="r-picker-head">
+                        <label class="sr-only" for="r-pick-left-app">First session app</label>
+                        <select id="r-pick-left-app" class="select-xs">
+                          <option value="antigravity" selected>Antigravity</option>
+                          <option value="aside">Aside</option>
+                        </select>
+                        <div class="row-actions">
+                          <button type="button" id="r-left-hidden-toggle" class="link-btn hidden" aria-expanded="false"></button>
+                          <span id="r-left-live-status" class="subtle"></span>
+                        </div>
+                      </div>
+                      <div id="r-left-session-list" class="r-picker-list"></div>
+                    </div>
+
+                    <div class="r-picker-col">
+                      <div class="r-picker-head">
+                        <label class="sr-only" for="r-pick-right-app">Second session app</label>
+                        <select id="r-pick-right-app" class="select-xs">
+                          <option value="aside" selected>Aside</option>
+                          <option value="antigravity">Antigravity</option>
+                        </select>
+                        <div class="row-actions">
+                          <button type="button" id="r-right-hidden-toggle" class="link-btn hidden" aria-expanded="false"></button>
+                          <span id="r-right-live-status" class="subtle"></span>
+                        </div>
+                      </div>
+                      <div id="r-right-session-list" class="r-picker-list"></div>
+                    </div>
+                  </div>
+
+                  <form id="r-create-binding-form" class="clean-form r-bind-form">
+                    <div class="field">
+                      <label for="r-bind-name">Channel name</label>
+                      <input id="r-bind-name" type="text" placeholder="Optional" />
+                    </div>
+                    <div class="field">
+                      <label for="r-bind-direction">Direction</label>
+                      <select id="r-bind-direction">
+                        <option value="bidirectional">⇄ Bidirectional</option>
+                        <option value="left_to_right">→ Antigravity to Aside</option>
+                        <option value="right_to_left">← Aside to Antigravity</option>
+                      </select>
+                    </div>
+                    <div class="field" id="r-bind-agy-mode-field">
+                      <label for="r-bind-agy-mode">Antigravity delivery</label>
+                      <select id="r-bind-agy-mode">
+                        <option value="hybrid">Push / Inbox</option>
+                        <option value="push">Push</option>
+                        <option value="inbox">Inbox</option>
+                      </select>
+                    </div>
+                    <div class="field" id="r-bind-aside-mode-field">
+                      <label for="r-bind-aside-mode">Aside delivery</label>
+                      <select id="r-bind-aside-mode">
+                        <option value="push_resume">Resume</option>
+                        <option value="push_queue">Queue</option>
+                        <option value="push_steer">Steer</option>
+                        <option value="inbox">Inbox</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="r-bind-ttl">Expires (minutes)</label>
+                      <input id="r-bind-ttl" type="number" min="1" placeholder="Never" />
+                    </div>
+                    <div class="row-end r-bind-submit">
+                      <button type="submit" class="btn btn-primary btn-sm">Bind sessions</button>
+                    </div>
+                  </form>
+                </div>
+
+                <div class="surface">
+                  <div class="surface-head clean-head">
+                    <h2 class="sec-title">Channels</h2>
+                  </div>
+                  <div id="r-bindings-list" class="list-rows"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- RELAY SUBVIEW: VERIFY -->
+            <div id="relay-sub-verify" class="relay-subpanel">
+              <div class="page clean-page">
+                <div class="surface">
+                  <div class="surface-head clean-head">
+                    <h2 class="sec-title">Pending verifications</h2>
+                  </div>
+                  <div id="r-pending-handoffs" class="list-rows"></div>
+                </div>
+
+                <details class="surface r-collapse">
+                  <summary class="surface-head clean-head r-collapse-summary">
+                    <span class="sec-title">Request verification</span>
+                    <span class="subtle">+</span>
+                  </summary>
+                  <div id="r-provider-chips" class="quick-row" style="margin-bottom:12px"></div>
+                  <form id="r-create-handoff-form" class="clean-form">
+                    <div class="field">
+                      <label for="r-hf-category">Provider</label>
+                      <select id="r-hf-category"></select>
+                    </div>
+                    <div class="field">
+                      <label for="r-hf-binding">Channel</label>
+                      <select id="r-hf-binding"></select>
+                    </div>
+                    <div class="field">
+                      <label for="r-hf-title">Title</label>
+                      <input id="r-hf-title" type="text" placeholder="GitHub Mobile" required />
+                    </div>
+                    <div class="field">
+                      <label for="r-hf-account">Account</label>
+                      <input id="r-hf-account" type="text" placeholder="you@example.com" />
+                    </div>
+                    <div class="field">
+                      <label for="r-hf-challenge">Number</label>
+                      <input id="r-hf-challenge" type="text" placeholder="47" />
+                    </div>
+                    <div class="field">
+                      <label for="r-hf-resume">Resume</label>
+                      <select id="r-hf-resume">
+                        <option value="requester">Requester</option>
+                        <option value="both">Both</option>
+                        <option value="none">None</option>
+                      </select>
+                    </div>
+                    <div class="field span-2">
+                      <label for="r-hf-instructions">Note</label>
+                      <input id="r-hf-instructions" type="text" placeholder="Optional" />
+                    </div>
+                    <div class="span-2 row-end">
+                      <button type="submit" class="btn btn-primary btn-sm">Request</button>
+                    </div>
+                  </form>
+                </details>
+
+                <div class="surface">
+                  <div class="surface-head clean-head">
+                    <h2 class="sec-title">Recent</h2>
+                  </div>
+                  <div id="r-resolved-handoffs" class="list-rows"></div>
+                </div>
+              </div>
             </div>
           </div>
         </section>
@@ -530,7 +809,6 @@
                 <div class="s-row">
                   <div>
                     <label class="s-row-label" for="def-default-model">Default model</label>
-                    <div class="subtle">Primary model for new chats and tasks.</div>
                   </div>
                   <div class="s-row-ctrl">
                     <select id="def-default-model" class="s-inline-select"></select>
@@ -545,7 +823,6 @@
                 <div class="s-row">
                   <div>
                     <label class="s-row-label" for="def-light-model">Light model</label>
-                    <div class="subtle">Fast or local model for quick summaries.</div>
                   </div>
                   <div class="s-row-ctrl">
                     <select id="def-light-model" class="s-inline-select"></select>
@@ -559,7 +836,6 @@
                 <div class="s-row">
                   <div>
                     <label class="s-row-label" for="def-image-model">Image model</label>
-                    <div class="subtle">Used for multimodal and image tasks.</div>
                   </div>
                   <div class="s-row-ctrl">
                     <select id="def-image-model" class="s-inline-select"></select>
@@ -645,7 +921,18 @@
 
             <!-- GENERAL -->
             <div id="ssec-general" class="ssec">
-              <div class="s-heading">Runtime</div>
+              <div class="s-heading">Appearance</div>
+              <div class="s-card">
+                <div class="s-row">
+                  <label class="s-row-label" for="set-theme-select">Theme</label>
+                  <select id="set-theme-select" class="s-inline-select s-effort-sel">
+                    <option value="system">System</option>
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
+                  </select>
+                </div>
+              </div>
+              <div class="s-heading" style="margin-top:16px">Runtime</div>
               <div class="s-card" id="settings-general-card"></div>
             </div>
 
@@ -778,11 +1065,11 @@
                 </div>
               </form>
 
-              <div class="s-heading" style="margin-top:16px">Companion apps</div>
+              <div class="s-heading" style="margin-top:16px">Workspaces</div>
               <div class="s-card">
                 <div class="s-row">
-                  <div class="s-row-label">Relay UI (:4789)</div>
-                  <a href="http://127.0.0.1:4789" target="_blank" rel="noreferrer" class="btn btn-sm">Open :4789</a>
+                  <div class="s-row-label">Relay workspace</div>
+                  <button type="button" id="settings-open-relay-btn" class="btn btn-sm">Open Relay</button>
                 </div>
                 <div class="s-row">
                   <div class="s-row-label">Phone approvals</div>
@@ -865,6 +1152,8 @@
     </div>
 
     <div id="toast" class="toast hidden"></div>
-    <script type="module" src="/app.js?v=g67"></script>
+    <script src="/vendor/markdown-it.min.js" defer></script>
+    <script src="/vendor/purify.min.js" defer></script>
+    <script type="module" src="/app.js?v=20261228"></script>
   </body>
 </html>

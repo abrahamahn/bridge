@@ -8,7 +8,10 @@
 //! - Core `SIGTERM`
 //! - Core `SIGKILL` (instant EOF on stdin death-pipe + `PR_SET_PDEATHSIG`!)
 
+#[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(all(unix, not(target_os = "linux")))]
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

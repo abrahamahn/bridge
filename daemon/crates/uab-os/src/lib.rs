@@ -1,4 +1,6 @@
 pub mod supervisor;
+#[cfg(windows)]
+pub mod windows_job;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -273,8 +275,18 @@ impl OsAgent {
                 ],
             )
         } else {
-            // G131: Avoid login/rc scripts so user profile secrets cannot leak into agent shells.
-            ("bash", vec!["--noprofile", "--norc", "-c", command])
+            #[cfg(windows)]
+            {
+                (
+                    "wsl.exe",
+                    vec!["--", "bash", "--noprofile", "--norc", "-c", command],
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                // G131: Avoid login/rc scripts so user profile secrets cannot leak into agent shells.
+                ("bash", vec!["--noprofile", "--norc", "-c", command])
+            }
         };
 
         // G134: On Linux, contain EVERY shell invocation inside a dedicated
@@ -376,6 +388,25 @@ impl OsAgent {
             .spawn()
             .with_context(|| format!("failed to spawn {} shell", resolved_target))?;
         let child_pid = child.id();
+
+        // G134 Windows Parity: Bind the spawned shell immediately to a Win32 Job Object with
+        // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so every detached descendant dies atomically.
+        #[cfg(windows)]
+        let win_job = {
+            let job = windows_job::WindowsJobObject::new_kill_on_close()?;
+            if let Some(pid) = child_pid
+                && let Err(e) = job.assign_pid(pid)
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(anyhow!(
+                    "WINDOWS_JOB_CONTAINMENT_FAILED: refused unsupervised shell execution ({})",
+                    e
+                ));
+            }
+            job
+        };
+
         // Hold stdin open as our death-pipe on Linux: dropping it (or Core exiting/SIGKILLing)
         // triggers immediate EOF inside `uab-shell-supervisor`!
         let mut death_pipe = child.stdin.take();
@@ -474,7 +505,12 @@ impl OsAgent {
                         Some(rep) => (rep.exit_code, rep.terminated_cleanly, rep.remaining_pids),
                         None => (status.code(), false, vec![]),
                     };
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                let (exit_code, terminated_cleanly, remaining_pids) = {
+                    let (clean, rem) = win_job.terminate_and_verify();
+                    (status.code(), clean, rem)
+                };
+                #[cfg(all(not(target_os = "linux"), not(windows)))]
                 let (exit_code, terminated_cleanly, remaining_pids) =
                     (status.code(), true, Vec::<u32>::new());
 
@@ -528,7 +564,13 @@ impl OsAgent {
                         let _ = child.wait().await;
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                let (terminated_cleanly, remaining_pids) = {
+                    let (clean, rem) = win_job.terminate_and_verify();
+                    let _ = child.wait().await;
+                    (clean, rem)
+                };
+                #[cfg(all(not(target_os = "linux"), not(windows)))]
                 {
                     terminate_process_tree(child_pid).await;
                     let _ = child.kill().await;
@@ -546,7 +588,7 @@ impl OsAgent {
                         ),
                         None => (false, vec![]),
                     };
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(all(not(target_os = "linux"), not(windows)))]
                 let (terminated_cleanly, remaining_pids) = (true, Vec::<u32>::new());
 
                 let (killed_by_switch, killed_by_session_stop, timed_out, prefix) =
@@ -1266,12 +1308,18 @@ mod tests {
         assert_eq!(after_reset.exit_code, Some(0));
         assert_eq!(after_reset.stdout.trim(), "hi");
 
-        // G131: Verify agent shell inherits ONLY the strict allowlist (plus bash's own PWD/SHLVL/_),
+        // G131: Verify agent shell inherits ONLY the strict allowlist (plus shell defaults),
         // never host/IDE/agent tokens such as ANTIGRAVITY_CSRF_TOKEN!
-        let env_cmd = "env";
+        #[cfg(not(windows))]
+        let (env_cmd, env_target) = ("env", "wsl");
+        #[cfg(windows)]
+        let (env_cmd, env_target) = (
+            "Get-ChildItem Env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }",
+            "powershell",
+        );
         policy.grant_shell_once(&ses.id, env_cmd);
         let env_out = os_agent
-            .shell_run(&ses, env_cmd, "wsl", None, 10)
+            .shell_run(&ses, env_cmd, env_target, None, 10)
             .await
             .unwrap();
         assert_eq!(env_out.exit_code, Some(0));
@@ -1303,22 +1351,25 @@ mod tests {
             "PROGRAMFILES(X86)",
             "NUMBER_OF_PROCESSORS",
             "PROCESSOR_ARCHITECTURE",
-            // Set by bash itself
+            // Set by bash / PowerShell itself
             "PWD",
             "SHLVL",
             "_",
             "OLDPWD",
+            "PSMODULEPATH",
+            "PSEXECUTIONPOLICYPREFERENCE",
         ]
         .into_iter()
         .collect();
         for line in env_out.stdout.lines() {
             if let Some((name, _)) = line.split_once('=') {
+                let norm_name = name.trim().to_ascii_uppercase();
                 assert!(
-                    allowed_vars.contains(name),
+                    allowed_vars.contains(norm_name.as_str()),
                     "G131 VIOLATION: unexpected env var leaked to agent shell: {}",
                     name
                 );
-                assert_ne!(name, "ANTIGRAVITY_CSRF_TOKEN");
+                assert_ne!(norm_name, "ANTIGRAVITY_CSRF_TOKEN");
             }
         }
     }
@@ -1579,6 +1630,105 @@ mod tests {
                 leaf_pid
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn g134_windows_job_object_kills_detached_children_on_kill_switch_and_normal_exit() {
+        let store = Store::open_in_memory().unwrap();
+        let ks = KillSwitch::default();
+        let policy = PolicyEngine::new(store.clone(), ks.clone());
+        let os = OsAgent::new(policy.clone());
+
+        let ses = store
+            .create_session(CreateSessionInput {
+                name: "win-job-test".into(),
+                permission_mode: Some(PermissionMode::Auto),
+                allow_os_shell: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "uab-win-job-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Detached child spawned via Start-Process dies immediately on Kill Switch trip
+        let pf = tmp.join("detached.pid");
+        let ps_cmd = format!(
+            "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 120' -WindowStyle Hidden -PassThru; Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 120",
+            pf.display()
+        );
+        policy.grant_shell_once(&ses.id, &ps_cmd);
+        let os_c = os.clone();
+        let ses_c = ses.clone();
+        let handle = tokio::spawn(async move {
+            os_c.shell_run(&ses_c, &ps_cmd, "powershell", None, 30).await
+        });
+
+        let mut leaf_pid: Option<u32> = None;
+        for _ in 0..160 {
+            if let Ok(raw) = std::fs::read_to_string(&pf)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+            {
+                leaf_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let leaf_pid = leaf_pid.expect("detached Windows child PID written");
+        ks.trip("win-g134-test");
+        let out = handle.await.unwrap().expect("shell_run returned");
+        assert!(out.killed_by_switch);
+        assert!(out.terminated_cleanly, "stderr={}", out.stderr);
+        assert!(out.remaining_pids.is_empty());
+
+        // Verify the detached PID is genuinely gone from Windows
+        let probe = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("if (Get-Process -Id {} -ErrorAction SilentlyContinue) {{ exit 1 }} else {{ exit 0 }}", leaf_pid),
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(
+            probe.success(),
+            "G134 Windows VIOLATION: detached PID {} survived Job Object Kill Switch!",
+            leaf_pid
+        );
+
+        // 2. Normal exit also cleans up detached background Start-Process children!
+        ks.reset();
+        let pf2 = tmp.join("detached-normal.pid");
+        let ps_normal = format!(
+            "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 120' -WindowStyle Hidden -PassThru; Set-Content -Path '{}' -Value $p.Id; Write-Output 'done'",
+            pf2.display()
+        );
+        policy.grant_shell_once(&ses.id, &ps_normal);
+        let out2 = os.shell_run(&ses, &ps_normal, "powershell", None, 20).await.unwrap();
+        assert_eq!(out2.exit_code, Some(0));
+        assert!(out2.terminated_cleanly, "stderr={}", out2.stderr);
+        let leaf_pid2: u32 = std::fs::read_to_string(&pf2).unwrap().trim().parse().unwrap();
+        let probe2 = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("if (Get-Process -Id {} -ErrorAction SilentlyContinue) {{ exit 1 }} else {{ exit 0 }}", leaf_pid2),
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(
+            probe2.success(),
+            "G134 Windows VIOLATION: detached PID {} outlived normal shell exit!",
+            leaf_pid2
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

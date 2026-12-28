@@ -172,6 +172,7 @@ struct AppState {
     data_dir: PathBuf,
     auth: AuthRuntime,
     relay_upstream: Option<String>,
+    relay_data_dir: Option<PathBuf>,
     http_client: reqwest::Client,
 }
 
@@ -762,10 +763,28 @@ async fn async_main() -> Result<()> {
         !args.iter().any(|a| a == "--disconnect-on-exit") || args.iter().any(|a| a == "--keep-sessions");
     let dev_insecure_cdp = args.iter().any(|a| a == "--dev-insecure-cdp");
     let dev_eval_js = args.iter().any(|a| a == "--dev-eval-js");
-    let relay_upstream = parse_flag(&args, "--relay-upstream")
-        .or_else(|| std::env::var("BRIDGE_RELAY_UPSTREAM").ok())
-        .map(|s| s.trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
+    let no_relay = args.iter().any(|a| a == "--no-relay");
+    let relay_upstream = if no_relay {
+        None
+    } else {
+        let raw = parse_flag(&args, "--relay-upstream")
+            .or_else(|| std::env::var("BRIDGE_RELAY_UPSTREAM").ok())
+            .unwrap_or_else(|| "http://127.0.0.1:4789".to_string());
+        let trimmed = raw.trim().trim_end_matches('/').to_string();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+    let relay_data_dir = parse_flag(&args, "--relay-data-dir")
+        .or_else(|| std::env::var("BRIDGE_RELAY_DATA_DIR").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let port: u16 = parse_flag(&args, "--port")
         .and_then(|s| s.parse().ok())
         .or_else(|| std::env::var("UAB_PORT").ok().and_then(|s| s.parse().ok()))
@@ -957,6 +976,7 @@ async fn async_main() -> Result<()> {
         data_dir: data_dir.clone(),
         auth: auth_runtime,
         relay_upstream,
+        relay_data_dir,
         http_client: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()?,
@@ -4390,6 +4410,41 @@ async fn list_replay_frames_api(
 }
 
 /// Authenticated Rust reverse proxy to the local `:4789` Antigravity <-> Aside relay (S1 §7).
+fn is_loopback_relay_url(raw: &str) -> bool {
+    let Ok(parsed) = uab_core::parse_safe_http_url(raw) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
+fn resolve_relay_admin_token(explicit_dir: Option<&Path>) -> Option<String> {
+    let read_tok = |dir: &Path| -> Option<String> {
+        let raw = std::fs::read_to_string(dir.join("admin.token")).ok()?;
+        let tok = raw.trim().to_string();
+        if tok.is_empty() { None } else { Some(tok) }
+    };
+    if let Some(dir) = explicit_dir {
+        return read_tok(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    // Match `src/config.ts` resolution order: ~/.bridge -> ~/.darii -> ~/.agaside-bridge
+    for rel in [".bridge", ".darii", ".agaside-bridge"] {
+        let dir = home.join(rel);
+        if dir.exists() {
+            return read_tok(&dir);
+        }
+    }
+    None
+}
+
 async fn relay_proxy_handler(
     State(state): State<AppState>,
     AxumPath(subpath): AxumPath<String>,
@@ -4401,12 +4456,30 @@ async fn relay_proxy_handler(
             "Relay proxy not configured. Start with --relay-upstream http://127.0.0.1:4789",
         );
     };
+    // Security: strictly loopback upstream only — never forward Relay admin tokens off-box!
+    if !is_loopback_relay_url(upstream) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "RELAY_UPSTREAM_FORBIDDEN: relay proxy only permits direct loopback upstreams.",
+        );
+    }
+    let clean_sub = subpath.trim_start_matches('/');
+    let valid_api_sub = (clean_sub == "api" || clean_sub.starts_with("api/"))
+        && !clean_sub.contains('\\')
+        && !clean_sub.chars().any(|c| c.is_control())
+        && !clean_sub.split('/').any(|seg| seg == ".." || seg == ".");
+    if !valid_api_sub {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "RELAY_PATH_FORBIDDEN: only /relay/api/* endpoints may be proxied.",
+        );
+    }
     let query = req
         .uri()
         .query()
         .map(|q| format!("?{}", q))
         .unwrap_or_default();
-    let target = format!("{}/{}{}", upstream, subpath.trim_start_matches('/'), query);
+    let target = format!("{}/{}{}", upstream, clean_sub, query);
     let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
     let body_bytes = axum::body::to_bytes(req.into_body(), 1_048_576)
@@ -4414,6 +4487,9 @@ async fn relay_proxy_handler(
         .unwrap_or_default();
 
     let mut builder = state.http_client.request(method, &target);
+    if let Some(tok) = resolve_relay_admin_token(state.relay_data_dir.as_deref()) {
+        builder = builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", tok));
+    }
     if !body_bytes.is_empty() {
         builder = builder
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -4434,6 +4510,8 @@ async fn relay_proxy_handler(
             if let Ok(hv) = HeaderValue::from_str(&ct) {
                 out.headers_mut().insert(header::CONTENT_TYPE, hv);
             }
+            out.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             out
         }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, &format!("Relay upstream unreachable: {}", e)),
@@ -4496,6 +4574,7 @@ mod tests {
             data_dir: std::env::temp_dir().join("uab-daemon-unit-test"),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -5043,6 +5122,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: Some("http://127.0.0.1:4789".into()),
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -5209,6 +5289,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -5592,6 +5673,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -6037,6 +6119,7 @@ mod tests {
             data_dir: tmp_dir.clone(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -6445,6 +6528,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -6772,6 +6856,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
 
@@ -7182,6 +7267,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
 
@@ -7717,6 +7803,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7970,6 +8057,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8228,6 +8316,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8630,6 +8719,7 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             data_dir: data_dir.clone(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9374,6 +9464,7 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
 
@@ -9570,6 +9661,7 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: Some("http://127.0.0.1:4989".to_string()),
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -9807,6 +9899,7 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             data_dir: std::env::temp_dir(),
             auth: AuthRuntime::default(),
             relay_upstream: None,
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -10016,6 +10109,7 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             data_dir: tmp.clone(),
             auth: AuthRuntime::default(),
             relay_upstream: Some("http://127.0.0.1:4789".to_string()),
+            relay_data_dir: None,
             http_client: reqwest::Client::new(),
         };
         let app = build_router(state);
@@ -10465,6 +10559,102 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
             StatusCode::UNAUTHORIZED,
             "Captured session cookie MUST be rejected server-side after POST /api/auth/logout!"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn relay_proxy_attaches_loopback_token_and_blocks_non_api_and_non_loopback() {
+        let tmp = std::env::temp_dir().join(format!("uab-relay-proxy-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let relay_tok = "agb_admin_deadbeef0123456789abcdef01234567";
+        std::fs::write(tmp.join("admin.token"), relay_tok).unwrap();
+
+        // Start stub loopback Relay verifying Authorization: Bearer <relay_tok>
+        let stub_app = Router::new().route(
+            "/api/bindings",
+            get(move |headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == format!("Bearer {}", relay_tok) {
+                    (StatusCode::OK, Json(json!({ "ok": true, "bindings": [{ "id": "bnd_1", "name": "demo" }] }))).into_response()
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false }))).into_response()
+                }
+            }),
+        );
+        let stub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stub_port = stub_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(stub_listener, stub_app).await;
+        });
+
+        let store = Store::open_in_memory().unwrap();
+        let policy = PolicyEngine::new(store.clone(), KillSwitch::default());
+        let browser = BrowserDriver::new("http://127.0.0.1:9222");
+        let os = OsAgent::new(policy.clone());
+        let external = ExternalMcpPool::new();
+        let (tx, _) = broadcast::channel(64);
+        let hub = UniversalMcpHub::new(store, policy, browser, os, external, tx.clone());
+        let task_runner = task_runner::TaskRunner::start(hub.clone());
+        let ide = ide_manager::IdeManager::new(tmp.clone(), hub.ide_guard.clone());
+        let core_tok = "adm_relay_proxy_test_token_1234567890";
+        let state = AppState {
+            hub,
+            task_runner,
+            ide,
+            events: tx,
+            cdp_endpoint: "http://127.0.0.1:9222".into(),
+            port: 0,
+            admin_token: core_tok.into(),
+            allowed_extension_ids: vec![],
+            ui_dir: tmp.clone(),
+            data_dir: tmp.clone(),
+            auth: AuthRuntime::default(),
+            relay_upstream: Some(format!("http://127.0.0.1:{}", stub_port)),
+            relay_data_dir: Some(tmp.clone()),
+            http_client: reqwest::Client::new(),
+        };
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let core_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", core_port);
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated caller gets 401
+        let r_unauth = client.get(format!("{}/relay/api/bindings", base)).send().await.unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Authenticated Core caller succeeds with server-side Relay Bearer token attached
+        let r_ok = client
+            .get(format!("{}/relay/api/bindings", base))
+            .header(header::AUTHORIZATION, format!("Bearer {}", core_tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let body: Value = r_ok.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["bindings"][0]["name"], "demo");
+
+        // 3. Non-/api/ subpath and traversal are refused with 403
+        let r_static = client
+            .get(format!("{}/relay/styles.css", base))
+            .header(header::AUTHORIZATION, format!("Bearer {}", core_tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_static.status(), StatusCode::FORBIDDEN);
+
+        // 4. Non-loopback upstream is strictly refused with 403
+        assert!(!is_loopback_relay_url("https://example.com"));
+        assert!(!is_loopback_relay_url("http://169.254.169.254"));
+        assert!(is_loopback_relay_url("http://127.0.0.1:4789"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

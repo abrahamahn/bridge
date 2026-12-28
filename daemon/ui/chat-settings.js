@@ -585,6 +585,9 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
     document.querySelectorAll('.snav-btn').forEach((b) => b.classList.toggle('active', b.dataset.ssec === sec));
     document.querySelectorAll('.ssec').forEach((el) => el.classList.toggle('active', el.id === `ssec-${sec}`));
     renderSettingsContent();
+    if (sec === 'channels') {
+      void refreshRelayChannels();
+    }
   }
 
   function renderSettingsContent() {
@@ -1058,6 +1061,104 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
     }
   }
 
+  let relayChannels = [];
+  async function refreshRelayChannels() {
+    const statusEl = $('relay-channels-status');
+    const listEl = $('relay-channels-list');
+    const formEl = $('relay-quick-send-form');
+    if (!listEl) return;
+    if (statusEl) statusEl.textContent = 'Loading…';
+    try {
+      const res = await api('/relay/api/bindings');
+      relayChannels = res.bindings || [];
+      if (statusEl) statusEl.textContent = `Online · ${relayChannels.length}`;
+      renderRelayChannels();
+    } catch {
+      relayChannels = [];
+      if (statusEl) statusEl.textContent = 'Offline';
+      if (formEl) formEl.classList.add('hidden');
+      listEl.innerHTML =
+        '<div class="s-row"><span class="subtle">Relay offline. Start with <code>pnpm up</code>.</span></div>';
+    }
+  }
+
+  function renderRelayChannels() {
+    const listEl = $('relay-channels-list');
+    const formEl = $('relay-quick-send-form');
+    const selEl = $('relay-send-binding');
+    if (!listEl) return;
+    if (!relayChannels.length) {
+      if (formEl) formEl.classList.add('hidden');
+      listEl.innerHTML = '<div class="s-row"><span class="subtle">No paired channels.</span></div>';
+      return;
+    }
+    const activeChannels = relayChannels.filter((b) => b.status === 'active');
+    if (formEl && selEl) {
+      formEl.classList.toggle('hidden', activeChannels.length === 0);
+      const prev = selEl.value;
+      selEl.innerHTML = activeChannels
+        .map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`)
+        .join('');
+      if (prev && activeChannels.some((b) => b.id === prev)) selEl.value = prev;
+    }
+    listEl.innerHTML = relayChannels
+      .map((b) => {
+        const pair = `${b.leftApp || 'antigravity'} ⇄ ${b.rightApp || 'aside'}`;
+        const paused = b.status === 'paused';
+        const toggleLabel = paused ? 'Resume' : 'Pause';
+        const toggleStatus = paused ? 'active' : 'paused';
+        return `<div class="prov-row">
+          <div class="prov-left">
+            <div>
+              <div class="prov-name">${esc(b.name)}</div>
+              <div class="prov-sub">${esc(pair)} · ${esc(b.status)}</div>
+            </div>
+          </div>
+          <div class="prov-right">
+            ${b.status !== 'invalid' ? `<button type="button" class="btn btn-xs" data-relay-toggle="${esc(b.id)}" data-relay-next="${toggleStatus}">${toggleLabel}</button>` : ''}
+            <button type="button" class="btn btn-danger btn-xs" data-relay-del="${esc(b.id)}">Delete</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-relay-toggle]').forEach((btn) => {
+      btn.addEventListener('click', async (ev) => {
+        if (!ev.isTrusted) return;
+        try {
+          await api(`/relay/api/bindings/${encodeURIComponent(btn.dataset.relayToggle)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: btn.dataset.relayNext }),
+          });
+          await refreshRelayChannels();
+        } catch (e) {
+          toast(e.message, true);
+        }
+      });
+    });
+    listEl.querySelectorAll('[data-relay-del]').forEach((btn) => {
+      btn.addEventListener('click', async (ev) => {
+        if (!ev.isTrusted) return;
+        const ch = relayChannels.find((x) => x.id === btn.dataset.relayDel);
+        if (typeof confirmAction === 'function') {
+          const ok = await confirmAction(
+            `Delete channel "${ch?.name || btn.dataset.relayDel}"? Its channel token will be revoked.`,
+            'Delete channel',
+          );
+          if (!ok) return;
+        }
+        try {
+          await api(`/relay/api/bindings/${encodeURIComponent(btn.dataset.relayDel)}`, {
+            method: 'DELETE',
+          });
+          await refreshRelayChannels();
+        } catch (e) {
+          toast(e.message, true);
+        }
+      });
+    });
+  }
+
   // ---------- Event Wiring ----------
 
   function wireChatAndSettings() {
@@ -1070,6 +1171,26 @@ export function initChatAndSettings({ $, api, esc, toast, state, refreshAll, con
     });
     $('chat-open-models-btn')?.addEventListener('click', () => openSettingsModal('models'));
     $('chat-open-caps-btn')?.addEventListener('click', () => openSettingsModal('capabilities'));
+    $('chat-open-channels-btn')?.addEventListener('click', () => openSettingsModal('channels'));
+    $('refresh-relay-channels-btn')?.addEventListener('click', () => void refreshRelayChannels());
+    $('relay-quick-send-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const bid = $('relay-send-binding')?.value;
+      const to = $('relay-send-to')?.value || 'aside';
+      const bodyEl = $('relay-send-body');
+      const body = bodyEl?.value.trim() || '';
+      if (!bid || !body) return;
+      try {
+        await api(`/relay/api/bindings/${encodeURIComponent(bid)}/send`, {
+          method: 'POST',
+          body: JSON.stringify({ recipient: to, body }),
+        });
+        if (bodyEl) bodyEl.value = '';
+        toast('Sent to channel');
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
     $('open-settings-btn')?.addEventListener('click', () => openSettingsModal('models'));
     $('close-settings-modal-btn')?.addEventListener('click', closeSettingsModal);
     $('settings-modal-backdrop')?.addEventListener('click', (ev) => {

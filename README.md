@@ -46,51 +46,33 @@ bridge/
 
 ---
 
-## Part 1 — Bridge Core Rust Daemon & MV3 Companion (`:4890`)
-
-### 1. Start Bridge Core (`:4890`)
+## Quick Start — Single Command (`pnpm up`)
 
 ```bash
-pnpm daemon:dev
-# or release binary:
-cargo build --manifest-path daemon/Cargo.toml --release -p uab-daemon
-./daemon/target/release/uab-daemon --port 4890
+pnpm install && pnpm build && pnpm daemon:build
+pnpm up           # Starts (or reuses) Relay (:4789) + Bridge Core (:4890) together
+# or for LAN / phone access:
+pnpm up:lan
 ```
 
-- **Control Center UI**: `http://127.0.0.1:4890` (sign in with the one-time code printed on startup or `~/.uab/admin.token`, `0600`)
-- **Mobile Signed Approvals PWA**: `http://127.0.0.1:4890/mobile.html` (non-extractable WebCrypto ECDSA P-256 keypair in IndexedDB; 128-bit B1 pairing + desktop confirmation; scoped to `approve/takeover/view`, never `admin`)
-- **Universal MCP (Streamable HTTP)**: `http://127.0.0.1:4890/mcp` (requires `X-UAB-Session-Token` header)
-- **Health & Security Check**: `./daemon/target/release/uab-daemon doctor`
+- **Unified Control Center (Web + Desktop):** `http://127.0.0.1:4890` (one sign-in covers Chat, Browser, IDE, Mission Control, Relay Channels, MCP Hub, Vault, Approvals, and Settings)
+- **Mobile Signed Approvals PWA:** `http://127.0.0.1:4890/mobile.html` (shared CSS with desktop; non-extractable WebCrypto ECDSA P-256 keypair in IndexedDB; 128-bit B1 pairing + 6-digit SAS confirmation)
+- **Universal MCP (Streamable HTTP):** `http://127.0.0.1:4890/mcp` (requires `X-UAB-Session-Token` header)
+- **Health & Security Check:** `./daemon/target/debug/uab-daemon doctor`
 - **One-click MCP Client Connect** (creates `.bak` backup before editing):
   ```bash
-  ./daemon/target/release/uab-daemon connect <antigravity|claude-code|codex|gemini-cli|cursor|aside> [--dry-run]
+  ./daemon/target/debug/uab-daemon connect <antigravity|claude-code|codex|gemini-cli|cursor|aside> [--dry-run]
   ```
-- **Authenticated Relay Proxy**: pass `--relay-upstream http://127.0.0.1:4789` to proxy `/relay/*` through Core.
-
-### 2. Load the MV3 Companion Extension in Chrome
-
-1. Open `chrome://extensions` and enable **Developer mode**.
-2. Click **Load unpacked** and select `extension/`.
-3. For Chrome Native Messaging (`dev.uab.host`) on Windows PowerShell:
-   ```powershell
-   .\scripts\install-native-host.ps1 -ExtensionId <your-extension-id>
-   ```
-   Or paste your operator token from `~/.uab/admin.token` in Extension Settings and pass `--extension-id <id>` when starting the daemon.
+- **Chromium Fork Build (Windows Desktop `Bridge.exe`):** run `.\chromium\build\preflight.ps1` and `.\chromium\build\build.ps1` (bundles headless `extension/` runtime automatically — no separate Chrome Web Store extension needed).
 
 ---
 
-## Part 2 — Antigravity ⇄ Aside Session Relay (`:4789`)
+## Standalone Relay Setup (`:4789`, Antigravity ⇄ Aside MCP Hooks)
 
 ```bash
-pnpm install
 pnpm setup      # Builds TS relay, configures agaside-bridge MCP (reads 0600 admin.token), installs hooks & skill
-pnpm start      # Strict localhost 127.0.0.1:4789 (recommended)
-```
-
-Rotate all active channel tokens at any time:
-
-```bash
-node dist/cli.js rotate-tokens
+pnpm start      # Starts Relay standalone on 127.0.0.1:4789 (or use `pnpm up` above for both)
+node dist/cli.js rotate-tokens   # Rotate all active channel tokens
 ```
 
 ---
@@ -98,9 +80,10 @@ node dist/cli.js rotate-tokens
 ## Testing & Verification
 
 ```bash
-pnpm typecheck && pnpm build && pnpm test                   # TypeScript relay + Vitest (S0/S0.5/R1/R5/R10)
-cargo test --manifest-path daemon/Cargo.toml --workspace    # All 6 Rust crates (R1–R16, S1/S2, C0–C2, B1–B5, K1, CEF)
-node tests/redteam/ci/run-redteam-dom.mjs                   # A1 Playwright Chromium red-team DOM suite
+pnpm typecheck && pnpm build && pnpm chromium:validate && pnpm test   # TypeScript relay + Vitest
+cargo test --manifest-path daemon/Cargo.toml --workspace              # All 5 Rust crates (R1–R17, G1–G134)
+node tests/e2e-live-smoke.mjs && node tests/qa/live-chrome-qa.mjs     # Live binaries + Chrome QA
+node tests/redteam/ci/run-redteam-dom.mjs                             # A1 Playwright Chromium red-team DOM suite
 ```
 
 CI runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).

@@ -8,7 +8,7 @@ pub fn print_cli_help() {
         r#"Bridge — Local-First Universal Agent Browser Core & CLI
 
 Usage:
-  bridge serve [--host 127.0.0.1] [--port 4890] [--disconnect-on-exit] [--relay-upstream URL]
+  bridge serve [--host 127.0.0.1] [--port 4890] [--disconnect-on-exit] [--relay-upstream URL | --no-relay] [--relay-data-dir DIR]
   bridge mcp                                        Run MCP server over stdio JSON-RPC
   bridge native-host [--port 4890]                  Chrome MV3 Native Messaging host bridge
   bridge doctor [--port 4890]                       Run local security & health diagnostics

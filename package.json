@@ -3,13 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Bridge — Local-first Universal Agent Browser platform (Thin Chromium fork + Rust Core daemon + MV3 Extension + Tauri 2 Mobile + session-scoped relay)",
+  "description": "Bridge — Local-first Universal Agent Browser platform (Thin Chromium fork + 5-crate Rust Core daemon + headless MV3 runtime + Web/Mobile PWA + session relay)",
   "bin": {
     "bridge": "./dist/cli.js",
     "darii": "./dist/cli.js",
     "agaside": "./dist/cli.js"
   },
   "scripts": {
+    "up": "node scripts/start-bridge.mjs",
+    "up:lan": "node scripts/start-bridge.mjs --lan",
     "dev": "tsx watch src/cli.ts serve",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/cli.js serve",

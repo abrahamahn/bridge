@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Bridge — Control Center</title>
-    <link rel="stylesheet" href="/styles.css?v=g111" />
+    <link rel="stylesheet" href="/styles.css?v=g135" />
   </head>
   <body>
     <div class="shell">
@@ -61,6 +61,7 @@
               <div class="chat-side-foot">
                 <button id="chat-open-models-btn" class="rail-item rail-row-btn">Models</button>
                 <button id="chat-open-caps-btn" class="rail-item rail-row-btn">Capabilities</button>
+                <button id="chat-open-channels-btn" class="rail-item rail-row-btn">Channels</button>
               </div>
             </aside>
 
@@ -744,20 +745,47 @@
 
             <!-- CHANNELS -->
             <div id="ssec-channels" class="ssec">
-              <div class="s-heading">Companion apps</div>
+              <div class="s-heading-row">
+                <div class="s-heading">Relay channels</div>
+                <div class="s-row-ctrl">
+                  <span id="relay-channels-status" class="subtle">Checking…</span>
+                  <button type="button" id="refresh-relay-channels-btn" class="btn btn-xs">Refresh</button>
+                </div>
+              </div>
+              <div id="relay-channels-list" class="s-card"></div>
+
+              <form id="relay-quick-send-form" class="s-card hidden" style="padding:14px;margin-top:12px">
+                <div class="grid-form">
+                  <div class="field">
+                    <label for="relay-send-binding">Channel</label>
+                    <select id="relay-send-binding"></select>
+                  </div>
+                  <div class="field">
+                    <label for="relay-send-to">Recipient</label>
+                    <select id="relay-send-to">
+                      <option value="aside">Aside</option>
+                      <option value="antigravity">Antigravity</option>
+                      <option value="both">Both</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field" style="margin-top:8px">
+                  <label for="relay-send-body">Message</label>
+                  <input id="relay-send-body" type="text" placeholder="Send to paired session" autocomplete="off" />
+                </div>
+                <div class="row-end" style="margin-top:8px">
+                  <button type="submit" class="btn btn-primary btn-sm">Send message</button>
+                </div>
+              </form>
+
+              <div class="s-heading" style="margin-top:16px">Companion apps</div>
               <div class="s-card">
                 <div class="s-row">
-                  <div>
-                    <div class="s-row-label">Relay bridge</div>
-                    <div class="subtle">Pair Antigravity and Aside sessions (:4789).</div>
-                  </div>
+                  <div class="s-row-label">Relay UI (:4789)</div>
                   <a href="http://127.0.0.1:4789" target="_blank" rel="noreferrer" class="btn btn-sm">Open :4789</a>
                 </div>
                 <div class="s-row">
-                  <div>
-                    <div class="s-row-label">Phone approvals</div>
-                    <div class="subtle">Approve desktop actions from your phone.</div>
-                  </div>
+                  <div class="s-row-label">Phone approvals</div>
                   <a href="/mobile.html" target="_blank" rel="noreferrer" class="btn btn-sm">Open mobile</a>
                 </div>
               </div>

@@ -411,7 +411,7 @@ async function main() {
     if (cmd === 'pause' || cmd === 'resume' || cmd === 'revoke') {
       const ref = rest[0];
       if (!ref) {
-        console.error(`Usage: agaside ${cmd} <binding-id-or-name>`);
+        console.error(`Usage: bridge ${cmd} <binding-id-or-name>`);
         process.exitCode = 2;
         store.close();
         return;
@@ -443,7 +443,7 @@ async function main() {
       );
       const body = msgParts.join(' ').trim();
       if (!ref || !body) {
-        console.error('Usage: agaside send <binding> --to <aside|antigravity|both> "<message>"');
+        console.error('Usage: bridge send <binding> --to <aside|antigravity|both> "<message>"');
         process.exitCode = 2;
         store.close();
         return;
@@ -483,7 +483,7 @@ async function main() {
       } else if (sub === 'resolve') {
         const id = subArgs[0];
         if (!id) {
-          console.error('Usage: agaside handoff resolve <handoff-id> [--status completed|approved|rejected] [--note "..."]');
+          console.error('Usage: bridge handoff resolve <handoff-id> [--status completed|approved|rejected] [--note "..."]');
           process.exitCode = 2;
           store.close();
           return;
@@ -521,7 +521,7 @@ async function main() {
       console.log(asciiQr);
       console.log(`Pair URL  : ${pairUrl}`);
       console.log(`Pair Code : ${pair.code} (expires ${pair.expiresAt})`);
-      console.log('Note: Make sure the bridge daemon is running with `agaside serve --lan` (or via Tailscale).');
+      console.log('Note: Make sure the bridge daemon is running with `pnpm up:lan` or `bridge serve --lan` (or via Tailscale).');
       store.close();
       return;
     }

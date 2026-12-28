@@ -75,7 +75,7 @@ try {
 
   const coreProc = spawn(
     coreBin,
-    ['--port', String(CORE_PORT), '--relay-upstream', RELAY_BASE],
+    ['--port', String(CORE_PORT), '--relay-upstream', RELAY_BASE, '--relay-data-dir', relayDataDir],
     {
       env: { ...process.env, BRIDGE_DATA_DIR: coreDataDir, UAB_DATA_DIR: coreDataDir },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -143,13 +143,26 @@ try {
   }
   console.log('[OK] Security headers, HttpOnly cookie auth, N2 proxy block, and Mobile PWA assets verified');
 
-  // 2. Authenticated /relay/* reverse proxy to live TS Relay
+  // 2. Authenticated /relay/* reverse proxy to live TS Relay (single-login Core cookie -> Relay admin API!)
   const proxyHealth = await fetch(`${CORE_BASE}/relay/api/health`, {
     headers: { Cookie: cookiePair },
   });
   assert.equal(proxyHealth.status, 200);
   assert.equal((await proxyHealth.json()).ok, true);
-  console.log('[OK] Authenticated Rust -> Relay reverse proxy verified live');
+  const proxyUnauth = await fetch(`${CORE_BASE}/relay/api/bindings`);
+  assert.equal(proxyUnauth.status, 401);
+  const proxyBindings = await fetch(`${CORE_BASE}/relay/api/bindings`, {
+    headers: { Cookie: cookiePair },
+  });
+  assert.equal(proxyBindings.status, 200);
+  const proxyBindingsJson = await proxyBindings.json();
+  assert.equal(proxyBindingsJson.ok, true);
+  assert.ok(Array.isArray(proxyBindingsJson.bindings));
+  const proxyNonApi = await fetch(`${CORE_BASE}/relay/styles.css`, {
+    headers: { Cookie: cookiePair },
+  });
+  assert.equal(proxyNonApi.status, 403);
+  console.log('[OK] Authenticated Rust -> Relay single-login reverse proxy verified live');
 
   // 3. S2 wildcard forbidden via API + create real Auto session scoped to workDir
   const badSes = await fetch(`${CORE_BASE}/api/sessions`, {

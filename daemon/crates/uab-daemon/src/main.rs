@@ -10567,7 +10567,7 @@ exec node -e "const fs=require('fs'), http=require('http'); const sock=process.a
     async fn relay_proxy_attaches_loopback_token_and_blocks_non_api_and_non_loopback() {
         let tmp = std::env::temp_dir().join(format!("uab-relay-proxy-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let relay_tok = "agb_admin_deadbeef0123456789abcdef01234567";
+        let relay_tok = "test_relay_bearer_token_not_live";
         std::fs::write(tmp.join("admin.token"), relay_tok).unwrap();
 
         // Start stub loopback Relay verifying Authorization: Bearer <relay_tok>
